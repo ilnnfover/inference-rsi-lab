@@ -7,19 +7,25 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import analyst
 import catalog
+from alignment import validate_capture
 from evidence import (
     analyze,
+    baseline_check,
     candidate,
     compare,
     digest,
     evaluate,
+    evidence_files,
     positive,
     save,
     schedule,
+    validate_files,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -102,16 +108,50 @@ def snapshot(plan):
     }
 
 
-def execute(run, arm, plan):
+@contextmanager
+def reference_source(plan):
+    """Use the exact profiled Git tree, including no staged or local candidate files."""
+    environment = plan["environment"]
+    commit = environment["commit"]
+    with tempfile.TemporaryDirectory(prefix=".engine-ref-", dir=ROOT) as temp:
+        source = Path(temp)
+        subprocess.run(
+            ["git", "clone", "--quiet", "--no-local", "--no-checkout", ENGINE, source], check=True
+        )
+        git(source, "checkout", "--quiet", "--detach", commit)
+        extensions = environment["runtime"]["extensions"]
+        for name in extensions:
+            shutil.copy2(ENGINE / "vllm_ascend" / name, source / "vllm_ascend" / name)
+
+        def check():
+            if (
+                git(source, "rev-parse", "HEAD").decode().strip() != commit
+                or git(source, "status", "--porcelain").strip()
+                or any(digest(source / "vllm_ascend" / name) != sha for name, sha in extensions.items())
+            ):
+                raise ValueError("无补丁源码或原生扩展已变化")
+
+        check()
+        yield source
+        check()
+
+
+def execute(run, arm, plan, *, source=None):
     devices = plan["devices"].split(",")
     if len(set(devices)) != 2 or len(devices) != 2 or not all(x.isdecimal() for x in devices):
         raise ValueError("TP2 需要两个不同的设备编号")
-    env = dict(os.environ, ASCEND_QWEN_SOURCE=str(ENGINE), ASCEND_RT_VISIBLE_DEVICES=plan["devices"])
+    is_ref = arm in ("R0", "R1")
+    if is_ref != (source is not None) or (is_ref and source.resolve() == ENGINE.resolve()):
+        raise ValueError("无补丁对照必须独立加载")
+    source = source or ENGINE
+    env = dict(os.environ, ASCEND_QWEN_SOURCE=str(source), ASCEND_RT_VISIBLE_DEVICES=plan["devices"])
     for key in list(env):
         if key.startswith("VLLM_HUST_"):
             del env[key]
     settings = (
-        plan["baseline"] if arm == "profile" else read(run / "arms.json")["B1" if candidate(arm) else "B0"]
+        plan["baseline"]
+        if arm == "profile" or is_ref
+        else read(run / "arms.json")["B1" if candidate(arm) else "B0"]
     )
     save(run / f"{arm}.settings.json", settings)
     env.update(settings["env"])
@@ -126,7 +166,15 @@ def execute(run, arm, plan):
         proc = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
     save(
         run / (arm + ".command.json"),
-        {"cmd": cmd, "start": start, "end": now(), "exit_code": proc.returncode},
+        {
+            "cmd": cmd,
+            "start": start,
+            "end": now(),
+            "exit_code": proc.returncode,
+            "source": str(source),
+            "source_kind": "clean" if is_ref or arm == "profile" else "candidate",
+            "commit": plan.get("environment", {}).get("commit"),
+        },
     )
     proc.check_returncode()
 
@@ -134,6 +182,7 @@ def execute(run, arm, plan):
 def handoff(run, raw, csv_only):
     if raw == run / "raw":
         anchors = {str(i): read(raw / f"anchors-{i}.json") for i in range(2)}
+        validate_capture(read(run / "plan.json"), anchors)
         save(
             raw / "step_map.json",
             {
@@ -143,6 +192,10 @@ def handoff(run, raw, csv_only):
             },
         )
     analyze(raw, run, None if csv_only else MCP)
+    if raw == run / "raw":
+        alignment = read(run / "alignment.json")
+        if alignment["status"] != "anchored" or alignment["matched_steps"] != len(anchors["0"]):
+            raise ValueError("双卡采集未完整映射到逻辑步")
     analyst.prepare(run, ENGINE)
 
 
@@ -154,7 +207,7 @@ def start(run, args):
         "phase": phase,
         "batch": args.batch,
         "rounds": args.rounds,
-        "input_len": 1024 if phase == "prefill" else 1,
+        "input_len": 1024 if phase == "prefill" else args.kv_len,
         "output_len": 1 if phase == "prefill" else 64,
     }
     if replay:
@@ -166,6 +219,13 @@ def start(run, args):
         )
         if not 1 <= plan["batch"] <= plan["engine"]["max_num_seqs"] or plan["rounds"] < 3:
             raise ValueError("batch 或 rounds 超出范围")
+        if phase == "decode":
+            plan["decode_steps"] = args.decode_steps
+            if (
+                not 1 <= plan["decode_steps"] < plan["output_len"]
+                or not 1 <= plan["input_len"] <= plan["engine"]["max_model_len"] - plan["output_len"]
+            ):
+                raise ValueError("Decode KV 长度或窗口超出上下文范围")
         if git(ENGINE, "status", "--porcelain").strip():
             raise ValueError("请从干净的引擎提交开始 Profiling")
         primary = args.primary or ("ttft_s" if phase == "prefill" else "tpot_s")
@@ -195,41 +255,21 @@ def start(run, args):
     else:
         execute(run, "profile", plan)
         handoff(run, raw, args.csv)
+        inputs = evidence_files(run)
+        save(run / "inputs.json", {k: v for k, v in inputs.items() if k != "diagnosis.json"})
         save(
             run / "change.json",
             dict.fromkeys(["flag", "action", "review", "change", "test"], "") | {"numerical_passed": None},
-        )
-        save(
-            run / "inputs.json",
-            {
-                f: digest(run / f)
-                for f in [
-                    "plan.json",
-                    "profile.json",
-                    "alignment.json",
-                    "inventory.json",
-                    "ask-msagent.md",
-                    "mcp.json",
-                    "profile-rounds.jsonl",
-                    "profile.settings.json",
-                    "raw/step_map.json",
-                    *(
-                        str(p.relative_to(run))
-                        for p in raw.rglob("*.csv")
-                        if p.name in {"op_statistic.csv", "step_trace_time.csv"}
-                    ),
-                ]
-                if (run / f).exists()
-            },
         )
         print("按 AGENTS.md 完成诊断、填写候选并运行 check，研发测试后运行 verify", run.name)
 
 
 def proposal(run):
     plan = read(run / "plan.json")
-    for name, sha in read(run / "inputs.json").items():
-        if digest(run / name) != sha:
-            raise ValueError("采集输入已变化")
+    inputs = read(run / "inputs.json")
+    validate_files(run, inputs)
+    if any(p.is_file() and p.relative_to(run).as_posix() not in inputs for p in (run / "raw").rglob("*")):
+        raise ValueError("原始采集目录出现新增证据")
     if plan["mode"] != "live" or (run / "arms.json").exists():
         raise ValueError("需要未执行的实机轮次")
     alignment = read(run / "alignment.json")
@@ -244,6 +284,12 @@ def proposal(run):
     )
     decision["diagnosis_sha256"] = digest(run / "diagnosis.json")
     decision["inputs_sha256"] = digest(run / "inputs.json")
+    decision["agent_files"] = {
+        f"{d.name}/{k}": v
+        for d in sorted(run.glob("msagent-*"))
+        if d.is_dir()
+        for k, v in evidence_files(d).items()
+    }
     return decision
 
 
@@ -279,7 +325,11 @@ def verify(run):
         raise ValueError("复用要求空补丁，新实现或增强需要实际补丁")
 
     (run / "candidate.patch").write_bytes(patch)
-    arms = {"B0": catalog.switches(flag, False), "B1": catalog.switches(flag, True)}
+    arms = {
+        "reference": plan["baseline"],
+        "B0": catalog.switches(flag, False),
+        "B1": catalog.switches(flag, True),
+    }
     save(run / "arms.json", arms)
     frozen = {
         n: digest(run / n)
@@ -302,19 +352,29 @@ def verify(run):
         ):
             raise ValueError("环境或补丁发生变化，终止配对")
 
+    if plan["order"] != schedule(plan["blocks"]):
+        raise ValueError("缺少未打补丁的基线测量，请重新采集")
     check()
-    for label in plan["order"]:
-        execute(run, label, plan)
-        check()
-        if label != "AA0" and compare(run / "AA0.jsonl", run / f"{label}.jsonl", plan)["mismatches"]:
-            break
+    with reference_source(plan) as source:
+        for label in plan["order"]:
+            if label in ("R0", "R1"):
+                execute(run, label, plan, source=source)
+            else:
+                execute(run, label, plan)
+            check()
+            if label != "R0" and compare(run / "R0.jsonl", run / f"{label}.jsonl", plan)["mismatches"]:
+                break
+            if label == "R1" and baseline_check(run, plan)["verdict"] != "within_noise":
+                break
+    validate_files(run, read(run / "inputs.json"))
+    validate_files(run, review["agent_files"])
     finish(run, plan)
 
 
 def finish(run, plan):
     result = evaluate(run, plan)
     save(run / "result.json", result)
-    save(run / "manifest.json", {p.name: digest(p) for p in sorted(run.iterdir()) if p.is_file()})
+    save(run / "manifest.json", evidence_files(run))
     lesson = summarize(run, plan, result)
     (run / "lesson.md").write_text(lesson)
     print(lesson)
@@ -323,14 +383,21 @@ def finish(run, plan):
 def summarize(run, plan, result):
     verdict = result["verdict"]
     summary = f"{plan['mode']} · {plan['phase']} · batch {plan['batch']} · {verdict}"
+    if plan["phase"] == "decode":
+        summary += f" · 初始 KV {plan['input_len']}"
     count = len(result["mismatches"])
     rule = {
-        "reject_tokens": "停止性能判定。先做同提交 B0/B0 重复性检查，再逐请求定位首个 token 分歧。",
+        "reject_tokens": "停止性能判定。先复核无补丁对照和关闭路径，再逐请求定位首个 token 分歧。",
         "review_signal": "仅有诊断信号。复核两卡实际调用、回退和噪声后再独立复测。",
         "within_noise": "主指标在本次 A/A 波动带内，不计收益。",
         "regression": "至少一项指标超过退化护栏，检查分轮明细。",
         "needs_retest": "顺序敏感或缺少配对证据，需复测。",
-        "unstable_baseline": "基线输出不稳定，不归因于候选。",
+        "unstable_reference": "无补丁源码重复测量输出不稳定，停止判定。",
+        "patch_tokens": "开关关闭的输出与无补丁源码不一致，先排查基线稳定性与关闭路径。",
+        "patch_regression": "开关关闭时相对无补丁源码出现性能退化，停止开关实验。",
+        "patch_inconclusive": "无补丁对照和关闭路径的两对结果不一致，停止并复测。",
+        "patch_shift": "开关关闭时性能已发生变化，先核实补丁影响与环境漂移。",
+        "unstable_baseline": "开关关闭时输出不稳定，不归因于候选。",
     }[verdict]
     return (
         f"## {summary}\n\n输出不同的请求数为 {count}/{result['requests']}。{rule}\n\n"
@@ -341,8 +408,17 @@ def summarize(run, plan, result):
 
 def validate_result(run):
     manifest = read(run / "manifest.json")
-    if any(digest(run / n) != sha for n, sha in manifest.items()):
-        raise ValueError("证据已变化，无法更新 Skill")
+    validate_files(run, manifest)
+    # New post-measurement attribution files may live beside the manifest.
+    # The raw and agent evidence directories are sealed, including membership.
+    for path in run.rglob("*"):
+        name = path.relative_to(run).as_posix()
+        if (
+            name.startswith(("raw/", "msagent-"))
+            and name not in manifest
+            and (path.is_symlink() or path.is_file())
+        ):
+            raise ValueError(f"采集证据出现未登记文件 {name}")
     plan = read(run / "plan.json")
     result = evaluate(run, plan)
     if result != read(run / "result.json"):
@@ -425,7 +501,11 @@ def main():
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--rule", help="已复核的诊断建议")
-    parser.add_argument("--profile-rounds", type=int, default=5)
+    parser.add_argument("--profile-rounds", type=int, help="Prefill 采集请求批次，默认 5")
+    parser.add_argument(
+        "--kv-lens", type=int, nargs="+", help="Decode 初始 KV 长度，默认 128 1024 4096，各自独立编号"
+    )
+    parser.add_argument("--decode-steps", type=int, help="单批连续 Decode 采集步数，默认 32")
     parser.add_argument("--blocks", type=int, default=2, help="ABBA 重复组数")
     parser.add_argument("--noise-floor", type=float, default=0.01)
     parser.add_argument(
@@ -449,6 +529,33 @@ def main():
         parser.error("--msagent 仅用于 profile 或 analyze")
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]*", args.name):
         parser.error("无效实验编号")
+    if args.cmd == "profile":
+        if args.phase == "decode":
+            if args.profile_rounds is not None:
+                parser.error("Decode 使用单批连续窗口，请用 --decode-steps")
+            args.decode_steps = 32 if args.decode_steps is None else args.decode_steps
+            args.profile_rounds = 1
+            lengths = args.kv_lens or [128, 1024, 4096]
+            limit = read(ROOT / "qwen35.json")["max_model_len"] - 64
+            if (
+                len(set(lengths)) != len(lengths)
+                or any(n < 1 or n > limit for n in lengths)
+                or not 1 <= args.decode_steps <= 63
+            ):
+                parser.error(f"KV 长度必须唯一且在 1 到 {limit} 之间，采集步数为 1 到 63")
+            runs = [(args.name if len(lengths) == 1 else f"{args.name}-kv{n}", n) for n in lengths]
+            if any((RUNS / name).exists() for name, _ in runs):
+                parser.error("已有该编号，请使用新编号")
+            for name, n in runs:
+                dispatch(parser, argparse.Namespace(**(vars(args) | {"kv_len": n, "name": name})))
+            return
+        args.profile_rounds = 5 if args.profile_rounds is None else args.profile_rounds
+    if args.kv_lens is not None or args.decode_steps is not None:
+        parser.error("KV 长度和 Decode 采集步数仅适用于 profile --phase decode")
+    dispatch(parser, args)
+
+
+def dispatch(parser, args):
     run = RUNS / args.name
     if args.cmd == "learn":
         learn(run, args.rule)
@@ -484,7 +591,8 @@ def main():
         if args.msagent:
             analyst.diagnose(run, ENGINE)
     except Exception as e:
-        with (run / "failures.jsonl").open("a") as out:
+        log = "post-failures.jsonl" if (run / "manifest.json").exists() else "failures.jsonl"
+        with (run / log).open("a") as out:
             print(
                 json.dumps(
                     {"time": now(), "stage": args.cmd, "error": str(e), "status": "invalid_experiment"},

@@ -37,12 +37,14 @@ class Pipeline(unittest.TestCase):
             num_scheduled_tokens={"a": 1, "b": 1},
             total_num_scheduled_tokens=2,
         )
-        first = scheduler_anchor(out, "full")
+        first = scheduler_anchor(out, "full", {"a": 1, "b": 1})
         self.assertEqual(first["phase"], "decode")
         cached.num_computed_tokens = [2, 2]
-        self.assertNotEqual(first["logical_step"], scheduler_anchor(out, "full")["logical_step"])
+        self.assertNotEqual(
+            first["logical_step"], scheduler_anchor(out, "full", {"a": 1, "b": 1})["logical_step"]
+        )
         cached.num_computed_tokens = [2, 0]
-        self.assertEqual(scheduler_anchor(out, "full")["phase"], "mixed")
+        self.assertEqual(scheduler_anchor(out, "full", {"a": 1, "b": 1})["phase"], "mixed")
 
     def test_joint_selection(self):
         x = align(self.root, self.csv)
@@ -187,6 +189,20 @@ class Pipeline(unittest.TestCase):
                 env = run.call_args.kwargs["env"]
                 self.assertNotIn("VLLM_HUST_GMM_ROUTE_TRACE_DIR", env)
                 self.assertEqual(env["VLLM_HUST_GDN_DECODE_PREPROCESS"], "0" if label == "AA1" else "1")
+
+    def test_reference_does_not_receive_candidate_flag(self):
+        settings = catalog.switches()
+        save(self.root / "arms.json", {"B0": catalog.switches("qwen35_trial")})
+        plan = {"devices": "0,1", "baseline": settings}
+        with patch("lab.subprocess.run") as proc, patch("lab.Path.exists", return_value=True):
+            proc.return_value.returncode = 0
+            with self.assertRaises(ValueError):
+                lab.execute(self.root, "R0", plan)
+            lab.execute(self.root, "R0", plan, source=self.root / "clean")
+            self.assertEqual(proc.call_args.kwargs["env"]["ASCEND_QWEN_SOURCE"], str(self.root / "clean"))
+            self.assertNotIn("qwen35_trial", lab.read(self.root / "R0.settings.json")["additional_config"])
+            lab.execute(self.root, "AA0", plan)
+            self.assertFalse(lab.read(self.root / "AA0.settings.json")["additional_config"]["qwen35_trial"])
 
     def test_attribution(self):
         save(self.root / "manifest.json", {})

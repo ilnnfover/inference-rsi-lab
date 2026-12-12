@@ -52,15 +52,27 @@ python lab.py diagnose offline01
 
 ### 新实验
 
-按 [环境说明](../优化环境说明书.md) 选择空闲设备，从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，五组 ABBA 共需 22 个独立计时进程，另有一个采集进程。
+按 [环境说明](../优化环境说明书.md) 选择空闲设备，从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，每个长度五组 ABBA 共需 24 个独立计时进程（含四次对照），另有一个采集进程。
 
 ```bash
 npu-smi info
 export ASCEND_RT_VISIBLE_DEVICES=0,1
-python lab.py profile d01 --phase decode --batch 32 --profile-rounds 5 --rounds 7 --blocks 5 --primary tpot_s --msagent
+python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-steps 32 --rounds 7 --blocks 5 --primary tpot_s --msagent
 ```
 
-[配置](qwen35.json) 固定 BF16、TP2、图模式、种子和调度上限。Prefill 输入 1024、输出 1，Decode 输入 1、输出 64。每次启动预热一轮。仅采集进程启用 Profiler 和 [StepWorker](step_worker.py)。按实际调度的请求、已计算 token 数与本步 token 数生成逻辑步摘要，写入 raw/step_map.json。
+[配置](qwen35.json) 固定 BF16、TP2、图模式、种子和调度上限。Prefill 输入 1024、输出 1，采集批次由 `--profile-rounds` 指定，默认 5。Decode 输出 64，`--kv-lens` 指定不同的初始 prompt 长度。每个进程先预热一轮。
+
+**多长度 Decode 实验**默认分别采集 128、1024、4096 三档。下例生成 d02-kv128、d02-kv1024、d02-kv4096 三个独立实验，各自有 plan、原始数据和判定。若只指定一个长度，保留原编号，如上例的 d01。当前最大长度为 8128，需为输出保留 64 个 token。
+
+```bash
+python lab.py profile d02 --phase decode --batch 32 --kv-lens 128 1024 4096 --decode-steps 32
+```
+
+逐档执行 diagnose、check 和 verify。若多个长度验证同一补丁，在改动前先完成各档 check，随后保持相同补丁逐档验证。各档结果分别报告，不混算收益。
+
+**Decode 采集窗口**使用单批持续生成。仅采集进程启用 [StepWorker](step_worker.py)。先根据原始 prompt 长度、已计算位置和本步调度区间判断每个请求的阶段。区间完整落在 prompt 内属于 Prefill，完整落在 prompt 后属于 Decode，跨界或多阶段同批记 mixed，缺失元数据记 unknown。单独记录推测 token 数。预热结束后只准备采集，等全批都进入 Decode 再同步设备并启动 Profiler，连续采集固定请求集合的 `--decode-steps` 步（默认 32，范围 1 到 63）。遇到其他阶段或请求变化即停止，步数不足或双卡不一致时拒绝分析。
+
+raw/step_map.json 保存逻辑步、每请求实际已计算的 KV 长度和推测 token 数。分块调度时不同请求可能先后进入 Decode，因此采集窗口内的实际 KV 范围以 alignment.json 的 kv_range 为准。raw/skipped-*.json 记录窗口前跳过的步。测量进程不启用 Profiler，整批输出吞吐仍包含首 token 阶段，诊断 Decode 优先看 TPOT。
 
 [alignment.py](alignment.py) 将逐卡 step_trace_time.csv 映射到同一逻辑步，核对阶段、实际 batch、token 数、图配置和请求摘要。图配置不能证明实际回放命中。重复、缺失、上下文冲突和未配对的步见 alignment.json。按上下文分组，选两卡共同的 P50、P95、最慢步，少于 20 步标记 small_sample。profile.json 的算子排名覆盖整次采集，不能单凭排名确定关键路径。
 
@@ -88,10 +100,30 @@ cat runs/d01/lesson.md
 
 verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。失败记录见 failures.jsonl。已开始计时的编号不可重跑。
 
-1. 先做两次 B0，记为 AA0、AA1。再按 B0/B1/B1/B0 重复 `--blocks` 组，默认 2 组。每进程测量 `--rounds` 轮，默认 7，至少 3。每轮对照 AA0 的输入摘要和逐请求输出 token。B0 分歧记 unstable_baseline，B1 分歧记 reject_tokens，立即停止性能判定。
-2. Prefill 默认主指标 TTFT，可改为 input_tokens_per_s。Decode 默认 TPOT，可改为 output_tokens_per_s。吞吐按整批计算，Decode 包含首 token。时延逐请求等权平均，单 token 输出不计算 TPOT。各指标波动带取 A/A 逐轮倍率偏离 1 的绝对值 P95 与 `--noise-floor` 较大值，下限默认 1%。
+### 关闭路径与无补丁源码的对照
+
+verify 在临时目录检出采集时固定的 Git 提交，复用与采集时哈希相同的版本文件和原生扩展，实验结束后清理临时目录。此流程面向 Python 改动。修改原生扩展或跨构建比较需要另行冻结实验。每次启动都会校验加载路径，记录源码位置、提交和生效开关。
+
+| 顺序 | 源码 | 测量用途 |
+|---|---|---|
+| R0 | 无补丁，原始配置 | 固定输入、逐请求 token 和性能参考 |
+| AA0、AA1 | 候选补丁，目标开关关闭 | 测量关闭路径的噪声 |
+| R1 | 无补丁，原始配置 | 复核参考稳定性，形成反向配对 |
+| 每组 B0/B1/B1/B0 | 相同候选补丁，仅改变目标开关 | 在关闭路径通过对照后测量开关收益 |
+
+1. 每个进程测量 `--rounds` 轮，默认 7，至少 3。逐轮对照 R0 的输入摘要和请求输出。R1 输出分歧记 unstable_reference，AA0 分歧记 patch_tokens，其他关闭路径分歧记 unstable_baseline，B1 分歧记 reject_tokens。遇到分歧立即停止，不能据此断言补丁是唯一原因。
+2. R0/R1 与 AA0/AA1 分别计算每项指标逐轮倍率偏离 1 的绝对值 P95，取与 `--noise-floor` 的较大值，下限默认 1%。比较 AA0 相对 R0、AA1 相对 R1 的配对增益。按无补丁参考的波动带判断，两对均超限退化记 patch_regression，均超限改善记 patch_shift，仅一对超限或方向相反记 patch_inconclusive。三者都停止后续 ABBA。通过表示本次未检测到超限变化，不能证明性能等价。结果见 result.json 的 baseline_check。
+
+### 开关收益筛选
+
+1. `--blocks` 默认 2 组，ABBA 使用两种波动带中较大的一项。Prefill 默认主指标 TTFT，可改为 input_tokens_per_s。Decode 默认 TPOT，可改为 output_tokens_per_s。
+2. 吞吐按整批计算，时延逐请求等权平均，单 token 输出不计算 TPOT。
 3. 每对相邻异臂先算逐轮 B1/B0 倍率中位数，再取跨对中位数。任一指标退化超过自身波动带记 regression。主指标在带内记 within_noise。主指标改善超出波动带但各对方向不一致记 needs_retest。各对方向一致且无超限退化记 review_signal，允许其他指标持平。
 4. 每个 ABBA 组取正反两对主指标增益均值，超过该指标波动带记一次胜出。单侧精确符号检验以组为单位，假设各组独立。默认两组只适合筛选，五组全胜可达到 p=0.03125。实验前选定组数，不按结果追加组数或更换主指标。
+
+### 证据完整性
+
+采集后 inputs.json 固定原始采集和分析文件，check 另存 msAgent 会话摘要。finish 递归计算整个实验目录内文件的 SHA256，以相对路径写入 manifest.json，包含逐卡 trace、CSV、调度锚点、msAgent 日志、补丁和计时记录。复核时拒绝文件缺失、改写或在 raw/ 与 msagent-*/ 中追加文件。证据目录不接受符号链接。manifest.json 自身、其后生成的 lesson.md 和独立归因材料不属于这份快照。旧版实机记录缺少完整对照，须新建编号重新采集。
 
 ### 归因与复盘
 

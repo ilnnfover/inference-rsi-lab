@@ -1,0 +1,190 @@
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import nullcontext
+from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import lab
+from alignment import ProfileWindow, scheduler_anchor, validate_capture
+from evidence import digest
+
+
+def step(start, n=1, prompt=None, spec=0, rid="a"):
+    cached = SimpleNamespace(req_ids=[rid], num_computed_tokens=[start])
+    new = []
+    if prompt is not None:
+        cached = SimpleNamespace(req_ids=[], num_computed_tokens=[])
+        new = [SimpleNamespace(req_id=rid, prompt_len=prompt, num_computed_tokens=start)]
+    return SimpleNamespace(
+        scheduled_cached_reqs=cached,
+        scheduled_new_reqs=new,
+        num_scheduled_tokens={rid: n},
+        total_num_scheduled_tokens=n,
+        scheduled_spec_decode_tokens={rid: [1] * spec},
+        finished_req_ids=set(),
+    )
+
+
+class Capture(unittest.TestCase):
+    def test_phase_uses_boundaries(self):
+        limits = {}
+
+        def anchor(output):
+            return scheduler_anchor(output, "full", limits)
+
+        self.assertEqual(anchor(step(0, 7, 8))["phase"], "prefill")
+        self.assertEqual(anchor(step(7))["phase"], "prefill")
+        self.assertEqual(anchor(step(7, 2))["phase"], "mixed")
+        self.assertEqual(anchor(step(8, 4))["phase"], "decode")
+        spec = anchor(step(12, 4, spec=3))
+        self.assertEqual(spec["phase"], "decode")
+        self.assertEqual(spec["spec_tokens"], 3)
+        finished = step(13)
+        finished.finished_req_ids = {"a"}
+        self.assertEqual(anchor(finished)["phase"], "unknown")
+
+    def test_contiguous_decode_only(self):
+        plan = {"phase": "decode", "decode_steps": 2, "batch": 1, "input_len": 8}
+        window = ProfileWindow(plan)
+
+        def select(output):
+            return window.select(scheduler_anchor(output, "full", window.prompt_lengths))
+
+        self.assertEqual(select(step(0, 7, 8)), "skip")
+        self.assertEqual(select(step(7)), "skip")
+        self.assertEqual(select(step(8)), "record")
+        self.assertEqual(select(step(9)), "record")
+        self.assertEqual(select(step(10)), "stop")
+        self.assertEqual([a["kv_lengths"] for a in window.anchors.values()], [[8], [9]])
+        ranks = dict.fromkeys(("0", "1"), window.anchors)
+        validate_capture(plan, ranks)
+        with self.assertRaises(ValueError):
+            validate_capture(dict(plan, decode_steps=3), ranks)
+        with self.assertRaises(ValueError):
+            validate_capture(dict(plan, input_len=7), ranks)
+        window.anchors["2"]["phase"] = "mixed"
+        with self.assertRaises(ValueError):
+            validate_capture(plan, ranks)
+
+    def test_paired_capture_to_msagent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            raw = root / "raw"
+            plan = {"phase": "decode", "batch": 1, "input_len": 128, "decode_steps": 2}
+            lab.save(root / "plan.json", plan)
+            anchors = {str(i + 1): scheduler_anchor(step(128 + i), "full", {"a": 128}) for i in range(2)}
+            for r in (0, 1):
+                rank = raw / f"rank{r}"
+                rank.mkdir(parents=True)
+                shutil.copy(lab.EXAMPLE / f"rank{r}/op_statistic.csv", rank)
+                (rank / "step_trace_time.csv").write_text(
+                    "Step,Stage,Computing,Communication(Not Overlapped),Free\n1,10,5,3,2\n2,12,5,3,4\n"
+                )
+                lab.save(raw / f"anchors-{r}.json", anchors)
+            lab.handoff(root, raw, True)
+            alignment = lab.read(root / "alignment.json")
+            self.assertEqual(alignment["status"], "anchored")
+            self.assertEqual(alignment["groups"][0]["kv_range"], [128, 129])
+            self.assertIn('"kv_range": [128, 129]', (root / "ask-msagent.md").read_text())
+
+    def test_window_never_restarts_on_replacement(self):
+        plan = {"phase": "decode", "decode_steps": 2, "batch": 1, "input_len": 8}
+        window = ProfileWindow(plan)
+        first = scheduler_anchor(step(8, 1, 8), "full", window.prompt_lengths)
+        self.assertEqual(window.select(first), "record")
+        other = scheduler_anchor(step(8, 1, 8, rid="b"), "full", window.prompt_lengths)
+        self.assertEqual(window.select(other), "stop")
+        with self.assertRaises(ValueError):
+            validate_capture(plan, dict.fromkeys(("0", "1"), window.anchors))
+
+    def test_decode_sweep(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(lab, "RUNS", Path(root)),
+            patch.object(lab, "execute") as execute,
+            patch.object(lab, "handoff"),
+            patch.object(lab, "snapshot", return_value={}),
+            patch.object(lab.catalog, "audit", return_value=[]),
+            patch.object(lab, "git", return_value=b""),
+        ):
+            with patch("sys.argv", ["lab.py", "profile", "d", "--phase", "decode"]):
+                lab.main()
+            self.assertEqual(execute.call_count, 3)
+            for n in [128, 1024, 4096]:
+                plan = json.loads((Path(root) / f"d-kv{n}/plan.json").read_text())
+                self.assertEqual(plan["input_len"], n)
+                self.assertEqual(plan["profile_rounds"], 1)
+                self.assertEqual(plan["decode_steps"], 32)
+            with (
+                patch("sys.argv", ["lab.py", "profile", "long", "--phase", "decode", "--kv-lens", "8192"]),
+                self.assertRaises(SystemExit),
+            ):
+                lab.main()
+            self.assertFalse((Path(root) / "long").exists())
+
+    def test_profiler_start_and_stop_are_inside_the_same_cohort(self):
+        calls = []
+
+        class Worker:
+            def profile(self, is_start, profile_prefix):
+                calls.append("start" if is_start else "stop")
+
+            def execute_model(self, out):
+                calls.append(out.total_num_scheduled_tokens)
+
+        fake = {
+            "torch_npu": SimpleNamespace(npu=SimpleNamespace(synchronize=lambda: calls.append("sync"))),
+            "torch.autograd.profiler": SimpleNamespace(record_function=lambda _: nullcontext()),
+            "vllm_ascend.worker.worker": SimpleNamespace(NPUWorker=Worker),
+        }
+        with tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, fake):
+            worker = import_module("step_worker").StepWorker()
+            plan = {"phase": "decode", "batch": 1, "input_len": 8, "decode_steps": 2}
+            (Path(root) / "plan.json").write_text(json.dumps(plan))
+            worker.profiler_config = SimpleNamespace(torch_profiler_dir=str(Path(root) / "raw"))
+            worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_mode="full"))
+            worker.rank = 0
+            worker.profile(True)
+            for out in (step(0, 7, 8), step(7), step(8), step(9), step(10), step(11)):
+                worker.execute_model(out)
+            worker.profile(False)
+            self.assertEqual(calls, [7, 1, "sync", "start", 1, 1, "sync", "stop", 1, 1])
+            self.assertEqual(len(lab.read(Path(root) / "raw/anchors-0.json")), 2)
+
+    def test_reference_excludes_local_patch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / "candidate"
+            pkg = repo / "vllm_ascend"
+            pkg.mkdir(parents=True)
+            (pkg / "ops.py").write_text("original")
+            (repo / ".gitignore").write_text("*.so\n")
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            lab.git(repo, "add", ".")
+            lab.git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "base")
+            (pkg / "ops.py").write_text("patched")
+            (pkg / "extra.py").touch()
+            lab.git(repo, "add", ".")
+            (pkg / "extension.so").write_text("fixed")
+            plan = {
+                "environment": {
+                    "commit": lab.git(repo, "rev-parse", "HEAD").decode().strip(),
+                    "runtime": {"extensions": {"extension.so": digest(pkg / "extension.so")}},
+                }
+            }
+            with (
+                patch.object(lab, "ROOT", root),
+                patch.object(lab, "ENGINE", repo),
+                lab.reference_source(plan) as ref,
+            ):
+                self.assertEqual((ref / "vllm_ascend/ops.py").read_text(), "original")
+                self.assertFalse((ref / "vllm_ascend/extra.py").exists())
+                self.assertEqual((ref / "vllm_ascend/extension.so").read_text(), "fixed")
+            self.assertFalse(ref.exists())
+            self.assertEqual((pkg / "ops.py").read_text(), "patched")

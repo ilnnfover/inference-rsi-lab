@@ -17,6 +17,29 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def evidence_files(root):
+    """Relative names retain the rank and session of files sharing a basename."""
+    files = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"证据目录不接受符号链接 {path}")
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = digest(path)
+    return files
+
+
+def validate_files(root, expected):
+    for name, sha in expected.items():
+        path = root / name
+        if (
+            not path.is_file()
+            or path.resolve() != root.resolve() / name
+            or not path.resolve().is_relative_to(root.resolve())
+            or digest(path) != sha
+        ):
+            raise ValueError(f"采集输入或证据已变化 {name}")
+
+
 def save(path, data):
     with path.open("x") as f:
         json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
@@ -166,8 +189,8 @@ def compare(a, b, plan):
 
 
 def schedule(blocks):
-    """Each item is a fresh process. First two launches calibrate B0/B0."""
-    return ["AA0", "AA1"] + [
+    """Unpatched references bracket the candidate-OFF pair, before the ON/OFF blocks."""
+    return ["R0", "AA0", "AA1", "R1"] + [
         f"{i:02d}-{arm}" for i in range(blocks) for arm in ("0-B0", "0-B1", "1-B1", "1-B0")
     ]
 
@@ -180,8 +203,58 @@ def gain(key, ratio):
     return (ratio - 1) if key.endswith("per_s") else (1 - ratio)
 
 
+def noise_band(calibration, floor):
+    return {
+        k: max(floor, percentile([abs(x - 1) for x in values], 0.95))
+        for k, values in calibration["ratios_b1_over_b0"].items()
+    }
+
+
+def baseline_check(run, plan):
+    """Screen OFF vs unpatched code independently of OFF/OFF measurement noise."""
+
+    def pair(a, b):
+        return compare(run / f"{a}.jsonl", run / f"{b}.jsonl", plan)
+
+    clean = pair("R0", "R1")
+    off = pair("AA0", "AA1")
+    ref_noise = noise_band(clean, plan["noise_floor"])
+    off_noise = noise_band(off, plan["noise_floor"])
+    checks = [pair("R0", "AA0"), pair("R1", "AA1")]
+    effects = {k: [gain(k, p["median"][k]) for p in checks] for k in ref_noise}
+    changes = {k: stats.median(v) for k, v in effects.items()}
+    regressions = [k for k, v in effects.items() if all(x < -ref_noise[k] for x in v)]
+    # An improvement with the switch OFF also confounds attribution.
+    shifted = [k for k, v in effects.items() if all(x > ref_noise[k] for x in v)]
+    inconsistent = [
+        k
+        for k, v in effects.items()
+        if k not in regressions + shifted and any(abs(x) > ref_noise[k] for x in v)
+    ]
+    if regressions:
+        verdict = "patch_regression"
+    elif shifted:
+        verdict = "patch_shift"
+    elif inconsistent:
+        verdict = "patch_inconclusive"
+    else:
+        verdict = "within_noise"
+    return {
+        "verdict": verdict,
+        "reference_noise": ref_noise,
+        "off_noise": off_noise,
+        "reference_calibration": clean["ratios_b1_over_b0"],
+        "off_calibration": off["ratios_b1_over_b0"],
+        "off_vs_reference": effects,
+        "gains": changes,
+        "regressions": regressions,
+        "shifted": shifted,
+        "inconsistent": inconsistent,
+    }
+
+
 def evaluate(run, plan):
-    """Compare every launch to AA0 for correctness, then pair neighbors within each ABBA."""
+    """Check all token streams against the clean reference before judging speed."""
 
     def path(label):
         return run / f"{label}.jsonl"
@@ -190,19 +263,22 @@ def evaluate(run, plan):
         return compare(path("B0"), path("B1"), plan)
     sequence = schedule(plan["blocks"])
     for label in sequence[1:]:
-        check = compare(path("AA0"), path(label), plan)
+        check = compare(path("R0"), path(label), plan)
         if check["mismatches"]:
-            return dict(
-                check,
-                stopped_at=label,
-                verdict="reject_tokens" if candidate(label) else "unstable_baseline",
-            )
-        if label == "AA1":
-            calibration = check
-    noise = {
-        k: max(plan["noise_floor"], percentile([abs(x - 1) for x in values], 0.95))
-        for k, values in calibration["ratios_b1_over_b0"].items()
-    }
+            if candidate(label):
+                verdict = "reject_tokens"
+            elif label == "R1":
+                verdict = "unstable_reference"
+            elif label == "AA0":
+                verdict = "patch_tokens"
+            else:
+                verdict = "unstable_baseline"
+            return dict(check, stopped_at=label, verdict=verdict)
+        if label == "R1":
+            parity = baseline_check(run, plan)
+            if parity["verdict"] != "within_noise":
+                return dict(check, stopped_at=label, verdict=parity["verdict"], baseline_check=parity)
+    noise = {k: max(v, parity["reference_noise"][k]) for k, v in parity["off_noise"].items()}
     pairs = []
     for i in range(plan["blocks"]):
         for j in (0, 1):
@@ -236,7 +312,8 @@ def evaluate(run, plan):
         "verdict": verdict,
         "primary": primary,
         "noise": noise,
-        "calibration": calibration["ratios_b1_over_b0"],
+        "calibration": parity["off_calibration"],
+        "baseline_check": parity,
         "median": med,
         "gains": effects,
         "regressions": regressions,

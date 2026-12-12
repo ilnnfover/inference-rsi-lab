@@ -8,23 +8,107 @@ import statistics
 from collections import Counter
 
 
-def scheduler_anchor(output, graph):
-    """Pair TP workers by request progress, even if local profiler ordinals differ."""
+def scheduler_anchor(output, graph, prompt_lengths=None):
+    """Keep original prompt boundaries across chunks. Never infer phase from width."""
+    if prompt_lengths is None:
+        prompt_lengths = {}
+    for rid in getattr(output, "finished_req_ids", ()):
+        prompt_lengths.pop(rid, None)
     cached = output.scheduled_cached_reqs
     progress = dict(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
-    progress.update((req.req_id, req.num_computed_tokens) for req in output.scheduled_new_reqs)
-    scheduled = sorted((rid, progress[rid], n) for rid, n in output.num_scheduled_tokens.items())
+    for req in output.scheduled_new_reqs:
+        progress[req.req_id] = req.num_computed_tokens
+        prompt_lengths[req.req_id] = getattr(req, "prompt_len", None)
+        if prompt_lengths[req.req_id] is None and getattr(req, "prompt_token_ids", None) is not None:
+            prompt_lengths[req.req_id] = len(req.prompt_token_ids)
+    drafts = getattr(output, "scheduled_spec_decode_tokens", {})
+    scheduled = []
+    phases = set()
+    for rid, n in sorted(output.num_scheduled_tokens.items()):
+        start = progress.get(rid)
+        limit = prompt_lengths.get(rid)
+        spec = len(drafts.get(rid, ()))
+        if start is None or start < 0 or not limit or n <= 0 or spec > n:
+            phase = "unknown"
+        elif start >= limit:
+            phase = "decode"
+        elif start + n <= limit and not spec:
+            phase = "prefill"
+        else:
+            phase = "mixed"
+        phases.add(phase)
+        scheduled.append((rid, start, n, limit, spec))
+    if not phases or "unknown" in phases:
+        phase = "unknown"
+    else:
+        phase = next(iter(phases)) if len(phases) == 1 else "mixed"
     key = hashlib.sha256(json.dumps(scheduled).encode()).hexdigest()
-    # This runner uses fixed prompts, no prefix caching or speculative decoding.
-    phases = {"prefill" if start == 0 or n > 1 else "decode" for _, start, n in scheduled}
+    ids = [row[0] for row in scheduled]
     return {
         "logical_step": key,
-        "phase": next(iter(phases)) if len(phases) == 1 else "mixed",
+        "phase": phase,
         "batch": len(scheduled),
         "tokens": output.total_num_scheduled_tokens,
         "graph": str(graph),
         "request_hash": key,
+        "cohort_hash": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
+        "kv_lengths": [row[1] for row in scheduled],
+        "prompt_lengths": [row[3] for row in scheduled],
+        "spec_tokens": sum(row[4] for row in scheduled),
     }
+
+
+class ProfileWindow:
+    """One contiguous Decode interval, or an explicitly Prefill-only capture."""
+
+    def __init__(self, plan):
+        self.plan = plan
+        self.anchors = {}
+        self.prompt_lengths = {}
+        self.skipped = Counter()
+
+    def select(self, anchor):
+        if not anchor["batch"]:
+            self.skipped["empty"] += 1
+            return "skip" if not self.anchors else "stop"
+        if self.plan["phase"] == "decode":
+            if len(self.anchors) >= self.plan["decode_steps"]:
+                return "stop"
+            ready = (
+                anchor["phase"] == "decode"
+                and anchor["batch"] == self.plan["batch"]
+                and all(n == self.plan["input_len"] for n in anchor["prompt_lengths"])
+            )
+            if self.anchors:
+                if not ready or anchor["cohort_hash"] != self.anchors["1"]["cohort_hash"]:
+                    return "stop"
+            elif not ready:
+                self.skipped[anchor["phase"]] += 1
+                return "skip"
+        elif anchor["phase"] != "prefill":
+            return "stop"
+        self.anchors[str(len(self.anchors) + 1)] = anchor
+        return "record"
+
+
+def validate_capture(plan, ranks):
+    """Reject partial or mixed captures before interpreting cumulative operator tables."""
+    for steps in ranks.values():
+        if not steps or any(a["phase"] != plan["phase"] for a in steps.values()):
+            raise ValueError("采集窗口为空或包含非目标阶段")
+        if plan["phase"] == "decode":
+            if len(steps) != plan["decode_steps"] or len({a["cohort_hash"] for a in steps.values()}) != 1:
+                raise ValueError("Decode 连续窗口不足或请求集合变化")
+            for a in steps.values():
+                if (
+                    a["batch"] != plan["batch"]
+                    or a["prompt_lengths"] != [plan["input_len"]] * plan["batch"]
+                    or len(a["kv_lengths"]) != plan["batch"]
+                    or min(a["kv_lengths"]) < plan["input_len"]
+                ):
+                    raise ValueError("Decode 历史 KV 或 batch 不符合计划")
+    if [a["logical_step"] for a in ranks["0"].values()] != [a["logical_step"] for a in ranks["1"].values()]:
+        raise ValueError("双卡采集窗口不一致")
 
 
 def percentile(values, q):
@@ -99,7 +183,17 @@ def align(raw, paths):
             continue
         y = b[key]
         if meta and any(
-            x["anchor"][k] != y["anchor"][k] for k in ("phase", "batch", "tokens", "graph", "request_hash")
+            x["anchor"].get(k) != y["anchor"].get(k)
+            for k in (
+                "phase",
+                "batch",
+                "tokens",
+                "graph",
+                "request_hash",
+                "spec_tokens",
+                "prompt_lengths",
+                "kv_lengths",
+            )
         ):
             excluded.append({"logical_step": key, "reason": "context_mismatch"})
             continue
@@ -125,14 +219,23 @@ def align(raw, paths):
     for pair in matched:
         anchor = pair["ranks"]["0"].get("anchor", {})
         context = tuple(anchor.get(k) for k in ("phase", "batch", "tokens", "graph"))
+        if "spec_tokens" in anchor:
+            context += (anchor["spec_tokens"],)
         groups.setdefault(context, []).append(pair)
     for context, pairs in groups.items():
         times = [p["duration_us"] for p in pairs]
 
+        lengths = [
+            n
+            for p in pairs
+            for n in p["ranks"]["0"].get("anchor", {}).get("kv_lengths", [])
+            if n is not None
+        ]
         report["groups"].append(
             {
                 "context": list(context),
                 "samples": len(pairs),
+                "kv_range": [min(lengths), max(lengths)] if lengths else None,
                 "p50_step": nearest(pairs, statistics.median(times)),
                 "p95_step": nearest(pairs, percentile(times, 0.95)),
                 "worst_step": nearest(pairs, max(times)),

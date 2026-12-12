@@ -1,4 +1,4 @@
-"""One independent engine process per profile / B0 / B1."""
+"""One independent engine process per profile, reference, OFF or ON launch."""
 
 import asyncio
 import hashlib
@@ -86,14 +86,17 @@ async def run(folder, arm):
             await engine.start_profile()
             try:
                 with (folder / "profile-rounds.jsonl").open("x") as log:
-                    for i in range(plan["profile_rounds"]):
+                    # A Decode window uses one persistent cohort, with the profiler
+                    # armed but inactive while the worker builds the prompt KV.
+                    rounds = 1 if plan["phase"] == "decode" else plan["profile_rounds"]
+                    for i in range(rounds):
                         print(json.dumps(await measure(i)), file=log, flush=True)
             finally:
                 await engine.stop_profile()
             return
         reference = []
-        if arm != "AA0":
-            reference = [json.loads(x) for x in (folder / "AA0.jsonl").read_text().splitlines()]
+        if arm != "R0":
+            reference = [json.loads(x) for x in (folder / "R0.jsonl").read_text().splitlines()]
         with (folder / f"{arm}.jsonl").open("x") as out:
             for i in range(plan["rounds"]):
                 row = await measure(i)

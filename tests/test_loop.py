@@ -2,6 +2,7 @@ import argparse
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -57,7 +58,7 @@ class Loop(unittest.TestCase):
             if candidate(label):
                 self.arm(self.run / f"{label}.jsonl", rate, ttft, tpot)
             else:
-                self.arm(self.run / f"{label}.jsonl", tpot=1 + noise if label == "AA1" else 1)
+                self.arm(self.run / f"{label}.jsonl", tpot=1 + noise if label in ("R1", "AA1") else 1)
         return evaluate(self.run, self.plan)
 
     def test_verified_only_with_evidence(self):
@@ -108,12 +109,52 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.campaign(rate=102, tpot=0.98)["verdict"], "review_signal")
 
     def test_abba_order_and_instability(self):
-        self.assertEqual(schedule(1), ["AA0", "AA1", "00-0-B0", "00-0-B1", "00-1-B1", "00-1-B0"])
+        self.assertEqual(
+            schedule(1), ["R0", "AA0", "AA1", "R1", "00-0-B0", "00-0-B1", "00-1-B1", "00-1-B0"]
+        )
         self.campaign()
         self.arm(self.run / "00-0-B1.jsonl", tokens=[1, 3], n=1)
         self.assertEqual(evaluate(self.run, self.plan)["verdict"], "reject_tokens")
         self.arm(self.run / "AA1.jsonl", tokens=[1, 3], n=1)
         self.assertEqual(evaluate(self.run, self.plan)["verdict"], "unstable_baseline")
+
+    def test_off_regression_is_not_an_optimization(self):
+        self.campaign(tpot=0.95)
+        for label in ("AA0", "AA1", "00-0-B0", "00-1-B0"):
+            self.arm(self.run / f"{label}.jsonl", tpot=1.10)
+        result = evaluate(self.run, self.plan)
+        self.assertEqual(result["verdict"], "patch_regression")
+        self.assertAlmostEqual(result["baseline_check"]["gains"]["tpot_s"], -0.10)
+        self.assertNotIn("sign_test_p", result)
+        self.arm(self.run / "AA1.jsonl", tpot=0.90)
+        self.assertEqual(evaluate(self.run, self.plan)["verdict"], "patch_inconclusive")
+        for label in ("AA0", "AA1"):
+            self.arm(self.run / f"{label}.jsonl", tpot=0.9)
+        self.assertEqual(evaluate(self.run, self.plan)["verdict"], "patch_shift")
+        self.arm(self.run / "R1.jsonl", tokens=[4, 5], n=1)
+        self.assertEqual(evaluate(self.run, self.plan)["verdict"], "unstable_reference")
+        self.arm(self.run / "AA0.jsonl", tokens=[4, 5], n=1)
+        self.assertEqual(evaluate(self.run, self.plan)["verdict"], "patch_tokens")
+
+    def test_nested_evidence(self):
+        files = ["raw/rank0/trace_view.json", "raw/rank1/trace_view.json", "msagent-test/trace.jsonl"]
+        for name in files:
+            path = self.run / name
+            path.parent.mkdir(parents=True)
+            path.write_text(name)
+        lab.start(self.run, argparse.Namespace(cmd="demo", csv=True, rounds=7, batch=2))
+        manifest = lab.read(self.run / "manifest.json")
+        for name in files:
+            path = self.run / name
+            self.assertEqual(manifest[name], digest(path))
+            path.write_text("tampered")
+            with self.assertRaises(ValueError):
+                lab.validate_result(self.run)
+            path.write_text(name)
+        lab.validate_result(self.run)
+        (self.run / "raw/extra.csv").touch()
+        with self.assertRaises(ValueError):
+            lab.validate_result(self.run)
 
     def test_missing_and_invalid(self):
         self.arm(self.a)
@@ -151,7 +192,8 @@ class Loop(unittest.TestCase):
         (pkg / "ascend_config.py").write_text("qwen35_trial: bool = False\n")
         (pkg / "candidate.py").touch()
 
-        def fake_execute(run, arm, plan):
+        def fake_execute(run, arm, plan, *, source=None):
+            self.assertEqual(source is not None, arm in ("R0", "R1"))
             if arm == "profile":
                 return
             self.arm(run / (arm + ".jsonl"), tokens=[1])
@@ -166,6 +208,7 @@ class Loop(unittest.TestCase):
 
         with (
             patch.object(lab, "ENGINE", src),
+            patch.object(lab, "reference_source", return_value=nullcontext(self.run / "clean")),
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab, "git", side_effect=lambda _, cmd, *args: b"diff" if cmd == "diff" else b""),
             patch.object(lab.catalog, "audit", return_value=[]),
