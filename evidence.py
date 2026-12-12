@@ -9,6 +9,8 @@ import statistics as stats
 import subprocess
 from pathlib import Path
 
+from alignment import align, percentile
+
 
 def digest(path):
     with path.open("rb") as f:
@@ -42,6 +44,7 @@ def analyze(raw, run, mcp_python):
         reports = json.loads(subprocess.check_output([mcp_python, client, *paths], timeout=120))
         save(run / "mcp.json", reports)
     ranks = {}
+    steps = {}
     for i, path in enumerate(paths):
         match = re.search(r"(?:^|[/_])rank([01])(?:[/_]|$)", str(path.relative_to(raw.resolve())))
         if not match or match[1] in ranks:
@@ -66,18 +69,22 @@ def analyze(raw, run, mcp_python):
             raise ValueError(f"空算子表 {path}")
         rank = ranks[match[1]] = {"csv": str(path), "sha256": digest(path), "top": top}
         step = path.with_name("step_trace_time.csv")
-        if step.exists() and (steps := table(step)):
-            median = stats.median(positive(float(s["Stage"])) for s in steps)
-            s = min(steps, key=lambda x: abs(float(x["Stage"]) - median))
-            rank["typical_step"] = {
-                "step": s["Step"],
-                "samples": len(steps),
-                "sha256": digest(step),
-                "stage_us": float(s["Stage"]),
-                "computing_us": float(s["Computing"]),
-                "exposed_comm_us": float(s["Communication(Not Overlapped)"]),
-                "free_us": float(s["Free"]),
-            }
+        if step.exists():
+            steps[match[1]] = step
+            rank["step_sha256"] = digest(step)
+    alignment = (
+        align(raw, steps)
+        if len(steps) == 2
+        else {"status": "missing_step_table", "matched_steps": 0, "clock_aligned": False, "groups": []}
+    )
+    if (raw / "step_map.json").exists():
+        alignment["mapping_sha256"] = digest(raw / "step_map.json")
+    if len(alignment["groups"]) == 1:
+        step_id = alignment["groups"][0]["p50_step"]
+        pair = next(x for x in alignment["pairs"] if x["logical_step"] == step_id)
+        for r, rank in ranks.items():
+            rank["typical_step"] = pair["ranks"][r]
+    save(run / "alignment.json", alignment)
     save(
         run / "profile.json",
         {
@@ -85,6 +92,7 @@ def analyze(raw, run, mcp_python):
             "scope": "逐 rank 整次累计算子时间 (us)，占比 (%) 不等于关键路径占比",
             "raw": str(raw.resolve()),
             "ranks": ranks,
+            "alignment": {k: v for k, v in alignment.items() if k != "pairs"},
         },
     )
 
@@ -142,6 +150,11 @@ def compare(a, b, plan):
             "output_tokens_per_s": positive(row["output_tokens_per_s"]),
             "ttft_s": stats.mean(positive(r["ttft_s"]) for r in reqs),
         }
+        if length == 1:
+            expected = out["output_tokens_per_s"] * plan["input_len"]
+            out["input_tokens_per_s"] = positive(row.get("input_tokens_per_s", expected))
+            if not math.isclose(expected, out["input_tokens_per_s"], rel_tol=1e-6):
+                raise ValueError("输入与输出吞吐不一致")
         if length > 1:
             out["tpot_s"] = stats.mean(positive(r["e2e_s"] - r["ttft_s"]) / (length - 1) for r in reqs)
         return out
@@ -149,11 +162,88 @@ def compare(a, b, plan):
     values = [(metrics(x), metrics(y)) for x, y in pairs]
     ratios = {key: [y[key] / x[key] for x, y in values] for key in values[0][0]}
     med = {k: stats.median(v) for k, v in ratios.items()}
-    signal = (
-        med["output_tokens_per_s"] >= 1.10
-        and med["ttft_s"] <= 0.95
-        and (length == 1 or med["tpot_s"] <= 0.95)
-    )
-    return dict(
-        result, ratios_b1_over_b0=ratios, median=med, verdict="review_signal" if signal else "no_signal"
-    )
+    return dict(result, ratios_b1_over_b0=ratios, median=med, verdict="needs_retest")
+
+
+def schedule(blocks):
+    """Each item is a fresh process. First two launches calibrate B0/B0."""
+    return ["AA0", "AA1"] + [
+        f"{i:02d}-{arm}" for i in range(blocks) for arm in ("0-B0", "0-B1", "1-B1", "1-B0")
+    ]
+
+
+def candidate(label):
+    return label.endswith("-B1")
+
+
+def gain(key, ratio):
+    return (ratio - 1) if key.endswith("per_s") else (1 - ratio)
+
+
+def evaluate(run, plan):
+    """Compare every launch to AA0 for correctness, then pair neighbors within each ABBA."""
+
+    def path(label):
+        return run / f"{label}.jsonl"
+
+    if plan["mode"] == "replay":
+        return compare(path("B0"), path("B1"), plan)
+    sequence = schedule(plan["blocks"])
+    for label in sequence[1:]:
+        check = compare(path("AA0"), path(label), plan)
+        if check["mismatches"]:
+            return dict(
+                check,
+                stopped_at=label,
+                verdict="reject_tokens" if candidate(label) else "unstable_baseline",
+            )
+        if label == "AA1":
+            calibration = check
+    noise = {
+        k: max(plan["noise_floor"], percentile([abs(x - 1) for x in values], 0.95))
+        for k, values in calibration["ratios_b1_over_b0"].items()
+    }
+    pairs = []
+    for i in range(plan["blocks"]):
+        for j in (0, 1):
+            left, right = f"{i:02d}-{j}-B0", f"{i:02d}-{j}-B1"
+            pairs.append(dict(compare(path(left), path(right), plan), baseline=left, candidate=right))
+    med = {k: stats.median(p["median"][k] for p in pairs) for k in noise}
+    effects = {k: gain(k, v) for k, v in med.items()}
+    primary = plan["primary"]
+    # Count independent ABBA blocks, not requests or rounds within a process.
+    blocks = [
+        stats.mean(gain(primary, p["median"][primary]) for p in pairs[i : i + 2])
+        for i in range(0, len(pairs), 2)
+    ]
+    wins = sum(b > noise[primary] for b in blocks)
+    n = len(blocks)
+    sign_p = sum(math.comb(n, k) for k in range(wins, n + 1)) / 2**n
+    regressions = [k for k, v in effects.items() if v < -noise[k]]
+    if regressions:
+        verdict = "regression"
+    elif abs(effects[primary]) <= noise[primary]:
+        verdict = "within_noise"
+    elif not all(gain(primary, p["median"][primary]) > 0 for p in pairs):
+        verdict = "needs_retest"
+    else:
+        verdict = "review_signal"
+    return {
+        "scope": "in_process_diagnostic",
+        "mode": "live",
+        "acceptance_passed": None,
+        "default_on": False,
+        "verdict": verdict,
+        "primary": primary,
+        "noise": noise,
+        "calibration": calibration["ratios_b1_over_b0"],
+        "median": med,
+        "gains": effects,
+        "regressions": regressions,
+        "pairs": pairs,
+        "block_gains": blocks,
+        "sign_test_p": sign_p,
+        "requests": sum(p["requests"] for p in pairs),
+        "mismatches": [],
+        "attribution": "unverified",
+    }

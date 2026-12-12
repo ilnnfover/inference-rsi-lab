@@ -1,0 +1,1 @@
+mindstudio-agent==26.2.1

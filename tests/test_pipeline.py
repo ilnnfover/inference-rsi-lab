@@ -1,0 +1,224 @@
+import csv
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import analyst
+import catalog
+import lab
+from alignment import align, scheduler_anchor
+from evidence import digest, save
+
+
+class Pipeline(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.csv = {r: self.root / (r + ".csv") for r in ("0", "1")}
+        self.write("0", [(1, 10), (2, 11), (3, 13)])
+        self.write("1", [(1, 15), (2, 17), (3, 16)])
+
+    def write(self, r, rows):
+        with self.csv[r].open("w") as f:
+            w = csv.writer(f)
+            w.writerow(["Step", "Stage", "Computing", "Communication(Not Overlapped)", "Free"])
+            for k, t in rows:
+                w.writerow([k, t, 1, 2, 3])
+
+    def test_same_requests_different_decode_progress(self):
+        cached = SimpleNamespace(req_ids=["a", "b"], num_computed_tokens=[1, 1])
+        out = SimpleNamespace(
+            scheduled_cached_reqs=cached,
+            scheduled_new_reqs=[],
+            num_scheduled_tokens={"a": 1, "b": 1},
+            total_num_scheduled_tokens=2,
+        )
+        first = scheduler_anchor(out, "full")
+        self.assertEqual(first["phase"], "decode")
+        cached.num_computed_tokens = [2, 2]
+        self.assertNotEqual(first["logical_step"], scheduler_anchor(out, "full")["logical_step"])
+        cached.num_computed_tokens = [2, 0]
+        self.assertEqual(scheduler_anchor(out, "full")["phase"], "mixed")
+
+    def test_joint_selection(self):
+        x = align(self.root, self.csv)
+        self.assertEqual(x["status"], "step_id_only")
+        self.assertFalse(x["clock_aligned"])
+        self.assertEqual(x["groups"][0]["p50_step"], "3")
+        self.assertEqual(x["groups"][0]["worst_step"], "2")
+        self.assertTrue(x["groups"][0]["small_sample"])
+
+    def test_duplicate_and_unmatched(self):
+        self.write("1", [(1, 10), (1, 21), (4, 30)])
+        x = align(self.root, self.csv)
+        self.assertEqual(x["matched_steps"], 0)
+        self.assertEqual(len(x["excluded"]), 2)
+        self.assertEqual(x["unmatched"]["1"], ["4"])
+
+    def test_remap_and_context(self):
+        def anchor(logical, start, tag):
+            return {
+                "logical_step": logical,
+                "phase": "decode",
+                "batch": 2,
+                "tokens": 2,
+                "graph": "full",
+                "request_hash": tag,
+                "start_us": start,
+                "end_us": start + 10,
+            }
+
+        save(
+            self.root / "step_map.json",
+            {
+                "clock_aligned": True,
+                "evidence": "test",
+                "ranks": {
+                    "0": {"1": anchor("a", 10, "ok"), "2": anchor("b", 25, "no")},
+                    "1": {"3": anchor("a", 11, "ok"), "2": anchor("b", 25, "different")},
+                },
+            },
+        )
+        x = align(self.root, self.csv)
+        self.assertEqual(x["matched_steps"], 1)
+        self.assertEqual(x["pairs"][0]["duration_us"], 11)
+        self.assertEqual(x["pairs"][0]["ranks"]["1"]["step"], "3")
+        self.assertIn("context_mismatch", [z["reason"] for z in x["excluded"]])
+
+    def test_alias_and_duplicate(self):
+        item = catalog.inventory()[0]
+        target = self.root / "vllm_ascend" / item["target"]
+        target.parent.mkdir(parents=True)
+        target.touch()
+        diag = dict.fromkeys(analyst.FIELDS, "ok")
+        diag.update(target="vllm_ascend/" + item["target"], method=item["method"])
+        for flag in item["flags"]:
+            trial = {"flag": flag, "review": "checked", "action": "reuse"}
+            self.assertEqual(catalog.review(self.root, diag, trial, "decode")["action"], "reuse")
+            with self.assertRaises(ValueError):
+                catalog.review(self.root, diag, trial, "prefill")
+            with self.assertRaises(ValueError):
+                catalog.review(
+                    self.root, diag, dict(trial, action="new", flag="qwen35_duplicate"), "decode"
+                )
+            off, on = catalog.switches(flag), catalog.switches(flag, True)
+            delta = [k for key in on for k, v in on[key].items() if off[key][k] != v]
+            self.assertEqual(delta, [flag])
+        with self.assertRaises(ValueError):
+            catalog.review(self.root, diag, dict(trial, flag="VLLM_HUST_UNREGISTERED"), "decode")
+
+    def test_rejected_candidate_and_wrong_target(self):
+        item = dict(catalog.inventory()[0], source="rejected")
+        target = self.root / "vllm_ascend" / item["target"]
+        target.parent.mkdir(parents=True)
+        target.touch()
+        other = target.with_name("other.py")
+        other.touch()
+        diag = dict.fromkeys(analyst.FIELDS, "ok")
+        diag.update(target="vllm_ascend/" + item["target"], method=item["method"])
+        trial = {"flag": item["flags"][0], "review": "checked", "action": "reuse"}
+        with patch("catalog.inventory", return_value=[item]), self.assertRaises(ValueError):
+            catalog.review(self.root, diag, trial, "decode")
+        with self.assertRaises(ValueError):
+            catalog.review(self.root, dict(diag, target="vllm_ascend/ops/other.py"), trial, "decode")
+
+    def test_agent_handoff(self):
+        lab.handoff(self.root, lab.EXAMPLE, True)
+        obj = dict.fromkeys(analyst.FIELDS, "")
+        obj.update(observation="joint proxy", missing="timeline")
+
+        def respond(command, **kwargs):
+            self.assertEqual(command[command.index("--agent") + 1], "Profiler")
+            self.assertEqual(command[command.index("--execute-approval-mode") + 1], "manual")
+            trace = Path(command[command.index("--trace-jsonl") + 1])
+            events = [
+                {"type": "assistant_message", "content": json.dumps(obj)},
+                {"type": "session_finished", "exit_code": 0},
+            ]
+            trace.write_text("".join(json.dumps(e) + "\n" for e in events))
+            return SimpleNamespace(returncode=0)
+
+        with (
+            patch("analyst.binary", return_value="msagent"),
+            patch("analyst.subprocess.run", side_effect=respond),
+        ):
+            analyst.diagnose(self.root, lab.ENGINE)
+            outcome = lab.read(self.root / "diagnosis.json")
+            self.assertEqual(outcome["author"], "msAgent/Profiler")
+            self.assertEqual(outcome["target"], "")
+            with self.assertRaisesRegex(ValueError, "拒绝覆盖"):
+                analyst.diagnose(self.root, lab.ENGINE)
+
+    def test_cli_trace(self):
+        obj = dict.fromkeys(analyst.FIELDS, "OK")
+        obj.update(target="", missing="trace")
+        trace = self.root / "trace.jsonl"
+        events = [
+            {"type": "assistant_message", "content": json.dumps(obj)},
+            {"type": "session_finished", "exit_code": 0},
+        ]
+        trace.write_text("".join(json.dumps(x) + "\n" for x in events))
+        self.assertEqual(analyst.parse(trace), obj)
+        events[0]["content_truncated"] = True
+        trace.write_text("".join(json.dumps(x) + "\n" for x in events))
+        with self.assertRaises(ValueError):
+            analyst.parse(trace)
+
+    def test_real_runner_environment(self):
+        arms = {
+            name: catalog.switches("VLLM_HUST_GDN_DECODE_PREPROCESS", name == "B1") for name in ("B0", "B1")
+        }
+        save(self.root / "arms.json", arms)
+        with (
+            patch("lab.subprocess.run") as run,
+            patch("lab.Path.exists", return_value=True),
+            patch.dict(
+                "os.environ",
+                {"VLLM_HUST_GDN_DECODE_PREPROCESS": "1", "VLLM_HUST_GMM_ROUTE_TRACE_DIR": "/side"},
+            ),
+        ):
+            run.return_value.returncode = 0
+            for label in ("AA1", "00-1-B1"):
+                lab.execute(self.root, label, {"devices": "0,1"})
+                env = run.call_args.kwargs["env"]
+                self.assertNotIn("VLLM_HUST_GMM_ROUTE_TRACE_DIR", env)
+                self.assertEqual(env["VLLM_HUST_GDN_DECODE_PREPROCESS"], "0" if label == "AA1" else "1")
+
+    def test_attribution(self):
+        save(self.root / "manifest.json", {})
+        save(self.root / "change.json", {"flag": "qwen35_test"})
+        evidence = {
+            "manifest_sha256": digest(self.root / "manifest.json"),
+            "flag": "qwen35_test",
+            "numerical_passed": True,
+            "ranks": {
+                r: {
+                    "shape": [1, 2],
+                    "file": f"{r}.csv",
+                    "sha256": digest(self.csv[r]),
+                    "expected": 3,
+                    "B0": 0,
+                    "B1": 3,
+                    "fallback": 0,
+                    "duration_us": 5,
+                }
+                for r in self.csv
+            },
+        }
+        evidence["ranks"]["0"]["fallback"] = 1
+        save(self.root / "l4.json", evidence)
+        with patch(
+            "lab.validate_result",
+            return_value={
+                "mode": "live",
+                "verdict": "review_signal",
+                "mismatches": [],
+                "sign_test_p": 0.03125,
+            },
+        ):
+            lab.attest(self.root, self.root / "l4.json")
+            self.assertEqual(lab.read(self.root / "attribution.json")["verdict"], "not_activated")

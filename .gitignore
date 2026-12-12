@@ -4,3 +4,7 @@ __pycache__/
 *.pyc
 
 .ruff_cache/
+
+/.msagent-venv/
+/.engine-*/
+/.msagent/

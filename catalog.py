@@ -1,0 +1,140 @@
+"""Pinned upstream inventory, candidate review and single-variable arm construction."""
+
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+
+REGISTRY = Path(__file__).resolve().parent / "registry"
+
+
+def read(name):
+    return json.loads((REGISTRY / (name + ".json")).read_text())
+
+
+def fingerprint():
+    return hashlib.sha256(b"".join(p.read_bytes() for p in sorted(REGISTRY.glob("*.json")))).hexdigest()
+
+
+def inventory():
+    return [dict(item, source=src) for src in ("upstream", "local", "rejected") for item in read(src)]
+
+
+def audit(engine, host):
+    pin = read("baseline")
+    for path, key in [(engine, "development"), (host, "host")]:
+        head = subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+        if pin[key] != head:
+            raise ValueError(f"{key} 未匹配固定提交 {pin[key]}，实际为 {head}")
+    pkg = engine / "vllm_ascend"
+    rows = []
+    for item in inventory():
+        if item["source"] == "rejected":
+            rows.append(
+                dict(
+                    item, implemented=None, enabled=False, runtime_verified=None, performance_verified=None
+                )
+            )
+            continue
+        target = pkg / item["target"]
+        text = target.read_text()
+        for symbol in item["flags"] or [item["symbol"]]:
+            if symbol not in text:
+                raise ValueError(f"{target} 缺少登记标识 {symbol}")
+        rows.append(
+            dict(
+                item,
+                implemented=True,
+                enabled=(item["id"] in pin["enabled"]) if item["flags"] else None,
+                runtime_verified=None,
+                performance_verified=None,
+            )
+        )
+    if set(pin["enabled"]) - {r["id"] for r in rows if r["flags"] and r["implemented"]}:
+        raise ValueError("存在不可激活的基线开关")
+    return rows
+
+
+def validate_diagnosis(diagnosis, engine):
+    for field in ("author", "observation", "hypothesis", "falsifier", "target", "method"):
+        if not isinstance(diagnosis.get(field), str) or not diagnosis[field].strip():
+            raise ValueError(f"缺少诊断字段 {field}")
+    target = (engine / diagnosis["target"]).resolve()
+    if not target.is_relative_to(engine / "vllm_ascend") or not target.is_file():
+        raise ValueError("未定位到引擎源码文件")
+    return target.relative_to(engine / "vllm_ascend").as_posix()
+
+
+def review(engine, diagnosis, change, phase):
+    """Demand an explicit explanation for overlapping paths, aliases and rejected work."""
+    target = validate_diagnosis(diagnosis, engine)
+    method = diagnosis["method"].strip().casefold()
+    flag = change["flag"]
+    action = change["action"]
+    if action not in ("reuse", "extend", "new"):
+        raise ValueError("action 应为 reuse、extend 或 new")
+    matches = []
+    exact = []
+    for item in inventory():
+        same_flag = flag in item["flags"]
+        same_method = item["method"].casefold() == method
+        same_target = item["target"] == target
+        if same_flag or same_method or same_target:
+            matches.append(item)
+        if same_flag:
+            if item["source"] == "rejected" or item["phase"] not in ("both", phase):
+                raise ValueError(f"该开关不适用于本轮 {item['id']}")
+            exact.append(item)
+        if action == "new" and (same_flag or (same_method and same_target)):
+            raise ValueError(f"已有相同候选 {item['id']}，请复用或说明增强差异")
+    if len(exact) > 1 or (action == "reuse" and not exact):
+        raise ValueError("复用需唯一匹配已登记开关")
+    if action == "reuse" and (exact[0]["method"].casefold() != method or exact[0]["target"] != target):
+        raise ValueError("复用时 method 与 target 必须和登记一致")
+    if action == "extend" and exact:
+        raise ValueError("增强已有实现需要独立开关")
+    if action == "extend" and not matches:
+        raise ValueError("增强需匹配原有实现")
+    if matches and (not isinstance(change.get("review"), str) or not change["review"].strip()):
+        raise ValueError("需要说明已有实现的命中、回退或差异")
+    if not exact and not re.fullmatch(r"qwen35_\w+", flag):
+        raise ValueError("新增开关必须是 qwen35_* 布尔配置，环境变量仅允许已登记项")
+    if exact and exact[0]["id"] in read("baseline")["enabled"]:
+        raise ValueError("候选已在冻结基线开启，需先独立制定消融实验")
+    config = engine / "vllm_ascend/ascend_config.py"
+    if not exact and config.exists():
+        base = subprocess.check_output(
+            ["git", "-C", engine, "show", "HEAD:vllm_ascend/ascend_config.py"], text=True
+        )
+        if re.search(rf"^\s*{re.escape(flag)}\s*:", base, re.MULTILINE):
+            raise ValueError("该配置已在基线定义，先补充登记再复用")
+    return {
+        "action": action,
+        "flag": flag,
+        "matches": matches,
+        "review": change.get("review", ""),
+        "registry_sha256": fingerprint(),
+        "target": target,
+        "method": method,
+    }
+
+
+def switches(flag=None, active=False):
+    # Clear inherited HUST toggles in the runner before applying these settings.
+    config, env = {}, {}
+    enabled = read("baseline")["enabled"]
+    for item in inventory():
+        if item["source"] == "rejected" or not item["flags"]:
+            continue
+        for key in item["flags"]:
+            on = (item["id"] in enabled and key == item["flags"][0]) or (key == flag and active)
+            if key.startswith("VLLM_HUST_"):
+                env[key] = "1" if on else "0"
+            else:
+                config[key] = on
+    if flag and flag not in config and flag not in env:
+        if not re.fullmatch(r"qwen35_\w+", flag):
+            raise ValueError("未登记的开关")
+        config[flag] = active
+    return {"additional_config": config, "env": env}

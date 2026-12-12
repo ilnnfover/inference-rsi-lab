@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-from evidence import analyze, compare
+from evidence import analyze, candidate, compare, digest, evaluate, save, schedule
 from worker import prompts
 
 
@@ -51,15 +51,69 @@ class Loop(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lab.learn(self.run, "tampered")
 
+    def campaign(self, rate=116, ttft=1, tpot=0.85, noise=0):
+        self.plan.update(primary="tpot_s", blocks=2, noise_floor=0.01)
+        for label in schedule(2):
+            if candidate(label):
+                self.arm(self.run / f"{label}.jsonl", rate, ttft, tpot)
+            else:
+                self.arm(self.run / f"{label}.jsonl", tpot=1 + noise if label == "AA1" else 1)
+        return evaluate(self.run, self.plan)
+
+    def test_verified_only_with_evidence(self):
+        self.plan.update(primary="tpot_s", blocks=5, noise_floor=0.01, phase="decode")
+        save(self.run / "plan.json", self.plan)
+        save(self.run / "change.json", {"flag": "qwen35_trial"})
+        for label in schedule(5):
+            self.arm(self.run / f"{label}.jsonl", tpot=0.9 if candidate(label) else 1)
+        lab.finish(self.run, self.plan)
+        report = lab.validate_result(self.run)
+        self.assertEqual(report["verdict"], "review_signal")
+        self.assertEqual(report["sign_test_p"], 1 / 32)
+        evidence = {
+            "manifest_sha256": digest(self.run / "manifest.json"),
+            "flag": "qwen35_trial",
+            "numerical_passed": True,
+            "ranks": {},
+        }
+        for r in ("0", "1"):
+            path = self.run / f"rank{r}.csv"
+            path.write_text("synthetic attribution")
+            evidence["ranks"][r] = {
+                "shape": [1, 128],
+                "file": path.name,
+                "sha256": digest(path),
+                "expected": 3,
+                "B0": 0,
+                "B1": 3,
+                "fallback": 0,
+                "duration_us": 12,
+            }
+        save(self.run / "l4.json", evidence)
+        lab.attest(self.run, self.run / "l4.json")
+        attr = lab.read(self.run / "attribution.json")
+        self.assertEqual(attr["verdict"], "verified_faster")
+        self.assertIsNone(attr["acceptance_passed"])
+        self.assertEqual(lab.validate_result(self.run), report)
+
     def test_decode_independent_gates(self):
-        self.arm(self.a)
-        self.arm(self.b, 120, 0.90, 1.1)
-        self.assertEqual(compare(self.a, self.b, self.plan)["verdict"], "no_signal")
-        self.arm(self.b, 120, 0.90, 0.90)
-        result = compare(self.a, self.b, self.plan)
+        self.assertEqual(self.campaign(tpot=1.1)["verdict"], "regression")
+        result = self.campaign()
         self.assertEqual(result["verdict"], "review_signal")
         self.assertIsNone(result["acceptance_passed"])
         self.assertFalse(result["default_on"])
+        self.assertEqual(len(result["pairs"]), 4)
+        self.assertEqual(self.campaign(noise=0.2)["verdict"], "within_noise")
+        self.assertEqual(self.campaign(ttft=1.2)["verdict"], "regression")
+        self.assertEqual(self.campaign(rate=102, tpot=0.98)["verdict"], "review_signal")
+
+    def test_abba_order_and_instability(self):
+        self.assertEqual(schedule(1), ["AA0", "AA1", "00-0-B0", "00-0-B1", "00-1-B1", "00-1-B0"])
+        self.campaign()
+        self.arm(self.run / "00-0-B1.jsonl", tokens=[1, 3], n=1)
+        self.assertEqual(evaluate(self.run, self.plan)["verdict"], "reject_tokens")
+        self.arm(self.run / "AA1.jsonl", tokens=[1, 3], n=1)
+        self.assertEqual(evaluate(self.run, self.plan)["verdict"], "unstable_baseline")
 
     def test_missing_and_invalid(self):
         self.arm(self.a)
@@ -103,33 +157,66 @@ class Loop(unittest.TestCase):
             self.arm(run / (arm + ".jsonl"), tokens=[1])
 
         def fake_handoff(run, raw, csv_only):
+            raw.mkdir()
+            (raw / "step_trace_time.csv").write_text("original")
             analyze(lab.EXAMPLE, run, None)
+            (run / "alignment.json").write_text(
+                json.dumps({"status": "anchored", "groups": [{"context": ["prefill"]}]})
+            )
 
         with (
             patch.object(lab, "ENGINE", src),
             patch.object(lab, "snapshot", return_value={}),
-            patch.object(lab, "git", return_value=b""),
+            patch.object(lab, "git", side_effect=lambda _, cmd, *args: b"diff" if cmd == "diff" else b""),
+            patch.object(lab.catalog, "audit", return_value=[]),
+            patch("catalog.subprocess.check_output", return_value=""),
             patch.object(lab, "execute", fake_execute),
             patch.object(lab, "handoff", fake_handoff),
         ):
             lab.start(
-                self.run, argparse.Namespace(cmd="profile", phase="prefill", batch=1, rounds=3, csv=True)
+                self.run,
+                argparse.Namespace(
+                    cmd="profile",
+                    phase="prefill",
+                    batch=1,
+                    rounds=3,
+                    csv=True,
+                    blocks=1,
+                    profile_rounds=5,
+                    primary=None,
+                    noise_floor=0.01,
+                ),
             )
             (self.run / "diagnosis.json").write_text(
                 json.dumps(
-                    dict(lab.read(lab.EXAMPLE / "diagnosis.json"), target="vllm_ascend/candidate.py")
+                    dict(
+                        lab.read(lab.EXAMPLE / "diagnosis.json"),
+                        target="vllm_ascend/candidate.py",
+                        method="trial",
+                    )
                 )
             )
             for flag in ["VLLM_HUST_other", "qwen35_unknown", "qwen35_trial"]:
                 (self.run / "change.json").write_text(
-                    json.dumps({"flag": flag, "change": "test", "test": "ok"})
+                    json.dumps({"flag": flag, "action": "new", "change": "test", "test": "ok"})
                 )
                 if flag != "qwen35_trial":
                     with self.assertRaises(ValueError):
                         lab.verify(self.run)
+            raw = self.run / "raw/step_trace_time.csv"
+            raw.write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "采集输入"):
+                lab.preflight(self.run)
+            raw.write_text("original")
+            lab.preflight(self.run)
+            lab.preflight(self.run)
+            with self.assertRaisesRegex(ValueError, "数值测试"):
+                lab.verify(self.run)
+            change = lab.read(self.run / "change.json")
+            (self.run / "change.json").write_text(json.dumps(dict(change, numerical_passed=True)))
             lab.verify(self.run)
-            self.assertEqual(
-                lab.read(self.run / "arms.json"),
-                {"B0": {"qwen35_trial": False}, "B1": {"qwen35_trial": True}},
-            )
-            self.assertEqual(lab.read(self.run / "result.json")["verdict"], "no_signal")
+            arms = lab.read(self.run / "arms.json")
+            self.assertFalse(arms["B0"]["additional_config"]["qwen35_trial"])
+            self.assertTrue(arms["B1"]["additional_config"]["qwen35_trial"])
+            self.assertEqual(arms["B0"]["env"], arms["B1"]["env"])
+            self.assertEqual(lab.read(self.run / "result.json")["verdict"], "within_noise")

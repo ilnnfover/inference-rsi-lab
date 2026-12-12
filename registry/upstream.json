@@ -1,0 +1,12 @@
+[
+  {"id":"gdn-decode-preprocess","phase":"decode","target":"ops/gdn.py","method":"pack-norm-gates","flags":["qwen35_gdn_decode_preprocess","VLLM_HUST_GDN_DECODE_PREPROCESS"],"guard":"BF16 TP2 uniform，实际 token ≤128，head=128，NONE/FULL，检查布局和 head 比例"},
+  {"id":"gdn-unpack","phase":"both","target":"ops/gdn.py","method":"unpack-rearrange","flags":["VLLM_HUST_GDN_UNPACK_FUSED"],"guard":"核对投影布局与行数限制，默认最多 4096 行"},
+  {"id":"gdn-output-norm","phase":"both","target":"ops/gdn_epilogue.py","method":"output-norm-rearrange","flags":["VLLM_HUST_GDN_OUTPUT_NORM_FUSED"],"guard":"核对输出布局、stride、归一化和回退"},
+  {"id":"gdn-split-ba","phase":"both","target":"ops/gdn_input_norm_host.py","method":"split-ba","flags":["VLLM_HUST_GDN_SPLIT_BA"],"guard":"核对 TP 和 BA 形状"},
+  {"id":"gdn-merge-inproj","phase":"both","target":"ops/gdn.py","method":"merge-projections","flags":["VLLM_HUST_GDN_MERGE_INPROJ"],"guard":"flat QKVZ，检查权重加载和消费路径"},
+  {"id":"gdn-conv-pack","phase":"both","target":"ops/gdn.py","method":"pack-conv-weights","flags":["VLLM_HUST_D4_CONV_PACK"],"guard":"检查预打包权重是否实际读取"},
+  {"id":"moe-epilogue","phase":"both","target":"ops/fused_moe/shared_experts.py","method":"shared-gate-mul","flags":["VLLM_HUST_MOE_EPILOGUE"],"guard":"需 expert_gate，核对实际行数和回退，默认上限 32"},
+  {"id":"split-qkv-rope","phase":"both","target":"patch/worker/patch_qwen3_5.py","method":"split-qkv-norm-rope","flags":["VLLM_HUST_SPLIT_QKV_ROPE_FUSED"],"guard":"核对 1D 文本 positions 和 MRoPE 路径"},
+  {"id":"conv-update","phase":"decode","target":"ops/causal_conv1d.py","method":"vectorize-update","flags":[],"guard":"单 token 向量化，源码内分派","symbol":"is_single_token_decode"},
+  {"id":"gmm-route-trace","phase":"both","target":"ops/fused_moe/route_trace.py","method":"route-diagnostics","flags":[],"guard":"仅诊断，不能当作优化开关","symbol":"VLLM_HUST_GMM_ROUTE_TRACE_DIR"}
+]

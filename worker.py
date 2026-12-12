@@ -32,17 +32,18 @@ async def run(folder, arm):
     from vllm.v1.engine.async_llm import AsyncLLM
 
     plan = json.loads((folder / "plan.json").read_text())
-    config = {"ascend_compilation_config": {"enable_npugraph_ex": False}}
+    settings = json.loads((folder / f"{arm}.settings.json").read_text())
+    if {k: v for k, v in os.environ.items() if k.startswith("VLLM_HUST_")} != settings["env"]:
+        raise RuntimeError("进程环境开关漂移")
+    config = {"ascend_compilation_config": {"enable_npugraph_ex": False}, **settings["additional_config"]}
     extra = {}
     if arm == "profile":
+        extra["worker_cls"] = "step_worker.StepWorker"
         extra["profiler_config"] = {
             "profiler": "torch",
             "torch_profiler_dir": str(folder / "raw"),
             "ignore_frontend": True,
         }
-    else:
-        change = json.loads((folder / "change.json").read_text())
-        config[change["flag"]] = arm == "B1"
     print("additional_config", config)
     args = AsyncEngineArgs(**plan["engine"], additional_config=config, **extra)
     params = SamplingParams(
@@ -75,6 +76,7 @@ async def run(folder, arm):
             "round": i,
             "requests": rows,
             "prompt_sha256": hashlib.sha256(json.dumps(inputs).encode()).hexdigest(),
+            "input_tokens_per_s": len(rows) * plan["input_len"] / elapsed,
             "output_tokens_per_s": len(rows) * plan["output_len"] / elapsed,
         }
 
@@ -83,13 +85,15 @@ async def run(folder, arm):
         if arm == "profile":
             await engine.start_profile()
             try:
-                await measure(0)
+                with (folder / "profile-rounds.jsonl").open("x") as log:
+                    for i in range(plan["profile_rounds"]):
+                        print(json.dumps(await measure(i)), file=log, flush=True)
             finally:
                 await engine.stop_profile()
             return
         reference = []
-        if arm == "B1":
-            reference = [json.loads(x) for x in (folder / "B0.jsonl").read_text().splitlines()]
+        if arm != "AA0":
+            reference = [json.loads(x) for x in (folder / "AA0.jsonl").read_text().splitlines()]
         with (folder / f"{arm}.jsonl").open("x") as out:
             for i in range(plan["rounds"]):
                 row = await measure(i)
@@ -101,7 +105,7 @@ async def run(folder, arm):
                         a["tokens"] != b["tokens"]
                         for a, b in zip(row["requests"], reference[i]["requests"], strict=True)
                     ):
-                        print("token mismatch, stopping B1", i)
+                        print("token mismatch, stopping", arm, i)
                         break
     finally:
         engine.shutdown()
