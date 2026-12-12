@@ -1,0 +1,3 @@
+{"batch": 2, "round": 0, "requests": [{"tokens": [100], "ttft_s": 0.1, "e2e_s": 0.101}, {"tokens": [101], "ttft_s": 0.1, "e2e_s": 0.101}], "output_tokens_per_s": 19.5, "synthetic": true}
+{"batch": 2, "round": 1, "requests": [{"tokens": [102], "ttft_s": 0.1, "e2e_s": 0.101}, {"tokens": [102], "ttft_s": 0.1, "e2e_s": 0.101}], "output_tokens_per_s": 19.5, "synthetic": true}
+{"batch": 2, "round": 2, "requests": [{"tokens": [102], "ttft_s": 0.1, "e2e_s": 0.101}, {"tokens": [103], "ttft_s": 0.1, "e2e_s": 0.101}], "output_tokens_per_s": 19.5, "synthetic": true}

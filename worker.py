@@ -1,0 +1,111 @@
+"""One independent engine process per profile / B0 / B1."""
+
+import asyncio
+import hashlib
+import importlib.util
+import json
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+
+def prompts(plan, index):
+    rng = random.Random(42 + plan["batch"] * 100 + index)
+    return [[rng.randrange(1000, 32000) for _ in range(plan["input_len"])] for _ in range(plan["batch"])]
+
+
+async def run(folder, arm):
+    for name, path in [
+        ("vllm_ascend", os.environ["ASCEND_QWEN_SOURCE"]),
+        ("vllm", "/root/npu-stack/git/vllm-partial"),
+    ]:
+        src = Path(importlib.util.find_spec(name).origin).resolve()
+        if not src.is_relative_to(Path(path).resolve()):
+            raise RuntimeError(f"源码加载错误 {src}")
+        print(name, src)
+
+    from vllm import SamplingParams
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    plan = json.loads((folder / "plan.json").read_text())
+    config = {"ascend_compilation_config": {"enable_npugraph_ex": False}}
+    extra = {}
+    if arm == "profile":
+        extra["profiler_config"] = {
+            "profiler": "torch",
+            "torch_profiler_dir": str(folder / "raw"),
+            "ignore_frontend": True,
+        }
+    else:
+        change = json.loads((folder / "change.json").read_text())
+        config[change["flag"]] = arm == "B1"
+    print("additional_config", config)
+    args = AsyncEngineArgs(**plan["engine"], additional_config=config, **extra)
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=plan["output_len"],
+        ignore_eos=True,
+        output_kind=RequestOutputKind.CUMULATIVE,
+        detokenize=False,
+    )
+    engine = AsyncLLM.from_engine_args(args)
+
+    async def request(prompt, ident):
+        start, first = time.perf_counter(), None
+        tokens = []
+        async for output in engine.generate({"prompt_token_ids": prompt}, params, ident):
+            tokens = output.outputs[0].token_ids
+            if tokens and first is None:
+                first = time.perf_counter() - start
+        if first is None or len(tokens) != plan["output_len"]:
+            raise ValueError("返回长度异常")
+        return {"tokens": list(tokens), "ttft_s": first, "e2e_s": time.perf_counter() - start}
+
+    async def measure(i):
+        inputs = prompts(plan, i)
+        start = time.perf_counter()
+        rows = await asyncio.gather(*(request(p, f"{i}-{j}") for j, p in enumerate(inputs)))
+        elapsed = time.perf_counter() - start
+        return {
+            "batch": len(inputs),
+            "round": i,
+            "requests": rows,
+            "prompt_sha256": hashlib.sha256(json.dumps(inputs).encode()).hexdigest(),
+            "output_tokens_per_s": len(rows) * plan["output_len"] / elapsed,
+        }
+
+    try:
+        await measure(-1)
+        if arm == "profile":
+            await engine.start_profile()
+            try:
+                await measure(0)
+            finally:
+                await engine.stop_profile()
+            return
+        reference = []
+        if arm == "B1":
+            reference = [json.loads(x) for x in (folder / "B0.jsonl").read_text().splitlines()]
+        with (folder / f"{arm}.jsonl").open("x") as out:
+            for i in range(plan["rounds"]):
+                row = await measure(i)
+                print(json.dumps(row), file=out, flush=True)
+                if reference:
+                    if row["prompt_sha256"] != reference[i]["prompt_sha256"]:
+                        raise ValueError("输入不匹配")
+                    if any(
+                        a["tokens"] != b["tokens"]
+                        for a, b in zip(row["requests"], reference[i]["requests"], strict=True)
+                    ):
+                        print("token mismatch, stopping B1", i)
+                        break
+    finally:
+        engine.shutdown()
+
+
+if __name__ == "__main__":
+    asyncio.run(run(Path(sys.argv[1]), sys.argv[2]))

@@ -1,0 +1,7 @@
+{
+  "author": "离线示例",
+  "observation": "Prefill 两卡 step 10 的 Stage 接近，未重叠通信时间存在差异。",
+  "hypothesis": "较早完成上游计算的 rank 可能在等待另一卡，需要时间线确认。",
+  "falsifier": "若两卡进入对应集合通信的时间一致，则重新检查传输及排队时间。",
+  "target": "vllm_ascend/distributed/device_communicators/npu_communicator.py"
+}
