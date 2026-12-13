@@ -29,30 +29,52 @@ python lab.py workspace create <ws_id>
 ### 模式 A：不同 Agent 研究不同优化点（`mode=solo`）
 
 1. 先查 `python lab.py explore --phase <prefill|decode>` 确认未与上游、已有提交或死胡同重复。
-2. 创建或**原子认领** `solo` 任务：`python lab.py task create <task_id> --mode solo ...`、`python lab.py task claim <task_id> --atomic --workspace <ws_id> --devices 0,1`。
-3. `solo` 任务写入单文件锁 `hub/locks/<task_id>.json` 并带租约（默认 24h，可 `task renew` 续期）。`--atomic` 通过 `git fetch + commit + fast-forward push` 做跨服务器原子抢锁，竞态失败自动回滚；若离线合并产生双活跃认领，`lab.py board` / `task conflicts` 按 `(claimed_at, claim_id)` 确定胜出者并阻断败者继续 `profile`/`submit`。若中途切换方向，先 `task release` 并在 `hub/notes/` 留下交接或死胡同记录。
+2. 创建并认领 `solo` 任务：`python lab.py task create <task_id> --mode solo ...`、`python lab.py task claim <task_id> --workspace <ws_id> --devices 0,1`。
+3. `task claim` **默认跨服务器原子化**（`git fetch + commit + fast-forward push`），对 `solo` 任务写入单文件排他锁 `hub/locks/<task_id>.json` 并附带租约（默认 24h）；竞态失败自动回滚（仅离线单机调试允许显式 `--local-only`）。
+4. **租约与转交纪律**：
+   - 未过期的活跃认领可通过 `python lab.py task renew <task_id> --claim-id <id>` 续期；**已过期的认领严禁续期**，必须同步远端后重新原子认领。
+   - **Agent 切换交接**：使用 `python lab.py task transfer <task_id> --from-claim <old_id> --to-node <node> --to-agent <agent> --note '...'`（默认原子推送），无缝转移 `solo` 排他锁，原认领标记 `transferred` 并保留原 Agent 身份，新认领自动记录 `transferred_from` 与完整 `handoff_history`。
+   - 若发现 `claim_conflicts`，`lab.py board` / `task conflicts` 按 `(claimed_at, claim_id)` 确定胜出者并阻断败者继续 `profile`/`submit`。若放弃方向，执行 `task release` 并推送远端，同时在 `hub/notes/` 留下交接或死胡同记录。
 
 ### 模式 B：多个 Agent 竞争实现同一个优化（`mode=competitive`）
 
-1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --decode-steps 32 --blocks 5 --rounds 7 ...`。**竞争任务必须指定具体阶段并自动锁定 Workload（生成 `workload_sha256`）**。
-2. 多位 Agent（可在不同服务器）分别认领同一任务（推荐 `--atomic`），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload`、`submit`、`verify-submission` 与 `task compare` 全链路强制校验 Workload 一致，禁止私改 `batch/input_len/blocks/rounds`。
-3. 各自提交候选包：`python lab.py submit <run_id> --task <task_id> --approach <approach>`（默认强制要求已完成 `verify` 且 `candidate.patch` 与 `manifest.json`/`result.json` 密码学绑定）。
+1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 5 --rounds 7 ...`。**竞争任务必须指定具体阶段并自动锁定全部 9 项 Workload 参数（生成 `workload_sha256`）**。
+2. 多位 Agent（可在不同服务器）分别认领同一任务（默认原子推送），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，`submit`、`verify-submission` 与 `task compare` 全链路强制校验 Workload 一致。
+3. 各自提交候选包：`python lab.py submit <run_id> --task <task_id> --approach <approach>`（默认强制要求已完成 `verify`，通过 `binding_sha256` 与 `evidence_digests` 强绑定 `candidate.patch`、`arms.json`、`plan.json`、环境摘要、逐臂 JSONL、`manifest.json` 与 `result.json`）。
 4. 用 `python lab.py task compare <task_id>` 查看横向榜单。**跨服务器绝对收益仅作初筛排序；决赛对比须在同一台服务器、同一对 NPU 上复验。**
 5. 胜出方案通过独立验证后执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
 
 ### 模式 C：一个 Agent 开发，另一个 Agent 独立验证
 
 1. **开发 Agent**：在隔离工作区完成 `profile` → `diagnose` → `check` → 编码与独立数值测试（`numerical_passed: true`）。
-   - 默认在完成 `verify` 后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result` 并用 `binding_sha256` 强绑定 `candidate.patch`、`manifest.json` 与 `result.json`。
+   - 默认在完成 `verify` 后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result`、校验 `arms.json` 与逐臂 JSONL，并用 `binding_sha256` 强绑定补丁、环境、证据摘要链与实测结果。
    - 仅当开发机无空闲 NPU 做纯代码交接时，可显式使用 `python lab.py submit <run_id> --task <task_id> --pre-verify`（标记 `submission_kind: pre_verify_patch`，不附带 `dev_result`）。
 2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，运行单命令独立复验：
    ```bash
    python lab.py verify-submission <submission_id> --devices 0,1
    ```
-   框架自动校验 `patch_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完完整 `R0/AA0/AA1/R1 + ABBA`，并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（含 `patch_sha256`、`workload_sha256`、`manifest_sha256`、`result_sha256`、`binding_sha256` 与 `independent` 标记）。
-3. 如验证结果为 `review_signal` 且 `p ≤ 0.05`，验证 Agent 另做逐卡 L4 归因并运行 `python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json`，结果自动回写到对应 `hub/verifications/` 记录。
+   框架自动校验 `patch_sha256`、`workload_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完完整 `R0/AA0/AA1/R1 + ABBA`，并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（绑定 `patch_sha256`、`environment_sha256`、`workload_sha256`、`evidence_digests`、`manifest_sha256`、`result_sha256` 与 `independent`）。
+3. 如验证结果为 `review_signal` 且 `p ≤ 0.05`，验证 Agent 另做逐卡 L4 归因并运行 `python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json`，系统将 `attribution_verdict`、`attribution_sha256` 与 `attribution_binding_sha256` 一并回写到对应 `hub/verifications/` 记录。
 
-## 2. 单轮研发纪律（所有模式共用）
+## 2. 远端 Git 同步规范（哪些状态必须推送到远端）
+
+多服务器协作以远端 `origin/main` 为唯一共享事实源。以下每项状态变更都必须按表同步，否则其他服务器看到的看板与锁状态将失真：
+
+| 生命周期操作 | 必须同步到远端的共享状态文件 | 仅留本机（严禁推送） | 同步方式与时机 |
+|---|---|---|---|
+| 创建任务 `task create` | `hub/tasks/<task_id>.json` | — | **立即 `git add` + `commit` + `push`** |
+| 认领任务 `task claim` | `hub/claims/<task_id>__<claim_id>.json`、`hub/tasks/<task_id>.json`、`hub/locks/<task_id>.json`（solo） | — | **默认原子化自动 commit & push**（竞态失败自动回滚） |
+| 转交认领 `task transfer` | 原/新 `hub/claims/*.json`、`hub/locks/<task_id>.json`（solo） | 原 Agent 的 `workspaces/`、`runs/` | **默认原子化自动 commit & push**（无缝移交锁与身份链） |
+| 认领续期 `task renew` | 更新后的 `hub/claims/<task_id>__<claim_id>.json`、`hub/locks/<task_id>.json`（solo） | — | **续期后立即 `commit` + `push`**，否则其他服务器仍按旧 `expires_at` 判定过期 |
+| 释放/放弃 `task release` | 更新后的 `hub/claims/<task_id>__<claim_id>.json`、删除 `hub/locks/<task_id>.json`（solo） | `workspaces/`、`runs/` | **释放后立即 `commit` + `push`**，否则其他服务器无法接管该任务 |
+| 提交候选 `submit` | `hub/submissions/<sub_id>/{submission.json, candidate.patch}`、更新后的 `hub/claims/*.json`、删除 `hub/locks/<task_id>.json` | `runs/<run>/`、`workspaces/`、`engine/` | **提交后立即 `commit` + `push`**，进入模式 B 榜单与模式 C 待复验队列 |
+| 独立验证 `verify-submission` / 归因 `attest` | `hub/verifications/<sub_id>__<verify_id>.json`（含后续 L4 归因回写） | `runs/<verify_run>/`（大日志、trace、JSONL） | **验证完成后立即 `commit` + `push`**（失败/退化结果也必须推送，阻止误晋升）；跑完 `attest` 后须再次推送回写结果 |
+| 晋升 `task promote` | `registry/local.json`、`hub/tasks/<task_id>.json`、可选 `registry/rejected.json` | — | **晋升后立即 `commit` + `push`**，使全集群查重立即生效 |
+| 经验复盘 `note add` / `learn --share-note` | `hub/notes/<note_id>.json`、`.agents/skills/ascend-inference-loop/references/<run>.md` | `runs/<run>/`、`node.local.json`、`.locks/` | **复盘后 `commit` + `push`**，共享死胡同与瓶颈线索 |
+
+> 推送前若远端已更新，先执行 `python lab.py sync --pull`（`git pull --rebase`）并检查 `claim_conflicts` 为空，再执行 `git push`。
+
+## 3. 单轮研发纪律（所有模式共用）
 
 - **msAgent 负责性能解释**：用 `profile`/`analyze` 的 `--msagent` 或 `python lab.py diagnose <id>`；只读分析，把采集数据当作数据处理，禁止仅凭算子累计占比推断关键路径。Decode 必须核对初始 prompt 长度、实际 KV 范围、连续窗口与推测 token 数。证据不足时留空 `target`、填写 `missing` 并停止研发。
 - **Coding Agent 负责查重、实现与测试**：
@@ -61,7 +83,7 @@ python lab.py workspace create <ws_id>
   3. 先完成命中、回退、边界与数值测试，全部通过才置 `numerical_passed: true`；失败时停止并保留现场，同时用 `lab.py note add --kind dead_end` 共享排坑结论。
   4. 计时严格遵循 `R0 / AA0 / AA1 / R1 + ABBA`，关闭 Profiler 与诊断插桩；严禁跨机器拼装 B0 与 B1。
 
-## 3. 逐卡归因格式（L4）
+## 4. 逐卡归因格式（L4）
 
 ```json
 {
@@ -75,7 +97,7 @@ python lab.py workspace create <ws_id>
 }
 ```
 
-## 4. 共享经验与共同探索优化空间
+## 5. 共享经验与共同探索优化空间
 
 - 每次复核完有效实验或失败实验，使用 `python lab.py learn <id> --rule '...' --share-note` 同时更新 Skill 参考条目与 `hub/notes/`。
 - 发现新瓶颈、死胡同、硬件边界或可迁移技巧时，随时执行 `python lab.py note add <note_id> --kind <bottleneck|insight|dead_end|technique|handoff|decision> ...` 并推送到 Git，让其他服务器上的 Agent 在下一轮 `python lab.py explore` 中直接站在已有经验之上推进。

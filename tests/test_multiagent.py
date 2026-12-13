@@ -187,6 +187,14 @@ class MultiAgentSystem(unittest.TestCase):
         if with_verified_result:
             patch_bytes = subprocess.check_output(["git", "-C", ws_engine, "diff", "--binary", "HEAD"])
             (run / "candidate.patch").write_bytes(patch_bytes)
+            save(
+                run / "arms.json",
+                {
+                    "reference": catalog.switches(),
+                    "B0": catalog.switches(flag, False),
+                    "B1": catalog.switches(flag, True),
+                },
+            )
             for label in schedule(wl["blocks"]):
                 _write_arm(
                     run / f"{label}.jsonl",
@@ -305,7 +313,7 @@ class MultiAgentSystem(unittest.TestCase):
 
         with (
             patch("hub.subprocess.run", side_effect=race_run),
-            self.assertRaisesRegex(RuntimeError, "跨服务器认领竞争失败.*已自动回滚"),
+            self.assertRaisesRegex(RuntimeError, "跨服务器原子推送竞争失败.*已自动回滚"),
         ):
             hub.atomic_claim_git(
                 srv_b,
@@ -348,9 +356,178 @@ class MultiAgentSystem(unittest.TestCase):
             hub.ensure_no_claim_conflict("task-merge", {"node_id": "srv-a", "agent_id": "a1"}, self.hub_root)
             with self.assertRaisesRegex(ValueError, "跨服务器认领冲突"):
                 hub.ensure_no_claim_conflict("task-merge", {"node_id": "srv-b", "agent_id": "b1"}, self.hub_root)
-            # Lease renewal works and expired lock allows takeover
+            # Lease renewal works for active non-expired claim
             renewed = hub.renew_claim("task-merge", "c-early", lease_hours=48, hub_root=self.hub_root)
             self.assertEqual(hub.get_task_lock("task-merge", self.hub_root)["expires_at"], renewed["expires_at"])
+
+            # Expired claim MUST NOT be renewable!
+            claim_path = self.hub_root / "claims/task-merge__c-early.json"
+            expired_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).isoformat()
+            c_exp = json.loads(claim_path.read_text())
+            c_exp["expires_at"] = expired_ts
+            claim_path.write_text(json.dumps(c_exp))
+            with self.assertRaisesRegex(ValueError, "过期，禁止续期"):
+                hub.renew_claim("task-merge", "c-early", lease_hours=24, hub_root=self.hub_root)
+
+            # Default CLI `task claim` is atomic (calls atomic_claim_git); `--local-only` uses local claim_task
+            with (
+                patch.object(hub, "atomic_claim_git", return_value={"ok": "atomic"}) as mock_atomic,
+                patch.object(hub, "claim_task", return_value={"ok": "local"}) as mock_local,
+            ):
+                lab._dispatch_hub(["task", "claim", "task-merge"])
+                mock_atomic.assert_called_once()
+                mock_local.assert_not_called()
+                lab._dispatch_hub(["task", "claim", "task-merge", "--local-only"])
+                mock_local.assert_called_once()
+
+    def test_claim_transfer_preserves_agent_identity_and_atomic_push(self):
+        remote = self.root / "remote-transfer.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        srv_a = self.root / "tr-a"
+        _init_git_repo(srv_a, {"README.md": "init\n"})
+        with patch.object(catalog, "REGISTRY", self.registry):
+            hub.create_task("task-tr", title="Transfer test", mode="solo", phase="decode", hub_root=srv_a / "hub")
+        subprocess.run(["git", "-C", srv_a, "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", srv_a, "-c", "user.name=A", "-c", "user.email=a@x", "commit", "-qm", "init task"],
+            check=True,
+        )
+        subprocess.run(["git", "-C", srv_a, "remote", "add", "origin", str(remote)], check=True)
+        subprocess.run(["git", "-C", srv_a, "push", "-q", "-u", "origin", "main"], check=True)
+        subprocess.run(["git", "-C", srv_a, "config", "user.name", "SrvA"], check=True)
+        subprocess.run(["git", "-C", srv_a, "config", "user.email", "a@x"], check=True)
+
+        c1 = hub.atomic_claim_git(
+            srv_a,
+            "task-tr",
+            author={"node_id": "srv-a", "agent_id": "coder-1", "hardware_tag": "Ascend910B2"},
+            approach="gdn-pack",
+            hub_root=srv_a / "hub",
+        )
+        # Transfer coder-1 -> coder-2 atomically
+        c2 = hub.atomic_transfer_git(
+            srv_a,
+            "task-tr",
+            from_claim_id=c1["claim_id"],
+            to_owner={"node_id": "srv-b", "agent_id": "coder-2", "hardware_tag": "Ascend910B2"},
+            note="profiled kv=1024, handing off implementation",
+            hub_root=srv_a / "hub",
+        )
+        self.assertTrue(c2["atomic_pushed"])
+        self.assertEqual(c2["owner"]["agent_id"], "coder-2")
+        self.assertEqual(c2["approach"], "gdn-pack")
+        self.assertEqual(c2["transferred_from"]["owner"]["agent_id"], "coder-1")
+        # Original claim preserved with original owner identity and status=transferred
+        old_c1 = json.loads((srv_a / f"hub/claims/task-tr__{c1['claim_id']}.json").read_text())
+        self.assertEqual(old_c1["status"], "transferred")
+        self.assertEqual(old_c1["owner"]["agent_id"], "coder-1")
+        self.assertEqual(old_c1["transferred_to"]["claim_id"], c2["claim_id"])
+        # Lock moved seamlessly to coder-2 with previous_owner recorded
+        lock = hub.get_task_lock("task-tr", srv_a / "hub")
+        self.assertEqual(lock["claim_id"], c2["claim_id"])
+        self.assertEqual(lock["previous_owner"]["agent_id"], "coder-1")
+
+        # Second hop: coder-2 -> coder-3 preserves full 2-hop handoff_history
+        c3 = hub.transfer_claim(
+            "task-tr",
+            from_claim_id=c2["claim_id"],
+            to_owner={"node_id": "srv-b", "agent_id": "coder-3"},
+            note="passing to verifier-coder",
+            hub_root=srv_a / "hub",
+        )
+        self.assertEqual(len(c3["handoff_history"]), 2)
+        self.assertEqual(
+            [h["from_owner"]["agent_id"] for h in c3["handoff_history"]],
+            ["coder-1", "coder-2"],
+        )
+        # Cannot transfer to identical owner or transfer an expired claim
+        with self.assertRaisesRegex(ValueError, "身份相同"):
+            hub.transfer_claim(
+                "task-tr",
+                from_claim_id=c3["claim_id"],
+                to_owner={"node_id": "srv-b", "agent_id": "coder-3"},
+                hub_root=srv_a / "hub",
+            )
+        c3_path = srv_a / f"hub/claims/task-tr__{c3['claim_id']}.json"
+        c3_data = json.loads(c3_path.read_text())
+        c3_data["expires_at"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)).isoformat()
+        c3_path.write_text(json.dumps(c3_data))
+        with self.assertRaisesRegex(ValueError, "过期，禁止转交"):
+            hub.transfer_claim(
+                "task-tr",
+                from_claim_id=c3["claim_id"],
+                to_owner={"node_id": "srv-c", "agent_id": "coder-4"},
+                hub_root=srv_a / "hub",
+            )
+
+    def test_full_workload_plumbing_prefill_and_decode(self):
+        with (
+            patch.object(catalog, "REGISTRY", self.registry),
+            patch.object(lab, "NODE_CFG", self.node_cfg),
+            patch.object(lab, "RUNS", self.runs),
+            patch.object(lab, "HOST", self.host_repo),
+            patch.object(lab, "ENGINE", self.seed_engine),
+            patch.object(hub, "HUB", self.hub_root),
+            patch.object(lab, "execute"),
+            patch.object(lab, "handoff"),
+            patch.object(lab, "snapshot", return_value={}),
+            patch.object(lab.catalog, "audit", return_value=[]),
+            patch.object(lab, "git", return_value=b""),
+        ):
+            # 1. Prefill competitive task with custom input_len=2048, output_len=1, batch=16
+            t_pre = hub.create_task(
+                "t-prefill-2k",
+                title="Prefill 2K",
+                mode="competitive",
+                phase="prefill",
+                workload={
+                    "phase": "prefill",
+                    "batch": 16,
+                    "input_len": 2048,
+                    "output_len": 1,
+                    "primary": "input_tokens_per_s",
+                    "rounds": 5,
+                    "blocks": 3,
+                    "noise_floor": 0.02,
+                },
+                hub_root=self.hub_root,
+            )
+            with patch("sys.argv", ["lab.py", "profile", "p2k", "--task", "t-prefill-2k", "--use-task-workload", "--csv"]):
+                lab.main()
+            plan_pre = lab.read(self.runs / "p2k/plan.json")
+            self.assertEqual(plan_pre["input_len"], 2048)
+            self.assertEqual(plan_pre["output_len"], 1)
+            self.assertEqual(plan_pre["batch"], 16)
+            self.assertEqual(plan_pre["primary"], "input_tokens_per_s")
+            self.assertEqual(hub.workload_sha256(plan_pre), t_pre["workload_sha256"])
+
+            # 2. Decode competitive task with custom output_len=128 and decode_steps=64 (beyond old hardcoded 63!)
+            t_dec = hub.create_task(
+                "t-decode-128",
+                title="Decode out128",
+                mode="competitive",
+                phase="decode",
+                workload={
+                    "phase": "decode",
+                    "batch": 8,
+                    "input_len": 2048,
+                    "output_len": 128,
+                    "decode_steps": 64,
+                    "primary": "tpot_s",
+                    "rounds": 4,
+                    "blocks": 2,
+                    "noise_floor": 0.01,
+                },
+                hub_root=self.hub_root,
+            )
+            with patch("sys.argv", ["lab.py", "profile", "d128", "--task", "t-decode-128", "--use-task-workload", "--csv"]):
+                lab.main()
+            plan_dec = lab.read(self.runs / "d128/plan.json")
+            self.assertEqual(plan_dec["input_len"], 2048)
+            self.assertEqual(plan_dec["output_len"], 128)
+            self.assertEqual(plan_dec["decode_steps"], 64)
+            self.assertEqual(plan_dec["batch"], 8)
+            self.assertEqual(hub.workload_sha256(plan_dec), t_dec["workload_sha256"])
 
     def test_patch_result_binding_and_tamper_rejection(self):
         with (
@@ -392,21 +569,29 @@ class MultiAgentSystem(unittest.TestCase):
                 lab.submit_run("r-ver", task_id="task-bind", engine=ws2, hub_root=self.hub_root)
             (vrun / "candidate.patch").write_bytes(orig_patch)
 
-            # Clean verified submission succeeds with cryptographic binding
+            # Clean verified submission succeeds with full evidence_digests & cryptographic binding
             sub = lab.submit_run(
                 "r-ver", task_id="task-bind", submission_id="sub-bound", engine=ws2, hub_root=self.hub_root
             )
             self.assertEqual(sub["submission_kind"], "verified_run")
             self.assertEqual(sub["dev_result"]["patch_sha256"], sub["patch_sha256"])
+            self.assertIn("R0.jsonl", sub["evidence_digests"]["arm_jsonl"])
             self.assertEqual(sub["binding_sha256"], hub.submission_binding_sha256(sub))
 
-            # Post-hoc tampering of submission.json dev_result verdict is caught by load_submission()
+            # Post-hoc tampering of submission.json dev_result verdict OR arm_jsonl digest is caught by load_submission()
             meta_path = self.hub_root / "submissions/sub-bound/submission.json"
-            tampered = json.loads(meta_path.read_text())
+            orig_meta = meta_path.read_text()
+            tampered = json.loads(orig_meta)
             tampered["dev_result"]["verdict"] = "fake_faster"
             meta_path.write_text(json.dumps(tampered))
             with self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
                 hub.load_submission("sub-bound", self.hub_root)
+            tampered2 = json.loads(orig_meta)
+            tampered2["evidence_digests"]["arm_jsonl"]["R0.jsonl"] = "0" * 64
+            meta_path.write_text(json.dumps(tampered2))
+            with self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
+                hub.load_submission("sub-bound", self.hub_root)
+            meta_path.write_text(orig_meta)
 
     def test_mode_c_submit_independent_verify_and_l4_attest(self):
         with (
@@ -536,6 +721,19 @@ class MultiAgentSystem(unittest.TestCase):
             lab.attest(vrun, vrun / "l4.json", hub_root=self.hub_root)
             updated = hub.list_verifications(submission_id="sub-modec-1", hub_root=self.hub_root)
             self.assertEqual(updated[0]["attribution_verdict"], "verified_faster")
+            self.assertEqual(
+                updated[0]["attribution_binding_sha256"],
+                hub.attribution_binding_sha256(updated[0]),
+            )
+            # Forging attribution_verdict on disk without matching binding MUST FAIL validation!
+            vfile = next((self.hub_root / "verifications").glob("sub-modec-1__*.json"))
+            v_orig = vfile.read_text()
+            v_forged = json.loads(v_orig)
+            v_forged["attribution_verdict"] = "not_activated"
+            vfile.write_text(json.dumps(v_forged))
+            with self.assertRaisesRegex(ValueError, "L4 归因绑定校验失败"):
+                hub.compare_task("task-modec", self.hub_root)
+            vfile.write_text(v_orig)
 
     def test_mode_b_frozen_workload_compare_promote_and_explore(self):
         with (
@@ -652,6 +850,17 @@ class MultiAgentSystem(unittest.TestCase):
                 lab.verify_submission("sub-triton", blocks=2, hub_root=self.hub_root)
 
             ver_plan = dict(locked_wl, devices="0,1", environment={"runtime": {"versions": {"triton-ascend": "3.2.2"}}})
+
+            def fake_ev(sub_obj, manifest_sha, result_sha):
+                return {
+                    "files": {
+                        "candidate.patch": sub_obj["patch_sha256"],
+                        "manifest.json": manifest_sha,
+                        "result.json": result_sha,
+                    },
+                    "arm_jsonl": {"R0.jsonl": "f" * 64},
+                }
+
             # Verification with mismatched workload MUST BE REJECTED!
             with self.assertRaisesRegex(ValueError, "已锁定 Workload.*rounds"):
                 hub.record_verification(
@@ -663,6 +872,7 @@ class MultiAgentSystem(unittest.TestCase):
                     result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.04}, "sign_test_p": 0.03125, "mismatches": []},
                     manifest_sha256="b" * 64,
                     result_sha256="d" * 64,
+                    evidence_digests=fake_ev(sub1, "b" * 64, "d" * 64),
                     hub_root=self.hub_root,
                 )
 
@@ -676,6 +886,7 @@ class MultiAgentSystem(unittest.TestCase):
                 result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.04}, "sign_test_p": 0.03125, "mismatches": []},
                 manifest_sha256="b" * 64,
                 result_sha256="1" * 64,
+                evidence_digests=fake_ev(sub1, "b" * 64, "1" * 64),
                 hub_root=self.hub_root,
             )
             hub.record_verification(
@@ -687,7 +898,9 @@ class MultiAgentSystem(unittest.TestCase):
                 result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.11}, "sign_test_p": 0.03125, "mismatches": []},
                 manifest_sha256="c" * 64,
                 result_sha256="2" * 64,
+                evidence_digests=fake_ev(sub2, "c" * 64, "2" * 64),
                 attribution_verdict="verified_faster",
+                attribution_sha256="e" * 64,
                 hub_root=self.hub_root,
             )
             cmp = hub.compare_task("task-moe-race", self.hub_root)

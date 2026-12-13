@@ -270,13 +270,17 @@ def engine_config():
 def start(run, args):
     replay = args.cmd == "demo"
     phase = "prefill" if replay else args.phase
+    default_in = 1024 if phase == "prefill" else getattr(args, "kv_len", 1024)
+    default_out = 1 if phase == "prefill" else 64
+    input_len = getattr(args, "input_len", None)
+    output_len = getattr(args, "output_len", None)
     plan = {
         "mode": "replay" if replay else "live",
         "phase": phase,
         "batch": args.batch,
         "rounds": args.rounds,
-        "input_len": 1024 if phase == "prefill" else args.kv_len,
-        "output_len": 1 if phase == "prefill" else 64,
+        "input_len": default_in if input_len is None else input_len,
+        "output_len": default_out if output_len is None else output_len,
     }
     if replay:
         raw = EXAMPLE
@@ -297,13 +301,16 @@ def start(run, args):
             plan["workspace"] = args.workspace
         if not 1 <= plan["batch"] <= plan["engine"]["max_num_seqs"] or plan["rounds"] < 3:
             raise ValueError("batch 或 rounds 超出范围")
+        if (
+            plan["input_len"] < 1
+            or plan["output_len"] < 1
+            or plan["input_len"] + plan["output_len"] > plan["engine"]["max_model_len"]
+        ):
+            raise ValueError("input_len + output_len 超出上下文范围")
         if phase == "decode":
             plan["decode_steps"] = args.decode_steps
-            if (
-                not 1 <= plan["decode_steps"] < plan["output_len"]
-                or not 1 <= plan["input_len"] <= plan["engine"]["max_model_len"] - plan["output_len"]
-            ):
-                raise ValueError("Decode KV 长度或窗口超出上下文范围")
+            if plan["output_len"] < 2 or not 1 <= plan["decode_steps"] < plan["output_len"]:
+                raise ValueError("Decode output_len 需 >= 2 且 1 <= decode_steps < output_len")
         if git(ENGINE, "status", "--porcelain").strip():
             raise ValueError("请从干净的引擎提交开始 Profiling")
         primary = args.primary or ("ttft_s" if phase == "prefill" else "tpot_s")
@@ -311,6 +318,8 @@ def start(run, args):
             {"ttft_s", "input_tokens_per_s"} if phase == "prefill" else {"tpot_s", "output_tokens_per_s"}
         ):
             raise ValueError("主指标与阶段不一致")
+        if phase == "prefill" and primary == "input_tokens_per_s" and plan["output_len"] != 1:
+            raise ValueError("Prefill 以 input_tokens_per_s 为主指标时要求 output_len=1")
         if args.blocks < 1 or args.profile_rounds < 1 or not 0 <= args.noise_floor < 1:
             raise ValueError("blocks/profile-rounds 需为正数，噪声下限范围 [0,1)")
         plan.update(
@@ -630,6 +639,7 @@ def verify_submission(
         finish(run, plan)
         result = validate_result(run)
         manifest = read(run / "manifest.json")
+        ev_digests = hub.collect_evidence_digests(run, manifest=manifest)
         record = hub.record_verification(
             sub,
             verify_id=verify_id,
@@ -639,6 +649,7 @@ def verify_submission(
             result=result,
             manifest_sha256=digest(run / "manifest.json"),
             result_sha256=digest(run / "result.json"),
+            evidence_digests=ev_digests,
             manifest_patch_sha256=manifest.get("candidate.patch"),
             hub_root=hub_root,
         )
@@ -778,7 +789,13 @@ def attest(run, file, *, hub_root=None):
     if (run / "plan.json").is_file():
         plan = read(run / "plan.json")
         if plan.get("verification_of"):
-            hub.attach_attribution(plan["verification_of"], run.name, verdict, hub_root=hub_root)
+            hub.attach_attribution(
+                plan["verification_of"],
+                run.name,
+                verdict,
+                digest(run / "attribution.json"),
+                hub_root=hub_root,
+            )
     print(verdict)
 
 
@@ -917,19 +934,36 @@ def _dispatch_hub(argv):
     p_ts = task_sub.add_parser("show", help="查看任务详情、认领与提交")
     p_ts.add_argument("task_id")
 
-    p_tcl = task_sub.add_parser("claim", help="认领任务（模式A互斥+锁文件，支持 --atomic 跨机原子抢锁）")
+    p_tcl = task_sub.add_parser("claim", help="认领任务（默认跨服务器原子抢锁，离线调试可加 --local-only）")
     p_tcl.add_argument("task_id")
     p_tcl.add_argument("--approach", default="")
     p_tcl.add_argument("--claim-id")
     p_tcl.add_argument("--workspace", default="")
     p_tcl.add_argument("--devices", default="")
     p_tcl.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
-    p_tcl.add_argument("--atomic", action="store_true", help="通过 fetch + commit + push 执行跨服务器原子认领，竞争失败自动回滚")
+    p_tcl.add_argument("--atomic", action="store_true", default=True, help="默认开启：通过 fetch + commit + push 原子抢锁")
+    p_tcl.add_argument("--local-only", action="store_true", help="仅限离线单机调试：跳过远端原子推送（不防跨机竞态）")
     p_tcl.add_argument("--remote", default="origin")
     p_tcl.add_argument("--branch")
     p_tcl.add_argument("--agent")
 
-    p_tren = task_sub.add_parser("renew", help="为活跃认领续期")
+    p_ttr = task_sub.add_parser("transfer", help="无缝转交活跃认领给另一 Agent/服务器并保留身份交接链（默认原子推送）")
+    p_ttr.add_argument("task_id")
+    p_ttr.add_argument("--from-claim", required=True, help="当前活跃认领的 claim_id")
+    p_ttr.add_argument("--to-node", required=True, help="接手方服务器 node_id")
+    p_ttr.add_argument("--to-agent", required=True, help="接手方 Agent 标识 agent_id")
+    p_ttr.add_argument("--to-hardware", default="", help="接手方硬件标签（可选）")
+    p_ttr.add_argument("--to-claim", help="接手方新 claim_id（默认 <to-node>-<to-agent>）")
+    p_ttr.add_argument("--workspace", default="")
+    p_ttr.add_argument("--devices", default="")
+    p_ttr.add_argument("--approach", default="", help="默认继承原认领的 approach")
+    p_ttr.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
+    p_ttr.add_argument("--note", default="", help="交接说明（已定位线索、下一步建议等）")
+    p_ttr.add_argument("--local-only", action="store_true", help="仅限离线调试：跳过远端原子推送")
+    p_ttr.add_argument("--remote", default="origin")
+    p_ttr.add_argument("--branch")
+
+    p_tren = task_sub.add_parser("renew", help="为活跃且未过期的认领续期（已过期认领禁止续期）")
     p_tren.add_argument("task_id")
     p_tren.add_argument("--claim-id", required=True)
     p_tren.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
@@ -1098,7 +1132,7 @@ def _dispatch_hub(argv):
                 "devices": args.devices,
                 "lease_hours": args.lease_hours,
             }
-            if args.atomic:
+            if not args.local_only:
                 _print_json(
                     hub.atomic_claim_git(
                         ROOT,
@@ -1110,6 +1144,33 @@ def _dispatch_hub(argv):
                 )
             else:
                 _print_json(hub.claim_task(args.task_id, **claim_kwargs))
+        elif args.action == "transfer":
+            transfer_kwargs = {
+                "from_claim_id": args.from_claim,
+                "to_owner": {
+                    "node_id": args.to_node,
+                    "agent_id": args.to_agent,
+                    "hardware_tag": args.to_hardware,
+                },
+                "to_claim_id": args.to_claim,
+                "workspace": args.workspace,
+                "devices": args.devices,
+                "approach": args.approach,
+                "lease_hours": args.lease_hours,
+                "note": args.note,
+            }
+            if not args.local_only:
+                _print_json(
+                    hub.atomic_transfer_git(
+                        ROOT,
+                        args.task_id,
+                        remote=args.remote,
+                        branch=args.branch,
+                        **transfer_kwargs,
+                    )
+                )
+            else:
+                _print_json(hub.transfer_claim(args.task_id, **transfer_kwargs))
         elif args.action == "renew":
             _print_json(hub.renew_claim(args.task_id, args.claim_id, lease_hours=args.lease_hours))
         elif args.action == "release":
@@ -1227,10 +1288,12 @@ def main():
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--rule", help="已复核的诊断建议")
     parser.add_argument("--profile-rounds", type=int, help="Prefill 采集请求批次，默认 5")
+    parser.add_argument("--input-len", type=int, help="Prefill 输入长度（默认 1024）；Decode 可替代单档 --kv-lens")
+    parser.add_argument("--output-len", type=int, help="输出长度（Prefill 默认 1，Decode 默认 64）")
     parser.add_argument(
         "--kv-lens", type=int, nargs="+", help="Decode 初始 KV 长度，默认 128 1024 4096，各自独立编号"
     )
-    parser.add_argument("--decode-steps", type=int, help="单批连续 Decode 采集步数，默认 32")
+    parser.add_argument("--decode-steps", type=int, help="单批连续 Decode 采集步数，默认 min(32, output_len-1)")
     parser.add_argument("--blocks", type=int, default=2, help="ABBA 重复组数")
     parser.add_argument("--noise-floor", type=float, default=0.01)
     parser.add_argument(
@@ -1263,26 +1326,42 @@ def main():
             wl = hub.get_task(args.task)["workload"]
             args.phase = wl["phase"]
             args.batch = wl["batch"]
+            args.output_len = wl["output_len"]
             args.rounds = wl["rounds"]
             args.blocks = wl["blocks"]
             args.noise_floor = wl["noise_floor"]
             args.primary = wl["primary"]
             if wl["phase"] == "decode":
                 args.kv_lens = [wl["input_len"]]
+                args.input_len = None
                 args.decode_steps = wl["decode_steps"]
+            else:
+                args.input_len = wl["input_len"]
+                args.kv_lens = None
+                args.decode_steps = None
         if args.phase == "decode":
             if args.profile_rounds is not None:
                 parser.error("Decode 使用单批连续窗口，请用 --decode-steps")
-            args.decode_steps = 32 if args.decode_steps is None else args.decode_steps
+            if args.input_len is not None and args.kv_lens is not None:
+                parser.error("Decode 不可同时指定 --input-len 和 --kv-lens")
+            output_len = 64 if args.output_len is None else args.output_len
+            if output_len < 2:
+                parser.error("Decode output_len 必须 >= 2")
+            args.output_len = output_len
+            args.decode_steps = min(32, output_len - 1) if args.decode_steps is None else args.decode_steps
             args.profile_rounds = 1
-            lengths = args.kv_lens or [128, 1024, 4096]
-            limit = engine_config()["max_model_len"] - 64
+            lengths = (
+                [args.input_len]
+                if args.input_len is not None
+                else (args.kv_lens or [128, 1024, 4096])
+            )
+            limit = engine_config()["max_model_len"] - output_len
             if (
                 len(set(lengths)) != len(lengths)
                 or any(n < 1 or n > limit for n in lengths)
-                or not 1 <= args.decode_steps <= 63
+                or not 1 <= args.decode_steps < output_len
             ):
-                parser.error(f"KV 长度必须唯一且在 1 到 {limit} 之间，采集步数为 1 到 63")
+                parser.error(f"KV 长度必须唯一且在 1 到 {limit} 之间，采集步数为 1 到 {output_len - 1}")
             runs = [(args.name if len(lengths) == 1 else f"{args.name}-kv{n}", n) for n in lengths]
             if any((RUNS / name).exists() for name, _ in runs):
                 parser.error("已有该编号，请使用新编号")
@@ -1298,9 +1377,13 @@ def main():
                 for name, n in runs:
                     dispatch(
                         parser,
-                        argparse.Namespace(**(vars(args) | {"kv_len": n, "name": name, "sweep": args.name})),
+                        argparse.Namespace(
+                            **(vars(args) | {"kv_len": n, "input_len": n, "name": name, "sweep": args.name})
+                        ),
                     )
             return
+        args.input_len = 1024 if args.input_len is None else args.input_len
+        args.output_len = 1 if args.output_len is None else args.output_len
         args.profile_rounds = 5 if args.profile_rounds is None else args.profile_rounds
     if args.kv_lens is not None or args.decode_steps is not None:
         parser.error("KV 长度和 Decode 采集步数仅适用于 profile --phase decode")

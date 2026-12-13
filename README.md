@@ -181,16 +181,20 @@ python lab.py sync --pull
 python lab.py board
 python lab.py explore --phase decode
 
-# 模式 A：不同 Agent 互斥认领不同优化点（mode=solo，--atomic 跨机原子抢锁）
+# 模式 A：不同 Agent 互斥认领不同优化点（mode=solo，默认跨机原子抢锁）
 python lab.py task create t-gdn-unpack --title "Decode GDN unpack 优化" --mode solo --phase decode --target ops/gdn.py
-python lab.py task claim t-gdn-unpack --atomic --workspace ws-a --devices 0,1
+python lab.py task claim t-gdn-unpack --workspace ws-a --devices 0,1
+# 跨 Agent 无缝转交（保留原 Agent 身份与交接链，默认原子推送）
+python lab.py task transfer t-gdn-unpack --from-claim srv-a-agent1 --to-node srv-b --to-agent agent2 --note "已完成 profiling，下一步实现 unpack 融合"
+# 未过期认领续期（已过期认领禁止续期）与冲突检查
+python lab.py task renew t-gdn-unpack --claim-id srv-b-agent2 --lease-hours 24
 python lab.py task conflicts
 
-# 模式 B：多 Agent 竞争实现同一优化（mode=competitive 自动锁定 Workload）
-python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --decode-steps 32 --blocks 5 --rounds 7 --target ops/fused_moe/shared_experts.py
-python lab.py task claim t-moe-epi --atomic --approach triton-fused --workspace ws-b1 --devices 2,3
+# 模式 B：多 Agent 竞争实现同一优化（mode=competitive 自动锁定全部 Workload 参数）
+python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 5 --rounds 7 --target ops/fused_moe/shared_experts.py
+python lab.py task claim t-moe-epi --approach triton-fused --workspace ws-b1 --devices 2,3
 python lab.py profile s1-d01 --task t-moe-epi --use-task-workload --workspace ws-b1 --devices 2,3
-# 完成 verify 后提交（补丁与 manifest/result 强绑定），横向对比并晋升通过独立验证的胜出方案
+# 完成 verify 后提交（补丁、逐臂 JSONL、环境、manifest 与 result 强绑定），横向对比并晋升通过独立验证的胜出方案
 python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --workspace ws-b1
 python lab.py task compare t-moe-epi
 python lab.py task promote <winning_submission_id> --reject-others
@@ -203,3 +207,5 @@ python lab.py verify-submission <submission_id> --devices 4,5
 python lab.py note add n-gmm-shape --kind bottleneck --phase decode --target ops/fused_moe/ --title "kv=4096 时注意力占比上升" --body "..."
 python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --share-note
 ```
+
+> **远端同步提醒**：`task claim` 与 `task transfer` 默认自动原子提交并推送到远端（离线单机调试可加 `--local-only`）。执行 `task create`、`task renew`、`task release`、`submit`、`verify-submission`、`attest`、`task promote` 与 `note add` 后，须立即将变更的 `hub/`、`registry/` 与 Skill 参考文件 `git commit && git push` 到远端（详见 [AGENTS.md §2 远端 Git 同步规范](AGENTS.md)）。

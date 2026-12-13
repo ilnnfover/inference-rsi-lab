@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 HUB = ROOT / "hub"
 TASK_MODES = ("solo", "competitive")
 TASK_STATUSES = ("open", "active", "promoted", "closed")
-CLAIM_STATUSES = ("active", "submitted", "released", "abandoned")
+CLAIM_STATUSES = ("active", "submitted", "released", "abandoned", "transferred")
 NOTE_KINDS = ("bottleneck", "insight", "dead_end", "technique", "handoff", "decision")
 SUBDIRS = ("tasks", "claims", "locks", "submissions", "verifications", "notes")
 WORKLOAD_KEYS = (
@@ -64,7 +64,7 @@ def canonical_sha256(obj):
 
 
 def canonical_workload(data):
-    """Normalize the comparable workload contract fields for deterministic hashing & matching."""
+    """Normalize and validate all comparable workload contract fields."""
     phase = data.get("phase")
     if phase not in ("prefill", "decode"):
         raise ValueError(f"Workload 阶段必须为 prefill 或 decode，实际为 {phase!r}")
@@ -79,10 +79,24 @@ def canonical_workload(data):
         "blocks": int(data["blocks"]),
         "noise_floor": float(data["noise_floor"]),
     }
-    if out["batch"] < 1 or out["rounds"] < 3 or out["blocks"] < 1 or not 0 <= out["noise_floor"] < 1:
+    valid_primaries = (
+        {"ttft_s", "input_tokens_per_s"} if phase == "prefill" else {"tpot_s", "output_tokens_per_s"}
+    )
+    if out["primary"] not in valid_primaries:
+        raise ValueError(f"Workload 主指标 {out['primary']!r} 与阶段 {phase} 不一致")
+    if (
+        out["batch"] < 1
+        or out["input_len"] < 1
+        or out["output_len"] < 1
+        or out["rounds"] < 3
+        or out["blocks"] < 1
+        or not 0 <= out["noise_floor"] < 1
+    ):
         raise ValueError(f"无效 Workload 参数: {out}")
-    if phase == "decode" and not 1 <= out["decode_steps"] < out["output_len"]:
-        raise ValueError(f"Decode workload decode_steps 越界: {out}")
+    if phase == "prefill" and out["primary"] == "input_tokens_per_s" and out["output_len"] != 1:
+        raise ValueError("Prefill 以 input_tokens_per_s 为主指标时要求 output_len=1")
+    if phase == "decode" and (out["output_len"] < 2 or not 1 <= out["decode_steps"] < out["output_len"]):
+        raise ValueError(f"Decode workload 要求 output_len>=2 且 1 <= decode_steps < output_len: {out}")
     return out
 
 
@@ -103,8 +117,42 @@ def assert_workload_matches(task, candidate_workload, *, context="实验"):
     return actual
 
 
+def collect_evidence_digests(run, manifest=None):
+    """Build a compact cryptographic digest snapshot of all key run files and per-arm JSONLs."""
+    run = Path(run)
+    files = {}
+    for name in (
+        "plan.json",
+        "arms.json",
+        "inputs.json",
+        "profile.json",
+        "alignment.json",
+        "diagnosis.json",
+        "change.json",
+        "review.json",
+        "candidate.patch",
+        "result.json",
+        "manifest.json",
+    ):
+        p = run / name
+        if p.is_file():
+            sha = digest(p)
+            if manifest is not None and name != "manifest.json" and name in manifest and manifest[name] != sha:
+                raise ValueError(f"证据文件 {name} 与 manifest.json 摘要不一致")
+            files[name] = sha
+    arm_jsonl = {}
+    for p in sorted(run.glob("*.jsonl")):
+        if p.name in ("failures.jsonl", "post-failures.jsonl", "profile-rounds.jsonl"):
+            continue
+        sha = digest(p)
+        if manifest is not None and manifest.get(p.name) != sha:
+            raise ValueError(f"计时记录 {p.name} 未在 manifest.json 登记或摘要不一致")
+        arm_jsonl[p.name] = sha
+    return {"files": files, "arm_jsonl": arm_jsonl}
+
+
 def submission_binding_sha256(meta):
-    """Cryptographically bind patch bytes, baseline commits, workload, review, and dev_result."""
+    """Cryptographically bind patch, commits, workload, environment, evidence digests, and dev_result."""
     payload = {
         "submission_id": meta["submission_id"],
         "task_id": meta["task_id"],
@@ -112,21 +160,25 @@ def submission_binding_sha256(meta):
         "base_commit": meta["base_commit"],
         "host_commit": meta["host_commit"],
         "patch_sha256": meta["patch_sha256"],
+        "patch_bytes": meta["patch_bytes"],
         "flag": meta["flag"],
         "action": meta["action"],
         "target": meta["target"],
         "method": meta["method"],
         "workload_sha256": meta["workload_sha256"],
+        "plan_sha256": meta["plan_sha256"],
+        "environment_sha256": meta["environment_sha256"],
         "review_sha256": meta["review_sha256"],
         "change_sha256": meta["change_sha256"],
         "diagnosis_sha256": meta["diagnosis_sha256"],
+        "evidence_digests": meta["evidence_digests"],
         "dev_result": meta["dev_result"],
     }
     return canonical_sha256(payload)
 
 
 def verification_binding_sha256(record):
-    """Cryptographically bind a verification outcome to the exact patch, workload, and manifest."""
+    """Cryptographically bind a verification outcome to patch, verifier, workload, env, and all evidence."""
     payload = {
         "verify_id": record["verify_id"],
         "submission_id": record["submission_id"],
@@ -135,14 +187,37 @@ def verification_binding_sha256(record):
         "base_commit": record["base_commit"],
         "host_commit": record["host_commit"],
         "flag": record["flag"],
+        "verifier": record["verifier"],
+        "independent": record["independent"],
         "workload_sha256": record["workload_sha256"],
+        "environment_sha256": record["environment_sha256"],
         "manifest_sha256": record["manifest_sha256"],
         "result_sha256": record["result_sha256"],
+        "evidence_digests": record["evidence_digests"],
         "verdict": record["verdict"],
         "primary": record["primary"],
         "gains": record["gains"],
+        "median": record["median"],
+        "noise": record["noise"],
+        "block_gains": record["block_gains"],
+        "baseline_check_verdict": record["baseline_check_verdict"],
         "sign_test_p": record["sign_test_p"],
         "mismatches_count": record["mismatches_count"],
+        "requests": record["requests"],
+    }
+    return canonical_sha256(payload)
+
+
+def attribution_binding_sha256(record):
+    """Cryptographically bind post-measurement L4 attribution verdict to the verified run."""
+    payload = {
+        "verify_id": record["verify_id"],
+        "submission_id": record["submission_id"],
+        "patch_sha256": record["patch_sha256"],
+        "manifest_sha256": record["manifest_sha256"],
+        "result_sha256": record["result_sha256"],
+        "attribution_verdict": record["attribution_verdict"],
+        "attribution_sha256": record["attribution_sha256"],
     }
     return canonical_sha256(payload)
 
@@ -298,7 +373,12 @@ def detect_claim_conflicts(hub_root=None):
                         "lock_claim_id": lock["claim_id"] if lock else None,
                     }
                 )
-            elif len(ordered) == 1 and lock and not is_claim_expired(lock) and lock["claim_id"] != ordered[0]["claim_id"]:
+            elif (
+                len(ordered) == 1
+                and lock
+                and not is_claim_expired(lock)
+                and lock["claim_id"] != ordered[0]["claim_id"]
+            ):
                 conflicts.append(
                     {
                         "task_id": tid,
@@ -349,6 +429,54 @@ def ensure_no_claim_conflict(task_id, author, hub_root=None):
                 )
 
 
+def _git_atomic_commit_push(repo_root, hub_root, mutate_fn, *, commit_message, remote="origin", branch=None):
+    """Run a hub mutation inside a linearizable Git fetch + commit + fast-forward push CAS."""
+    repo = Path(repo_root)
+    base = Path(hub_root) if hub_root else repo / "hub"
+    dirty = subprocess.check_output(["git", "-C", repo, "status", "--porcelain"], text=True).strip()
+    if dirty:
+        raise ValueError("原子远端同步要求当前 Git 工作树干净，请先提交或暂存其他改动")
+    target_branch = branch or subprocess.check_output(
+        ["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], text=True
+    ).strip()
+    if target_branch == "HEAD":
+        raise ValueError("分离 HEAD 状态不支持原子同步推送，请先切换到共享分支（如 main）")
+    subprocess.run(["git", "-C", repo, "fetch", remote, target_branch], check=True)
+    behind = int(
+        subprocess.check_output(
+            ["git", "-C", repo, "rev-list", "--count", f"HEAD..{remote}/{target_branch}"], text=True
+        ).strip()
+    )
+    if behind > 0:
+        raise RuntimeError(
+            f"本地分支落后 {remote}/{target_branch} {behind} 个提交，请先执行 `python lab.py sync --pull` 再操作"
+        )
+    orig_head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+    rel_hub = base.relative_to(repo)
+    try:
+        result, touched_paths = mutate_fn(base)
+        rel_paths = [str(Path(p).relative_to(repo)) for p in touched_paths]
+        subprocess.run(["git", "-C", repo, "add", "-A", "--", *rel_paths], check=True)
+        subprocess.run(["git", "-C", repo, "commit", "-qm", commit_message(result)], check=True)
+        push = subprocess.run(
+            ["git", "-C", repo, "push", remote, f"HEAD:{target_branch}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        if push.returncode != 0:
+            raise RuntimeError(
+                f"跨服务器原子推送竞争失败（{remote}/{target_branch} 已被其他服务器抢先更新），已自动回滚本地变更；"
+                f"请执行 `python lab.py sync --pull` 后查看最新状态。\n{push.stdout.strip()}"
+            )
+    except Exception:
+        subprocess.run(["git", "-C", repo, "reset", "--hard", orig_head], check=True)
+        subprocess.run(["git", "-C", repo, "clean", "-fd", "--", str(rel_hub)], check=True)
+        raise
+    return dict(result, atomic_pushed=True, remote=remote, branch=target_branch)
+
+
 def claim_task(
     task_id,
     *,
@@ -382,7 +510,7 @@ def claim_task(
             who = f"{existing_lock['owner']['node_id']}/{existing_lock['owner']['agent_id']}({existing_lock['claim_id']})"
             raise ValueError(
                 f"模式 A 任务 {task_id} 锁已被 {who} 持有至 {existing_lock.get('expires_at')}；"
-                "如需并行竞争请新建 competitive 任务，或等待释放/租约过期"
+                "如需并行竞争请新建 competitive 任务，或等待释放/转交/租约过期"
             )
         others = [
             c
@@ -420,7 +548,7 @@ def claim_task(
     now_dt = dt.datetime.now(dt.timezone.utc)
     expires_at = (now_dt + dt.timedelta(hours=lease_hours)).isoformat()
     record = {
-        "schema_version": 2,
+        "schema_version": 3,
         "claim_id": cid,
         "task_id": task["task_id"],
         "mode": task["mode"],
@@ -432,6 +560,9 @@ def claim_task(
         "claimed_at": now_dt.isoformat(),
         "updated_at": now_dt.isoformat(),
         "expires_at": expires_at,
+        "transferred_from": None,
+        "transferred_to": None,
+        "handoff_history": [],
         "note": "",
     }
     _write_atomic(path, record)
@@ -439,7 +570,7 @@ def claim_task(
         _write_atomic(
             lock_path,
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "task_id": task["task_id"],
                 "claim_id": cid,
                 "owner": author,
@@ -463,66 +594,195 @@ def atomic_claim_git(
     **claim_kwargs,
 ):
     """Linearizable cross-server claim via Git fetch + commit + fast-forward push with auto-rollback."""
-    repo = Path(repo_root)
-    base = Path(hub_root) if hub_root else repo / "hub"
-    dirty = subprocess.check_output(["git", "-C", repo, "status", "--porcelain"], text=True).strip()
-    if dirty:
-        raise ValueError("原子认领（--atomic）要求当前 Git 工作树干净，请先提交或暂存其他改动")
-    target_branch = branch or subprocess.check_output(
-        ["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], text=True
-    ).strip()
-    if target_branch == "HEAD":
-        raise ValueError("分离 HEAD 状态不支持原子认领推送，请先切换到共享分支（如 main）")
-    subprocess.run(["git", "-C", repo, "fetch", remote, target_branch], check=True)
-    behind = int(
-        subprocess.check_output(
-            ["git", "-C", repo, "rev-list", "--count", f"HEAD..{remote}/{target_branch}"], text=True
-        ).strip()
+
+    def mutate(base):
+        rec = claim_task(task_id, hub_root=base, **claim_kwargs)
+        touched = [
+            base / "claims" / f"{rec['task_id']}__{rec['claim_id']}.json",
+            base / "tasks" / f"{rec['task_id']}.json",
+        ]
+        lock_file = base / "locks" / f"{rec['task_id']}.json"
+        if lock_file.is_file():
+            touched.append(lock_file)
+        return rec, touched
+
+    return _git_atomic_commit_push(
+        repo_root,
+        hub_root,
+        mutate,
+        commit_message=lambda r: f"Claim task {r['task_id']} ({r['claim_id']})",
+        remote=remote,
+        branch=branch,
     )
-    if behind > 0:
-        raise RuntimeError(
-            f"本地分支落后 {remote}/{target_branch} {behind} 个提交，请先执行 `python lab.py sync --pull` 再认领"
+
+
+def transfer_claim(
+    task_id,
+    *,
+    from_claim_id,
+    to_owner,
+    to_claim_id=None,
+    workspace="",
+    devices="",
+    approach="",
+    lease_hours=DEFAULT_LEASE_HOURS,
+    note="",
+    hub_root=None,
+):
+    """Hand off an active, non-expired claim to another Agent while preserving agent identity lineage."""
+    base = ensure_layout(hub_root)
+    if lease_hours <= 0:
+        raise ValueError("lease_hours 必须为正数")
+    task = get_task(task_id, base)
+    if task["status"] in ("promoted", "closed"):
+        raise ValueError(f"任务 {task_id} 已结束（{task['status']}），无法转交")
+    tid = task["task_id"]
+    src_id = node.sanitize_id(from_claim_id, "from_claim_id")
+    src_path = base / "claims" / f"{tid}__{src_id}.json"
+    if not src_path.is_file():
+        raise ValueError(f"未找到源认领记录: {tid}__{src_id}")
+    src = _read_json(src_path)
+    if src["status"] != "active":
+        raise ValueError(f"仅活跃认领可转交，当前状态: {src['status']}")
+    if is_claim_expired(src):
+        raise ValueError(f"源认领 {src_id} 已于 {src.get('expires_at')} 过期，禁止转交；请由接手方重新原子认领")
+    ensure_no_claim_conflict(tid, src["owner"], base)
+
+    if task["mode"] == "solo":
+        lock = get_task_lock(tid, base)
+        if not lock or lock["claim_id"] != src_id or is_claim_expired(lock):
+            raise ValueError(f"任务 {tid} 的排他锁已丢失、过期或不属于 {src_id}，禁止转交")
+
+    to_node = node.sanitize_id(to_owner["node_id"], "to_node")
+    to_agent = node.sanitize_id(to_owner["agent_id"], "to_agent")
+    dst_owner = {
+        "node_id": to_node,
+        "agent_id": to_agent,
+        "hardware_tag": to_owner.get("hardware_tag", ""),
+    }
+    if (dst_owner["node_id"], dst_owner["agent_id"]) == (src["owner"]["node_id"], src["owner"]["agent_id"]):
+        raise ValueError("转交目标与当前认领者身份相同；如需延长租约请使用 `task renew`")
+
+    dst_id = node.sanitize_id(to_claim_id or f"{to_node}-{to_agent}", "to_claim_id")
+    if dst_id == src_id:
+        raise ValueError("目标 claim_id 不能与源 claim_id 相同")
+    dst_path = base / "claims" / f"{tid}__{dst_id}.json"
+    if dst_path.exists():
+        existing_dst = _read_json(dst_path)
+        if existing_dst["status"] == "active" and not is_claim_expired(existing_dst):
+            raise ValueError(f"目标认领记录已存在且活跃: {dst_id}")
+
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    now_iso = now_dt.isoformat()
+    expires_at = (now_dt + dt.timedelta(hours=lease_hours)).isoformat()
+    handoff_event = {
+        "from_claim_id": src_id,
+        "from_owner": src["owner"],
+        "to_claim_id": dst_id,
+        "to_owner": dst_owner,
+        "transferred_at": now_iso,
+        "note": note.strip(),
+    }
+
+    # Preserve original agent identity on source claim and mark transferred
+    src["status"] = "transferred"
+    src["updated_at"] = now_iso
+    src["transferred_to"] = {
+        "claim_id": dst_id,
+        "owner": dst_owner,
+        "transferred_at": now_iso,
+        "note": note.strip(),
+    }
+    if note.strip():
+        src["note"] = note.strip()
+    _write_atomic(src_path, src)
+
+    history = list(src.get("handoff_history", []))
+    history.append(handoff_event)
+    dst_record = {
+        "schema_version": 3,
+        "claim_id": dst_id,
+        "task_id": tid,
+        "mode": task["mode"],
+        "owner": dst_owner,
+        "approach": approach.strip() or src.get("approach", "default"),
+        "workspace": workspace,
+        "devices": devices,
+        "status": "active",
+        "claimed_at": now_iso,
+        "updated_at": now_iso,
+        "expires_at": expires_at,
+        "transferred_from": {
+            "claim_id": src_id,
+            "owner": src["owner"],
+            "transferred_at": now_iso,
+            "note": note.strip(),
+        },
+        "transferred_to": None,
+        "handoff_history": history,
+        "note": note.strip(),
+    }
+    _write_atomic(dst_path, dst_record)
+
+    if task["mode"] == "solo":
+        _write_atomic(
+            base / "locks" / f"{tid}.json",
+            {
+                "schema_version": 2,
+                "task_id": tid,
+                "claim_id": dst_id,
+                "owner": dst_owner,
+                "claimed_at": now_iso,
+                "expires_at": expires_at,
+                "previous_claim_id": src_id,
+                "previous_owner": src["owner"],
+            },
         )
-    orig_head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
-    record = claim_task(task_id, hub_root=base, **claim_kwargs)
-    rel_hub = base.relative_to(repo)
-    paths = [
-        str(rel_hub / "claims" / f"{record['task_id']}__{record['claim_id']}.json"),
-        str(rel_hub / "tasks" / f"{record['task_id']}.json"),
-    ]
-    lock_file = base / "locks" / f"{record['task_id']}.json"
-    if lock_file.is_file():
-        paths.append(str(rel_hub / "locks" / f"{record['task_id']}.json"))
-    try:
-        subprocess.run(["git", "-C", repo, "add", "--", *paths], check=True)
-        subprocess.run(
-            ["git", "-C", repo, "commit", "-qm", f"Claim task {record['task_id']} ({record['claim_id']})"],
-            check=True,
-        )
-        push = subprocess.run(
-            ["git", "-C", repo, "push", remote, f"HEAD:{target_branch}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
-        if push.returncode != 0:
-            raise RuntimeError(
-                f"跨服务器认领竞争失败（{remote}/{target_branch} 已被其他服务器抢先更新），已自动回滚本地认领；"
-                f"请执行 `python lab.py sync --pull` 后查看最新状态。\n{push.stdout.strip()}"
-            )
-    except Exception:
-        subprocess.run(["git", "-C", repo, "reset", "--hard", orig_head], check=True)
-        subprocess.run(["git", "-C", repo, "clean", "-fd", "--", str(rel_hub)], check=True)
-        raise
-    return dict(record, atomic_pushed=True, remote=remote, branch=target_branch)
+    return dst_record
+
+
+def atomic_transfer_git(
+    repo_root,
+    task_id,
+    *,
+    remote="origin",
+    branch=None,
+    hub_root=None,
+    **transfer_kwargs,
+):
+    """Atomic cross-server claim transfer via Git CAS push with zero unlocked lock gap."""
+
+    def mutate(base):
+        rec = transfer_claim(task_id, hub_root=base, **transfer_kwargs)
+        src_id = rec["transferred_from"]["claim_id"]
+        touched = [
+            base / "claims" / f"{rec['task_id']}__{src_id}.json",
+            base / "claims" / f"{rec['task_id']}__{rec['claim_id']}.json",
+        ]
+        lock_file = base / "locks" / f"{rec['task_id']}.json"
+        if lock_file.is_file():
+            touched.append(lock_file)
+        return rec, touched
+
+    return _git_atomic_commit_push(
+        repo_root,
+        hub_root,
+        mutate,
+        commit_message=lambda r: (
+            f"Transfer task {r['task_id']} ({r['transferred_from']['claim_id']} -> {r['claim_id']})"
+        ),
+        remote=remote,
+        branch=branch,
+    )
 
 
 def renew_claim(task_id, claim_id, *, lease_hours=DEFAULT_LEASE_HOURS, hub_root=None):
+    """Renew an active, NON-EXPIRED claim. Expired claims must never be resurrected."""
     base = Path(hub_root) if hub_root else HUB
     if lease_hours <= 0:
         raise ValueError("lease_hours 必须为正数")
-    tid = node.sanitize_id(task_id, "task_id")
+    task = get_task(task_id, base)
+    tid = task["task_id"]
     cid = node.sanitize_id(claim_id, "claim_id")
     path = base / "claims" / f"{tid}__{cid}.json"
     if not path.is_file():
@@ -530,13 +790,21 @@ def renew_claim(task_id, claim_id, *, lease_hours=DEFAULT_LEASE_HOURS, hub_root=
     record = _read_json(path)
     if record["status"] != "active":
         raise ValueError(f"仅活跃认领可续期，当前状态: {record['status']}")
+    if is_claim_expired(record):
+        raise ValueError(
+            f"认领 {cid} 已于 {record.get('expires_at')} 过期，禁止续期；请先同步远端并重新原子认领任务"
+        )
+    ensure_no_claim_conflict(tid, record["owner"], base)
+    if task["mode"] == "solo":
+        lock = get_task_lock(tid, base)
+        if not lock or lock["claim_id"] != cid or is_claim_expired(lock):
+            raise ValueError(f"任务 {tid} 的排他锁已丢失、过期或已被其他认领接管，禁止续期")
     now_dt = dt.datetime.now(dt.timezone.utc)
     expires_at = (now_dt + dt.timedelta(hours=lease_hours)).isoformat()
     record["updated_at"] = now_dt.isoformat()
     record["expires_at"] = expires_at
     _write_atomic(path, record)
-    lock = get_task_lock(tid, base)
-    if lock and lock["claim_id"] == cid:
+    if task["mode"] == "solo":
         lock["expires_at"] = expires_at
         _write_atomic(base / "locks" / f"{tid}.json", lock)
     return record
@@ -631,6 +899,7 @@ def publish_submission(
         if has_result:
             raise ValueError("该实验已包含 result.json/manifest.json，请去掉 --pre-verify 以绑定实测结果提交")
         submission_kind = "pre_verify_patch"
+        ev_digests = collect_evidence_digests(run, manifest=None)
     else:
         for req in ("result.json", "manifest.json", "candidate.patch"):
             if not (run / req).is_file():
@@ -647,9 +916,15 @@ def publish_submission(
                 f"提交补丁 SHA256 ({patch_sha}) 与实验 manifest.json 记录的 candidate.patch "
                 f"({manifest.get('candidate.patch')}) 不一致，拒绝未绑定提交"
             )
-        for key in ("plan.json", "diagnosis.json", "change.json", "review.json", "result.json"):
-            if manifest.get(key) != digest(run / key):
-                raise ValueError(f"实验文件 {key} 与 manifest.json 不一致")
+        ev_digests = collect_evidence_digests(run, manifest=manifest)
+        if not ev_digests["arm_jsonl"]:
+            raise ValueError("实验目录缺少逐臂计时 JSONL 证据，拒绝提交")
+        if (run / "arms.json").is_file():
+            arms = _read_json(run / "arms.json")
+            expected_b0 = catalog.switches(change["flag"], False)
+            expected_b1 = catalog.switches(change["flag"], True)
+            if arms.get("B0") != expected_b0 or arms.get("B1") != expected_b1:
+                raise ValueError("arms.json 与目标单开关配置不一致，拒绝提交")
         submission_kind = "verified_run"
         dev_result = {
             "patch_sha256": patch_sha,
@@ -659,12 +934,16 @@ def publish_submission(
             "primary": res.get("primary"),
             "gains": res.get("gains"),
             "median": res.get("median"),
+            "noise": res.get("noise"),
+            "block_gains": res.get("block_gains"),
+            "baseline_check_verdict": res.get("baseline_check", {}).get("verdict"),
             "sign_test_p": res.get("sign_test_p"),
             "mismatches_count": len(res.get("mismatches", [])),
             "requests": res.get("requests"),
         }
         if (run / "attribution.json").is_file():
             dev_result["attribution_verdict"] = _read_json(run / "attribution.json").get("verdict")
+            dev_result["attribution_sha256"] = digest(run / "attribution.json")
 
     sub_dir = base / "submissions" / sid
     if sub_dir.exists():
@@ -674,7 +953,7 @@ def publish_submission(
     patch_path.write_bytes(patch_bytes)
 
     record = {
-        "schema_version": 2,
+        "schema_version": 3,
         "submission_id": sid,
         "submission_kind": submission_kind,
         "task_id": task["task_id"],
@@ -698,12 +977,15 @@ def publish_submission(
             profile_rounds=plan.get("profile_rounds", 1 if plan["phase"] == "decode" else 5),
         ),
         "workload_sha256": workload_sha256(run_workload),
+        "plan_sha256": digest(run / "plan.json"),
+        "environment_sha256": canonical_sha256(env_info),
         "diagnosis": diagnosis,
         "change": change,
         "review": review,
         "diagnosis_sha256": digest(run / "diagnosis.json"),
         "change_sha256": digest(run / "change.json"),
         "review_sha256": digest(run / "review.json"),
+        "evidence_digests": ev_digests,
         "dev_result": dev_result,
         "status": "submitted",
     }
@@ -722,18 +1004,31 @@ def load_submission(submission_id, hub_root=None):
         raise ValueError(f"未找到完整提交包: {sid}")
     meta = _read_json(meta_path)
     actual_sha = digest(patch_path)
-    if actual_sha != meta["patch_sha256"]:
-        raise ValueError(f"提交补丁 SHA256 校验失败: {sid}（预期 {meta['patch_sha256']}，实际 {actual_sha}）")
+    if actual_sha != meta["patch_sha256"] or patch_path.stat().st_size != meta.get("patch_bytes", patch_path.stat().st_size):
+        raise ValueError(f"提交补丁 SHA256/长度校验失败: {sid}（预期 {meta['patch_sha256']}，实际 {actual_sha}）")
     if meta.get("schema_version", 1) >= 2:
         if workload_sha256(meta["workload"]) != meta["workload_sha256"]:
             raise ValueError(f"提交 Workload 哈希校验失败: {sid}")
         if meta["submission_kind"] == "verified_run":
             dev = meta.get("dev_result") or {}
-            if dev.get("patch_sha256") != actual_sha or not dev.get("manifest_sha256") or not dev.get("result_sha256"):
-                raise ValueError(f"提交补丁与实验结果绑定缺失或不一致: {sid}")
-        expected_binding = submission_binding_sha256(meta)
-        if meta.get("binding_sha256") != expected_binding:
-            raise ValueError(f"提交绑定签名校验失败（疑似元信息或结果被篡改）: {sid}")
+            ev_files = (meta.get("evidence_digests") or {}).get("files", {})
+            ev_arms = (meta.get("evidence_digests") or {}).get("arm_jsonl", {})
+            if (
+                dev.get("patch_sha256") != actual_sha
+                or not dev.get("manifest_sha256")
+                or not dev.get("result_sha256")
+                or (meta.get("schema_version", 1) >= 3 and (
+                    ev_files.get("candidate.patch") != actual_sha
+                    or ev_files.get("result.json") != dev.get("result_sha256")
+                    or ev_files.get("manifest.json") != dev.get("manifest_sha256")
+                    or not ev_arms
+                ))
+            ):
+                raise ValueError(f"提交补丁与实验结果证据链绑定缺失或不一致: {sid}")
+        if meta.get("schema_version", 1) >= 3:
+            expected_binding = submission_binding_sha256(meta)
+            if meta.get("binding_sha256") != expected_binding:
+                raise ValueError(f"提交绑定签名校验失败（疑似元信息、证据摘要或结果被篡改）: {sid}")
     return meta, patch_path
 
 
@@ -767,11 +1062,31 @@ def validate_verification_record(record, submission):
         raise ValueError("验证记录与提交编号不匹配")
     if record["patch_sha256"] != submission["patch_sha256"]:
         raise ValueError(f"验证记录 {record['verify_id']} 的补丁哈希与提交不一致")
-    if record.get("schema_version", 1) >= 2:
-        if workload_sha256(record["workload"]) != record["workload_sha256"]:
-            raise ValueError(f"验证记录 {record['verify_id']} 的 Workload 哈希校验失败")
+    if record.get("schema_version", 1) >= 2 and workload_sha256(record["workload"]) != record["workload_sha256"]:
+        raise ValueError(f"验证记录 {record['verify_id']} 的 Workload 哈希校验失败")
+    if record.get("schema_version", 1) >= 3:
+        author = submission["author"]
+        verifier = record["verifier"]
+        expected_indep = (verifier["node_id"] != author["node_id"]) or (
+            verifier["agent_id"] != author["agent_id"]
+        )
+        if record.get("independent") is not expected_indep:
+            raise ValueError(f"验证记录 {record['verify_id']} 的 independent 标记与作者/验证者身份不符")
+        ev = record.get("evidence_digests") or {}
+        if (
+            ev.get("files", {}).get("candidate.patch") != record["patch_sha256"]
+            or ev.get("files", {}).get("result.json") != record["result_sha256"]
+            or ev.get("files", {}).get("manifest.json") != record["manifest_sha256"]
+            or not ev.get("arm_jsonl")
+        ):
+            raise ValueError(f"验证记录 {record['verify_id']} 的证据摘要链不完整或不一致")
         if record.get("binding_sha256") != verification_binding_sha256(record):
             raise ValueError(f"验证记录 {record['verify_id']} 绑定校验失败（疑似结果被篡改）")
+        if record.get("attribution_verdict") is not None and (
+            not record.get("attribution_sha256")
+            or record.get("attribution_binding_sha256") != attribution_binding_sha256(record)
+        ):
+            raise ValueError(f"验证记录 {record['verify_id']} 的 L4 归因绑定校验失败（疑似归因被篡改）")
 
 
 def record_verification(
@@ -784,16 +1099,28 @@ def record_verification(
     result,
     manifest_sha256,
     result_sha256,
+    evidence_digests,
     manifest_patch_sha256=None,
     attribution_verdict=None,
+    attribution_sha256=None,
     hub_root=None,
 ):
-    """Write an immutable verification record cryptographically bound to patch, workload, and manifest."""
+    """Write an immutable verification record cryptographically bound to patch, workload, env, and manifest."""
     base = ensure_layout(hub_root)
     vid = node.sanitize_id(verify_id, "verify_id")
     sid = submission["submission_id"]
     if manifest_patch_sha256 is not None and manifest_patch_sha256 != submission["patch_sha256"]:
         raise ValueError("独立验证 manifest 中的 candidate.patch 与提交补丁 SHA256 不一致")
+    ev_files = (evidence_digests or {}).get("files", {})
+    ev_arms = (evidence_digests or {}).get("arm_jsonl", {})
+    if (
+        ev_files.get("candidate.patch") != submission["patch_sha256"]
+        or ev_files.get("result.json") != result_sha256
+        or ev_files.get("manifest.json") != manifest_sha256
+        or not ev_arms
+    ):
+        raise ValueError("独立验证缺少完整的 evidence_digests（candidate.patch / result.json / manifest.json / arm_jsonl）")
+
     task = get_task(submission["task_id"], base)
     wl = canonical_workload(
         {
@@ -817,9 +1144,10 @@ def record_verification(
     independent = (verifier["node_id"] != author["node_id"]) or (
         verifier["agent_id"] != author["agent_id"]
     )
-    runtime = plan.get("environment", {}).get("runtime", {})
+    env_info = plan.get("environment", {})
+    runtime = env_info.get("runtime", {})
     record = {
-        "schema_version": 2,
+        "schema_version": 3,
         "verify_id": vid,
         "submission_id": sid,
         "task_id": submission["task_id"],
@@ -834,6 +1162,7 @@ def record_verification(
         "devices": plan.get("devices"),
         "hardware_tag": verifier.get("hardware_tag", ""),
         "runtime_versions": runtime.get("versions", {}),
+        "environment_sha256": canonical_sha256(env_info),
         "workload": wl,
         "workload_sha256": workload_sha256(wl),
         "verdict": result["verdict"],
@@ -841,27 +1170,39 @@ def record_verification(
         "gains": result.get("gains"),
         "median": result.get("median"),
         "noise": result.get("noise"),
+        "block_gains": result.get("block_gains"),
         "baseline_check_verdict": result.get("baseline_check", {}).get("verdict"),
         "sign_test_p": result.get("sign_test_p"),
         "mismatches_count": len(result.get("mismatches", [])),
         "requests": result.get("requests"),
         "manifest_sha256": manifest_sha256,
         "result_sha256": result_sha256,
+        "evidence_digests": evidence_digests,
         "attribution_verdict": attribution_verdict,
+        "attribution_sha256": attribution_sha256,
+        "attribution_binding_sha256": None,
         "acceptance_passed": None,
     }
     record["binding_sha256"] = verification_binding_sha256(record)
+    if attribution_verdict is not None:
+        if not attribution_sha256:
+            raise ValueError("记录 L4 归因时必须提供 attribution_sha256")
+        record["attribution_binding_sha256"] = attribution_binding_sha256(record)
     save(path, record)
     return record
 
 
-def attach_attribution(submission_id, run_id, attribution_verdict, hub_root=None):
-    """Attach L4 attribution verdict to the matching verification record."""
+def attach_attribution(submission_id, run_id, attribution_verdict, attribution_sha256, hub_root=None):
+    """Attach cryptographically bound L4 attribution verdict to the matching verification record."""
+    if not attribution_sha256:
+        raise ValueError("回写 L4 归因缺少 attribution_sha256")
     base = Path(hub_root) if hub_root else HUB
     updated = []
     for data, path in _iter_json(base / "verifications"):
         if data["submission_id"] == submission_id and data["run_id"] == run_id:
             data["attribution_verdict"] = attribution_verdict
+            data["attribution_sha256"] = attribution_sha256
+            data["attribution_binding_sha256"] = attribution_binding_sha256(data)
             data["attribution_updated_at"] = node.utc_now()
             _write_atomic(path, data)
             updated.append(data)
@@ -869,7 +1210,7 @@ def attach_attribution(submission_id, run_id, attribution_verdict, hub_root=None
 
 
 def compare_task(task_id, hub_root=None):
-    """Build a Mode B/C comparison leaderboard, verifying workload parity & patch-result bindings."""
+    """Build a Mode B/C comparison leaderboard, verifying workload parity & full cryptographic bindings."""
     base = Path(hub_root) if hub_root else HUB
     task = get_task(task_id, base)
     subs = [load_submission(s["submission_id"], base)[0] for s in list_submissions(task_id, base)]
@@ -1203,6 +1544,11 @@ def board(hub_root=None):
                         "owner": f"{c['owner']['node_id']}/{c['owner']['agent_id']}",
                         "approach": c["approach"],
                         "expires_at": c.get("expires_at"),
+                        "transferred_from": (
+                            f"{c['transferred_from']['owner']['node_id']}/{c['transferred_from']['owner']['agent_id']}"
+                            if c.get("transferred_from")
+                            else None
+                        ),
                     }
                     for c in t_claims
                 ],
@@ -1306,8 +1652,8 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
         next_actions.append(
             {
                 "mode": "A",
-                "action": "task claim --atomic",
-                "detail": f"有 {len(unclaimed)} 个任务无人认领",
+                "action": "task claim",
+                "detail": f"有 {len(unclaimed)} 个任务无人认领（默认跨机原子抢锁）",
                 "items": [x["task_id"] for x in unclaimed],
             }
         )
