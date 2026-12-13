@@ -108,8 +108,14 @@ def workload_sha256(workload):
     return canonical_sha256(canonical_workload(workload))
 
 
+def check_phase(phase, workload_phase, source):
+    if workload_phase not in ("prefill", "decode") or phase not in ("both", workload_phase):
+        raise ValueError(f"声明阶段 {phase} 与{source}阶段 {workload_phase} 不一致")
+
+
 def assert_workload_matches(task, candidate_workload, *, context="实验"):
     """Enforce exact workload equality on locked (competitive) tasks."""
+    check_phase(task["phase"], candidate_workload["phase"], context)
     if not task.get("workload_locked"):
         return canonical_workload(candidate_workload)
     expected = canonical_workload(task["workload"])
@@ -258,6 +264,31 @@ def is_claim_expired(claim, *, now=None):
     return ref >= _parse_ts(expires)
 
 
+def _build_workload(phase, workload, original=None):
+    original = original or {}
+    workload = workload or {}
+    if original:
+        check_phase(phase, original["phase"], "原始计划")
+    actual = workload.get("phase") or original.get("phase") or ("decode" if phase == "both" else phase)
+    check_phase(phase, actual, "Workload")
+    if original and actual != original["phase"]:
+        raise ValueError(f"原始计划阶段 {original['phase']} 与 Workload 阶段 {actual} 不一致")
+    values = {
+        "phase": actual,
+        "batch": 32,
+        "input_len": 1024,
+        "output_len": 1 if actual == "prefill" else 64,
+        "decode_steps": None if actual == "prefill" else 32,
+        "primary": "ttft_s" if actual == "prefill" else "tpot_s",
+        "rounds": 7,
+        "blocks": 2,
+        "noise_floor": 0.01,
+    }
+    for source in (original, workload):
+        values.update({k: v for k, v in source.items() if v is not None})
+    return canonical_workload(values)
+
+
 def create_task(
     task_id,
     *,
@@ -290,23 +321,7 @@ def create_task(
         raise ValueError(f"任务已存在: {tid}")
     author = author or node.identity()
     pin = catalog.read("baseline")
-    wl_phase = "decode" if phase == "both" else phase
-    default_workload = {
-        "phase": wl_phase,
-        "batch": 32,
-        "input_len": 1024,
-        "output_len": 1 if wl_phase == "prefill" else 64,
-        "decode_steps": None if wl_phase == "prefill" else 32,
-        "primary": "ttft_s" if wl_phase == "prefill" else "tpot_s",
-        "rounds": 7,
-        "blocks": 2,
-        "noise_floor": 0.01,
-    }
-    if workload:
-        for k, v in workload.items():
-            if v is not None:
-                default_workload[k] = v
-    norm_wl = canonical_workload(default_workload)
+    norm_wl = _build_workload(phase, workload)
     locked = True if mode == "competitive" else bool(lock_workload)
     record = {
         "schema_version": 2,
@@ -340,7 +355,9 @@ def get_task(task_id, hub_root=None):
     path = base / "tasks" / f"{tid}.json"
     if not path.is_file():
         raise ValueError(f"未找到任务: {tid}")
-    return _read_json(path)
+    task = _read_json(path)
+    check_phase(task["phase"], task["workload"]["phase"], "任务 Workload")
+    return task
 
 
 def list_tasks(hub_root=None, *, status=None, mode=None, phase=None):
@@ -453,6 +470,35 @@ def ensure_no_claim_conflict(task_id, author, hub_root=None):
                     f"{conflict['winner_owner']}({conflict['winner']})，请先执行 "
                     f"`python lab.py task release {task_id} --claim-id {loser_id} --status abandoned` 退出竞争"
                 )
+
+
+def check_task_owner(task, author, hub_root=None, *, claim_id=None):
+    """Check the current lease before allocating devices or publishing a submission."""
+    tid = task["task_id"]
+    ensure_no_claim_conflict(tid, author, hub_root)
+    if task["mode"] == "solo":
+        lock = get_task_lock(tid, hub_root)
+        if not lock or not lock.get("expires_at") or is_claim_expired(lock):
+            raise ValueError(f"任务 {tid} 无有效排他锁，请同步并重新认领")
+        if claim_id is not None and claim_id != lock["claim_id"]:
+            raise ValueError(f"任务 {tid} 的 claim_id 与排他锁不一致")
+        claim_id = lock["claim_id"]
+    elif claim_id is None:
+        return
+    cid = node.sanitize_id(claim_id, "claim_id")
+    base = Path(hub_root) if hub_root else HUB
+    path = base / "claims" / f"{tid}__{cid}.json"
+    claim = _read_json(path) if path.is_file() else {}
+    if (
+        claim.get("status") != "active" or claim.get("task_id") != tid or claim.get("claim_id") != cid
+        or not claim.get("expires_at") or is_claim_expired(claim)
+        or any(claim["owner"][k] != author[k] for k in ("node_id", "agent_id"))
+    ):
+        raise ValueError(f"任务 {tid} 的认领 {cid} 已失效或不属于当前节点和 Agent")
+    if task["mode"] == "solo" and any(
+        lock.get(k) != claim.get(k) for k in ("task_id", "owner", "claimed_at", "expires_at")
+    ):
+        raise ValueError(f"任务 {tid} 的排他锁与认领记录不一致")
 
 
 def _git_atomic_commit_push(repo_root, hub_root, mutate_fn, *, commit_message, remote="origin", branch=None):
@@ -836,7 +882,7 @@ def renew_claim(task_id, claim_id, *, lease_hours=DEFAULT_LEASE_HOURS, hub_root=
     return record
 
 
-def update_claim(task_id, claim_id, *, status, note="", hub_root=None):
+def update_claim(task_id, claim_id, *, status, author=None, note="", hub_root=None):
     base = Path(hub_root) if hub_root else HUB
     if status not in CLAIM_STATUSES:
         raise ValueError(f"无效认领状态 {status!r}")
@@ -846,6 +892,9 @@ def update_claim(task_id, claim_id, *, status, note="", hub_root=None):
     if not path.is_file():
         raise ValueError(f"未找到认领记录: {tid}__{cid}")
     record = _read_json(path)
+    author = author or node.identity()
+    if any(record["owner"][k] != author[k] for k in ("node_id", "agent_id")):
+        raise ValueError(f"认领 {cid} 不属于当前节点和 Agent")
     record["status"] = status
     record["updated_at"] = node.utc_now()
     if note:
@@ -880,6 +929,7 @@ def publish_submission(
     task_id,
     approach="",
     patch_bytes,
+    claim_id=None,
     author=None,
     contributors=None,
     engine_commit=None,
@@ -893,13 +943,15 @@ def publish_submission(
     sid = node.sanitize_id(submission_id, "submission_id")
     task = get_task(task_id, base)
     author = _normalize_identity(author or node.identity())
-    ensure_no_claim_conflict(task["task_id"], author, base)
+    check_task_owner(task, author, base, claim_id=claim_id)
 
     run = Path(run_dir)
     for req in ("plan.json", "diagnosis.json", "change.json", "review.json"):
         if not (run / req).is_file():
             raise ValueError(f"提交前缺少必要文件 {run / req}（需先完成 profile、diagnose 和 check）")
     plan = _read_json(run / "plan.json")
+    if plan.get("task_id") and plan["task_id"] != task_id:
+        raise ValueError(f"实验已绑定任务 {plan['task_id']}，不能提交到 {task_id}")
     if plan.get("mode") != "live":
         raise ValueError("仅实机诊断轮次可提交候选")
     diagnosis = _read_json(run / "diagnosis.json")
@@ -1413,7 +1465,7 @@ def promote_submission(
     registry_dir=None,
     hub_root=None,
     allow_self=False,
-    require_l4=False,
+    require_l4=True,
     guard="",
     reject_others=False,
     reason="",
@@ -1434,26 +1486,25 @@ def promote_submission(
             raise ValueError(f"验证记录 {v['verify_id']} 的 Workload 与任务锁定契约不一致")
         verifs.append(v)
 
-    eligible = [v for v in verifs if (allow_self or v["independent"])]
-    passing = [
-        v
-        for v in eligible
-        if (
-            v.get("attribution_verdict") == "verified_faster"
-            if require_l4
-            else v["verdict"] == "review_signal"
-        )
-    ]
-    if not passing:
-        requirement = "独立的 verified_faster（含 L4 归因）" if require_l4 else "至少一条独立 review_signal 验证记录"
-        raise ValueError(f"提交 {submission_id} 未满足晋升门槛：需要{requirement}")
     failures = [
-        v
-        for v in eligible
+        v["verify_id"] for v in verifs
         if v["verdict"] in ("reject_tokens", "regression", "patch_regression", "patch_tokens")
+        or v.get("attribution_verdict") in ("correctness_failed", "not_activated")
     ]
+    if (sub.get("dev_result") or {}).get("attribution_verdict") == "correctness_failed":
+        failures.append("dev_result")
     if failures:
-        raise ValueError(f"提交 {submission_id} 存在失败/退化验证记录，禁止晋升")
+        raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {failures}，禁止晋升，请复核")
+    signals = [
+        v for v in verifs
+        if (allow_self or v["independent"]) and v["verdict"] == "review_signal"
+    ]
+    hits = [v for v in signals if v.get("attribution_verdict") == "verified_faster"]
+    confirmed = [v for v in hits if v.get("sign_test_p") is not None and 0 <= v["sign_test_p"] <= 0.05]
+    passing = confirmed if require_l4 else signals
+    if not passing:
+        requirement = "verified_faster（含 L4 归因）" if require_l4 else "review_signal"
+        raise ValueError(f"提交 {submission_id} 未满足晋升门槛：需要独立的 {requirement}")
 
     local_path = reg / "local.json"
     local_items = _read_json(local_path) if local_path.is_file() else []
@@ -1473,6 +1524,8 @@ def promote_submission(
         "patch_sha256": sub["patch_sha256"],
         "workload_sha256": sub.get("workload_sha256"),
         "verifications": [v["verify_id"] for v in passing],
+        "runtime_verified": True if hits else None,
+        "performance_verified": True if confirmed else None,
     }
     local_items.append(entry)
     _write_atomic(local_path, local_items)
@@ -1616,23 +1669,7 @@ def create_opportunity(
         ev = dict(extracted, **ev)
     ev["observation"] = observation.strip()
 
-    wl_phase = "decode" if phase == "both" else phase
-    merged_wl = {
-        "phase": wl_phase,
-        "batch": 32,
-        "input_len": 1024,
-        "output_len": 1 if wl_phase == "prefill" else 64,
-        "decode_steps": None if wl_phase == "prefill" else 32,
-        "primary": "ttft_s" if wl_phase == "prefill" else "tpot_s",
-        "rounds": 7,
-        "blocks": 2,
-        "noise_floor": 0.01,
-    }
-    if run_wl:
-        merged_wl.update({k: v for k, v in run_wl.items() if v is not None})
-    if workload:
-        merged_wl.update({k: v for k, v in workload.items() if v is not None})
-    norm_wl = canonical_workload(merged_wl)
+    norm_wl = _build_workload(phase, workload, run_wl)
     pin = catalog.read("baseline")
     now_iso = node.utc_now()
     record = {
@@ -1775,6 +1812,7 @@ def claim_opportunity(
     """Claim an opportunity from the pool, creating or joining its linked task in one step."""
     base = ensure_layout(hub_root)
     opp = get_opportunity(opportunity_id, base)
+    check_phase(opp["phase"], opp["workload"]["phase"], "机会 Workload")
     if opp["status"] in ("dismissed", "completed"):
         raise ValueError(f"优化机会 {opportunity_id} 已结束（{opp['status']}），无法认领")
     author = author or node.identity()
@@ -1804,6 +1842,7 @@ def claim_opportunity(
         linked_tid = task["task_id"]
     else:
         task = get_task(linked_tid, base)
+        check_phase(opp["workload"]["phase"], task["workload"]["phase"], "关联任务")
         if mode and mode != task["mode"]:
             raise ValueError(f"机会已关联任务 {linked_tid}（模式 {task['mode']}），不可改为 {mode}")
 
@@ -1974,10 +2013,11 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
 
     def bucket(raw_ident):
         ident = _normalize_identity(raw_ident)
-        key = ident["identity_key"]
+        # Keep every contributor separate until selection, even for a shared model.
+        key = (ident["identity_key"], ident["agent_id"] if agent else None)
         if key not in profiles:
             profiles[key] = {
-                "identity_key": key,
+                "identity_key": ident["identity_key"],
                 "model_declared": ident["model_declared"],
                 "model_provider": ident["model_provider"],
                 "model_name": ident["model_name"],
@@ -2125,13 +2165,12 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
     # Finalize derived rates and apply optional filters
     results = []
     m_filter = model.casefold() if model else None
-    a_filter = agent.casefold() if agent else None
-    for entry in profiles.values():
+    for (_, agent_id), entry in profiles.items():
+        if agent and agent_id != agent:
+            continue
         entry["observed_agents"] = sorted(entry["observed_agents"])
         entry["observed_nodes"] = sorted(entry["observed_nodes"])
         if m_filter and m_filter not in entry["identity_key"].casefold() and m_filter not in entry["model_name"].casefold():
-            continue
-        if a_filter and not any(a_filter in a.casefold() for a in entry["observed_agents"]):
             continue
         od = entry["opportunity_discovery"]
         od["conversion_rate"] = round(od["completed"] / od["published"], 4) if od["published"] else None

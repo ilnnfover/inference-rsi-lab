@@ -157,6 +157,23 @@ class CapabilitiesAndDiscovery(unittest.TestCase):
         )
         lab.handoff(self.prof_run, raw, True)
 
+    def test_same_model_agent_filter(self):
+        for name in ("agent1", "agent10"):
+            author = node.identity(self.node_cfg, agent=name)
+            hub.create_opportunity(name, phase="decode", title=name, target="ops/gdn.py",
+                                   observation="a", hypothesis="b", falsifier="c",
+                                   author=author, hub_root=self.hub_root)
+
+        def profiles(agent=None):
+            return hub.agent_capability_profiles(self.hub_root, agent=agent)["profiles"]
+
+        self.assertEqual(profiles()[0]["opportunity_discovery"]["published"], 2)
+        for name in ("agent1", "agent10"):
+            row, = profiles(name)
+            self.assertEqual(row["observed_agents"], [name])
+            self.assertEqual(row["opportunity_discovery"]["published"], 1)
+        self.assertEqual(profiles("agent"), [])
+
     def test_lightweight_discovery_with_workload_autonomous_profile_and_4stage_profiles(self):
         with (
             patch.object(catalog, "REGISTRY", self.registry),
@@ -267,7 +284,10 @@ class CapabilitiesAndDiscovery(unittest.TestCase):
                 patch.object(lab, "snapshot", return_value={}),
                 patch.object(lab.catalog, "audit", return_value=[]),
                 patch.object(lab, "git", return_value=b""),
-                patch("sys.argv", ["lab.py", "profile", "s2-local-prof", "--task", tid, "--use-task-workload", "--csv"]),
+                patch("sys.argv", [
+                    "lab.py", "profile", "s2-local-prof", "--agent", "architect-1",
+                    "--task", tid, "--use-task-workload", "--csv",
+                ]),
             ):
                 lab.main()
             s2_plan = lab.read(self.runs / "s2-local-prof/plan.json")
@@ -421,6 +441,14 @@ class CapabilitiesAndDiscovery(unittest.TestCase):
 
             # 6. Agent Capability Profiles accurately attribute each of the 4 models to its stage!
             cap = hub.agent_capability_profiles(hub_root=self.hub_root)
+            for actor, stage, metric in [
+                ("architect-1", "solution_design", "submitted"),
+                ("coder-a", "code_implementation", "submitted"),
+                ("reviewer-b", "code_review_and_verification", "independent_verifications_run"),
+            ]:
+                row, = hub.agent_capability_profiles(self.hub_root, agent=actor)["profiles"]
+                self.assertEqual(row[stage][metric], 1)
+                self.assertEqual(row["observed_agents"], [actor])
             by_key = {p["identity_key"]: p for p in cap["profiles"]}
             self.assertEqual(
                 set(by_key.keys()),

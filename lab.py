@@ -300,7 +300,7 @@ def start(run, args):
         task = None
         if getattr(args, "task", None):
             task = hub.get_task(args.task)
-            hub.ensure_no_claim_conflict(args.task, plan["node"])
+            hub.check_task_owner(task, plan["node"], claim_id=args.claim_id)
             plan["task_id"] = args.task
         if getattr(args, "workspace", None):
             plan["workspace"] = args.workspace
@@ -860,6 +860,7 @@ def submit_run(
         task_id=task_id,
         approach=approach,
         patch_bytes=patch_bytes,
+        claim_id=claim_id,
         author=author,
         contributors=contributors,
         engine_commit=plan.get("environment", {}).get("commit"),
@@ -896,7 +897,8 @@ def submit_run(
     )
     if claim_id:
         hub.update_claim(
-            task_id, claim_id, status="submitted", note=f"submission={record['submission_id']}", hub_root=hub_root
+            task_id, claim_id, status="submitted", author=author,
+            note=f"submission={record['submission_id']}", hub_root=hub_root,
         )
     else:
         for c in hub.list_claims(task_id, hub_root, active_only=True):
@@ -905,6 +907,7 @@ def submit_run(
                     task_id,
                     c["claim_id"],
                     status="submitted",
+                    author=author,
                     note=f"submission={record['submission_id']}",
                     hub_root=hub_root,
                 )
@@ -1107,6 +1110,7 @@ def _dispatch_hub(argv):
     p_trel = task_sub.add_parser("release", help="释放或放弃任务认领")
     p_trel.add_argument("task_id")
     p_trel.add_argument("--claim-id", required=True)
+    p_trel.add_argument("--agent", help="认领时使用的 Agent 标识")
     p_trel.add_argument("--status", choices=["released", "abandoned", "submitted"], default="released")
     p_trel.add_argument("--note", default="")
 
@@ -1118,7 +1122,7 @@ def _dispatch_hub(argv):
     p_tpro = task_sub.add_parser("promote", help="将通过独立验证的胜出提交晋升至 registry/local.json")
     p_tpro.add_argument("submission_id")
     p_tpro.add_argument("--allow-self", action="store_true")
-    p_tpro.add_argument("--require-l4", action="store_true")
+    p_tpro.add_argument("--require-l4", action="store_true", help="兼容旧命令，默认要求 L4 归因")
     p_tpro.add_argument("--guard", default="")
     p_tpro.add_argument("--reject-others", action="store_true")
     p_tpro.add_argument("--reason", default="")
@@ -1170,7 +1174,7 @@ def _dispatch_hub(argv):
 
     p_cap = sub.add_parser("capabilities", help="生成多维度 Agent 能力画像（机会发现/方案设计/代码实现/代码审查）")
     p_cap.add_argument("--model", help="按真实模型名或 identity_key 筛选")
-    p_cap.add_argument("--agent", help="按 agent_id 筛选")
+    p_cap.add_argument("--agent", help="按各阶段贡献者的 agent_id 精确匹配")
 
     p_rep = sub.add_parser("report", help="查看、索引、刷新与核验每次提交的 Agent 研发报告")
     rep_sub = p_rep.add_subparsers(dest="action", required=True)
@@ -1376,6 +1380,12 @@ def _dispatch_hub(argv):
             )
     elif args.cmd == "task":
         if args.action == "create":
+            if args.mode == "competitive" and (args.blocks is None or args.blocks < 5):
+                print(
+                    "竞争任务锁定组数。默认 2 组仅供初筛（最小 p=0.25）。若计划确认，请在创建时"
+                    "指定 --blocks 5 或更多（5 组全胜 p=0.03125），勿事后追加。",
+                    file=sys.stderr,
+                )
             workload = {
                 k: getattr(args, k)
                 for k in ("batch", "input_len", "output_len", "decode_steps", "primary", "rounds", "blocks", "noise_floor")
@@ -1460,7 +1470,10 @@ def _dispatch_hub(argv):
         elif args.action == "renew":
             _print_json(hub.renew_claim(args.task_id, args.claim_id, lease_hours=args.lease_hours))
         elif args.action == "release":
-            _print_json(hub.update_claim(args.task_id, args.claim_id, status=args.status, note=args.note))
+            _print_json(hub.update_claim(
+                args.task_id, args.claim_id, status=args.status, note=args.note,
+                author=node.identity(NODE_CFG, agent=args.agent),
+            ))
         elif args.action == "conflicts":
             _print_json(hub.detect_claim_conflicts())
         elif args.action == "compare":
@@ -1470,7 +1483,6 @@ def _dispatch_hub(argv):
                 hub.promote_submission(
                     args.submission_id,
                     allow_self=args.allow_self,
-                    require_l4=args.require_l4,
                     guard=args.guard,
                     reject_others=args.reject_others,
                     reason=args.reason,
@@ -1657,6 +1669,7 @@ def main():
     parser.add_argument("--workspace", help="使用本机隔离引擎工作区（workspaces/<id>/engine）")
     parser.add_argument("--agent", help="覆盖本轮记录的 Agent 标识")
     parser.add_argument("--task", help="关联 hub/tasks 中的共享任务编号")
+    parser.add_argument("--claim-id", help="核对 profile 使用的认领编号")
     parser.add_argument("--use-task-workload", action="store_true", help="profile 时直接套用 --task 锁定的 Workload 参数")
     parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
@@ -1673,10 +1686,17 @@ def main():
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]*", args.name):
         parser.error("无效实验编号")
     if args.cmd == "profile":
+        if args.claim_id and not args.task:
+            parser.error("--claim-id 需要配合 --task 使用")
+        if args.task:
+            task = hub.get_task(args.task)
+            hub.check_task_owner(task, node.identity(NODE_CFG, agent=args.agent), claim_id=args.claim_id)
+            if not args.use_task_workload:
+                hub.check_phase(task["phase"], args.phase, "profile")
         if args.use_task_workload:
             if not args.task:
                 parser.error("--use-task-workload 需要配合 --task 使用")
-            wl = hub.get_task(args.task)["workload"]
+            wl = task["workload"]
             args.phase = wl["phase"]
             args.batch = wl["batch"]
             args.output_len = wl["output_len"]

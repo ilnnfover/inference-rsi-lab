@@ -175,6 +175,11 @@ python lab.py doctor --workspace ws-decode
 
 ### 模式 A / B / C 常用命令
 
+- `solo` 任务的 `profile` 和 `submit` 要求当前节点与 Agent 持有有效认领。若认领时指定了 `--agent`，采集、提交和释放时请用同一标识。可用 `--claim-id` 核对编号。转交后先同步远端状态。无任务采集和独立复验不需要开发者的锁。
+- 机会与任务的阶段须和原始计划一致。`both` 可适用于两个阶段，每次实验仍固定一个阶段。
+- `task promote` 默认要求独立复验的 `verified_faster`。初筛信号留在看板。出现数值失败、未命中或退化记录时先复核。旧清单仅有复验编号时，运行命中和性能状态显示为未知。
+- `capabilities` 默认按模型和工具汇总，`capabilities --agent <id>` 精确匹配各阶段的贡献者。遇到重复问题时，按[复盘流程](AGENTS.md#5-共享经验与共同探索优化空间)改进脚本或经验规则。
+
 ```bash
 # 全局看板与共享优化空间探索（含上游、本地、死胡同、在研任务与待复验队列）
 python lab.py sync --pull

@@ -43,8 +43,8 @@ def audit(engine, host):
                     item,
                     implemented="patch_only",
                     enabled=False,
-                    runtime_verified=bool(item.get("verifications")),
-                    performance_verified=bool(item.get("verifications")),
+                    runtime_verified=item.get("runtime_verified"),
+                    performance_verified=item.get("performance_verified"),
                 )
             )
             continue

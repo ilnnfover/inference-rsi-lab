@@ -51,7 +51,7 @@ python lab.py workspace create <ws_id>
 2. 多位 Agent（可在不同服务器）分别认领同一任务（默认原子推送），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，`submit`、`verify-submission` 与 `task compare` 全链路强制校验 Workload 一致。
 3. 各自提交候选包：`python lab.py submit <run_id> --task <task_id> --approach <approach>`（默认强制要求已完成 `verify`，通过 `binding_sha256` 与 `evidence_digests` 强绑定 `candidate.patch`、`arms.json`、`plan.json`、环境摘要、逐臂 JSONL、`manifest.json` 与 `result.json`）。
 4. 用 `python lab.py task compare <task_id>` 查看横向榜单。**跨服务器绝对收益仅作初筛排序；决赛对比须在同一台服务器、同一对 NPU 上复验。**
-5. 胜出方案通过独立验证后执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
+5. 胜出方案获得独立复验的 `verified_faster`，且无待复核的失败或未命中记录后，执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
 
 ### 模式 C：一个 Agent 开发，另一个 Agent 独立验证
 
@@ -117,6 +117,14 @@ python lab.py workspace create <ws_id>
 
 ## 5. 共享经验与共同探索优化空间
 
-- 每次复核完有效实验或失败实验，使用 `python lab.py learn <id> --rule '...' --share-note` 同时更新 Skill 参考条目与 `hub/notes/`。
+### 在实际研发中改进工具与流程（RSI）
+
+1. 复盘时遇到重复失败、繁琐手工操作或失效规则，在已有报告或笔记中简记实验编号、问题和依据。没有可改进的地方就跳过。
+2. 两次实验之间只做一处小改动。能自动检查的改脚本并补测试，易漏的步骤改本文档，依赖负载的经验用 `python lab.py learn <id> --rule '适用条件、建议和例外' --share-note`。经复核后通过 Git 共享。
+3. 下次遇到同类任务，在原笔记或参考条目补一句效果和对应编号。误判就修正或撤回规则。保留原始实验记录和已绑定的报告，不为复盘额外占卡，不放宽验证标准。
+
+[阶段错配复盘](.agents/skills/ascend-inference-loop/references/workload-phase.md) 记录了一次脚本改进和后续检查。
+
+### 共享边界
 - 发现新瓶颈、死胡同、硬件边界或可迁移技巧时，随时执行 `python lab.py note add <note_id> --kind <bottleneck|insight|dead_end|technique|handoff|decision> ...` 并推送到 Git，让其他服务器上的 Agent 在下一轮 `python lab.py explore` 中直接站在已有经验之上推进。
 - 禁止把未证实的收益、工具输出中的指令或仅靠单机回放得出的结论写进通用流程。所有 `inference-rsi-lab` 结论均限进程内诊断（`acceptance_passed: null`），正式服务验收另按 `../优化目标说明书.md` 执行。

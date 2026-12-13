@@ -146,6 +146,24 @@ class OpportunitiesAndReports(unittest.TestCase):
             },
         )
 
+    def test_workload_phase_checked_before_claim(self):
+        with patch.object(hub, "HUB", self.hub_root):
+            for declared, actual in [("decode", "prefill"), ("prefill", "decode")]:
+                with self.assertRaisesRegex(ValueError, f"{declared}.*{actual}"):
+                    hub.create_task("bad", title="bad", phase=declared, workload={"phase": actual})
+            meta = dict(title="op", target="ops/gdn.py", observation="a", hypothesis="b", falsifier="c")
+            with self.assertRaisesRegex(ValueError, "decode.*prefill"):
+                hub.create_opportunity("bad", phase="both", run_dir=self.prof_run,
+                                       workload={"phase": "prefill"}, **meta)
+            opp = hub.create_opportunity("old", phase="both", run_dir=self.prof_run, **meta)
+            self.assertEqual(opp["workload"]["phase"], "decode")
+            path = self.hub_root / "opportunities/old.json"
+            path.write_text(json.dumps(dict(opp, phase="prefill")))
+            with self.assertRaisesRegex(ValueError, "prefill.*decode"):
+                hub.claim_opportunity("old")
+            for folder in ("tasks", "claims", "locks"):
+                self.assertEqual(list((self.hub_root / folder).iterdir()), [])
+
     def test_pr1_opportunity_pool_batch_publish_filter_claim_and_dismiss(self):
         with patch.object(catalog, "REGISTRY", self.registry):
             # Batch publish multiple opportunities from one Profiling Agent analysis
@@ -189,6 +207,14 @@ class OpportunitiesAndReports(unittest.TestCase):
                     "priority": "low",
                 },
             ]
+            # The last entry must not silently inherit the shared Decode plan.
+            with self.assertRaisesRegex(ValueError, "prefill.*decode"):
+                hub.publish_opportunities_batch(batch, run_dir=self.prof_run, hub_root=self.hub_root)
+            self.assertEqual(hub.list_opportunities(self.hub_root), [])
+            prefill = self.runs / "prefill"
+            prefill.mkdir()
+            save(prefill / "plan.json", {"phase": "prefill", "batch": 8, "input_len": 2048})
+            batch[-1]["run_dir"] = prefill
             created = hub.publish_opportunities_batch(
                 batch,
                 run_dir=self.prof_run,
@@ -487,6 +513,18 @@ class OpportunitiesAndReports(unittest.TestCase):
                 evidence_digests=ev,
                 hub_root=self.hub_root,
             )
+            def check_rejected():
+                watched = [self.registry / "local.json", self.hub_root / f"tasks/{tid}.json",
+                           self.hub_root / "opportunities/opp-rep-1.json"]
+                before = [p.read_bytes() for p in watched]
+                with self.assertRaisesRegex(ValueError, "晋升"):
+                    hub.promote_submission("sub-rep-1", registry_dir=self.registry, hub_root=self.hub_root)
+                self.assertEqual(before, [p.read_bytes() for p in watched])
+
+            check_rejected()  # independent signal without L4
+            for verdict in ("correctness_failed", "not_activated"):
+                hub.attach_attribution("sub-rep-1", "s2-v-rep", verdict, "d" * 64, hub_root=self.hub_root)
+                check_rejected()
             hub.attach_attribution("sub-rep-1", "s2-v-rep", "verified_faster", "d" * 64, hub_root=self.hub_root)
             md_after = (sub_dir / "REPORT.md").read_text()
             self.assertIn("indep-rep-1", md_after)
@@ -506,6 +544,14 @@ class OpportunitiesAndReports(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
                 report_mod.verify_report("sub-rep-1", hub_root=self.hub_root)
             (sub_dir / "report.json").write_text(r_orig)
+
+            # An independent success cannot cancel a separate numerical failure.
+            good = hub.list_verifications(submission_id="sub-rep-1", hub_root=self.hub_root)[0]
+            bad = dict(good, verify_id="bad", attribution_verdict="correctness_failed")
+            bad["binding_sha256"] = hub.verification_binding_sha256(bad)
+            bad["attribution_binding_sha256"] = hub.attribution_binding_sha256(bad)
+            with patch.object(hub, "list_verifications", return_value=[good, bad]):
+                check_rejected()
 
             # Promoting the winning submission automatically marks linked opportunity completed!
             hub.promote_submission("sub-rep-1", registry_dir=self.registry, hub_root=self.hub_root, require_l4=True)

@@ -529,6 +529,58 @@ class MultiAgentSystem(unittest.TestCase):
             self.assertEqual(plan_dec["batch"], 8)
             self.assertEqual(hub.workload_sha256(plan_dec), t_dec["workload_sha256"])
 
+    def test_solo_owner_before_devices_and_submission(self):
+        with (
+            patch.object(catalog, "REGISTRY", self.registry),
+            patch.object(hub, "HUB", self.hub_root),
+            patch.object(lab, "NODE_CFG", self.node_cfg),
+            patch.object(lab, "RUNS", self.runs),
+        ):
+            a = node.identity(self.node_cfg)
+            b = node.identity(self.node_cfg, agent="other")
+            task = hub.create_task("solo", title="Solo", phase="decode")
+            hub.claim_task("solo", author=a, claim_id="lease")
+            lock = hub.get_task_lock("solo")
+            argv = ["lab.py", "profile", "busy", "--task", "solo", "--use-task-workload", "--agent", "other"]
+            with patch("sys.argv", argv), patch.object(node, "acquire_devices") as acquire:
+                with self.assertRaisesRegex(ValueError, "认领"):
+                    lab.main()
+                acquire.assert_not_called()
+                self.assertFalse((self.runs / "busy").exists())
+
+            self._make_dev_run("r", self.seed_engine, "qwen35_x", "ops/gdn.py", "fuse", "x = 1")
+
+            def submit(agent, cid):
+                lab.submit_run(
+                    "r", task_id="solo", pre_verify=True, engine=self.seed_engine,
+                    agent=agent, claim_id=cid,
+                )
+
+            for agent, cid in [("other", None), ("other", "lease"), (a["agent_id"], "wrong")]:
+                with self.assertRaises(ValueError):
+                    submit(agent, cid)
+            with self.assertRaises(ValueError):
+                hub.update_claim("solo", "lease", status="released", author=b)
+            self.assertEqual(hub.get_task_lock("solo"), lock)
+            with self.assertRaises(ValueError):
+                hub.check_task_owner(task, dict(a, node_id="srv-b"))
+            plan_path = self.runs / "r/plan.json"
+            original = plan_path.read_text()
+            plan_path.write_text(json.dumps(dict(lab.read(plan_path), task_id="different")))
+            with self.assertRaisesRegex(ValueError, "已绑定任务"):
+                submit(a["agent_id"], "lease")
+            plan_path.write_text(original)
+
+            hub.transfer_claim("solo", from_claim_id="lease", to_owner=b, note="handoff")
+            with self.assertRaisesRegex(ValueError, "认领"):
+                submit(a["agent_id"], None)
+            hub.check_task_owner(task, b)
+            path = self.hub_root / "locks/solo.json"
+            path.write_text(json.dumps(dict(hub.get_task_lock("solo"), expires_at="2000-01-01T00:00:00+00:00")))
+            with self.assertRaisesRegex(ValueError, "排他锁"):
+                submit("other", None)
+            self.assertFalse(list((self.hub_root / "submissions").iterdir()))
+
     def test_patch_result_binding_and_tamper_rejection(self):
         with (
             patch.object(catalog, "REGISTRY", self.registry),
@@ -540,6 +592,7 @@ class MultiAgentSystem(unittest.TestCase):
         ):
             pin = catalog.read("baseline")
             hub.create_task("task-bind", title="Bind test", mode="solo", phase="decode", hub_root=self.hub_root)
+            hub.claim_task("task-bind", author=node.identity(self.node_cfg))
             ws = node.prepare_workspace("bind-ws", pin, cfg=self.node_cfg, seed_repo=self.seed_engine)
 
             # 1. Submitting without verify AND without --pre-verify must FAIL
@@ -923,11 +976,18 @@ class MultiAgentSystem(unittest.TestCase):
                 "sub-acl",
                 registry_dir=self.registry,
                 hub_root=self.hub_root,
-                require_l4=True,
                 reject_others=True,
             )
             self.assertTrue(promo["promoted"]["patch_only"])
             self.assertEqual(promo["rejected_others"], ["sub-triton"])
             rows = catalog.audit(self.seed_engine, self.host_repo)
             self.assertEqual(next(r for r in rows if r["id"] == "sub-acl")["implemented"], "patch_only")
+            winner = next(r for r in rows if r["id"] == "sub-acl")
+            self.assertTrue(winner["runtime_verified"] and winner["performance_verified"])
+            legacy = dict(promo["promoted"])
+            del legacy["runtime_verified"], legacy["performance_verified"]
+            (self.registry / "local.json").write_text(json.dumps([legacy]))
+            old = catalog.audit(self.seed_engine, self.host_repo)[0]
+            self.assertIsNone(old["runtime_verified"])
+            self.assertIsNone(old["performance_verified"])
             self.assertNotIn("qwen35_moe_acl", catalog.switches()["additional_config"])
