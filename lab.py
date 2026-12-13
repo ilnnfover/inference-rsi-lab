@@ -50,6 +50,8 @@ HUB_COMMANDS = {
     "task",
     "submit",
     "verify-submission",
+    "combine",
+    "advance-baseline",
     "review",
     "report",
     "capabilities",
@@ -506,6 +508,176 @@ def _apply_patch(engine_dir, patch_path, expected_sha):
     return applied
 
 
+def _measure_candidate(run, plan, ws_engine, patch):
+    frozen = {
+        n: digest(run / n)
+        for n in ["plan.json", "diagnosis.json", "change.json", "review.json", "arms.json", "candidate.patch"]
+    }
+
+    def check():
+        if (
+            snapshot(plan, engine=ws_engine, host=HOST) != plan["environment"]
+            or git(ws_engine, "diff", "--binary", "HEAD") != patch
+            or any(digest(run / n) != h for n, h in frozen.items())
+        ):
+            raise ValueError("独立验证期间环境或补丁发生变化，终止配对")
+
+    exp_owner = dict(plan["node"], run=run.name, scope="experiment",
+                     stage="combine" if "combination" in plan else "verify-submission",
+                     submission_id=plan.get("verification_of"))
+    check()
+    with (
+        node.acquire_devices(_parse_tp2_devices(plan["devices"]), exp_owner, NODE_CFG["locks_dir"]),
+        reference_source(plan, engine=ws_engine) as clean_src,
+    ):
+        for label in plan["order"]:
+            if label in ("R0", "R1"):
+                execute(run, label, plan, source=clean_src, engine=ws_engine)
+            else:
+                execute(run, label, plan, engine=ws_engine)
+            check()
+            if label != "R0" and compare(run / "R0.jsonl", run / f"{label}.jsonl", plan)["mismatches"]:
+                break
+            if label == "R1" and baseline_check(run, plan)["verdict"] != "within_noise":
+                break
+    finish(run, plan)
+    return validate_result(run)
+
+
+def _combination(ids, hub_root):
+    if len(set(ids)) != len(ids) or len(ids) < 2:
+        raise ValueError("需要至少两个不同的提交")
+    pin = catalog.read("baseline")
+    local = {x["id"]: x for x in catalog.read("local")}
+    parts, patches, used = [], [], set()
+    workload = None
+    for sid in ids:
+        sub, task, passed, path = hub.promotion_evidence(sid, hub_root)
+        item = local.get(sid, {})
+        flag = sub["flag"]
+        if (task.get("promoted_submission") != sid or not item.get("patch_only")
+                or item.get("submission_id") != sid or item.get("workload_sha256") != sub["workload_sha256"]
+                or item.get("patch_sha256") != sub["patch_sha256"] or item["flags"] != [flag]
+                or sub["base_commit"] != pin["development"] or sub["host_commit"] != pin["host"]
+                or not any(v["workload_sha256"] == sub["workload_sha256"]
+                           and v["verify_id"] in item["verifications"] for v in passed)):
+            raise ValueError(f"{sid} 未晋升或基线、独立复验负载不匹配")
+        if workload is not None and hub.workload_sha256(workload) != sub["workload_sha256"]:
+            raise ValueError("组合必须使用相同 Workload")
+        workload = sub["workload"]
+        upstream = next((x for x in catalog.read("upstream") if flag in x["flags"]), None)
+        owner = upstream or item
+        if owner["id"] in used or owner["id"] in pin["enabled"]:
+            raise ValueError(f"重复或已启用开关 {flag}")
+        used.add(owner["id"])
+        parts.append(dict(id=sid, flag=flag, owner=owner["id"], patch_sha256=sub["patch_sha256"]))
+        patches.append(path)
+    return parts, patches, workload
+
+
+def _apply_combination(engine, parts, patches):
+    for part, path in zip(parts, patches):
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != part["patch_sha256"]:
+            raise ValueError("组合补丁已变化")
+        if data:
+            subprocess.run(["git", "-C", engine, "apply", "--index", "-"], input=data, check=True)
+    config = (engine / "vllm_ascend/ascend_config.py").read_text()
+    for part in parts:
+        flag = part["flag"]
+        if flag.startswith("qwen35_") and not re.search(
+            rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE
+        ):
+            raise ValueError(f"缺少默认关闭的开关 {flag}")
+    return git(engine, "diff", "--binary", "HEAD")
+
+
+def combine(ids, run_name, devices=None, *, hub_root=None):
+    parts, patches, wl = _combination(ids, hub_root)
+    run = RUNS / node.sanitize_id(run_name, "run")
+    run.mkdir(parents=True, exist_ok=False)
+    flags = [p["flag"] for p in parts]
+    plan = dict(wl, mode="live", combination=parts, engine=engine_config(), node=node.identity(NODE_CFG),
+                devices=devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"),
+                baseline=catalog.switches(), order=schedule(wl["blocks"]))
+    with tempfile.TemporaryDirectory() as root:
+        engine = node.prepare_workspace("combo", catalog.read("baseline"),
+                                        cfg=dict(NODE_CFG, workspaces_dir=root), seed_repo=ENGINE)
+        save(run / "inventory.json", catalog.audit(engine, HOST))
+        plan["environment"] = snapshot(plan, engine=engine, host=HOST)
+        save(run / "plan.json", plan)
+        patch = _apply_combination(engine, parts, patches)
+        (run / "candidate.patch").write_bytes(patch)
+        save(run / "diagnosis.json", {"submissions": ids})
+        save(run / "change.json", {"flags": flags})
+        save(run / "review.json", {"combination": parts})
+        save(run / "arms.json", dict(reference=plan["baseline"], B0=catalog.switches(flags),
+                                     B1=catalog.switches(flags, True)))
+        return _measure_candidate(run, plan, engine, patch)
+
+
+def advance_baseline(run, workspace, evidence, *, confirm=False, hub_root=None):
+    if not confirm:
+        raise ValueError("需人工确认 --confirm")
+    result = validate_result(run)
+    plan = read(run / "plan.json")
+    parts, patches, wl = _combination([p["id"] for p in plan.get("combination", [])], hub_root)
+    flags = [p["flag"] for p in parts]
+    arms = read(run / "arms.json")
+    if (plan["combination"] != parts or hub.workload_sha256(plan) != hub.workload_sha256(wl)
+            or plan["baseline"] != catalog.switches() or plan["order"] != schedule(plan["blocks"])
+            or plan["environment"]["registry"] != catalog.fingerprint()
+            or arms != dict(reference=catalog.switches(), B0=catalog.switches(flags), B1=catalog.switches(flags, True))
+            or result["verdict"] != "review_signal" or result["sign_test_p"] > 0.05):
+        raise ValueError("组合未通过验证或基线已变化")
+    records = {}
+    for file in evidence:
+        record = read(file)
+        flag = record["flag"]
+        if flag not in flags or _attribution_verdict(run, file, result, record, flag) != "verified_faster":
+            raise ValueError(f"组合归因未通过 {flag}")
+        records[flag] = record
+    if set(records) != set(flags):
+        raise ValueError("需要每个开关的组合双卡归因")
+    pin = catalog.read("baseline")
+    dest = node.workspace_engine(workspace, NODE_CFG).parent
+    dest.mkdir(parents=True, exist_ok=False)
+    try:
+        engine = node.prepare_workspace(workspace, pin, cfg=NODE_CFG, seed_repo=ENGINE)
+        if _apply_combination(engine, parts, patches) != (run / "candidate.patch").read_bytes():
+            raise ValueError("重建的组合与实测补丁不同")
+        git(engine, "-c", "user.name=RSI Lab", "-c", "user.email=lab@localhost",
+            "commit", "--allow-empty", "-qm", f"Local baseline from {run.name}")
+        pin["development"] = git(engine, "rev-parse", "HEAD").decode().strip()
+        overlay = engine / ".git/registry"
+        overlay.mkdir()
+        local, upstream = catalog.read("local"), catalog.read("upstream")
+        for part in parts:
+            pin["enabled"].append(part["owner"])
+            if part["owner"] == part["id"]:
+                next(x for x in local if x["id"] == part["id"])["patch_only"] = False
+            else:
+                local = [x for x in local if x["id"] != part["id"]]
+                keys = next(x for x in upstream if x["id"] == part["owner"])["flags"]
+                keys.insert(0, keys.pop(keys.index(part["flag"])))
+        for name, data in (("baseline", pin), ("local", local), ("upstream", upstream),
+                           ("rejected", catalog.read("rejected"))):
+            save(overlay / f"{name}.json", data)
+        original = catalog.REGISTRY
+        try:
+            catalog.REGISTRY = overlay
+            catalog.audit(engine, HOST)
+            if catalog.switches() != arms["B1"]:
+                raise ValueError("新基线开关与实测组合不一致")
+        finally:
+            catalog.REGISTRY = original
+        save(dest / "baseline-source.json", dict(run=run.name, evidence=records, combination=parts))
+        return dict(workspace=workspace, development=pin["development"], enabled=pin["enabled"])
+    except Exception:
+        shutil.rmtree(dest)
+        raise
+
+
 def verify_submission(
     submission_id,
     *,
@@ -605,44 +777,7 @@ def verify_submission(
             "B1": catalog.switches(flag, True),
         }
         save(run / "arms.json", arms)
-        frozen = {
-            n: digest(run / n)
-            for n in ["plan.json", "diagnosis.json", "change.json", "review.json", "arms.json", "candidate.patch"]
-        }
-
-        def check():
-            if (
-                snapshot(plan, engine=ws_engine, host=HOST) != plan["environment"]
-                or git(ws_engine, "diff", "--binary", "HEAD") != patch
-                or any(digest(run / n) != h for n, h in frozen.items())
-            ):
-                raise ValueError("独立验证期间环境或补丁发生变化，终止配对")
-
-        exp_owner = {
-            "node_id": verifier["node_id"],
-            "agent_id": verifier["agent_id"],
-            "run": run.name,
-            "scope": "experiment",
-            "stage": "verify-submission",
-            "submission_id": sub["submission_id"],
-        }
-        check()
-        with (
-            node.acquire_devices(_parse_tp2_devices(chosen_devices), exp_owner, NODE_CFG["locks_dir"]),
-            reference_source(plan, engine=ws_engine) as clean_src,
-        ):
-            for label in plan["order"]:
-                if label in ("R0", "R1"):
-                    execute(run, label, plan, source=clean_src, engine=ws_engine)
-                else:
-                    execute(run, label, plan, engine=ws_engine)
-                check()
-                if label != "R0" and compare(run / "R0.jsonl", run / f"{label}.jsonl", plan)["mismatches"]:
-                    break
-                if label == "R1" and baseline_check(run, plan)["verdict"] != "within_noise":
-                    break
-        finish(run, plan)
-        result = validate_result(run)
+        result = _measure_candidate(run, plan, ws_engine, patch)
         manifest = read(run / "manifest.json")
         ev_digests = hub.collect_evidence_digests(run, manifest=manifest)
         record = hub.record_verification(
@@ -754,15 +889,12 @@ def learn(run, rule, *, share_note=False, note_kind="insight", task_id="", agent
         )
 
 
-def attest(run, file, *, hub_root=None):
-    """Independent, post-measurement L4 attestation. Never change the original verdict."""
-    result = validate_result(run)
+def _attribution_verdict(run, file, result, record, flag):
     if result["mode"] != "live" or result["mismatches"]:
         raise ValueError("未得到有效实机测量")
-    record = read(file)
     if (
         record["manifest_sha256"] != digest(run / "manifest.json")
-        or record["flag"] != read(run / "change.json")["flag"]
+        or record["flag"] != flag
     ):
         raise ValueError("归因证据不属于本次测量")
     if set(record["ranks"]) != {"0", "1"}:
@@ -790,6 +922,17 @@ def attest(run, file, *, hub_root=None):
         )
     if record["numerical_passed"] is not True:
         verdict = "correctness_failed"
+    return verdict
+
+
+def attest(run, file, *, hub_root=None):
+    """Independent, post-measurement L4 attestation. Never change the original verdict."""
+    result = validate_result(run)
+    record = read(file)
+    change = read(run / "change.json")
+    if "flags" in change:
+        raise ValueError("组合归因请使用 advance-baseline --evidence")
+    verdict = _attribution_verdict(run, file, result, record, change["flag"])
     save(run / "attribution.json", {"verdict": verdict, "evidence": record, "acceptance_passed": None})
     if (run / "plan.json").is_file():
         plan = read(run / "plan.json")
@@ -828,6 +971,8 @@ def submit_run(
     run = RUNS / run_name
     active_engine = Path(engine) if engine else ENGINE
     plan = read(run / "plan.json")
+    if plan.get("combination") or (active_engine / ".git/registry").is_dir():
+        raise ValueError("组合和本机研发基线实验不能作为原始基线单项提交")
     change = read(run / "change.json")
     author = node.identity(
         NODE_CFG,
@@ -1147,6 +1292,16 @@ def _dispatch_hub(argv):
     p_sub.add_argument("--design-notes", default="", help="设计权衡、守卫与回退说明")
     p_sub.add_argument("--takeaways", default="", help="给后续 Agent 的可迁移经验与延伸思路")
     p_sub.add_argument("--limitations", default="", help="已知局限与未覆盖工况")
+
+    combo = sub.add_parser("combine", help="隔离验证多个已晋升方案")
+    combo.add_argument("ids", nargs="+")
+    combo.add_argument("--run", required=True)
+    combo.add_argument("--devices")
+    advance = sub.add_parser("advance-baseline", help="确认组合并创建可选的本机研发基线")
+    advance.add_argument("run")
+    advance.add_argument("--workspace", required=True)
+    advance.add_argument("--evidence", nargs="+", type=Path, required=True)
+    advance.add_argument("--confirm", action="store_true")
 
     p_vs = sub.add_parser("verify-submission", help="模式C：在本机干净基线与独立 NPU 上复验他人提交")
     p_vs.add_argument("submission_id")
@@ -1523,6 +1678,11 @@ def _dispatch_hub(argv):
                 limitations=args.limitations,
             )
         )
+    elif args.cmd == "combine":
+        _print_json(combine(args.ids, args.run, args.devices))
+    elif args.cmd == "advance-baseline":
+        run = RUNS / node.sanitize_id(args.run, "run")
+        _print_json(advance_baseline(run, args.workspace, args.evidence, confirm=args.confirm))
     elif args.cmd == "verify-submission":
         ver_cfg = dict(NODE_CFG)
         if args.model_provider:
@@ -1676,6 +1836,9 @@ def main():
     args = parser.parse_args()
     if args.workspace:
         ENGINE = node.workspace_engine(args.workspace, NODE_CFG)
+        overlay = ENGINE / ".git/registry"
+        if overlay.is_dir():
+            catalog.REGISTRY = overlay
     if args.cmd in ("doctor", "inventory"):
         _print_json(doctor() if args.cmd == "doctor" else catalog.audit(ENGINE, HOST))
         return

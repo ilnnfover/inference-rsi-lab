@@ -135,20 +135,21 @@ def review(engine, diagnosis, change, phase):
 
 def switches(flag=None, active=False):
     # Clear inherited HUST toggles in the runner before applying these settings.
+    flags = {flag} if isinstance(flag, str) else set(flag or [])
     config, env = {}, {}
     enabled = read("baseline")["enabled"]
     for item in inventory():
         if item["source"] == "rejected" or not item["flags"]:
             continue
-        if item.get("patch_only") and flag not in item["flags"]:
+        if item.get("patch_only") and flags.isdisjoint(item["flags"]):
             continue
         for key in item["flags"]:
-            on = (item["id"] in enabled and key == item["flags"][0]) or (key == flag and active)
+            on = (item["id"] in enabled and key == item["flags"][0]) or (key in flags and active)
             if key.startswith("VLLM_HUST_"):
                 env[key] = "1" if on else "0"
             else:
                 config[key] = on
-    if flag and flag not in config and flag not in env:
+    for flag in sorted(flags - config.keys() - env.keys()):
         if not re.fullmatch(r"qwen35_\w+", flag):
             raise ValueError("未登记的开关")
         config[flag] = active

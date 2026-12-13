@@ -230,3 +230,26 @@ python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --sh
 ```
 
 > **远端同步提醒**：`task claim` 与 `task transfer` 默认自动原子提交并推送到远端（离线单机调试可加 `--local-only`）。执行 `task create`、`task renew`、`task release`、`submit`、`verify-submission`、`attest`、`task promote` 与 `note add` 后，须立即将变更的 `hub/`、`registry/` 与 Skill 参考文件 `git commit && git push` 到远端（详见 [AGENTS.md §2 远端 Git 同步规范](AGENTS.md)）。
+
+### 三台机器如何分工
+
+先同步再运行 `board` 和 `explore`。同阶段、目标文件、方法、假设、负载的机会只保留一个认领入口。文本忽略大小写和多余空白，路径可省略 `vllm_ascend/`。同一机会要比较不同实现，使用竞争模式和不同的 `--approach`。需要重试已驳回的方向时用新编号发布。
+
+看板从已有记录计算 `stage`。独占任务只跟踪最新提交，租约过期且无提交时显示 `takeover`。有提交时，优先处理 `verify`（独立复验）、`retest`（复测）、`attest`（在复验机器补归因）或 `promote`（复核并晋升）。`revise` 表示有失败记录，`inspect` 表示证据异常。竞争任务继续接受不同思路，逐个候选看 `submission_actions`。
+
+诊断和发现机会时，提示词最多引用三条历史笔记或复盘，每条最多 240 字，附来源。历史只供参考。用 `capabilities --agent <id>` 查看设计和实现各自的 `by_direction`。分母 `evaluated` 只计有独立复验且能明确判定成功或失败的提交，分子 `effective` 要求显著的独立 `verified_faster` 且无失败记录。一个提交可属于多个方向，在每个方向只计一次。
+
+### 组合实测与可选研发基线
+
+选择两个或更多已晋升、仍为 `patch_only` 的提交。它们须来自相同引擎和宿主版本、同一负载，且各自在该负载下通过独立复验。按参数顺序在临时工作区应用补丁，冲突时停止。先对照无补丁源码和全部关闭的路径，再按 ABBA 比较全部关闭与全部开启。组合记录保存在本机实验目录，不写入单项成绩。
+
+```bash
+python lab.py combine sub-gdn sub-moe --run combo01 --devices 0,1
+# 复核组合结果，并按 attest 的格式为每个开关提供本次组合的双卡证据
+python lab.py advance-baseline combo01 --workspace next01 --confirm \
+  --evidence runs/combo01/gdn.json runs/combo01/moe.json
+python lab.py inventory --workspace next01
+python lab.py profile next02 --workspace next01 --phase decode --input-len 1024 --devices 0,1
+```
+
+每份证据的 `manifest_sha256` 必须指向本次组合，`flag` 为对应开关。只有组合输出一致、无退化、主指标达到 `review_signal` 且 p ≤ 0.05、每个开关双卡命中并通过数值检查，才会创建新工作区。使用新编号，已有工作区不会被覆盖。后续 `check` 和 `verify` 也传入相同的 `--workspace`。不传该参数即可回到原基线。新基线只供本机继续实验，不能以原基线的名义提交。不会修改共享清单、推送引擎或改变服务默认配置。

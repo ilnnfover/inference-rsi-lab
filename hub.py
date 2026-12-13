@@ -1459,6 +1459,48 @@ def compare_task(task_id, hub_root=None):
     }
 
 
+def _failed(v):
+    return (bool(v.get("mismatches_count"))
+            or v["verdict"] in ("reject_tokens", "regression", "patch_regression", "patch_tokens")
+            or v.get("attribution_verdict") in ("correctness_failed", "not_activated"))
+
+
+def _significant(v):
+    return v.get("sign_test_p") is not None and 0 <= v["sign_test_p"] <= 0.05
+
+
+def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True):
+    sub, patch = load_submission(submission_id, base)
+    task = get_task(sub["task_id"], base)
+    if task.get("workload_locked") and sub.get("workload_sha256") != task["workload_sha256"]:
+        raise ValueError(f"提交 {submission_id} 的 Workload 与竞争任务锁定契约不一致，禁止晋升")
+
+    verifs = []
+    for v in list_verifications(submission_id=submission_id, hub_root=base):
+        validate_verification_record(v, sub)
+        if task.get("workload_locked") and v.get("workload_sha256") != task["workload_sha256"]:
+            raise ValueError(f"验证记录 {v['verify_id']} 的 Workload 与任务锁定契约不一致")
+        verifs.append(v)
+
+    failures = [v["verify_id"] for v in verifs if _failed(v)]
+    if (sub.get("dev_result") or {}).get("attribution_verdict") == "correctness_failed":
+        failures.append("dev_result")
+    if failures:
+        raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {failures}，禁止晋升，请复核")
+    signals = [
+        v for v in verifs
+        if (allow_self or v["independent"]) and v["verdict"] == "review_signal"
+    ]
+    passing = signals
+    if require_l4:
+        passing = [v for v in signals if v.get("attribution_verdict") == "verified_faster" and _significant(v)]
+    if not passing:
+        requirement = "verified_faster（含 L4 归因）" if require_l4 else "review_signal"
+        raise ValueError(f"提交 {submission_id} 未满足晋升门槛：需要独立的 {requirement}")
+
+    return sub, task, passing, patch
+
+
 def promote_submission(
     submission_id,
     *,
@@ -1474,38 +1516,9 @@ def promote_submission(
     """Promote a verified submission into registry/local.json and mark the task promoted."""
     base = Path(hub_root) if hub_root else HUB
     reg = Path(registry_dir) if registry_dir else catalog.REGISTRY
-    sub, _ = load_submission(submission_id, base)
-    task = get_task(sub["task_id"], base)
-    if task.get("workload_locked") and sub.get("workload_sha256") != task["workload_sha256"]:
-        raise ValueError(f"提交 {submission_id} 的 Workload 与竞争任务锁定契约不一致，禁止晋升")
-
-    verifs = []
-    for v in list_verifications(submission_id=submission_id, hub_root=base):
-        validate_verification_record(v, sub)
-        if task.get("workload_locked") and v.get("workload_sha256") != task["workload_sha256"]:
-            raise ValueError(f"验证记录 {v['verify_id']} 的 Workload 与任务锁定契约不一致")
-        verifs.append(v)
-
-    failures = [
-        v["verify_id"] for v in verifs
-        if v["verdict"] in ("reject_tokens", "regression", "patch_regression", "patch_tokens")
-        or v.get("attribution_verdict") in ("correctness_failed", "not_activated")
-    ]
-    if (sub.get("dev_result") or {}).get("attribution_verdict") == "correctness_failed":
-        failures.append("dev_result")
-    if failures:
-        raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {failures}，禁止晋升，请复核")
-    signals = [
-        v for v in verifs
-        if (allow_self or v["independent"]) and v["verdict"] == "review_signal"
-    ]
-    hits = [v for v in signals if v.get("attribution_verdict") == "verified_faster"]
-    confirmed = [v for v in hits if v.get("sign_test_p") is not None and 0 <= v["sign_test_p"] <= 0.05]
-    passing = confirmed if require_l4 else signals
-    if not passing:
-        requirement = "verified_faster（含 L4 归因）" if require_l4 else "review_signal"
-        raise ValueError(f"提交 {submission_id} 未满足晋升门槛：需要独立的 {requirement}")
-
+    sub, task, passing, _ = promotion_evidence(submission_id, base, allow_self=allow_self, require_l4=require_l4)
+    hits = [v for v in passing if v.get("attribution_verdict") == "verified_faster"]
+    confirmed = [v for v in hits if _significant(v)]
     local_path = reg / "local.json"
     local_items = _read_json(local_path) if local_path.is_file() else []
     item_id = sub["submission_id"]
@@ -1616,6 +1629,34 @@ def _extract_run_evidence(run_dir):
     return ev, workload
 
 
+def _opportunity_key(opp):
+    def norm(value):
+        return " ".join(value.casefold().split())
+
+    return (opp["phase"], norm(opp["target"]).removeprefix("vllm_ascend/"),
+            norm(opp.get("method", "")), norm(opp["hypothesis"]), workload_sha256(opp["workload"]))
+
+
+def _preferred_opportunities(opps):
+    # Offline publication can race. Prefer a linked task, then choose one stable winner.
+    preferred = {}
+    for o in sorted(opps, key=lambda o: (not o.get("linked_task_id"), o["created_at"], o["opportunity_id"])):
+        if o["status"] != "dismissed":
+            preferred.setdefault(_opportunity_key(o), o)
+    return preferred
+
+
+def _check_duplicate(opp, base, *, claiming=False, skipped=None):
+    existing = _preferred_opportunities(list_opportunities(base)).get(_opportunity_key(opp))
+    if not existing:
+        return False
+    if skipped is not None:
+        skipped[opp["opportunity_id"]] = existing["opportunity_id"]
+        return True
+    if not claiming or existing["opportunity_id"] != opp["opportunity_id"]:
+        raise ValueError(f"重复优化机会，请查看已有机会 {existing['opportunity_id']}")
+
+
 def create_opportunity(
     opportunity_id,
     *,
@@ -1636,6 +1677,7 @@ def create_opportunity(
     evidence=None,
     author=None,
     hub_root=None,
+    skipped=None,
 ):
     """Publish one lightweight optimization opportunity carrying the original workload (no raw traces)."""
     base = ensure_layout(hub_root)
@@ -1699,6 +1741,8 @@ def create_opportunity(
         "claimed_by": None,
         "dismiss_reason": "",
     }
+    if _check_duplicate(record, base, skipped=skipped):
+        return None
     save(path, record)
     return record
 
@@ -1709,6 +1753,7 @@ def publish_opportunities_batch(
     run_dir=None,
     author=None,
     hub_root=None,
+    skipped=None,
 ):
     """Let one Profiling Agent publish multiple opportunities carrying original workload atomically."""
     if not isinstance(items, list) or not items:
@@ -1746,8 +1791,10 @@ def publish_opportunities_batch(
                 evidence=item.get("evidence"),
                 author=norm_author,
                 hub_root=base,
+                skipped=skipped,
             )
-            created.append(rec)
+            if rec is not None:
+                created.append(rec)
     except Exception:
         for rec in created:
             (base / "opportunities" / f"{rec['opportunity_id']}.json").unlink(missing_ok=True)
@@ -1819,6 +1866,7 @@ def claim_opportunity(
     linked_tid = opp.get("linked_task_id")
 
     if not linked_tid:
+        _check_duplicate(opp, base, claiming=True)
         chosen_mode = mode or opp.get("recommended_mode", "solo")
         chosen_phase = opp["phase"]
         if chosen_mode == "competitive" and chosen_phase == "both":
@@ -2006,6 +2054,42 @@ def validate_review_record(record, submission):
         raise ValueError(f"审查记录 {record['review_id']} 绑定校验失败（疑似被篡改）")
 
 
+def _submission_stage(sub, records, base):
+    if (sub.get("dev_result") or {}).get("attribution_verdict") == "correctness_failed":
+        return "revise"
+    try:
+        for v in records:
+            validate_verification_record(v, sub)
+    except (ValueError, KeyError, TypeError):
+        return "inspect"
+    if any(_failed(v) for v in records):
+        return "revise"
+    independent = [v for v in records if v["independent"]]
+    if not independent:
+        return "verify"
+    signals = [v for v in independent if v["verdict"] == "review_signal" and _significant(v)]
+    if any(v.get("attribution_verdict") == "verified_faster" for v in signals):
+        try:
+            load_submission(sub["submission_id"], base)
+        except ValueError:
+            return "inspect"
+        return "promote"
+    if any(not v.get("attribution_verdict") for v in signals):
+        return "attest"
+    return "retest"
+
+
+def _directions(sub, task):
+    text = " ".join([sub["target"], sub["method"], *task.get("tags", [])]).casefold()
+    groups = {
+        "gdn": ("gdn", "gated_delta"), "moe": ("moe", "groupedmatmul"),
+        "attention": ("attention", "attn", "qkv"), "triton": ("triton",),
+        "communication": ("allreduce", "all_reduce", "alltoall", "all_to_all", "hccl", "通信"),
+        "fusion": ("fuse", "fusion", "融合"),
+    }
+    return [name for name, terms in groups.items() if any(t in text for t in terms)] or ["other"]
+
+
 def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
     """Build objective 4-dimension Agent Capability Profiles grouped by real model identity."""
     base = Path(hub_root) if hub_root else HUB
@@ -2032,6 +2116,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
                     "with_profiling_summary": 0,
                 },
                 "solution_design": {
+                    "by_direction": {},
                     "submitted": 0,
                     "independent_review_signals": 0,
                     "verified_faster": 0,
@@ -2041,6 +2126,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
                     "_gains": [],
                 },
                 "code_implementation": {
+                    "by_direction": {},
                     "submitted": 0,
                     "verified_runs": 0,
                     "token_exact_passes": 0,
@@ -2112,7 +2198,13 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
         primary = sub["workload"]["primary"]
         if any(v["verdict"] == "review_signal" for v in indep):
             dp["independent_review_signals"] += 1
-        if any(v.get("attribution_verdict") == "verified_faster" for v in indep):
+        stage = _submission_stage(sub, verifs_by_sub.get(sid, []), base)
+        for direction in _directions(sub, tasks_by_id.get(sub["task_id"], {})):
+            for role in (dp, ip):
+                counts = role["by_direction"].setdefault(direction, {"effective": 0, "evaluated": 0})
+                counts["evaluated"] += int(bool(indep) and stage in ("promote", "revise"))
+                counts["effective"] += int(stage == "promote")
+        if stage == "promote":
             dp["verified_faster"] += 1
         if tasks_by_id.get(sub["task_id"], {}).get("promoted_submission") == sid:
             dp["promoted"] += 1
@@ -2259,21 +2351,31 @@ def board(hub_root=None):
     verifs = list_verifications(hub_root=base)
     notes = list_notes(base)
     conflicts = detect_claim_conflicts(base)
-    open_opps = [o for o in opps if o["status"] == "open"]
+    preferred_ids = {o["opportunity_id"] for o in _preferred_opportunities(opps).values()}
+    open_opps = [o for o in opps if o["status"] == "open" and o["opportunity_id"] in preferred_ids]
 
     verifs_by_sub = {}
     for v in verifs:
         verifs_by_sub.setdefault(v["submission_id"], []).append(v)
 
     pending_independent = []
+    actions = []
+    stages = {}
+    latest = {}
+    for sub in sorted(subs, key=lambda s: (s["submitted_at"], s["submission_id"])):
+        latest[sub["task_id"]] = sub["submission_id"]
+    by_id = {t["task_id"]: t for t in tasks}
     for s in subs:
         sid = s["submission_id"]
-        indep = [
-            v
-            for v in verifs_by_sub.get(sid, [])
-            if v["independent"] and v["patch_sha256"] == s["patch_sha256"]
-        ]
-        if not indep:
+        task = by_id.get(s["task_id"])
+        if not task or task["status"] in ("promoted", "closed"):
+            continue
+        if task["mode"] == "solo" and sid != latest[s["task_id"]]:
+            continue
+        stage = _submission_stage(s, verifs_by_sub.get(sid, []), base)
+        stages[sid] = stage
+        actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage})
+        if stage == "verify":
             pending_independent.append(
                 {
                     "submission_id": sid,
@@ -2293,12 +2395,23 @@ def board(hub_root=None):
         t_claims = [c for c in claims if c["task_id"] == tid and c["status"] == "active" and not is_claim_expired(c)]
         t_subs = [s for s in subs if s["task_id"] == tid]
         t_verifs = [v for v in verifs if v["task_id"] == tid and v["independent"]]
+        stage = "develop" if t_claims else "claim"
+        if t["status"] in ("promoted", "closed"):
+            stage = "done"
+        elif t["mode"] == "competitive":
+            stage = "compete"
+        elif t_subs:
+            stage = stages[latest[tid]]
+        elif not t_claims and any(c["task_id"] == tid and c["status"] == "active" and is_claim_expired(c)
+                                  for c in claims):
+            stage = "takeover"
         task_summaries.append(
             {
                 "task_id": tid,
                 "title": t["title"],
                 "mode": t["mode"],
                 "status": t["status"],
+                "stage": stage,
                 "phase": t["phase"],
                 "target": t["target"],
                 "workload_locked": t.get("workload_locked", False),
@@ -2354,6 +2467,7 @@ def board(hub_root=None):
         ],
         "tasks": task_summaries,
         "mode_c_verification_queue": pending_independent,
+        "submission_actions": actions,
         "recent_notes": [
             {
                 "note_id": n["note_id"],
@@ -2398,6 +2512,13 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
             refs.append({"file": md.name, "heading": first_line})
 
     overview = board(base)
+    task_stages = {x["task_id"]: x["stage"] for x in overview["tasks"]}
+    task_ids = {x["task_id"] for x in tasks}
+    sub_ids = {x["submission_id"] for x in subs}
+    overview["tasks"] = [x for x in overview["tasks"] if x["task_id"] in task_ids]
+    overview["claim_conflicts"] = [x for x in overview["claim_conflicts"] if x["task_id"] in task_ids]
+    opp_ids = {x["opportunity_id"] for x in opps}
+    overview["open_opportunities"] = [x for x in overview["open_opportunities"] if x["opportunity_id"] in opp_ids]
     next_actions = []
     if overview["claim_conflicts"]:
         next_actions.append(
@@ -2408,15 +2529,18 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
                 "items": [c["task_id"] for c in overview["claim_conflicts"]],
             }
         )
-    if overview["mode_c_verification_queue"]:
-        next_actions.append(
-            {
-                "mode": "C",
-                "action": "verify-submission",
-                "detail": f"有 {len(overview['mode_c_verification_queue'])} 个提交待跨 Agent 独立验证",
-                "items": [x["submission_id"] for x in overview["mode_c_verification_queue"]],
-            }
-        )
+    for stage, action, detail in (
+        ("verify", "verify-submission", "待独立复验"),
+        ("retest", "verify-submission", "信号不足，换新 run 复测"),
+        ("attest", "attest", "在复验机器补充双卡归因"),
+        ("promote", "task promote", "复核后可晋升"),
+        ("revise", "revise", "存在失败记录，检查后提交修订版"),
+        ("inspect", "inspect", "复验证据不一致，检查记录"),
+    ):
+        ids = [a["submission_id"] for a in overview["submission_actions"]
+               if a["stage"] == stage and (a["task_id"] in task_ids or a["submission_id"] in sub_ids)]
+        if ids:
+            next_actions.append(dict(mode="C", stage=stage, action=action, detail=detail, items=ids))
     competing = [x for x in overview["tasks"] if x["mode"] == "competitive" and x["status"] in ("open", "active")]
     if competing:
         next_actions.append(
@@ -2437,7 +2561,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
             }
         )
     unclaimed = [
-        x for x in overview["tasks"] if x["status"] in ("open", "active") and not x["active_claims"]
+        x for x in overview["tasks"] if x["stage"] in ("claim", "takeover")
     ]
     if unclaimed:
         next_actions.append(
@@ -2475,7 +2599,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
             }
             for o in opps
         ],
-        "tasks": tasks,
+        "tasks": [dict(t, stage=task_stages[t["task_id"]]) for t in tasks],
         "submissions": [
             {
                 "submission_id": s["submission_id"],
