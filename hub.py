@@ -8,7 +8,6 @@ import subprocess
 from pathlib import Path
 
 import catalog
-import evidence_store
 import node
 from evidence import digest, save
 
@@ -21,7 +20,7 @@ NOTE_KINDS = ("bottleneck", "insight", "dead_end", "technique", "handoff", "deci
 OPP_PRIORITIES = ("high", "medium", "low")
 OPP_STATUSES = ("open", "claimed", "dismissed", "completed")
 REVIEW_VERDICTS = ("approve", "request_changes", "comment")
-SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "reviews", "evidence", "notes")
+SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "reviews", "notes")
 WORKLOAD_KEYS = (
     "phase",
     "batch",
@@ -179,7 +178,6 @@ def submission_binding_sha256(meta):
         "change_sha256": meta["change_sha256"],
         "diagnosis_sha256": meta["diagnosis_sha256"],
         "evidence_digests": meta["evidence_digests"],
-        "evidence_bundle": meta.get("evidence_bundle"),
         "dev_result": meta["dev_result"],
     }
     return canonical_sha256(payload)
@@ -888,11 +886,9 @@ def publish_submission(
     host_commit=None,
     pre_verify=False,
     validate_run_fn=None,
-    export_evidence=True,
-    artifact_base_url="",
     hub_root=None,
 ):
-    """Export a cryptographically bound candidate bundle with per-stage contributors and portable evidence."""
+    """Export a lightweight, cryptographically bound candidate bundle with per-stage contributors."""
     base = ensure_layout(hub_root)
     sid = node.sanitize_id(submission_id, "submission_id")
     task = get_task(task_id, base)
@@ -993,13 +989,10 @@ def publish_submission(
 
     # Resolve per-stage contributors: discovery, design, implementation
     discovery_author = None
-    opp_bundle = None
     if task.get("opportunity_id"):
         opp_path = base / "opportunities" / f"{task['opportunity_id']}.json"
         if opp_path.is_file():
-            opp_obj = _read_json(opp_path)
-            discovery_author = opp_obj.get("author")
-            opp_bundle = opp_obj.get("evidence_bundle")
+            discovery_author = _read_json(opp_path).get("author")
     if discovery_author is None and (run / "diagnosis.meta.json").is_file():
         discovery_author = _read_json(run / "diagnosis.meta.json").get("author_identity")
 
@@ -1024,20 +1017,6 @@ def publish_submission(
             explicit_contrib.get("code_implementation") or author
         ),
     }
-
-    evidence_bundle = opp_bundle
-    if export_evidence and ((run / "profile.json").is_file() or (run / "raw").is_dir()):
-        exported = evidence_store.export_bundle(
-            run,
-            evidence_id=run.name,
-            artifact_base_url=artifact_base_url,
-            author=stage_contributors["opportunity_discovery"],
-            hub_root=base,
-        )
-        evidence_bundle = {
-            "evidence_id": exported["evidence_id"],
-            "bundle_sha256": exported["bundle_sha256"],
-        }
 
     sub_dir = base / "submissions" / sid
     if sub_dir.exists():
@@ -1081,7 +1060,6 @@ def publish_submission(
         "change_sha256": digest(run / "change.json"),
         "review_sha256": digest(run / "review.json"),
         "evidence_digests": ev_digests,
-        "evidence_bundle": evidence_bundle,
         "dev_result": dev_result,
         "status": "submitted",
     }
@@ -1603,13 +1581,10 @@ def create_opportunity(
     tags=None,
     run_dir=None,
     evidence=None,
-    evidence_bundle=None,
-    export_evidence=True,
-    artifact_base_url="",
     author=None,
     hub_root=None,
 ):
-    """Publish one evidence-backed optimization opportunity into the shared pool."""
+    """Publish one lightweight optimization opportunity carrying the original workload (no raw traces)."""
     base = ensure_layout(hub_root)
     oid = node.sanitize_id(opportunity_id, "opportunity_id")
     if priority not in OPP_PRIORITIES:
@@ -1636,22 +1611,9 @@ def create_opportunity(
     norm_author = _normalize_identity(author or node.identity())
     ev = dict(evidence or {})
     run_wl = None
-    bundle_ref = evidence_bundle
     if run_dir is not None:
         extracted, run_wl = _extract_run_evidence(run_dir)
         ev = dict(extracted, **ev)
-        if bundle_ref is None and export_evidence:
-            exported = evidence_store.export_bundle(
-                run_dir,
-                evidence_id=Path(run_dir).name,
-                artifact_base_url=artifact_base_url,
-                author=norm_author,
-                hub_root=base,
-            )
-            bundle_ref = {
-                "evidence_id": exported["evidence_id"],
-                "bundle_sha256": exported["bundle_sha256"],
-            }
     ev["observation"] = observation.strip()
 
     wl_phase = "decode" if phase == "both" else phase
@@ -1684,7 +1646,6 @@ def create_opportunity(
         "method": method.strip(),
         "ops": sorted({o.strip() for o in (ops or []) if o.strip()}),
         "evidence": ev,
-        "evidence_bundle": bundle_ref,
         "hypothesis": hypothesis.strip(),
         "falsifier": falsifier.strip(),
         "expected_impact": expected_impact.strip(),
@@ -1710,12 +1671,9 @@ def publish_opportunities_batch(
     *,
     run_dir=None,
     author=None,
-    evidence_bundle=None,
-    export_evidence=True,
-    artifact_base_url="",
     hub_root=None,
 ):
-    """Let one Profiling Agent publish multiple opportunities from a single analysis atomically."""
+    """Let one Profiling Agent publish multiple opportunities carrying original workload atomically."""
     if not isinstance(items, list) or not items:
         raise ValueError("批量发布需要非空 JSON 列表")
     base = ensure_layout(hub_root)
@@ -1729,20 +1687,6 @@ def publish_opportunities_batch(
         seen.add(oid)
 
     norm_author = _normalize_identity(author or node.identity())
-    shared_bundle = evidence_bundle
-    if shared_bundle is None and run_dir is not None and export_evidence:
-        exported = evidence_store.export_bundle(
-            run_dir,
-            evidence_id=Path(run_dir).name,
-            artifact_base_url=artifact_base_url,
-            author=norm_author,
-            hub_root=base,
-        )
-        shared_bundle = {
-            "evidence_id": exported["evidence_id"],
-            "bundle_sha256": exported["bundle_sha256"],
-        }
-
     created = []
     try:
         for item in items:
@@ -1763,9 +1707,6 @@ def publish_opportunities_batch(
                 tags=item.get("tags"),
                 run_dir=item.get("run_dir") or run_dir,
                 evidence=item.get("evidence"),
-                evidence_bundle=item.get("evidence_bundle") or shared_bundle,
-                export_evidence=export_evidence,
-                artifact_base_url=artifact_base_url,
                 author=norm_author,
                 hub_root=base,
             )
@@ -2048,7 +1989,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
                     "claimed": 0,
                     "completed": 0,
                     "dismissed": 0,
-                    "with_evidence_bundle": 0,
+                    "with_profiling_summary": 0,
                 },
                 "solution_design": {
                     "submitted": 0,
@@ -2092,8 +2033,9 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
             d["completed"] += 1
         if opp["status"] == "dismissed":
             d["dismissed"] += 1
-        if opp.get("evidence_bundle"):
-            d["with_evidence_bundle"] += 1
+        ev = opp.get("evidence") or {}
+        if ev.get("step_summary") or ev.get("profile_sha256"):
+            d["with_profiling_summary"] += 1
 
     # Notes (dead_ends shared)
     for note in list_notes(base):

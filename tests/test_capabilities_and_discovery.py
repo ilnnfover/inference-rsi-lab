@@ -1,5 +1,4 @@
 import json
-import os
 import shutil
 import subprocess
 import tempfile
@@ -10,7 +9,6 @@ from unittest.mock import patch
 
 import analyst
 import catalog
-import evidence_store
 import hub
 import lab
 import node
@@ -46,7 +44,7 @@ def _write_arm(path, rate=100, ttft=1.0, tpot=1.0, tokens=(1, 2), n=3, prompt="a
             print(json.dumps(row), file=f)
 
 
-class CapabilitiesAndEvidence(unittest.TestCase):
+class CapabilitiesAndDiscovery(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -116,7 +114,7 @@ class CapabilitiesAndEvidence(unittest.TestCase):
             config_path=self.root / "node.local.json",
         )
 
-        # Build a realistic profiling run with rank0/rank1 CSVs, anchors, medium kernel_details.csv, and large trace_view.json
+        # Local-only profiling run on Server A (never pushed to Git!)
         self.prof_run = self.runs / "s1-prof01"
         raw = self.prof_run / "raw"
         anchor_step = {
@@ -141,10 +139,6 @@ class CapabilitiesAndEvidence(unittest.TestCase):
                 "Step,Stage,Computing,Communication(Not Overlapped),Free\n1,26680,21000,3200,2480\n"
             )
             save(raw / f"anchors-{r}.json", anchor_step)
-            # >64KB repetitive CSV -> will gzip compress nicely under 1MB!
-            (rdir / "kernel_details.csv").write_text("Name,Duration(us)\n" + ("GroupedMatmul,120.5\n" * 4500))
-            # Oversized incompressible trace -> exceeds max_inline_kb=128 even after gzip
-            (rdir / "trace_view.json").write_bytes(os.urandom(200_000))
         save(
             self.prof_run / "plan.json",
             {
@@ -163,58 +157,7 @@ class CapabilitiesAndEvidence(unittest.TestCase):
         )
         lab.handoff(self.prof_run, raw, True)
 
-    def test_cross_server_evidence_bundle_export_unpack_reanalyze_and_tamper(self):
-        bundle = evidence_store.export_bundle(
-            self.prof_run,
-            evidence_id="ev-s1-prof01",
-            max_inline_kb=128,
-            artifact_base_url="https://artifacts.example.org/rsi/ev-s1-prof01",
-            author=node.identity(self.node_cfg),
-            hub_root=self.hub_root,
-        )
-        # Small tables stored raw, medium kernel_details.csv gzipped, oversized trace_view.json stored as SHA256 pointer
-        self.assertIn("raw/rank0/op_statistic.csv", bundle["files"])
-        self.assertIn("raw/rank1/op_statistic.csv", bundle["files"])
-        self.assertTrue(bundle["files"]["raw/rank0/kernel_details.csv"]["compressed"])
-        self.assertIn("raw/rank0/trace_view.json", bundle["large_artifacts"])
-        self.assertEqual(
-            bundle["large_artifacts"]["raw/rank0/trace_view.json"]["uri"],
-            "https://artifacts.example.org/rsi/ev-s1-prof01/raw/rank0/trace_view.json",
-        )
-
-        # Verify & unpack on Server B, then directly re-run lab.handoff() on unpacked raw dir!
-        unpacked_dir = self.root / "server-b-unpacked"
-        info = evidence_store.unpack_bundle("ev-s1-prof01", unpacked_dir, hub_root=self.hub_root)
-        self.assertIn("raw/rank0/kernel_details.csv", info["restored_files"])
-        self.assertTrue((unpacked_dir / "raw/rank0/kernel_details.csv").read_text().startswith("Name,Duration(us)"))
-        reanalysis = self.runs / "s2-reanalyze"
-        reanalysis.mkdir()
-        lab.handoff(reanalysis, unpacked_dir / "raw", True)
-        self.assertEqual(lab.read(reanalysis / "profile.json")["ranks"]["0"]["top"][0]["op_type"], "GroupedMatmul")
-
-        # External large trace verification works and rejects tampered bytes
-        orig_trace = self.prof_run / "raw/worker_rank0/ASCEND_PROFILER_OUTPUT/trace_view.json"
-        self.assertTrue(
-            evidence_store.verify_external_artifact(
-                "ev-s1-prof01", "raw/rank0/trace_view.json", orig_trace, hub_root=self.hub_root
-            )["valid"]
-        )
-        bad_trace = self.root / "bad_trace.json"
-        bad_trace.write_bytes(b"corrupted")
-        with self.assertRaisesRegex(ValueError, "SHA256 不匹配"):
-            evidence_store.verify_external_artifact(
-                "ev-s1-prof01", "raw/rank0/trace_view.json", bad_trace, hub_root=self.hub_root
-            )
-
-        # Tampering an inlined .gz file inside hub/evidence/ is immediately caught
-        gz_path = self.hub_root / "evidence/ev-s1-prof01/raw/rank0/kernel_details.csv.gz"
-        orig_gz = gz_path.read_bytes()
-        gz_path.write_bytes(orig_gz + b"x")
-        with self.assertRaisesRegex(ValueError, "文件校验失败"):
-            evidence_store.verify_bundle("ev-s1-prof01", hub_root=self.hub_root)
-        gz_path.write_bytes(orig_gz)
-
-    def test_msagent_multi_opportunity_discovery_to_pool_and_4stage_capability_profiles(self):
+    def test_lightweight_discovery_with_workload_autonomous_profile_and_4stage_profiles(self):
         with (
             patch.object(catalog, "REGISTRY", self.registry),
             patch.object(lab, "NODE_CFG", self.node_cfg),
@@ -224,7 +167,8 @@ class CapabilitiesAndEvidence(unittest.TestCase):
             patch.object(hub, "HUB", self.hub_root),
         ):
             pin = catalog.read("baseline")
-            # 1. Model 1 (deepseek-v4.1-flash via msagent) discovers 2 opportunities automatically
+            # 1. Model 1 (deepseek-v4.1-flash via msagent) discovers 2 opportunities carrying exact original workload
+            #    and WITHOUT copying any raw profiling evidence into hub/!
             ms_ident = node.identity(
                 self.node_cfg,
                 agent="msagent-profiler",
@@ -290,15 +234,21 @@ class CapabilitiesAndEvidence(unittest.TestCase):
                     author=ms_ident,
                 )
             self.assertEqual(disc["published"], ["s1-prof01-moe", "s1-prof01-gdn"])
-            self.assertIsNotNone(disc.get("evidence_bundle"))
+            # Confirm NO raw evidence directory was created inside hub/
+            self.assertFalse((self.hub_root / "evidence").exists())
             opp_moe = hub.get_opportunity("s1-prof01-moe", self.hub_root)
             self.assertEqual(opp_moe["author"]["identity_key"], "deepseek/deepseek-v4.1-flash@msagent")
-            self.assertEqual(opp_moe["evidence_bundle"]["evidence_id"], "s1-prof01")
+            # Original workload carried directly in the opportunity!
+            self.assertEqual(opp_moe["workload"]["batch"], 1)
+            self.assertEqual(opp_moe["workload"]["input_len"], 32)
+            self.assertEqual(opp_moe["workload"]["output_len"], 2)
+            self.assertEqual(opp_moe["workload"]["decode_steps"], 1)
+            self.assertEqual(opp_moe["workload"]["blocks"], 5)
 
             # Dismiss second opportunity -> counts as false positive for Model 1 discovery profile
             hub.dismiss_opportunity("s1-prof01-gdn", reason="Too small (<0.1%)", hub_root=self.hub_root)
 
-            # 2. Model 2 (gemini-2.5-pro) designs solution & shares a dead_end note, then hands off to Model 3
+            # 2. Model 2 (gemini-2.5-pro) claims opportunity, inherits exact workload, shares dead_end, hands off
             designer_ident = node.identity(
                 self.node_cfg,
                 agent="architect-1",
@@ -308,6 +258,21 @@ class CapabilitiesAndEvidence(unittest.TestCase):
             )
             claimed = hub.claim_opportunity("s1-prof01-moe", author=designer_ident, hub_root=self.hub_root)
             tid = claimed["task"]["task_id"]
+            self.assertEqual(claimed["task"]["workload_sha256"], opp_moe["workload_sha256"])
+
+            # Verify autonomous local profiling on another server picks up the exact opportunity workload!
+            with (
+                patch.object(lab, "execute"),
+                patch.object(lab, "handoff"),
+                patch.object(lab, "snapshot", return_value={}),
+                patch.object(lab.catalog, "audit", return_value=[]),
+                patch.object(lab, "git", return_value=b""),
+                patch("sys.argv", ["lab.py", "profile", "s2-local-prof", "--task", tid, "--use-task-workload", "--csv"]),
+            ):
+                lab.main()
+            s2_plan = lab.read(self.runs / "s2-local-prof/plan.json")
+            self.assertEqual(hub.workload_sha256(s2_plan), opp_moe["workload_sha256"])
+
             hub.add_note(
                 "de-design-1",
                 kind="dead_end",
@@ -321,7 +286,7 @@ class CapabilitiesAndEvidence(unittest.TestCase):
             )
 
             # 3. Model 3 (gpt-5.4@codex) receives transferred claim and implements + verifies + submits
-            coder_ident = node.identity(self.node_cfg)  # openai/gpt-5.4@codex
+            coder_ident = node.identity(self.node_cfg)
             hub.transfer_claim(
                 tid,
                 from_claim_id=claimed["claim"]["claim_id"],
@@ -385,7 +350,6 @@ class CapabilitiesAndEvidence(unittest.TestCase):
                 failed_attempts=["FP16 accum -> token drift"],
                 hub_root=self.hub_root,
             )
-            # Contributors automatically separated across all 3 author stages!
             self.assertEqual(sub["contributors"]["opportunity_discovery"]["identity_key"], "deepseek/deepseek-v4.1-flash@msagent")
             self.assertEqual(sub["contributors"]["solution_design"]["identity_key"], "google/gemini-2.5-pro@antigravity")
             self.assertEqual(sub["contributors"]["code_implementation"]["identity_key"], "openai/gpt-5.4@codex")
@@ -443,13 +407,11 @@ class CapabilitiesAndEvidence(unittest.TestCase):
                 rpath.write_text(json.dumps(mut))
                 with self.subTest(tampered_field=field), self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
                     report_mod.verify_report("sub-cap-1", hub_root=self.hub_root)
-            # Tampering contributors identity is also caught!
             mut_c = json.loads(orig_report)
             mut_c["contributors"]["code_implementation"]["model_name"] = "forged-model"
             rpath.write_text(json.dumps(mut_c))
             with self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
                 report_mod.verify_report("sub-cap-1", hub_root=self.hub_root)
-            # Tampering live code_reviews section is caught by live_binding_sha256!
             mut_l = json.loads(orig_report)
             mut_l["code_reviews"][0]["verdict"] = "request_changes"
             rpath.write_text(json.dumps(mut_l))
@@ -472,7 +434,7 @@ class CapabilitiesAndEvidence(unittest.TestCase):
             m1 = by_key["deepseek/deepseek-v4.1-flash@msagent"]["opportunity_discovery"]
             self.assertEqual((m1["published"], m1["completed"], m1["dismissed"]), (2, 1, 1))
             self.assertAlmostEqual(m1["conversion_rate"], 0.5)
-            self.assertEqual(m1["with_evidence_bundle"], 2)
+            self.assertEqual(m1["with_profiling_summary"], 2)
 
             m2 = by_key["google/gemini-2.5-pro@antigravity"]["solution_design"]
             self.assertEqual((m2["submitted"], m2["promoted"], m2["verified_faster"], m2["failed_attempts_documented"], m2["dead_ends_shared"]), (1, 1, 1, 1, 1))

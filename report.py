@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 
-import evidence_store
 import hub
 import node
 
@@ -131,7 +130,6 @@ def report_binding_sha256(report):
         "developer_results": report["developer_results"],
         "takeaways": report["takeaways"],
         "limitations": report["limitations"],
-        "evidence_bundle": report["evidence_bundle"],
         "integrity": report["integrity"],
         "acceptance_passed": report["acceptance_passed"],
     }
@@ -226,7 +224,6 @@ def render_markdown(report):
     wl = report["workload"]
     author = report["author"]
     contribs = report["contributors"]
-    bundle = report.get("evidence_bundle")
 
     lines = [
         f"# Agent Research Report: `{report['submission_id']}`",
@@ -251,11 +248,6 @@ def render_markdown(report):
         f"| Dev Verdict | `{dev['verdict'] if dev else 'pre_verify (未本地计时)'}` |",
         f"| Independent Verifications | {sum(1 for v in verifs if v['independent'])} 条独立复验（共 {len(verifs)} 条） |",
         f"| Code Reviews | {len(reviews)} 条代码审查 |",
-        (
-            f"| Portable Evidence Bundle | `hub/evidence/{bundle['evidence_id']}/` (`{bundle['bundle_sha256'][:12]}`)"
-            if bundle
-            else "| Portable Evidence Bundle | N/A |"
-        ),
         "",
         "## 0. 分阶段贡献者（真实模型身份）",
         "",
@@ -394,14 +386,9 @@ def render_markdown(report):
             "## 6. 复现与完整性核验（Reproducibility & Integrity）",
             "",
             "```bash",
+            f"python lab.py profile <your_run_id> --task {report['task_id']} --use-task-workload --devices 0,1",
             f"python lab.py verify-submission {report['submission_id']} --devices 0,1",
             f"python lab.py report verify {report['submission_id']}",
-        ]
-    )
-    if bundle:
-        lines.append(f"python lab.py evidence unpack {bundle['evidence_id']} --dest /tmp/{bundle['evidence_id']}")
-    lines.extend(
-        [
             "```",
             "",
             f"- `patch_sha256`: `{integ['patch_sha256']}`",
@@ -469,7 +456,6 @@ def generate_report(
         "solution_design": submission["author"],
         "code_implementation": submission["author"],
     }
-    bundle = submission.get("evidence_bundle")
 
     report = {
         "schema_version": 2,
@@ -517,7 +503,6 @@ def generate_report(
         "code_reviews": reviews,
         "takeaways": takeaways.strip(),
         "limitations": limitations.strip(),
-        "evidence_bundle": bundle,
         "integrity": {
             "base_commit": submission["base_commit"],
             "host_commit": submission["host_commit"],
@@ -525,7 +510,6 @@ def generate_report(
             "workload_sha256": submission["workload_sha256"],
             "submission_binding_sha256": submission["binding_sha256"],
             "evidence_digests": submission.get("evidence_digests"),
-            "evidence_bundle_sha256": bundle["bundle_sha256"] if bundle else None,
         },
         "acceptance_passed": None,
     }
@@ -588,11 +572,6 @@ def verify_report(submission_id, hub_root=None):
         or report.get("acceptance_passed") is not None
     ):
         raise ValueError(f"研发报告 {submission_id} 与 submission.json / candidate.patch 不一致")
-    bundle = report.get("evidence_bundle")
-    if bundle:
-        verified_bundle = evidence_store.verify_bundle(bundle["evidence_id"], hub_root=base)
-        if verified_bundle["bundle_sha256"] != bundle["bundle_sha256"]:
-            raise ValueError(f"研发报告 {submission_id} 关联的证据包哈希不一致")
     expected_verifs = _summarize_verifications(sub, base)
     if report.get("independent_verifications") != expected_verifs:
         raise ValueError(
@@ -654,7 +633,6 @@ def list_reports(hub_root=None, *, task_id=None, phase=None, verdict=None):
                 "code_reviews": len(r.get("code_reviews", [])),
                 "failed_attempts_count": len(r["what_failed"]["author_attempts"]),
                 "takeaways": r.get("takeaways", ""),
-                "evidence_id": (r.get("evidence_bundle") or {}).get("evidence_id"),
                 "report_md": f"hub/submissions/{r['submission_id']}/REPORT.md",
             }
         )

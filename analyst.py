@@ -8,7 +8,6 @@ import tempfile
 from pathlib import Path
 
 import catalog
-import evidence_store
 import node
 from evidence import save
 
@@ -238,10 +237,8 @@ def discover(
     publish=True,
     hub_root=None,
     author=None,
-    export_evidence=True,
-    artifact_base_url="",
 ):
-    """Run msAgent Profiler to discover multiple opportunities and auto-publish into the Opportunity Pool."""
+    """Run msAgent Profiler to discover multiple opportunities and auto-publish with original workload."""
     import hub
 
     program = binary()
@@ -262,32 +259,13 @@ def discover(
     payload = dict(parsed, author_identity=ident, run_id=run.name, published=[])
     save(attempt / "reply.json", payload)
 
-    bundle = None
     if parsed["opportunities"] and publish:
-        if export_evidence:
-            bundle = evidence_store.export_bundle(
-                run,
-                evidence_id=run.name,
-                artifact_base_url=artifact_base_url,
-                author=ident,
-                hub_root=hub_root,
-            )
         created = hub.publish_opportunities_batch(
             parsed["opportunities"],
             run_dir=run,
             author=ident,
-            evidence_bundle=(
-                {"evidence_id": bundle["evidence_id"], "bundle_sha256": bundle["bundle_sha256"]}
-                if bundle
-                else None
-            ),
             hub_root=hub_root,
         )
         payload["published"] = [o["opportunity_id"] for o in created]
-        if bundle:
-            payload["evidence_bundle"] = {
-                "evidence_id": bundle["evidence_id"],
-                "bundle_sha256": bundle["bundle_sha256"],
-            }
     save(dest, payload)
     return payload

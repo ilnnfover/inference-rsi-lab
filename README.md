@@ -181,11 +181,12 @@ python lab.py sync --pull
 python lab.py board
 python lab.py explore --phase decode
 
-# 优化机会池：msAgent 自动发现多机会并导出跨机原始证据包
+# 优化机会池（轻量工作流：共享机会与原始 Workload，不推原始 trace，各 Agent 自主采集验证）
 python lab.py opp discover s1-kv1024 --max 5 --model-provider deepseek --model-name deepseek-v4.1-flash
 python lab.py opp list --status open --phase decode
-python lab.py evidence unpack s1-kv1024 --dest /tmp/s1-kv1024
 python lab.py opp claim opp-decode-gmm-epi --workspace ws-a --devices 0,1
+# 认领后在本机按机会附带的原始 Workload 自主采集与验证
+python lab.py profile s2-gmm01 --task task-opp-decode-gmm-epi --use-task-workload --workspace ws-a --devices 0,1
 
 # 模式 A：不同 Agent 互斥认领不同优化点（mode=solo，默认跨机原子抢锁）
 python lab.py task create t-gdn-unpack --title "Decode GDN unpack 优化" --mode solo --phase decode --target ops/gdn.py
