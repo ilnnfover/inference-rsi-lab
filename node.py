@@ -232,7 +232,7 @@ def prepare_workspace(workspace_id, baseline, *, cfg=None, seed_repo=None, repla
                     ["git", "-C", stage, "fetch", "--no-tags", "--depth=30", url, commit],
                     check=True,
                 )
-            subprocess.run(["git", "-C", stage, "switch", "-q", "-c", "rsi-dev", commit], check=True)
+            subprocess.run(["git", "-C", stage, "switch", "-q", "-C", "rsi-dev", commit], check=True)
         else:
             subprocess.run(["git", "init", "-q", "-b", "rsi-dev", str(stage)], check=True)
             subprocess.run(["git", "-C", stage, "remote", "add", "origin", url], check=True)
@@ -240,7 +240,7 @@ def prepare_workspace(workspace_id, baseline, *, cfg=None, seed_repo=None, repla
                 ["git", "-C", stage, "fetch", "--no-tags", "--depth=30", url, commit],
                 check=True,
             )
-            subprocess.run(["git", "-C", stage, "switch", "-q", "-c", "rsi-dev", commit], check=True)
+            subprocess.run(["git", "-C", stage, "switch", "-q", "-C", "rsi-dev", commit], check=True)
         has_ref = (
             subprocess.run(
                 ["git", "-C", stage, "cat-file", "-e", f"{ref}^{{commit}}"],

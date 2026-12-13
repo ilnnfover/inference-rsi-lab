@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -213,11 +214,11 @@ class MultiAgentSystem(unittest.TestCase):
         self._make_dev_run(name, ws, flag, target, name, f"# {flag}\n", workload=workload)
         return lab.submit_run(name, task_id=name, submission_id=name, engine=ws, pre_verify=True)
 
-    def _verification(self, sub, name, verdict="review_signal", hit=None):
+    def _verification(self, sub, name, verdict="review_signal", hit=None, gain=0.1):
         files = {"candidate.patch": sub["patch_sha256"], "manifest.json": "a" * 64, "result.json": "b" * 64}
         hub.record_verification(
             sub, verify_id=name, run_id=name, verifier={"node_id": "b", "agent_id": "verifier"},
-            plan=sub["workload"], result=dict(verdict=verdict, sign_test_p=0.03125),
+            plan=hub.confirmation(sub["workload"]), result=dict(verdict=verdict, sign_test_p=0.03125, gains={"tpot_s": gain}),
             manifest_sha256=files["manifest.json"], result_sha256=files["result.json"],
             evidence_digests={"files": files, "arm_jsonl": {"R0.jsonl": "c" * 64}},
             attribution_verdict=hit, attribution_sha256="e" * 64 if hit else None,
@@ -230,6 +231,122 @@ class MultiAgentSystem(unittest.TestCase):
             (lab, "HOST", self.host_repo), (lab, "ENGINE", self.seed_engine),
         ):
             self.enterContext(patch.object(module, key, value))
+
+    @staticmethod
+    def _simulate(run, arm, plan, **kwargs):
+        _write_arm(run / f"{arm}.jsonl", tpot=0.9 if candidate(arm) else 1.0, n=plan["rounds"])
+
+    def test_two_block_competition_confirms_with_five(self):
+        self._use_local_lab()
+        workload = dict(batch=1, input_len=32, output_len=2, decode_steps=1, rounds=3, blocks=2)
+        hub.create_opportunity("a", title="a", phase="decode", observation="slow", target="ops/gdn.py",
+                               hypothesis="fuse", falsifier="no improvement", workload=workload,
+                               recommended_mode="competitive")
+        task = hub.claim_opportunity("a", approach="fuse", author=node.identity(self.node_cfg))["task"]
+        self._make_dev_run("screen", self.seed_engine, "qwen35_test", "ops/gdn.py", "fuse", "# qwen35_test",
+                           workload=workload)
+        sub = lab.submit_run("screen", task_id=task["task_id"], submission_id="candidate",
+                             approach="fuse", engine=self.seed_engine, pre_verify=True)
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", self._simulate):
+            verification = lab.verify_submission("candidate", agent="other", run_name="confirm")
+        self.assertEqual(verification["sign_test_p"], 0.03125)
+        self.assertNotEqual(sub["workload_sha256"], verification["workload_sha256"])
+        self.assertEqual(hub.scenario(sub["workload"]), hub.scenario(verification["workload"]))
+        hub.attach_attribution("candidate", "confirm", "verified_faster", "d" * 64)
+        self.assertEqual(hub.compare_task(task["task_id"])["leaderboard"][0]["stage"], "promote")
+        hub.promote_submission("candidate")
+
+    def test_confirmation_is_frozen_separately_from_screen(self):
+        self._use_local_lab()
+        lab._dispatch_hub(["task", "create", "protocol", "--mode", "competitive", "--phase", "decode",
+                           "--title", "test", "--blocks", "2", "--confirm-blocks", "6",
+                           "--confirm-rounds", "9", "--confirm-noise-floor", "0.02"])
+        task = hub.get_task("protocol")
+        screen = task["workload"]
+        formal = hub.confirmation(screen, task["confirmation"])
+        self.assertEqual((screen["blocks"], formal["blocks"], formal["rounds"], formal["noise_floor"]),
+                         (2, 6, 9, 0.02))
+        hub.assert_workload_matches(task, formal, formal=True)
+        for key, val in (("blocks", 5), ("rounds", 8), ("noise_floor", 0.01), ("input_len", 128)):
+            with self.assertRaisesRegex(ValueError, key):
+                hub.assert_workload_matches(task, dict(formal, **{key: val}), formal=True)
+
+    def test_verification_workspace_collision_cleanup_and_keep(self):
+        self._use_local_lab()
+        self._candidate("gdn")
+        prefix = "x" * 57
+        old = self.workspaces / ("verify-" + prefix) / "engine"
+        old.mkdir(parents=True)
+        (old / "important").write_text("preserve")
+        with patch.object(lab, "doctor", side_effect=ValueError("stop before measurement")):
+            for suffix in ("a", "b"):
+                with self.assertRaisesRegex(ValueError, "stop before measurement"):
+                    lab.verify_submission("gdn", run_name=prefix + suffix, keep_workspace=True)
+            before = set(self.workspaces.glob("verify-*"))
+            self.assertEqual(len(before), 3)
+            with self.assertRaises(ValueError):
+                lab.verify_submission("gdn", run_name=prefix + "c")
+            self.assertEqual(before, set(self.workspaces.glob("verify-*")))
+        self.assertEqual((old / "important").read_text(), "preserve")
+
+    def test_verification_lease_across_clones(self):
+        self._use_local_lab()
+        self._candidate("gdn")
+        remote, a, b = (self.root / name for name in ("lease.git", "server-a", "server-b"))
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remote], check=True)
+        _init_git_repo(a, {"README": "test"})
+        shutil.copytree(self.hub_root, a / "hub")
+        lab.git(a, "config", "user.name", "test")
+        lab.git(a, "config", "user.email", "test@local")
+        lab.git(a, "add", "hub")
+        lab.git(a, "commit", "-qm", "candidate")
+        lab.git(a, "remote", "add", "origin", remote)
+        lab.git(a, "push", "-q", "-u", "origin", "main")
+        subprocess.run(["git", "clone", "-q", remote, b], check=True)
+        lab.git(b, "config", "user.name", "test")
+        lab.git(b, "config", "user.email", "test@local")
+        owner = node.identity(self.node_cfg)
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            with hub.verification_lease("gdn", owner, hub_root=a / "hub"):
+                lab.git(b, "pull", "-q", "--ff-only")
+                self.assertEqual(hub.board(b / "hub")["tasks"][0]["stage"], "verifying")
+                self.assertFalse(hub.explore(b / "hub")["suggested_next_actions"])
+                with self.assertRaisesRegex(ValueError, "正在复验"):
+                    with hub.verification_lease("gdn", owner, hub_root=b / "hub"):
+                        self.fail("duplicate verifier")
+                # Simulate an unrelated push while the first node is still measuring.
+                lab.git(b, "commit", "--allow-empty", "-qm", "other work")
+                lab.git(b, "push", "-q")
+                raise RuntimeError("interrupted")
+        lab.git(b, "pull", "-q", "--ff-only")
+        self.assertFalse(hub.active_verifications(b / "hub"))
+        stale = b / "hub/verification_claims/old.json"
+        hub._write_atomic(stale, dict(submission_id="gdn", owner=owner, expires_at="2000-01-01T00:00:00Z"))
+        lab.git(b, "add", str(stale))
+        lab.git(b, "commit", "-qm", "stale lease")
+        lab.git(b, "push", "-q")
+        with patch.object(hub, "HUB", b / "hub"), patch.object(lab, "doctor", return_value={"extensions": {}}), \
+                patch.object(lab, "execute", self._simulate):
+            lab._dispatch_hub(["verify-submission", "gdn", "--run", "remote-verify", "--agent", "other"])
+        lab.git(a, "pull", "-q", "--ff-only")
+        self.assertEqual(hub.board(a / "hub")["tasks"][0]["stage"], "attest")
+        self.assertFalse(hub.active_verifications(a / "hub"))
+        self.assertFalse(lab.git(b, "status", "--porcelain"))
+
+    def test_rank_uses_confirmed_median_and_failure_veto(self):
+        self._use_local_lab()
+        sub = self._candidate("gdn")
+        for i, gain in enumerate([0.9, 0.04, 0.05]):
+            self._verification(sub, f"v{i}", hit="verified_faster", gain=gain)
+        self._verification(sub, "screen", gain=0.99)
+        row, = hub.compare_task("gdn")["leaderboard"]
+        self.assertEqual((row["median_independent_gain"], row["gain_samples"]), (0.05, 3))
+        self._verification(sub, "contradiction", hit="correctness_failed")
+        row, = hub.compare_task("gdn")["leaderboard"]
+        self.assertEqual((row["stage"], row["independent_failures"], row["gain_samples"]), ("revise", 1, 0))
+        self.assertIsNone(row["median_independent_gain"])
+        with self.assertRaisesRegex(ValueError, "失败"):
+            hub.promote_submission("gdn")
 
     def test_expired_claim_and_closed_task(self):
         self._use_local_lab()
@@ -277,17 +394,31 @@ class MultiAgentSystem(unittest.TestCase):
         self._verification(sub, "failure", "patch_tokens")
         check("revise", 0, 1)
 
+    @staticmethod
+    def _proofs(run, flags):
+        evidence = []
+        for flag in flags:
+            path = run / f"{flag}.json"
+            ranks = {r: dict(file="R0.jsonl", sha256=digest(run / "R0.jsonl"), shape=[1],
+                             expected=1, B0=0, B1=1, fallback=0, duration_us=1) for r in ("0", "1")}
+            save(path, dict(flag=flag, manifest_sha256=digest(run / "manifest.json"), numerical_passed=True, ranks=ranks))
+            evidence.append(path)
+        return evidence
+
     def test_combination_and_explicit_local_baseline(self):
         self._use_local_lab()
         # Give the two independent config edits disjoint Git context.
         config = self.seed_engine / "vllm_ascend/ascend_config.py"
         config.write_text(config.read_text() + "    # insert here\n" + "    # padding\n" * 8)
+        (self.seed_engine / "vllm_ascend/ops/next.py").write_text("# original")
+        (self.seed_engine / "vllm_ascend/ops/extra.py").write_text("# original")
+        lab.git(self.seed_engine, "add", "vllm_ascend/ops/next.py", "vllm_ascend/ops/extra.py")
         lab.git(self.seed_engine, "commit", "-qam", "separate insertion points")
         self.base_commit = lab.git(self.seed_engine, "rev-parse", "HEAD").decode().strip()
         pin = dict(catalog.read("baseline"), development=self.base_commit)
         hub._write_atomic(self.registry / "baseline.json", pin)
         ids = ["gdn", "moe"]
-        gdn = self._candidate("gdn")
+        gdn = self._candidate("gdn", workload={"blocks": 2})
         self._verification(gdn, "g1", hit="verified_faster")
         hub.promote_submission("gdn")
         moe = self._candidate("moe")
@@ -324,13 +455,7 @@ class MultiAgentSystem(unittest.TestCase):
         with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", fake_execute):
             self.assertEqual(lab.combine(ids, "combo")["verdict"], "review_signal")
         run = self.runs / "combo"
-        evidence = []
-        for flag in flags:
-            path = run / f"{flag}.json"
-            ranks = {r: dict(file="R0.jsonl", sha256=digest(run / "R0.jsonl"), shape=[1],
-                             expected=1, B0=0, B1=1, fallback=0, duration_us=1) for r in ("0", "1")}
-            save(path, dict(flag=flag, manifest_sha256=digest(run / "manifest.json"), numerical_passed=True, ranks=ranks))
-            evidence.append(path)
+        evidence = self._proofs(run, flags)
         with self.assertRaisesRegex(ValueError, "confirm"):
             lab.advance_baseline(run, "next", evidence)
         with self.assertRaisesRegex(ValueError, "每个开关"):
@@ -343,6 +468,56 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(lab.git(self.seed_engine, "status", "--porcelain"), b"")
         with self.assertRaises(FileExistsError):
             lab.advance_baseline(run, "next", evidence, confirm=True)
+        shared = lab.advance_baseline(run, "published", evidence, confirm=True, share="v2")
+        rebuilt = lab.checkout_baseline("v2", "remote")
+        self.assertEqual(shared["development"], rebuilt["development"])
+        self.assertEqual(catalog.read("baseline"), pin)
+        path = self.hub_root / "baselines/v2.json"
+        original = path.read_text()
+        path.write_text(original.replace("qwen35_gdn", "qwen35_bad"))
+        with self.assertRaisesRegex(ValueError, "校验失败"):
+            lab.checkout_baseline("v2", "broken")
+        path.write_text(original)
+        with patch.object(lab, "ENGINE", self.seed_engine), patch.object(catalog, "REGISTRY", self.registry):
+            lab._select_workspace("published")
+            self.base_commit = shared["development"]
+            hub.create_task("next-task", phase="decode", title="new", mode="solo", target="ops/next.py")
+            hub.claim_task("next-task", author=node.identity(self.node_cfg))
+            self._make_dev_run("new", lab.ENGINE, "qwen35_next", "ops/next.py", "next", "# qwen35_next")
+            lab.submit_run("new", task_id="next-task", submission_id="new", pre_verify=True)
+        with self.assertRaisesRegex(ValueError, "基线"):
+            lab.verify_submission("new", run_name="wrong-version")
+        with patch.object(lab, "ENGINE", self.seed_engine), patch.object(catalog, "REGISTRY", self.registry):
+            lab._select_workspace("remote")
+            with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", self._simulate):
+                v = lab.verify_submission("new", agent="other", run_name="verified-new")
+            self.assertEqual(v["base_commit"], shared["development"])
+            self.assertEqual(v["verdict"], "review_signal")
+        self.assertEqual(catalog.read("baseline"), pin)
+        hub.attach_attribution("new", "verified-new", "verified_faster", "e" * 64)
+        hub.promote_submission("new")
+        with patch.object(lab, "ENGINE", self.seed_engine), patch.object(catalog, "REGISTRY", self.registry):
+            lab._select_workspace("remote")
+            hub.create_task("extra", phase="decode", title="extra", target="ops/extra.py")
+            hub.claim_task("extra", author=node.identity(self.node_cfg))
+            cfg = lab.ENGINE / "vllm_ascend/ascend_config.py"
+            source = cfg.read_text()
+            self._make_dev_run("extra", lab.ENGINE, "qwen35_extra", "ops/extra.py", "extra", "# qwen35_extra")
+            cfg.write_text(source.replace("# padding", "qwen35_extra: bool = False", 1))
+            extra = lab.submit_run("extra", task_id="extra", submission_id="extra", pre_verify=True)
+        self._verification(extra, "extra-v", hit="verified_faster")
+        hub.promote_submission("extra")
+        with patch.object(lab, "ENGINE", self.seed_engine), patch.object(catalog, "REGISTRY", self.registry):
+            lab._select_workspace("remote")
+            with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", self._simulate):
+                lab.combine(["new", "extra"], "combo3")
+            child = self.runs / "combo3"
+            proofs = self._proofs(child, ["qwen35_next", "qwen35_extra"])
+            version = lab.advance_baseline(child, "dev3", proofs, confirm=True, share="v3")
+        rebuilt = lab.checkout_baseline("v3", "rebuilt3")
+        self.assertEqual(rebuilt["development"], version["development"])
+        self.assertEqual(rebuilt["enabled"], ["gdn", "other", "new", "extra"])
+        self.assertEqual(lab.checkout_baseline("v2", "rollback")["development"], shared["development"])
         with patch.object(sys, "argv", ["lab.py", "inventory", "--workspace", "next"]):
             lab.main()
             self.assertEqual(catalog.switches(), lab.read(run / "arms.json")["B1"])

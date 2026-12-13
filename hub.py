@@ -5,6 +5,8 @@ import hashlib
 import json
 import statistics
 import subprocess
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import catalog
@@ -108,17 +110,45 @@ def workload_sha256(workload):
     return canonical_sha256(canonical_workload(workload))
 
 
+def scenario(workload):
+    """Identity of the inference problem. Keep the full hash for immutable run evidence."""
+    wl = canonical_workload(workload)
+    return {k: v for k, v in wl.items() if k not in ("blocks", "rounds", "noise_floor")}
+
+
+def confirmation(workload, settings=None):
+    wl = canonical_workload(workload)
+    wl["blocks"] = max(5, wl["blocks"])
+    for key in ("blocks", "rounds", "noise_floor"):
+        if (settings or {}).get(key) is not None:
+            wl[key] = settings[key]
+    wl = canonical_workload(wl)
+    if wl["blocks"] < 5:
+        raise ValueError("正式复验需预先指定至少 5 组 ABBA")
+    return wl
+
+
+def check_baseline(item):
+    pin = catalog.read("baseline")
+    if item["baseline_commit"] != pin["development"] or item["host_commit"] != pin["host"]:
+        raise ValueError("任务或机会基线不一致，请选择对应版本的工作区")
+
+
 def check_phase(phase, workload_phase, source):
     if workload_phase not in ("prefill", "decode") or phase not in ("both", workload_phase):
         raise ValueError(f"声明阶段 {phase} 与{source}阶段 {workload_phase} 不一致")
 
 
-def assert_workload_matches(task, candidate_workload, *, context="实验"):
+def assert_workload_matches(task, candidate_workload, *, context="实验", formal=False):
     """Enforce exact workload equality on locked (competitive) tasks."""
     check_phase(task["phase"], candidate_workload["phase"], context)
     if not task.get("workload_locked"):
         return canonical_workload(candidate_workload)
+    if workload_sha256(task["workload"]) != task["workload_sha256"]:
+        raise ValueError("已锁定 Workload 哈希校验失败")
     expected = canonical_workload(task["workload"])
+    if formal:
+        expected = confirmation(expected, task.get("confirmation"))
     actual = canonical_workload(candidate_workload)
     diffs = {k: {"expected": expected[k], "actual": actual[k]} for k in WORKLOAD_KEYS if expected[k] != actual[k]}
     if diffs:
@@ -303,6 +333,7 @@ def create_task(
     tags=None,
     author=None,
     lock_workload=None,
+    confirm_settings=None,
     opportunity_id="",
     hub_root=None,
 ):
@@ -323,6 +354,7 @@ def create_task(
     pin = catalog.read("baseline")
     norm_wl = _build_workload(phase, workload)
     locked = True if mode == "competitive" else bool(lock_workload)
+    formal = confirmation(norm_wl, confirm_settings)
     record = {
         "schema_version": 2,
         "task_id": tid,
@@ -336,8 +368,10 @@ def create_task(
         "workload": norm_wl,
         "workload_sha256": workload_sha256(norm_wl),
         "workload_locked": locked,
+        "confirmation": {k: formal[k] for k in ("blocks", "rounds", "noise_floor")} if locked else confirm_settings,
         "acceptance": acceptance.strip(),
         "tags": sorted({t.strip() for t in (tags or []) if t.strip()}),
+        "baseline_version": pin.get("version"),
         "baseline_commit": pin["development"],
         "host_commit": pin["host"],
         "created_by": author,
@@ -549,6 +583,58 @@ def _git_atomic_commit_push(repo_root, hub_root, mutate_fn, *, commit_message, r
     return dict(result, atomic_pushed=True, remote=remote, branch=target_branch)
 
 
+def active_verifications(base):
+    return {v["submission_id"]: v for v, _ in _iter_json(base / "verification_claims")
+            if not is_claim_expired(v)}
+
+
+@contextmanager
+def verification_lease(submission_id, owner, *, hours=6, hub_root=None):
+    """A successful fast-forward push is required before the first NPU operation."""
+    base = Path(hub_root or HUB)
+    repo = base.parent
+    sid = node.sanitize_id(submission_id, "submission_id")
+    if hours <= 0:
+        raise ValueError("复验租期必须为正数")
+    # One path per attempt. A late release can never remove the successor's lease.
+    path = base / "verification_claims" / f"{sid}__{uuid.uuid4().hex}.json"
+
+    def acquire(root):
+        load_submission(sid, root)
+        current = active_verifications(root).get(sid)
+        if current:
+            raise ValueError(f"{sid} 正在复验，持有至 {current['expires_at']}")
+        expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
+        claim = dict(submission_id=sid, owner=owner, expires_at=expiry.isoformat())
+        _write_atomic(path, claim)
+        return claim, [path]
+
+    lease = _git_atomic_commit_push(repo, base, acquire, commit_message=lambda _: f"Claim verification {sid}")
+    result = {}
+    try:
+        yield result
+    finally:
+        # Publish the result and release together. Never reset measured results on push failure.
+        paths = [path]
+        if result.get("verify_id"):
+            paths.append(base / "verifications" / f"{sid}__{result['verify_id']}.json")
+            for name in ("report.json", "REPORT.md"):
+                report = base / "submissions" / sid / name
+                if report.is_file():
+                    paths.append(report)
+        path.unlink()
+        rel = [str(p.relative_to(repo)) for p in paths]
+        git = ["git", "-C", repo]
+        subprocess.run([*git, "add", "-A", "--", *rel], check=True)
+        subprocess.run([*git, "commit", "--only", "-qm", f"Release verification {sid}", "--", *rel], check=True)
+        branch = lease["branch"]
+        push = [*git, "push", "origin", f"HEAD:{branch}"]
+        if subprocess.run(push, capture_output=True).returncode:
+            # Another server may have published unrelated work during measurement.
+            subprocess.run([*git, "pull", "--rebase", "origin", branch], check=True)
+            subprocess.run(push, check=True)
+
+
 def claim_task(
     task_id,
     *,
@@ -563,6 +649,8 @@ def claim_task(
     """Claim a task. Mode A writes a single shared hub/locks/<task_id>.json for Git conflict safety."""
     base = ensure_layout(hub_root)
     task = get_task(task_id, base)
+    if task.get("baseline_version") or catalog.read("baseline").get("version"):
+        check_baseline(task)
     if task["status"] in ("promoted", "closed"):
         raise ValueError(f"任务 {task_id} 已结束（{task['status']}），请新建任务")
     if lease_hours <= 0:
@@ -943,6 +1031,7 @@ def publish_submission(
     sid = node.sanitize_id(submission_id, "submission_id")
     task = get_task(task_id, base)
     author = _normalize_identity(author or node.identity())
+    check_baseline(task)
     check_task_owner(task, author, base, claim_id=claim_id)
 
     run = Path(run_dir)
@@ -1191,6 +1280,8 @@ def validate_verification_record(record, submission):
     if record.get("schema_version", 1) >= 2 and workload_sha256(record["workload"]) != record["workload_sha256"]:
         raise ValueError(f"验证记录 {record['verify_id']} 的 Workload 哈希校验失败")
     if record.get("schema_version", 1) >= 3:
+        if any(record[k] != submission[k] for k in ("task_id", "base_commit", "host_commit", "flag")):
+            raise ValueError("验证记录与提交的任务、基线或开关不一致")
         author = submission["author"]
         verifier = record["verifier"]
         expected_indep = (verifier["node_id"] != author["node_id"]) or (
@@ -1261,7 +1352,9 @@ def record_verification(
             "noise_floor": plan["noise_floor"],
         }
     )
-    assert_workload_matches(task, wl, context="独立验证")
+    assert_workload_matches(task, wl, context="独立验证", formal=True)
+    if scenario(wl) != scenario(submission["workload"]):
+        raise ValueError("复验场景与提交不一致")
 
     path = base / "verifications" / f"{sid}__{vid}.json"
     if path.exists():
@@ -1358,34 +1451,15 @@ def compare_task(task_id, hub_root=None):
     hw_tags = set()
     for sub in subs:
         sid = sub["submission_id"]
-        if task.get("workload_locked") and sub.get("workload_sha256") != task["workload_sha256"]:
-            raise ValueError(f"提交 {sid} 的 Workload 与竞争任务 {task_id} 锁定契约不一致")
-        sub_verifs = []
-        for v in by_sub.get(sid, []):
-            validate_verification_record(v, sub)
-            if task.get("workload_locked") and v.get("workload_sha256") != task["workload_sha256"]:
-                raise ValueError(f"验证记录 {v['verify_id']} 的 Workload 与竞争任务 {task_id} 不一致")
-            sub_verifs.append(v)
+        sub_verifs = by_sub.get(sid, [])
+        assessment = evaluate_submission(sub, sub_verifs, task)
         indep = [v for v in sub_verifs if v["independent"]]
         primary = sub["workload"]["primary"]
         for v in sub_verifs:
             hw_tags.add((v["verifier"]["node_id"], v.get("hardware_tag", "")))
 
-        def best_gain(records, metric=primary):
-            scored = [
-                r["gains"][metric]
-                for r in records
-                if isinstance(r.get("gains"), dict) and metric in r["gains"]
-            ]
-            return max(scored) if scored else None
-
-        indep_pass = [v for v in indep if v["verdict"] == "review_signal"]
-        indep_l4 = [v for v in indep if v.get("attribution_verdict") == "verified_faster"]
-        indep_fail = [
-            v
-            for v in indep
-            if v["verdict"] in ("reject_tokens", "regression", "patch_regression", "patch_tokens")
-        ]
+        gains = assessment["gains"]
+        confirmed = assessment["confirmed"]
         rows.append(
             {
                 "submission_id": sid,
@@ -1405,14 +1479,13 @@ def compare_task(task_id, hub_root=None):
                     else None
                 ),
                 "independent_verifications": len(indep),
-                "independent_review_signals": len(indep_pass),
-                "independent_verified_faster": len(indep_l4),
-                "independent_failures": len(indep_fail),
-                "best_independent_gain": best_gain(indep),
-                "best_independent_p": min(
-                    (v["sign_test_p"] for v in indep if v.get("sign_test_p") is not None),
-                    default=None,
-                ),
+                "stage": assessment["stage"],
+                "failures": assessment["failures"],
+                "independent_review_signals": len(assessment["signals"]),
+                "independent_verified_faster": len(confirmed),
+                "independent_failures": sum(_failed(v) for v in indep),
+                "median_independent_gain": statistics.median(gains) if gains else None,
+                "gain_samples": len(gains),
                 "verifications": [
                     {
                         "verify_id": v["verify_id"],
@@ -1430,12 +1503,9 @@ def compare_task(task_id, hub_root=None):
         )
 
     def sort_key(r):
-        return (
-            r["independent_verified_faster"] > 0,
-            r["independent_review_signals"] > 0 and r["independent_failures"] == 0,
-            r["best_independent_gain"] if r["best_independent_gain"] is not None else -999.0,
-            r["dev_primary_gain"] if r["dev_primary_gain"] is not None else -999.0,
-        )
+        rank = {"promote": 4, "attest": 3, "retest": 2, "verify": 1, "revise": 0}
+        gain = r["median_independent_gain"]
+        return rank[r["stage"]], gain if gain is not None else float("-inf"), r["gain_samples"]
 
     rows.sort(key=sort_key, reverse=True)
     distinct_nodes = {n for n, _ in hw_tags}
@@ -1448,6 +1518,7 @@ def compare_task(task_id, hub_root=None):
         "workload": task["workload"],
         "workload_sha256": task.get("workload_sha256"),
         "workload_locked": task.get("workload_locked", False),
+        "confirmation": task.get("confirmation"),
         "primary": task["workload"]["primary"],
         "submissions_count": len(rows),
         "cross_node_warning": (
@@ -1461,7 +1532,7 @@ def compare_task(task_id, hub_root=None):
 
 def _failed(v):
     return (bool(v.get("mismatches_count"))
-            or v["verdict"] in ("reject_tokens", "regression", "patch_regression", "patch_tokens")
+            or v.get("verdict") in ("reject_tokens", "regression", "patch_regression", "patch_tokens")
             or v.get("attribution_verdict") in ("correctness_failed", "not_activated"))
 
 
@@ -1469,31 +1540,51 @@ def _significant(v):
     return v.get("sign_test_p") is not None and 0 <= v["sign_test_p"] <= 0.05
 
 
+def evaluate_submission(sub, records, task, *, allow_self=False):
+    """One evidence gate for ranking, promotion, planning and attribution of credit."""
+    assert_workload_matches(task, sub["workload"], context="提交")
+    if sub["base_commit"] != task["baseline_commit"] or sub["host_commit"] != task["host_commit"]:
+        raise ValueError("提交和任务基线不一致")
+    failures = []
+    if _failed(sub.get("dev_result") or {}):
+        failures.append("dev_result")
+    independent = []
+    for v in records:
+        validate_verification_record(v, sub)
+        if scenario(v["workload"]) != scenario(sub["workload"]):
+            raise ValueError("复验场景与提交不一致")
+        # A historical two-block screen still contributes negative evidence.
+        if v["workload"]["blocks"] >= 5 or v["workload_sha256"] != task.get("workload_sha256"):
+            assert_workload_matches(task, v["workload"], context="独立验证", formal=True)
+        if _failed(v):
+            failures.append(v["verify_id"])
+        if v["independent"] or allow_self:
+            independent.append(v)
+    signals = [v for v in independent if v["verdict"] == "review_signal"]
+    strong = [v for v in signals if _significant(v) and v["workload"]["blocks"] >= 5]
+    confirmed = [v for v in strong if v.get("attribution_verdict") == "verified_faster"]
+    if failures:
+        stage, confirmed = "revise", []
+    elif confirmed:
+        stage = "promote"
+    elif any(not v.get("attribution_verdict") for v in strong):
+        stage = "attest"
+    else:
+        stage = "retest" if independent else "verify"
+    primary = sub["workload"]["primary"]
+    gains = [(v.get("gains") or {}).get(primary) for v in confirmed]
+    return dict(stage=stage, failures=failures, signals=signals, confirmed=confirmed,
+                gains=[g for g in gains if isinstance(g, (int, float))])
+
+
 def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True):
     sub, patch = load_submission(submission_id, base)
     task = get_task(sub["task_id"], base)
-    if task.get("workload_locked") and sub.get("workload_sha256") != task["workload_sha256"]:
-        raise ValueError(f"提交 {submission_id} 的 Workload 与竞争任务锁定契约不一致，禁止晋升")
-
-    verifs = []
-    for v in list_verifications(submission_id=submission_id, hub_root=base):
-        validate_verification_record(v, sub)
-        if task.get("workload_locked") and v.get("workload_sha256") != task["workload_sha256"]:
-            raise ValueError(f"验证记录 {v['verify_id']} 的 Workload 与任务锁定契约不一致")
-        verifs.append(v)
-
-    failures = [v["verify_id"] for v in verifs if _failed(v)]
-    if (sub.get("dev_result") or {}).get("attribution_verdict") == "correctness_failed":
-        failures.append("dev_result")
-    if failures:
-        raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {failures}，禁止晋升，请复核")
-    signals = [
-        v for v in verifs
-        if (allow_self or v["independent"]) and v["verdict"] == "review_signal"
-    ]
-    passing = signals
-    if require_l4:
-        passing = [v for v in signals if v.get("attribution_verdict") == "verified_faster" and _significant(v)]
+    records = list_verifications(submission_id=submission_id, hub_root=base)
+    result = evaluate_submission(sub, records, task, allow_self=allow_self)
+    if result["failures"]:
+        raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {result['failures']}，禁止晋升，请复核")
+    passing = result["confirmed" if require_l4 else "signals"]
     if not passing:
         requirement = "verified_faster（含 L4 归因）" if require_l4 else "review_signal"
         raise ValueError(f"提交 {submission_id} 未满足晋升门槛：需要独立的 {requirement}")
@@ -1526,6 +1617,7 @@ def promote_submission(
         raise ValueError(f"registry/local.json 已存在 {item_id} 或开关 {sub['flag']}")
     entry = {
         "id": item_id,
+        "base_commit": sub["base_commit"],
         "phase": sub["phase"],
         "target": sub["target"],
         "method": sub["method"],
@@ -1634,7 +1726,7 @@ def _opportunity_key(opp):
         return " ".join(value.casefold().split())
 
     return (opp["phase"], norm(opp["target"]).removeprefix("vllm_ascend/"),
-            norm(opp.get("method", "")), norm(opp["hypothesis"]), workload_sha256(opp["workload"]))
+            norm(opp.get("method", "")), norm(opp["hypothesis"]), canonical_sha256(scenario(opp["workload"])), opp.get("baseline_commit"))
 
 
 def _preferred_opportunities(opps):
@@ -1732,6 +1824,7 @@ def create_opportunity(
         "workload": norm_wl,
         "workload_sha256": workload_sha256(norm_wl),
         "tags": sorted({t.strip() for t in (tags or []) if t.strip()}),
+        "baseline_version": pin.get("version"),
         "baseline_commit": pin["development"],
         "host_commit": pin["host"],
         "author": norm_author,
@@ -1859,6 +1952,7 @@ def claim_opportunity(
     """Claim an opportunity from the pool, creating or joining its linked task in one step."""
     base = ensure_layout(hub_root)
     opp = get_opportunity(opportunity_id, base)
+    check_baseline(opp)
     check_phase(opp["phase"], opp["workload"]["phase"], "机会 Workload")
     if opp["status"] in ("dismissed", "completed"):
         raise ValueError(f"优化机会 {opportunity_id} 已结束（{opp['status']}），无法认领")
@@ -2054,29 +2148,13 @@ def validate_review_record(record, submission):
         raise ValueError(f"审查记录 {record['review_id']} 绑定校验失败（疑似被篡改）")
 
 
-def _submission_stage(sub, records, base):
-    if (sub.get("dev_result") or {}).get("attribution_verdict") == "correctness_failed":
-        return "revise"
+def _assessment(sub, records, task, base):
     try:
-        for v in records:
-            validate_verification_record(v, sub)
-    except (ValueError, KeyError, TypeError):
-        return "inspect"
-    if any(_failed(v) for v in records):
-        return "revise"
-    independent = [v for v in records if v["independent"]]
-    if not independent:
-        return "verify"
-    signals = [v for v in independent if v["verdict"] == "review_signal" and _significant(v)]
-    if any(v.get("attribution_verdict") == "verified_faster" for v in signals):
-        try:
-            load_submission(sub["submission_id"], base)
-        except ValueError:
-            return "inspect"
-        return "promote"
-    if any(not v.get("attribution_verdict") for v in signals):
-        return "attest"
-    return "retest"
+        if records:
+            sub, _ = load_submission(sub["submission_id"], base)
+        return evaluate_submission(sub, records, task)
+    except (ValueError, KeyError, TypeError, OSError):
+        return dict(stage="inspect", gains=[], signals=[], confirmed=[])
 
 
 def _directions(sub, task):
@@ -2195,10 +2273,10 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
 
         sub_verifs = [v for v in verifs_by_sub.get(sid, []) if v["patch_sha256"] == sub["patch_sha256"]]
         indep = [v for v in sub_verifs if v["independent"]]
-        primary = sub["workload"]["primary"]
-        if any(v["verdict"] == "review_signal" for v in indep):
+        result = _assessment(sub, verifs_by_sub.get(sid, []), tasks_by_id.get(sub["task_id"], {}), base)
+        if result["signals"]:
             dp["independent_review_signals"] += 1
-        stage = _submission_stage(sub, verifs_by_sub.get(sid, []), base)
+        stage = result["stage"]
         for direction in _directions(sub, tasks_by_id.get(sub["task_id"], {})):
             for role in (dp, ip):
                 counts = role["by_direction"].setdefault(direction, {"effective": 0, "evaluated": 0})
@@ -2208,10 +2286,8 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
             dp["verified_faster"] += 1
         if tasks_by_id.get(sub["task_id"], {}).get("promoted_submission") == sid:
             dp["promoted"] += 1
-        for v in indep:
-            gain_val = (v.get("gains") or {}).get(primary)
-            if isinstance(gain_val, (int, float)):
-                dp["_gains"].append(gain_val)
+        if result["gains"]:
+            dp["_gains"].append(statistics.median(result["gains"]))
 
         # Implementation quality evaluated on independent verifications (or dev_result if no indep yet)
         eval_records = indep or ([sub["dev_result"]] if sub.get("dev_result") else [])
@@ -2226,7 +2302,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
                 "patch_inconclusive",
             ):
                 ip["off_path_parity_passes"] += 1
-            if rec.get("verdict") not in ("regression", "patch_regression", "reject_tokens", "patch_tokens"):
+            if not _failed(rec):
                 ip["no_regression_count"] += 1
 
     # 4. Code review & Independent verification
@@ -2243,13 +2319,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
         cp = bucket(v.get("verifier"))["code_review_and_verification"]
         if v.get("independent"):
             cp["independent_verifications_run"] += 1
-            if v.get("verdict") in (
-                "reject_tokens",
-                "regression",
-                "patch_regression",
-                "patch_tokens",
-                "patch_shift",
-            ) or v.get("attribution_verdict") in ("not_activated", "correctness_failed"):
+            if _failed(v) or v.get("verdict") == "patch_shift":
                 cp["bugs_or_regressions_caught"] += 1
         if v.get("attribution_verdict") is not None:
             cp["l4_attestations_completed"] += 1
@@ -2358,6 +2428,7 @@ def board(hub_root=None):
     for v in verifs:
         verifs_by_sub.setdefault(v["submission_id"], []).append(v)
 
+    leases = active_verifications(base)
     pending_independent = []
     actions = []
     stages = {}
@@ -2372,7 +2443,9 @@ def board(hub_root=None):
             continue
         if task["mode"] == "solo" and sid != latest[s["task_id"]]:
             continue
-        stage = _submission_stage(s, verifs_by_sub.get(sid, []), base)
+        stage = _assessment(s, verifs_by_sub.get(sid, []), task, base)["stage"]
+        if sid in leases:
+            stage = "verifying"
         stages[sid] = stage
         actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage})
         if stage == "verify":
@@ -2409,6 +2482,7 @@ def board(hub_root=None):
             {
                 "task_id": tid,
                 "title": t["title"],
+                "baseline_version": t.get("baseline_version"),
                 "mode": t["mode"],
                 "status": t["status"],
                 "stage": stage,
@@ -2466,6 +2540,7 @@ def board(hub_root=None):
             for o in open_opps
         ],
         "tasks": task_summaries,
+        "verification_claims": list(leases.values()),
         "mode_c_verification_queue": pending_independent,
         "submission_actions": actions,
         "recent_notes": [

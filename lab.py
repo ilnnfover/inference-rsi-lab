@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import analyst
@@ -52,6 +52,7 @@ HUB_COMMANDS = {
     "verify-submission",
     "combine",
     "advance-baseline",
+    "checkout-baseline",
     "review",
     "report",
     "capabilities",
@@ -559,12 +560,14 @@ def _combination(ids, hub_root):
                 or item.get("submission_id") != sid or item.get("workload_sha256") != sub["workload_sha256"]
                 or item.get("patch_sha256") != sub["patch_sha256"] or item["flags"] != [flag]
                 or sub["base_commit"] != pin["development"] or sub["host_commit"] != pin["host"]
-                or not any(v["workload_sha256"] == sub["workload_sha256"]
-                           and v["verify_id"] in item["verifications"] for v in passed)):
+                or not any(v["verify_id"] in item["verifications"] for v in passed)):
             raise ValueError(f"{sid} 未晋升或基线、独立复验负载不匹配")
-        if workload is not None and hub.workload_sha256(workload) != sub["workload_sha256"]:
-            raise ValueError("组合必须使用相同 Workload")
-        workload = sub["workload"]
+        if workload is not None and hub.scenario(workload) != hub.scenario(sub["workload"]):
+            raise ValueError("组合必须使用相同 Workload 场景")
+        # Freeze a single conservative protocol for this new experiment.
+        workload = workload or hub.confirmation(sub["workload"])
+        for key in ("blocks", "rounds", "noise_floor"):
+            workload[key] = max(workload[key], sub["workload"][key], *(v["workload"][key] for v in passed))
         upstream = next((x for x in catalog.read("upstream") if flag in x["flags"]), None)
         owner = upstream or item
         if owner["id"] in used or owner["id"] in pin["enabled"]:
@@ -616,7 +619,7 @@ def combine(ids, run_name, devices=None, *, hub_root=None):
         return _measure_candidate(run, plan, engine, patch)
 
 
-def advance_baseline(run, workspace, evidence, *, confirm=False, hub_root=None):
+def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub_root=None):
     if not confirm:
         raise ValueError("需人工确认 --confirm")
     result = validate_result(run)
@@ -639,43 +642,132 @@ def advance_baseline(run, workspace, evidence, *, confirm=False, hub_root=None):
         records[flag] = record
     if set(records) != set(flags):
         raise ValueError("需要每个开关的组合双卡归因")
+    recipe = dict(version=share, parent=catalog.read("baseline").get("version"),
+                  base_commit=plan["environment"]["commit"], host=plan["environment"]["host_commit"],
+                  parts=parts, run=run.name, manifest=digest(run / "manifest.json"),
+                  patch_sha256=digest(run / "candidate.patch"), switches_sha256=hub.canonical_sha256(arms["B1"]),
+                  attribution_sha256=hub.canonical_sha256(records))
+    return _materialize(workspace, [recipe], hub_root, publish=share, evidence=records)
+
+
+def _version_path(version, hub_root):
+    return Path(hub_root or hub.HUB) / "baselines" / (node.sanitize_id(version, "version") + ".json")
+
+
+def _read_version(version, hub_root=None):
+    data = read(_version_path(version, hub_root))
+    checksum = data.pop("sha256")
+    if data["version"] != version or checksum != hub.canonical_sha256(data):
+        raise ValueError("共享基线清单校验失败")
+    return data
+
+
+def checkout_baseline(version, workspace, hub_root=None):
+    chain, seen = [], set()
+    while version is not None:
+        if version in seen:
+            raise ValueError("基线版本循环引用")
+        seen.add(version)
+        entry = _read_version(version, hub_root)
+        chain.append(entry)
+        version = entry["parent"]
+    return _materialize(workspace, list(reversed(chain)), hub_root)
+
+
+def _install_layer(engine, entry, overlay, hub_root):
     pin = catalog.read("baseline")
+    if (entry["parent"] != pin.get("version") or entry["base_commit"] != pin["development"]
+            or entry["host"] != pin["host"]):
+        raise ValueError("共享基线父版本或宿主不匹配")
+    parts, patches, _ = _combination([p["id"] for p in entry["parts"]], hub_root)
+    if parts != entry["parts"]:
+        raise ValueError("组合提交与共享基线不一致")
+    patch = _apply_combination(engine, parts, patches)
+    if hashlib.sha256(patch).hexdigest() != entry["patch_sha256"]:
+        raise ValueError("重建的组合与实测补丁不同")
+    # Stable author, timestamp, parent, tree and message give every node the same commit ID.
+    env = dict(os.environ)
+    for role in ("AUTHOR", "COMMITTER"):
+        env.update({f"GIT_{role}_NAME": "RSI Lab", f"GIT_{role}_EMAIL": "lab@localhost",
+                    f"GIT_{role}_DATE": "2000-01-01T00:00:00Z"})
+    tree = git(engine, "write-tree").decode().strip()
+    commit = subprocess.check_output(
+        ["git", "-C", engine, "commit-tree", tree, "-p", pin["development"],
+         "-m", f"RSI baseline {entry['version']} {entry['manifest']}"], env=env, text=True).strip()
+    if entry.get("development", commit) != commit or entry.get("tree", tree) != tree:
+        raise ValueError("重建的基线源码与共享版本不一致")
+    git(engine, "update-ref", "HEAD", commit, pin["development"])
+    entry.update(development=commit, tree=tree)
+    pin.update(development=commit, version=entry["version"])
+    overlay.mkdir()
+    local, upstream = catalog.read("local"), catalog.read("upstream")
+    for part in parts:
+        pin["enabled"].append(part["owner"])
+        if part["owner"] == part["id"]:
+            next(x for x in local if x["id"] == part["id"])["patch_only"] = False
+        else:
+            local = [x for x in local if x["id"] != part["id"]]
+            keys = next(x for x in upstream if x["id"] == part["owner"])["flags"]
+            keys.insert(0, keys.pop(keys.index(part["flag"])))
+    for name, data in (("baseline", pin), ("local", local), ("upstream", upstream),
+                       ("rejected", catalog.read("rejected"))):
+        save(overlay / f"{name}.json", data)
+    catalog.REGISTRY = overlay
+    catalog.audit(engine, HOST)
+    if hub.canonical_sha256(catalog.switches()) != entry["switches_sha256"]:
+        raise ValueError("新基线开关与实测组合不一致")
+    return pin
+
+
+def _materialize(workspace, chain, hub_root, *, publish=None, evidence=None):
+    original = catalog.REGISTRY
+    pin = catalog.read("baseline")
+    if publish is not None:
+        path = _version_path(publish, hub_root)
+        if path.exists():
+            raise ValueError(f"共享版本已存在 {publish}")
+        if original.parent.name == ".git" and not pin.get("version"):
+            raise ValueError("本机私有基线不能作为共享父版本")
     dest = node.workspace_engine(workspace, NODE_CFG).parent
     dest.mkdir(parents=True, exist_ok=False)
     try:
         engine = node.prepare_workspace(workspace, pin, cfg=NODE_CFG, seed_repo=ENGINE)
-        if _apply_combination(engine, parts, patches) != (run / "candidate.patch").read_bytes():
-            raise ValueError("重建的组合与实测补丁不同")
-        git(engine, "-c", "user.name=RSI Lab", "-c", "user.email=lab@localhost",
-            "commit", "--allow-empty", "-qm", f"Local baseline from {run.name}")
-        pin["development"] = git(engine, "rev-parse", "HEAD").decode().strip()
-        overlay = engine / ".git/registry"
-        overlay.mkdir()
-        local, upstream = catalog.read("local"), catalog.read("upstream")
-        for part in parts:
-            pin["enabled"].append(part["owner"])
-            if part["owner"] == part["id"]:
-                next(x for x in local if x["id"] == part["id"])["patch_only"] = False
-            else:
-                local = [x for x in local if x["id"] != part["id"]]
-                keys = next(x for x in upstream if x["id"] == part["owner"])["flags"]
-                keys.insert(0, keys.pop(keys.index(part["flag"])))
-        for name, data in (("baseline", pin), ("local", local), ("upstream", upstream),
-                           ("rejected", catalog.read("rejected"))):
-            save(overlay / f"{name}.json", data)
-        original = catalog.REGISTRY
-        try:
-            catalog.REGISTRY = overlay
-            catalog.audit(engine, HOST)
-            if catalog.switches() != arms["B1"]:
-                raise ValueError("新基线开关与实测组合不一致")
-        finally:
-            catalog.REGISTRY = original
-        save(dest / "baseline-source.json", dict(run=run.name, evidence=records, combination=parts))
-        return dict(workspace=workspace, development=pin["development"], enabled=pin["enabled"])
+        for index, entry in enumerate(chain):
+            name = "registry" if index == len(chain) - 1 else f"registry-{index}"
+            pin = _install_layer(engine, entry, engine / ".git" / name, hub_root)
+        save(dest / "baseline-source.json", dict(source=chain[-1], evidence=evidence))
+        if publish:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            save(path, dict(chain[-1], sha256=hub.canonical_sha256(chain[-1])))
+        return dict(workspace=workspace, version=pin["version"], development=pin["development"], enabled=pin["enabled"])
     except Exception:
         shutil.rmtree(dest)
         raise
+    finally:
+        catalog.REGISTRY = original
+
+
+def _select_workspace(workspace):
+    global ENGINE
+    ENGINE = node.workspace_engine(workspace, NODE_CFG)
+    overlay = ENGINE / ".git/registry"
+    if not overlay.is_dir():
+        return
+    pin = read(overlay / "baseline.json")
+    if pin.get("version"):
+        recipe = _read_version(pin["version"])
+        if recipe["development"] != pin["development"]:
+            raise ValueError("工作区版本与共享清单不匹配")
+        # Include newer promotions made on this version without changing enabled switches.
+        local = read(overlay / "local.json")
+        known = {item["id"] for item in local}
+        additions = [item for item in catalog.read("local") if item["id"] not in known
+                     and item.get("base_commit") == pin["development"] and item.get("patch_only")]
+        if additions:
+            hub._write_atomic(overlay / "local.json", local + additions)
+    catalog.REGISTRY = overlay
+    if pin.get("version") and hub.canonical_sha256(catalog.switches()) != recipe["switches_sha256"]:
+        raise ValueError("工作区开关与共享基线不一致")
 
 
 def verify_submission(
@@ -697,30 +789,33 @@ def verify_submission(
         raise ValueError(
             f"提交基线与当前仓库锁定基线不一致: sub=({sub['base_commit']},{sub['host_commit']})"
         )
-    wl = sub["workload"]
+    hub.check_baseline(task)
+    wl = hub.confirmation(sub["workload"], task.get("confirmation"))
     if task.get("workload_locked"):
-        hub.assert_workload_matches(task, wl, context="提交")
-        if blocks is not None and blocks != task["workload"]["blocks"]:
+        hub.assert_workload_matches(task, sub["workload"], context="提交")
+        if blocks is not None and blocks != wl["blocks"]:
             raise ValueError(
-                f"竞争任务 {task['task_id']} 已锁定 Workload，禁止覆盖 --blocks（锁定值 {task['workload']['blocks']}）"
+                f"竞争任务 {task['task_id']} 已锁定 Workload，禁止覆盖 --blocks（锁定值 {wl['blocks']}）"
             )
-        if rounds is not None and rounds != task["workload"]["rounds"]:
+        if rounds is not None and rounds != wl["rounds"]:
             raise ValueError(
-                f"竞争任务 {task['task_id']} 已锁定 Workload，禁止覆盖 --rounds（锁定值 {task['workload']['rounds']}）"
+                f"竞争任务 {task['task_id']} 已锁定 Workload，禁止覆盖 --rounds（锁定值 {wl['rounds']}）"
             )
     verifier = node.identity(NODE_CFG, agent=agent)
-    verify_id = node.sanitize_id(
-        run_name or f"v-{verifier['node_id']}-{verifier['agent_id']}-{submission_id}"[:64],
-        "verify_id",
-    )
+    default = f"v-{verifier['node_id']}-{verifier['agent_id']}-{submission_id}"
+    if len(default) > 64:
+        default = default[:47] + "-" + hashlib.sha256(default.encode()).hexdigest()[:16]
+    verify_id = node.sanitize_id(run_name or default, "verify_id")
     run = RUNS / verify_id
     if run.exists():
         raise ValueError(f"本地实验目录已存在，请用 --run 指定新编号: {run}")
     run.mkdir(parents=True, exist_ok=False)
 
-    ws_id = node.sanitize_id(f"verify-{verify_id}"[:64], "workspace")
-    ws_engine = node.prepare_workspace(ws_id, pin, cfg=NODE_CFG, seed_repo=ENGINE, replace=True)
+    root = Path(NODE_CFG["workspaces_dir"]).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    workspace = Path(tempfile.mkdtemp(prefix=f"verify-{verify_id[:40]}-", dir=root))
     try:
+        ws_engine = node.prepare_workspace(workspace.name, pin, cfg=NODE_CFG, seed_repo=ENGINE)
         chosen_blocks = blocks if blocks is not None else wl["blocks"]
         chosen_rounds = rounds if rounds is not None else wl["rounds"]
         chosen_devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
@@ -740,13 +835,14 @@ def verify_submission(
             "node": verifier,
             "task_id": sub["task_id"],
             "verification_of": sub["submission_id"],
+            "workspace": workspace.name,
             "submission_patch_sha256": sub["patch_sha256"],
             "baseline": catalog.switches(),
             "order": schedule(chosen_blocks),
         }
         if wl.get("decode_steps") is not None:
             plan["decode_steps"] = wl["decode_steps"]
-        hub.assert_workload_matches(task, plan, context="独立验证")
+        hub.assert_workload_matches(task, plan, context="独立验证", formal=True)
         save(run / "inventory.json", catalog.audit(ws_engine, HOST))
         plan["environment"] = snapshot(plan, engine=ws_engine, host=HOST)
         save(run / "plan.json", plan)
@@ -805,8 +901,8 @@ def verify_submission(
             )
         raise
     finally:
-        if not keep_workspace and ws_engine.parent.exists():
-            shutil.rmtree(ws_engine.parent, ignore_errors=True)
+        if not keep_workspace:
+            shutil.rmtree(workspace)
 
 
 def finish(run, plan):
@@ -971,7 +1067,11 @@ def submit_run(
     run = RUNS / run_name
     active_engine = Path(engine) if engine else ENGINE
     plan = read(run / "plan.json")
-    if plan.get("combination") or (active_engine / ".git/registry").is_dir():
+    pin = catalog.read("baseline")
+    if pin.get("version") and (git(active_engine, "rev-parse", "HEAD").decode().strip() != pin["development"]
+                               or plan.get("environment", {}).get("commit") != pin["development"]):
+        raise ValueError("工作区与实验的共享基线不一致")
+    if plan.get("combination") or ((active_engine / ".git/registry").is_dir() and not pin.get("version")):
         raise ValueError("组合和本机研发基线实验不能作为原始基线单项提交")
     change = read(run / "change.json")
     author = node.identity(
@@ -1206,6 +1306,9 @@ def _dispatch_hub(argv):
     p_tc.add_argument("--rounds", type=int)
     p_tc.add_argument("--blocks", type=int)
     p_tc.add_argument("--noise-floor", type=float)
+    p_tc.add_argument("--confirm-blocks", type=int)
+    p_tc.add_argument("--confirm-rounds", type=int)
+    p_tc.add_argument("--confirm-noise-floor", type=float)
     p_tc.add_argument("--lock-workload", action="store_true", help="即使为 solo 任务也锁定 Workload")
     p_tc.add_argument("--tags", nargs="*", default=[])
     p_tc.add_argument("--agent")
@@ -1297,18 +1400,32 @@ def _dispatch_hub(argv):
     combo.add_argument("ids", nargs="+")
     combo.add_argument("--run", required=True)
     combo.add_argument("--devices")
+    combo.add_argument("--workspace")
     advance = sub.add_parser("advance-baseline", help="确认组合并创建可选的本机研发基线")
     advance.add_argument("run")
     advance.add_argument("--workspace", required=True)
     advance.add_argument("--evidence", nargs="+", type=Path, required=True)
     advance.add_argument("--confirm", action="store_true")
+    advance.add_argument("--share", metavar="VERSION", help="在 hub/baselines 创建可共享清单")
+    advance.add_argument("--from-workspace", help="组合实测所用的父版本工作区")
+    checkout = sub.add_parser("checkout-baseline", help="在新工作区重建指定版本，保留原基线")
+    checkout.add_argument("version")
+    checkout.add_argument("--workspace", required=True)
+    for command in (p_oa, p_ob, p_tc):
+        command.add_argument("--workspace")
 
     p_vs = sub.add_parser("verify-submission", help="模式C：在本机干净基线与独立 NPU 上复验他人提交")
     p_vs.add_argument("submission_id")
     p_vs.add_argument("--run", dest="run_name")
     p_vs.add_argument("--devices")
+    p_vs.add_argument("--workspace")
     p_vs.add_argument("--blocks", type=int)
     p_vs.add_argument("--rounds", type=int)
+    leases = p_vs.add_mutually_exclusive_group()
+    leases.add_argument("--claim", action="store_true", help="通过 Git 认领复验（默认）")
+    leases.add_argument("--parallel", action="store_true", help="显式允许独立并行复验，手工同步结果")
+    leases.add_argument("--local-only", action="store_true", help="离线复验，手工同步结果")
+    p_vs.add_argument("--lease-hours", type=float, default=6)
     _add_identity_args(p_vs)
     p_vs.add_argument("--keep-workspace", action="store_true")
 
@@ -1377,6 +1494,10 @@ def _dispatch_hub(argv):
     p_sync.add_argument("--no-fetch", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.cmd == "advance-baseline" and args.from_workspace:
+        _select_workspace(args.from_workspace)
+    elif args.cmd in ("task", "opp", "verify-submission", "submit", "combine") and getattr(args, "workspace", None):
+        _select_workspace(args.workspace)
     if args.cmd == "node":
         if args.action == "init":
             updates = {
@@ -1535,12 +1656,6 @@ def _dispatch_hub(argv):
             )
     elif args.cmd == "task":
         if args.action == "create":
-            if args.mode == "competitive" and (args.blocks is None or args.blocks < 5):
-                print(
-                    "竞争任务锁定组数。默认 2 组仅供初筛（最小 p=0.25）。若计划确认，请在创建时"
-                    "指定 --blocks 5 或更多（5 组全胜 p=0.03125），勿事后追加。",
-                    file=sys.stderr,
-                )
             workload = {
                 k: getattr(args, k)
                 for k in ("batch", "input_len", "output_len", "decode_steps", "primary", "rounds", "blocks", "noise_floor")
@@ -1560,6 +1675,8 @@ def _dispatch_hub(argv):
                     tags=args.tags,
                     author=node.identity(NODE_CFG, agent=args.agent),
                     lock_workload=args.lock_workload,
+                    confirm_settings={k: getattr(args, "confirm_" + k) for k in ("blocks", "rounds", "noise_floor")
+                                      if getattr(args, "confirm_" + k) is not None},
                 )
             )
         elif args.action == "list":
@@ -1682,7 +1799,9 @@ def _dispatch_hub(argv):
         _print_json(combine(args.ids, args.run, args.devices))
     elif args.cmd == "advance-baseline":
         run = RUNS / node.sanitize_id(args.run, "run")
-        _print_json(advance_baseline(run, args.workspace, args.evidence, confirm=args.confirm))
+        _print_json(advance_baseline(run, args.workspace, args.evidence, confirm=args.confirm, share=args.share))
+    elif args.cmd == "checkout-baseline":
+        _print_json(checkout_baseline(args.version, args.workspace))
     elif args.cmd == "verify-submission":
         ver_cfg = dict(NODE_CFG)
         if args.model_provider:
@@ -1694,17 +1813,16 @@ def _dispatch_hub(argv):
         orig_cfg = NODE_CFG
         try:
             globals()["NODE_CFG"] = ver_cfg
-            _print_json(
-                verify_submission(
-                    args.submission_id,
-                    run_name=args.run_name,
-                    devices=args.devices,
-                    blocks=args.blocks,
-                    rounds=args.rounds,
-                    agent=args.agent,
-                    keep_workspace=args.keep_workspace,
-                )
+            lease = nullcontext({}) if args.local_only or args.parallel else hub.verification_lease(
+                args.submission_id, node.identity(ver_cfg, agent=args.agent), hours=args.lease_hours
             )
+            with lease as result:
+                record = verify_submission(
+                    args.submission_id, run_name=args.run_name, devices=args.devices, blocks=args.blocks,
+                    rounds=args.rounds, agent=args.agent, keep_workspace=args.keep_workspace,
+                )
+                result["verify_id"] = record["verify_id"]
+            _print_json(record)
         finally:
             globals()["NODE_CFG"] = orig_cfg
     elif args.cmd == "review":
@@ -1835,10 +1953,7 @@ def main():
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
     args = parser.parse_args()
     if args.workspace:
-        ENGINE = node.workspace_engine(args.workspace, NODE_CFG)
-        overlay = ENGINE / ".git/registry"
-        if overlay.is_dir():
-            catalog.REGISTRY = overlay
+        _select_workspace(args.workspace)
     if args.cmd in ("doctor", "inventory"):
         _print_json(doctor() if args.cmd == "doctor" else catalog.audit(ENGINE, HOST))
         return
@@ -1853,6 +1968,7 @@ def main():
             parser.error("--claim-id 需要配合 --task 使用")
         if args.task:
             task = hub.get_task(args.task)
+            hub.check_baseline(task)
             hub.check_task_owner(task, node.identity(NODE_CFG, agent=args.agent), claim_id=args.claim_id)
             if not args.use_task_workload:
                 hub.check_phase(task["phase"], args.phase, "profile")

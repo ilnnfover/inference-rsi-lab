@@ -47,8 +47,8 @@ python lab.py workspace create <ws_id>
 
 ### 模式 B：多个 Agent 竞争实现同一个优化（`mode=competitive`）
 
-1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 5 --rounds 7 ...`。**竞争任务必须指定具体阶段并自动锁定全部 9 项 Workload 参数（生成 `workload_sha256`）**。
-2. 多位 Agent（可在不同服务器）分别认领同一任务（默认原子推送），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，`submit`、`verify-submission` 与 `task compare` 全链路强制校验 Workload 一致。
+1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 5 --rounds 7 ...`。**竞争任务分别冻结初筛和正式复验参数**。场景固定，正式复验默认至少五组。创建任务时可指定 `--confirm-blocks`、`--confirm-rounds` 和 `--confirm-noise-floor`。每轮完整参数仍由 `workload_sha256` 绑定。
+2. 多位 Agent（可在不同服务器）分别认领同一任务（默认原子推送），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，提交按初筛参数校验，独立复验按正式参数校验。同一场景内只比较有效正式复验的中位收益和样本量。
 3. 各自提交候选包：`python lab.py submit <run_id> --task <task_id> --approach <approach>`（默认强制要求已完成 `verify`，通过 `binding_sha256` 与 `evidence_digests` 强绑定 `candidate.patch`、`arms.json`、`plan.json`、环境摘要、逐臂 JSONL、`manifest.json` 与 `result.json`）。
 4. 用 `python lab.py task compare <task_id>` 查看横向榜单。**跨服务器绝对收益仅作初筛排序；决赛对比须在同一台服务器、同一对 NPU 上复验。**
 5. 胜出方案获得独立复验的 `verified_faster`，且无待复核的失败或未命中记录后，执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
@@ -62,6 +62,8 @@ python lab.py workspace create <ws_id>
    ```bash
    python lab.py verify-submission <submission_id> --devices 0,1
    ```
+   默认通过 Git 认领候选，先同步并保持工作树干净。租期默认六小时，可在启动时指定 `--lease-hours`。显式多机对照用 `--parallel`，离线调试用 `--local-only`，这两种模式都需手动同步结果。
+
    框架自动校验 `patch_sha256`、`workload_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完完整 `R0/AA0/AA1/R1 + ABBA`，并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（绑定 `patch_sha256`、`environment_sha256`、`workload_sha256`、`evidence_digests`、`manifest_sha256`、`result_sha256` 与 `independent`）。
 3. 如验证结果为 `review_signal` 且 `p ≤ 0.05`，验证 Agent 另做逐卡 L4 归因并运行 `python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json`，系统将 `attribution_verdict`、`attribution_sha256` 与 `attribution_binding_sha256` 一并回写到对应 `hub/verifications/` 记录。
 
@@ -86,11 +88,13 @@ python lab.py workspace create <ws_id>
 | 释放/放弃 `task release` | 更新后的 `hub/claims/<task_id>__<claim_id>.json`、删除 `hub/locks/<task_id>.json`（solo） | `workspaces/`、`runs/` | **释放后立即 `commit` + `push`**，否则其他服务器无法接管该任务 |
 | 提交候选 `submit` | `hub/submissions/<sub_id>/{submission.json, candidate.patch, report.json, REPORT.md}`、更新后的 `hub/claims/*.json`、删除 `hub/locks/<task_id>.json` | `runs/<run>/`、`workspaces/`、`engine/` | **提交后立即 `commit` + `push`**，同步代码包与研发报告 |
 | 代码审查 `review add` | `hub/reviews/<sub_id>__<review_id>.json`、自动刷新的 `hub/submissions/<sub_id>/{report.json, REPORT.md}` | — | **审查后立即 `commit` + `push`**，纳入研发报告与能力画像 |
-| 独立验证 `verify-submission` / 归因 `attest` / `report refresh` | `hub/verifications/<sub_id>__<verify_id>.json`、自动刷新的 `hub/submissions/<sub_id>/{report.json, REPORT.md}` | `runs/<verify_run>/`（大日志、trace、JSONL） | **验证完成后立即 `commit` + `push`**（失败/退化结果也必须推送，阻止误晋升）；跑完 `attest` 后须再次推送回写结果与刷新后的报告 |
+| 独立验证 `verify-submission` / 归因 `attest` / `report refresh` | `hub/verifications/<sub_id>__<verify_id>.json`、自动刷新的 `hub/submissions/<sub_id>/{report.json, REPORT.md}` | `runs/<verify_run>/`（大日志、trace、JSONL） | 默认认领模式在释放时自动提交并推送复验结果和报告。并行、离线模式与后续 `attest`、`report refresh` 需手工推送 |
 | 晋升 `task promote` | `registry/local.json`、`hub/tasks/<task_id>.json`、关联 `hub/opportunities/*.json`、可选 `registry/rejected.json` | — | **晋升后立即 `commit` + `push`**，使全集群查重立即生效 |
 | 经验复盘 `note add` / `learn --share-note` | `hub/notes/<note_id>.json`、`.agents/skills/ascend-inference-loop/references/<run>.md` | `runs/<run>/`、`node.local.json`、`.locks/` | **复盘后 `commit` + `push`**，共享死胡同与瓶颈线索 |
 
 > 推送前若远端已更新，先执行 `python lab.py sync --pull`（`git pull --rebase`）并检查 `claim_conflicts` 为空，再执行 `git push`。
+
+共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合创建。提交并推送 `hub/baselines/<version>.json`。其他节点执行 `checkout-baseline <version> --workspace <new>`，后续开发和复验都使用对应的 `--workspace`。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
 
 ## 3. 单轮研发纪律（所有模式共用）
 

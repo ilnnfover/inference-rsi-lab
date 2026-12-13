@@ -202,7 +202,7 @@ python lab.py task transfer t-gdn-unpack --from-claim srv-a-agent1 --to-node srv
 python lab.py task renew t-gdn-unpack --claim-id srv-b-agent2 --lease-hours 24
 python lab.py task conflicts
 
-# 模式 B：多 Agent 竞争实现同一优化（mode=competitive 自动锁定全部 Workload 参数）
+# 模式 B：多 Agent 竞争实现同一优化（mode=competitive 分别锁定初筛和正式复验参数）
 python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 5 --rounds 7 --target ops/fused_moe/shared_experts.py
 python lab.py task claim t-moe-epi --approach triton-fused --workspace ws-b1 --devices 2,3
 python lab.py profile s1-d01 --task t-moe-epi --use-task-workload --workspace ws-b1 --devices 2,3
@@ -229,7 +229,7 @@ python lab.py note add n-gmm-shape --kind bottleneck --phase decode --target ops
 python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --share-note
 ```
 
-> **远端同步提醒**：`task claim` 与 `task transfer` 默认自动原子提交并推送到远端（离线单机调试可加 `--local-only`）。执行 `task create`、`task renew`、`task release`、`submit`、`verify-submission`、`attest`、`task promote` 与 `note add` 后，须立即将变更的 `hub/`、`registry/` 与 Skill 参考文件 `git commit && git push` 到远端（详见 [AGENTS.md §2 远端 Git 同步规范](AGENTS.md)）。
+> **远端同步提醒**：`task claim` 与 `task transfer` 默认自动原子提交并推送到远端（离线单机调试可加 `--local-only`）。执行 `task create`、`task renew`、`task release`、`submit`、`attest`、`task promote` 与 `note add` 后，须立即将变更的 `hub/`、`registry/` 与 Skill 参考文件 `git commit && git push` 到远端（详见 [AGENTS.md §2 远端 Git 同步规范](AGENTS.md)）。
 
 ### 三台机器如何分工
 
@@ -239,9 +239,23 @@ python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --sh
 
 诊断和发现机会时，提示词最多引用三条历史笔记或复盘，每条最多 240 字，附来源。历史只供参考。用 `capabilities --agent <id>` 查看设计和实现各自的 `by_direction`。分母 `evaluated` 只计有独立复验且能明确判定成功或失败的提交，分子 `effective` 要求显著的独立 `verified_faster` 且无失败记录。一个提交可属于多个方向，在每个方向只计一次。
 
+### 从初筛到独立复验
+
+`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认两组初筛，独立复验另起一轮，默认至少五组，沿用原轮数和噪声下限。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。旧任务无需迁移。
+
+```bash
+python lab.py task create t-gdn --title "GDN" --mode competitive --phase decode --blocks 2 \
+  --confirm-blocks 5 --confirm-rounds 7 --confirm-noise-floor 0.01
+python lab.py verify-submission sub-gdn --run verify-gdn-b --devices 0,1
+```
+
+- 默认在干净、已同步的 Git 分支上认领复验。成功推送后才准备工作区并申请设备。`board` 将候选标为 `verifying`，其他机器不会再收到该复验建议。完成时一起推送复验记录、报告和释放操作。异常退出会尝试释放，断电或网络故障时等租约过期后接手。默认租期六小时，预计时间较长时提前指定 `--lease-hours`。
+- 特意做多机对照用 `--parallel`，离线用 `--local-only`。这两种方式跳过 Git 认领和推送，需自行同步记录。每次都新建唯一工作区，`--keep-workspace` 可保留现场。归因后仍需推送更新。
+- `task compare` 和看板、画像、晋升共用判定。存在正确性失败、路径未命中或性能回退时先返工。榜单按阶段排序，再看通过正式复验和归因的收益中位数 `median_independent_gain` 与样本量 `gain_samples`。重复复验不会增加画像的有效方案数。
+
 ### 组合实测与可选研发基线
 
-选择两个或更多已晋升、仍为 `patch_only` 的提交。它们须来自相同引擎和宿主版本、同一负载，且各自在该负载下通过独立复验。按参数顺序在临时工作区应用补丁，冲突时停止。先对照无补丁源码和全部关闭的路径，再按 ABBA 比较全部关闭与全部开启。组合记录保存在本机实验目录，不写入单项成绩。
+选择两个或更多已晋升、仍为 `patch_only` 的提交。它们须来自相同引擎和宿主版本、同一推理场景，且各自在该场景下通过独立复验。组合重新冻结测量参数，取各候选有效复验及初筛设置中的较大值。按参数顺序在临时工作区应用补丁，冲突时停止。先对照无补丁源码和全部关闭的路径，再按 ABBA 比较全部关闭与全部开启。组合记录保存在本机实验目录，不写入单项成绩。
 
 ```bash
 python lab.py combine sub-gdn sub-moe --run combo01 --devices 0,1
@@ -252,4 +266,25 @@ python lab.py inventory --workspace next01
 python lab.py profile next02 --workspace next01 --phase decode --input-len 1024 --devices 0,1
 ```
 
-每份证据的 `manifest_sha256` 必须指向本次组合，`flag` 为对应开关。只有组合输出一致、无退化、主指标达到 `review_signal` 且 p ≤ 0.05、每个开关双卡命中并通过数值检查，才会创建新工作区。使用新编号，已有工作区不会被覆盖。后续 `check` 和 `verify` 也传入相同的 `--workspace`。不传该参数即可回到原基线。新基线只供本机继续实验，不能以原基线的名义提交。不会修改共享清单、推送引擎或改变服务默认配置。
+每份证据的 `manifest_sha256` 必须指向本次组合，`flag` 为对应开关。只有组合输出一致、无退化、主指标达到 `review_signal` 且 p ≤ 0.05、每个开关双卡命中并通过数值检查，才会创建新工作区。使用新编号，已有工作区不会被覆盖。后续 `check` 和 `verify` 也传入相同的 `--workspace`。不传该参数即可回到原基线。未指定 `--share` 的新基线只供本机继续实验，不能以原基线的名义提交。不会修改共享清单、推送引擎或改变服务默认配置。
+
+### 在下一台服务器继续研发
+
+通过上述验证后，给 `advance-baseline` 增加 `--share` 创建不可覆盖的版本清单。这里只共享补丁引用、来源和摘要。原始证据留在实测机器，重建不会重新测量收益。
+
+```bash
+# 服务器 A
+python lab.py advance-baseline combo01 --workspace dev-v2 --share v2 --confirm \
+  --evidence runs/combo01/gdn.json runs/combo01/moe.json
+git add hub/baselines/v2.json
+git commit -m "Share verified baseline v2"
+git push
+
+# 服务器 B
+python lab.py sync --pull
+python lab.py checkout-baseline v2 --workspace review-v2
+python lab.py inventory --workspace review-v2
+python lab.py verify-submission sub-on-v2 --workspace review-v2 --devices 0,1
+```
+
+在 A 上创建任务、认领、采集、检查、验证、提交新候选及组合时都指定 `--workspace dev-v2`，并按原流程同步任务和提交。B 使用它自己的 `--workspace review-v2`。重建按父版本顺序应用补丁，核对源码树、引擎提交、宿主和开关，版本不符时停止。要发布下一版，在 `advance-baseline` 中加 `--from-workspace dev-v2 --workspace dev-v3 --share v3`。回退时重新选择旧工作区或用新工作区重建旧版本。省略工作区即可回到仓库的原始研发基线。
