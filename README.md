@@ -147,4 +147,57 @@ attest 校验文件摘要与申报值，无法自动判读任意算子的插桩�
 
 **所有结果仅限本次进程内负载**，不自动启用、合入或替代正式验收。acceptance_passed 始终为 null。正式服务仍需按协议验证吞吐、TTFT、TPOT、质量、算力、五数据集、长窗口和成本。
 
-engine/ 为独立 Git 仓，runs/、本机虚拟环境与配置均被忽略。分享实验时另存清单和必要证据，先检查日志中的敏感数据。
+engine/、workspaces/、runs/、.locks/、node.local.json、本机虚拟环境与配置均被忽略。`hub/`、`registry/` 与 Skill 参考条目通过 Git 跨服务器同步。分享实验时另存清单和必要证据，先检查日志中的敏感数据。
+
+## 5. 多服务器、多 Agent、多 NPU 并行协作
+
+每台服务器通过本机 `node.local.json`（已 gitignore）独立配置自己的源码路径、Python 环境、模型目录、实验目录和 NPU 卡组；同机多 Agent 通过独立 `workspaces/<ws>/engine` 和进程级 `fcntl.flock` NPU 锁隔离并行；多服务器通过 Git 同步 `hub/{tasks,claims,submissions,verifications,notes}`，单实体单文件以最小化合并冲突。
+
+### 本机初始化与多 NPU 隔离
+
+```bash
+python lab.py node init \
+  --node-id srv-b --agent-id agent-decode \
+  --hardware-tag Ascend910B2 \
+  --host-vllm /path/to/vllm-partial \
+  --va-base /path/to/va-partial \
+  --runtime-python /path/to/venv/bin/python \
+  --runtime-env /path/to/venv.env \
+  --model-path /path/to/Qwen3.5-35B-A3B \
+  --npu-slots 0,1 2,3 4,5 6,7
+
+python lab.py node slots
+python lab.py workspace create ws-decode
+python lab.py doctor --workspace ws-decode
+```
+
+在多卡机器上，不同 Agent 使用各自 `--workspace` 和 `--devices`（取 `npu-smi info -m` 的逻辑号）即可并行运行，互不覆盖源码且自动防止抢卡。
+
+### 模式 A / B / C 常用命令
+
+```bash
+# 全局看板与共享优化空间探索（含上游、本地、死胡同、在研任务与待复验队列）
+python lab.py sync --pull
+python lab.py board
+python lab.py explore --phase decode
+
+# 模式 A：不同 Agent 互斥认领不同优化点（mode=solo）
+python lab.py task create t-gdn-unpack --title "Decode GDN unpack 优化" --mode solo --phase decode --target ops/gdn.py
+python lab.py task claim t-gdn-unpack --workspace ws-a --devices 0,1
+
+# 模式 B：多 Agent 竞争实现同一优化（mode=competitive，需不同 --approach）
+python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --target ops/fused_moe/shared_experts.py
+python lab.py task claim t-moe-epi --approach triton-fused --workspace ws-b1 --devices 2,3
+# 各自完成后提交，横向对比并晋升通过独立验证的胜出方案
+python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --workspace ws-b1
+python lab.py task compare t-moe-epi
+python lab.py task promote <winning_submission_id> --reject-others
+
+# 模式 C：Agent 1 开发提交，Agent 2 在另一台服务器或另一卡组独立复验
+python lab.py submit s1-d02 --task t-gdn-unpack --workspace ws-a
+python lab.py verify-submission <submission_id> --devices 4,5
+
+# 沉淀跨 Agent 共享经验与死胡同
+python lab.py note add n-gmm-shape --kind bottleneck --phase decode --target ops/fused_moe/ --title "kv=4096 时注意力占比上升" --body "..."
+python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --share-note
+```

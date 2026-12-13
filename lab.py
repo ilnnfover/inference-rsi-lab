@@ -1,18 +1,22 @@
-"""Local, file-based handoff between msAgent, Coding Agent and the experiment runner."""
+"""Local and multi-server orchestrator for msAgent, Coding Agent, and paired NPU experiments."""
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 import analyst
 import catalog
+import hub
+import node
 from alignment import validate_capture
 from evidence import (
     analyze,
@@ -29,17 +33,26 @@ from evidence import (
 )
 
 ROOT = Path(__file__).resolve().parent
-RUNS = ROOT / "runs"
+NODE_CFG = node.load_config()
+RUNS = Path(NODE_CFG["runs_dir"])
 SKILL = ROOT / ".agents/skills/ascend-inference-loop"
 EXAMPLE = ROOT / "examples/prefill"
-HOST = Path("/root/npu-stack/git/vllm-partial")
+HOST = Path(NODE_CFG["host_vllm"])
 ENGINE = Path(os.environ.get("ASCEND_QWEN_SOURCE", ROOT / "engine")).resolve()
-DEFAULT_MCP = Path("/root/.venvs/msprof-mcp/bin/python")
-MCP = Path(
-    os.environ.get(
-        "MSPROF_PYTHON", DEFAULT_MCP if DEFAULT_MCP.is_file() else ROOT / ".msagent-venv/bin/python"
-    )
-)
+DEFAULT_MCP = Path(NODE_CFG["mcp_python"])
+MCP = node.resolve_mcp_python(NODE_CFG, ROOT)
+
+HUB_COMMANDS = {
+    "node",
+    "workspace",
+    "task",
+    "submit",
+    "verify-submission",
+    "note",
+    "board",
+    "explore",
+    "sync",
+}
 
 
 def read(path):
@@ -66,9 +79,12 @@ def device_map():
     }
 
 
-def doctor():
-    rows = catalog.audit(ENGINE, HOST)
-    runtime = Path("/root/.venvs/vllm-ascend-npu/bin/python")
+def doctor(engine=None, host=None, cfg=None):
+    cfg = cfg or NODE_CFG
+    engine = Path(engine) if engine else ENGINE
+    host = Path(host) if host else HOST
+    rows = catalog.audit(engine, host)
+    runtime = Path(cfg["runtime_python"])
     versions = json.loads(
         subprocess.check_output(
             [
@@ -80,11 +96,12 @@ def doctor():
     )
     if versions["triton-ascend"] != catalog.read("baseline")["triton-ascend"]:
         raise ValueError("Triton Ascend 与固定基线不匹配")
-    pkg = ENGINE / "vllm_ascend"
+    pkg = engine / "vllm_ascend"
     files = [pkg / "_version.py", pkg / "libvllm_ascend_kernels.so", *pkg.glob("vllm_ascend_C*.so")]
     if len(files) < 3:
         raise ValueError("未发现原生扩展")
     return {
+        "node": node.identity(cfg),
         "pin": catalog.read("baseline"),
         "versions": versions,
         "registered": len(rows),
@@ -96,22 +113,24 @@ def doctor():
     }
 
 
-def snapshot(plan):
-    if git(ENGINE, "ls-files", "--others", "--exclude-standard").strip():
+def snapshot(plan, engine=None, host=None):
+    engine = Path(engine) if engine else ENGINE
+    host = Path(host) if host else HOST
+    if git(engine, "ls-files", "--others", "--exclude-standard").strip():
         raise ValueError("请先用 git add -N 标记引擎新增文件，使其进入补丁")
-    if git(HOST, "status", "--porcelain").strip():
+    if git(host, "status", "--porcelain").strip():
         raise ValueError("宿主 vLLM 工作树存在改动")
     model = Path(plan["engine"]["model"])
     weights = {p.name: [p.stat().st_size, p.stat().st_mtime_ns] for p in model.glob("*.safetensors")}
     if not weights:
         raise ValueError("缺少模型权重")
     return {
-        "source": str(ENGINE),
-        "runtime": doctor(),
+        "source": str(engine),
+        "runtime": doctor(engine=engine, host=host),
         "registry": catalog.fingerprint(),
         "code": {p.name: digest(p) for p in ROOT.glob("*.py")},
-        "commit": git(ENGINE, "rev-parse", "HEAD").decode().strip(),
-        "host_commit": git(HOST, "rev-parse", "HEAD").decode().strip(),
+        "commit": git(engine, "rev-parse", "HEAD").decode().strip(),
+        "host_commit": git(host, "rev-parse", "HEAD").decode().strip(),
         "model_files": {
             n: digest(model / n) for n in ["config.json", "tokenizer.json", "chat_template.jinja"]
         },
@@ -122,19 +141,20 @@ def snapshot(plan):
 
 
 @contextmanager
-def reference_source(plan):
+def reference_source(plan, engine=None):
     """Use the exact profiled Git tree, including no staged or local candidate files."""
+    base_engine = Path(engine) if engine else ENGINE
     environment = plan["environment"]
     commit = environment["commit"]
     with tempfile.TemporaryDirectory(prefix=".engine-ref-", dir=ROOT) as temp:
         source = Path(temp)
         subprocess.run(
-            ["git", "clone", "--quiet", "--no-local", "--no-checkout", ENGINE, source], check=True
+            ["git", "clone", "--quiet", "--no-local", "--no-checkout", base_engine, source], check=True
         )
         git(source, "checkout", "--quiet", "--detach", commit)
         extensions = environment["runtime"]["extensions"]
         for name in extensions:
-            shutil.copy2(ENGINE / "vllm_ascend" / name, source / "vllm_ascend" / name)
+            shutil.copy2(base_engine / "vllm_ascend" / name, source / "vllm_ascend" / name)
 
         def check():
             if (
@@ -149,15 +169,23 @@ def reference_source(plan):
         check()
 
 
-def execute(run, arm, plan, *, source=None):
+def execute(run, arm, plan, *, source=None, engine=None):
     devices = plan["devices"].split(",")
     if len(set(devices)) != 2 or len(devices) != 2 or not all(x.isdecimal() for x in devices):
         raise ValueError("TP2 需要两个不同的设备编号")
+    active_engine = Path(engine) if engine else ENGINE
     is_ref = arm in ("R0", "R1")
-    if is_ref != (source is not None) or (is_ref and source.resolve() == ENGINE.resolve()):
+    if is_ref != (source is not None) or (is_ref and source.resolve() == active_engine.resolve()):
         raise ValueError("无补丁对照必须独立加载")
-    source = source or ENGINE
-    env = dict(os.environ, ASCEND_QWEN_SOURCE=str(source), ASCEND_RT_VISIBLE_DEVICES=plan["devices"])
+    source = source or active_engine
+    env = dict(
+        os.environ,
+        ASCEND_QWEN_SOURCE=str(source),
+        ASCEND_VLLM_HOST=str(HOST),
+        ASCEND_RT_VISIBLE_DEVICES=plan["devices"],
+        RSI_RUNTIME_ENV=NODE_CFG["runtime_env"],
+        RSI_VLLM_PLUGINS=NODE_CFG["vllm_plugins"],
+    )
     for key in list(env):
         if key.startswith("VLLM_HUST_"):
             del env[key]
@@ -169,32 +197,40 @@ def execute(run, arm, plan, *, source=None):
     save(run / f"{arm}.settings.json", settings)
     env.update(settings["env"])
     cmd = ["bash", str(ROOT / "launch.sh"), str(run), arm]
-    start = now()
-    with (run / (arm + ".log")).open("x") as log:
-        check = subprocess.run(
-            ["npu-smi", "info"], stdout=log, stderr=subprocess.STDOUT, check=False, timeout=45
+    owner = {
+        "node_id": plan.get("node", {}).get("node_id", NODE_CFG["node_id"]),
+        "agent_id": plan.get("node", {}).get("agent_id", NODE_CFG["agent_id"]),
+        "run": run.name,
+        "arm": arm,
+    }
+    with node.acquire_devices(devices, owner, NODE_CFG["locks_dir"]):
+        start = now()
+        with (run / (arm + ".log")).open("x") as log:
+            check = subprocess.run(
+                ["npu-smi", "info"], stdout=log, stderr=subprocess.STDOUT, check=False, timeout=45
+            )
+            mapping = plan.get("environment", {}).get("runtime", {}).get("logical_to_physical", {})
+            if (
+                check.returncode
+                or any(not Path("/dev/davinci" + mapping.get(d, d)).exists() for d in devices)
+                or (mapping and not set(devices) <= mapping.keys())
+            ):
+                raise RuntimeError(f"NPU 不可用，请检查 {log.name}")
+            proc = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
+        save(
+            run / (arm + ".command.json"),
+            {
+                "cmd": cmd,
+                "start": start,
+                "end": now(),
+                "exit_code": proc.returncode,
+                "source": str(source),
+                "source_kind": "clean" if is_ref or arm == "profile" else "candidate",
+                "commit": plan.get("environment", {}).get("commit"),
+                "devices": plan["devices"],
+            },
         )
-        mapping = plan.get("environment", {}).get("runtime", {}).get("logical_to_physical", {})
-        if (
-            check.returncode
-            or any(not Path("/dev/davinci" + mapping.get(d, d)).exists() for d in devices)
-            or (mapping and not set(devices) <= mapping.keys())
-        ):
-            raise RuntimeError(f"NPU 不可用，请检查 {log.name}")
-        proc = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
-    save(
-        run / (arm + ".command.json"),
-        {
-            "cmd": cmd,
-            "start": start,
-            "end": now(),
-            "exit_code": proc.returncode,
-            "source": str(source),
-            "source_kind": "clean" if is_ref or arm == "profile" else "candidate",
-            "commit": plan.get("environment", {}).get("commit"),
-        },
-    )
-    proc.check_returncode()
+        proc.check_returncode()
 
 
 def handoff(run, raw, csv_only):
@@ -217,6 +253,13 @@ def handoff(run, raw, csv_only):
     analyst.prepare(run, ENGINE)
 
 
+def engine_config():
+    cfg = read(ROOT / "qwen35.json")
+    if NODE_CFG.get("model_path"):
+        cfg["model"] = NODE_CFG["model_path"]
+    return cfg
+
+
 def start(run, args):
     replay = args.cmd == "demo"
     phase = "prefill" if replay else args.phase
@@ -232,9 +275,15 @@ def start(run, args):
         raw = EXAMPLE
         plan.update(batch=2, rounds=3, source="双卡采集表 + 合成 A/B 测试，非模型实测")
     else:
-        plan.update(
-            engine=read(ROOT / "qwen35.json"), devices=os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
-        )
+        devices = getattr(args, "devices", None) or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
+        plan.update(engine=engine_config(), devices=devices)
+        agent_name = getattr(args, "agent", None)
+        plan["node"] = node.identity(NODE_CFG, agent=agent_name)
+        if getattr(args, "task", None):
+            hub.get_task(args.task)
+            plan["task_id"] = args.task
+        if getattr(args, "workspace", None):
+            plan["workspace"] = args.workspace
         if not 1 <= plan["batch"] <= plan["engine"]["max_num_seqs"] or plan["rounds"] < 3:
             raise ValueError("batch 或 rounds 超出范围")
         if phase == "decode":
@@ -389,6 +438,167 @@ def verify(run):
     finish(run, plan)
 
 
+def _apply_patch(engine_dir, patch_path, expected_sha):
+    patch_bytes = Path(patch_path).read_bytes()
+    if hashlib.sha256(patch_bytes).hexdigest() != expected_sha:
+        raise ValueError("提交补丁哈希校验失败")
+    if not patch_bytes:
+        return b""
+    subprocess.run(["git", "-C", engine_dir, "apply", "--check", str(patch_path)], check=True)
+    subprocess.run(["git", "-C", engine_dir, "apply", str(patch_path)], check=True)
+    untracked = [
+        line
+        for line in git(engine_dir, "ls-files", "--others", "--exclude-standard").decode().splitlines()
+        if line
+    ]
+    if untracked:
+        subprocess.run(["git", "-C", engine_dir, "add", "-N", "--", *untracked], check=True)
+    applied = git(engine_dir, "diff", "--binary", "HEAD")
+    if hashlib.sha256(applied).hexdigest() != expected_sha:
+        raise ValueError("应用补丁后的工作树 diff 与提交补丁 SHA256 不一致")
+    return applied
+
+
+def verify_submission(
+    submission_id,
+    *,
+    run_name=None,
+    devices=None,
+    blocks=None,
+    rounds=None,
+    agent=None,
+    keep_workspace=False,
+    hub_root=None,
+):
+    """Mode C: independently verify a portable submission on this server's own NPUs and clean baseline."""
+    sub, patch_path = hub.load_submission(submission_id, hub_root)
+    pin = catalog.read("baseline")
+    if sub["base_commit"] != pin["development"] or sub["host_commit"] != pin["host"]:
+        raise ValueError(
+            f"提交基线与当前仓库锁定基线不一致: sub=({sub['base_commit']},{sub['host_commit']})"
+        )
+    verifier = node.identity(NODE_CFG, agent=agent)
+    verify_id = node.sanitize_id(
+        run_name or f"v-{verifier['node_id']}-{verifier['agent_id']}-{submission_id}"[:64],
+        "verify_id",
+    )
+    run = RUNS / verify_id
+    if run.exists():
+        raise ValueError(f"本地实验目录已存在，请用 --run 指定新编号: {run}")
+    run.mkdir(parents=True, exist_ok=False)
+
+    ws_id = node.sanitize_id(f"verify-{verify_id}"[:64], "workspace")
+    ws_engine = node.prepare_workspace(ws_id, pin, cfg=NODE_CFG, seed_repo=ENGINE, replace=True)
+    try:
+        wl = sub["workload"]
+        chosen_blocks = blocks if blocks is not None else wl["blocks"]
+        chosen_rounds = rounds if rounds is not None else wl["rounds"]
+        chosen_devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
+        plan = {
+            "mode": "live",
+            "phase": wl["phase"],
+            "batch": wl["batch"],
+            "rounds": chosen_rounds,
+            "input_len": wl["input_len"],
+            "output_len": wl["output_len"],
+            "primary": wl["primary"],
+            "blocks": chosen_blocks,
+            "noise_floor": wl["noise_floor"],
+            "profile_rounds": wl.get("profile_rounds", 1 if wl["phase"] == "decode" else 5),
+            "engine": engine_config(),
+            "devices": chosen_devices,
+            "node": verifier,
+            "task_id": sub["task_id"],
+            "verification_of": sub["submission_id"],
+            "submission_patch_sha256": sub["patch_sha256"],
+            "baseline": catalog.switches(),
+            "order": schedule(chosen_blocks),
+        }
+        if wl.get("decode_steps") is not None:
+            plan["decode_steps"] = wl["decode_steps"]
+        save(run / "inventory.json", catalog.audit(ws_engine, HOST))
+        plan["environment"] = snapshot(plan, engine=ws_engine, host=HOST)
+        save(run / "plan.json", plan)
+        save(run / "diagnosis.json", sub["diagnosis"])
+        save(run / "change.json", sub["change"])
+
+        already_promoted = any(
+            item.get("submission_id") == sub["submission_id"]
+            and item.get("patch_sha256") == sub["patch_sha256"]
+            for item in catalog.read("local")
+        )
+        if already_promoted:
+            review = dict(sub["review"], reverify_promoted=True)
+        else:
+            review = catalog.review(ws_engine, sub["diagnosis"], sub["change"], plan["phase"])
+        save(run / "review.json", review)
+
+        patch = _apply_patch(ws_engine, patch_path, sub["patch_sha256"])
+        flag = sub["flag"]
+        if flag.startswith("qwen35_"):
+            config = (ws_engine / "vllm_ascend/ascend_config.py").read_text()
+            if not re.search(rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE):
+                raise ValueError("应用补丁后未找到默认关闭的 qwen35_* 开关")
+        (run / "candidate.patch").write_bytes(patch)
+        arms = {
+            "reference": plan["baseline"],
+            "B0": catalog.switches(flag, False),
+            "B1": catalog.switches(flag, True),
+        }
+        save(run / "arms.json", arms)
+        frozen = {
+            n: digest(run / n)
+            for n in ["plan.json", "diagnosis.json", "change.json", "review.json", "arms.json", "candidate.patch"]
+        }
+
+        def check():
+            if (
+                snapshot(plan, engine=ws_engine, host=HOST) != plan["environment"]
+                or git(ws_engine, "diff", "--binary", "HEAD") != patch
+                or any(digest(run / n) != h for n, h in frozen.items())
+            ):
+                raise ValueError("独立验证期间环境或补丁发生变化，终止配对")
+
+        check()
+        with reference_source(plan, engine=ws_engine) as clean_src:
+            for label in plan["order"]:
+                if label in ("R0", "R1"):
+                    execute(run, label, plan, source=clean_src, engine=ws_engine)
+                else:
+                    execute(run, label, plan, engine=ws_engine)
+                check()
+                if label != "R0" and compare(run / "R0.jsonl", run / f"{label}.jsonl", plan)["mismatches"]:
+                    break
+                if label == "R1" and baseline_check(run, plan)["verdict"] != "within_noise":
+                    break
+        finish(run, plan)
+        result = read(run / "result.json")
+        record = hub.record_verification(
+            sub,
+            verify_id=verify_id,
+            run_id=run.name,
+            verifier=verifier,
+            plan=plan,
+            result=result,
+            manifest_sha256=digest(run / "manifest.json"),
+            hub_root=hub_root,
+        )
+        return record
+    except Exception as e:
+        with (run / "failures.jsonl").open("a") as out:
+            print(
+                json.dumps(
+                    {"time": now(), "stage": "verify-submission", "error": str(e), "status": "invalid_experiment"},
+                    ensure_ascii=False,
+                ),
+                file=out,
+            )
+        raise
+    finally:
+        if not keep_workspace and ws_engine.parent.exists():
+            shutil.rmtree(ws_engine.parent, ignore_errors=True)
+
+
 def finish(run, plan):
     result = evaluate(run, plan)
     save(run / "result.json", result)
@@ -427,8 +637,6 @@ def summarize(run, plan, result):
 def validate_result(run):
     manifest = read(run / "manifest.json")
     validate_files(run, manifest)
-    # New post-measurement attribution files may live beside the manifest.
-    # The raw and agent evidence directories are sealed, including membership.
     for path in run.rglob("*"):
         name = path.relative_to(run).as_posix()
         if (
@@ -444,7 +652,7 @@ def validate_result(run):
     return result
 
 
-def learn(run, rule):
+def learn(run, rule, *, share_note=False, note_kind="insight", task_id="", agent=None, hub_root=None):
     result = validate_result(run)
     plan = read(run / "plan.json")
     if not rule or not rule.strip() or "\n" in rule:
@@ -453,9 +661,25 @@ def learn(run, rule):
     with dest.open("x") as out:
         out.write(summarize(run, plan, result) + "\n复核建议（仅供诊断）\n\n" + rule.strip() + "\n")
     print(dest)
+    if share_note:
+        diag = read(run / "diagnosis.json") if (run / "diagnosis.json").is_file() else {}
+        hub.add_note(
+            f"learn-{run.name}",
+            kind=note_kind,
+            title=f"[{result['verdict']}] {plan['phase']} batch={plan['batch']} ({run.name})",
+            body=rule.strip(),
+            phase=plan["phase"],
+            target=diag.get("target", ""),
+            task_id=task_id or plan.get("task_id", ""),
+            run_id=run.name,
+            tags=[result["verdict"], plan["phase"]],
+            evidence_refs=[f"runs/{run.name}/manifest.json#{digest(run / 'manifest.json')}"],
+            author=node.identity(NODE_CFG, agent=agent),
+            hub_root=hub_root,
+        )
 
 
-def attest(run, file):
+def attest(run, file, *, hub_root=None):
     """Independent, post-measurement L4 attestation. Never change the original verdict."""
     result = validate_result(run)
     if result["mode"] != "live" or result["mismatches"]:
@@ -492,10 +716,386 @@ def attest(run, file):
     if record["numerical_passed"] is not True:
         verdict = "correctness_failed"
     save(run / "attribution.json", {"verdict": verdict, "evidence": record, "acceptance_passed": None})
+    if (run / "plan.json").is_file():
+        plan = read(run / "plan.json")
+        if plan.get("verification_of"):
+            hub.attach_attribution(plan["verification_of"], run.name, verdict, hub_root=hub_root)
     print(verdict)
 
 
+def submit_run(
+    run_name,
+    *,
+    task_id,
+    submission_id=None,
+    approach="",
+    claim_id=None,
+    agent=None,
+    engine=None,
+    hub_root=None,
+):
+    """Publish a portable candidate bundle from a local run (pre-verify or post-verify)."""
+    run = RUNS / run_name
+    active_engine = Path(engine) if engine else ENGINE
+    plan = read(run / "plan.json")
+    change = read(run / "change.json")
+    author = node.identity(NODE_CFG, agent=agent)
+    sid = submission_id or f"{author['node_id']}-{run_name}"
+    if (run / "candidate.patch").is_file():
+        patch_bytes = (run / "candidate.patch").read_bytes()
+    else:
+        flag = change["flag"]
+        if flag.startswith("qwen35_"):
+            config = (active_engine / "vllm_ascend/ascend_config.py").read_text()
+            if not re.search(rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE):
+                raise ValueError("要求单个默认关闭的 Qwen 开关")
+        if git(active_engine, "ls-files", "--others", "--exclude-standard").strip():
+            raise ValueError("请先用 git add -N 标记引擎新增文件，使其进入补丁")
+        patch_bytes = git(active_engine, "diff", "--binary", "HEAD")
+
+    record = hub.publish_submission(
+        run,
+        submission_id=sid,
+        task_id=task_id,
+        approach=approach,
+        patch_bytes=patch_bytes,
+        author=author,
+        engine_commit=plan.get("environment", {}).get("commit"),
+        host_commit=plan.get("environment", {}).get("host_commit"),
+        hub_root=hub_root,
+    )
+    if claim_id:
+        hub.update_claim(task_id, claim_id, status="submitted", note=f"submission={record['submission_id']}", hub_root=hub_root)
+    else:
+        for c in hub.list_claims(task_id, hub_root, active_only=True):
+            if (c["owner"]["node_id"], c["owner"]["agent_id"]) == (author["node_id"], author["agent_id"]):
+                hub.update_claim(
+                    task_id,
+                    c["claim_id"],
+                    status="submitted",
+                    note=f"submission={record['submission_id']}",
+                    hub_root=hub_root,
+                )
+    return record
+
+
+def _print_json(data):
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _dispatch_hub(argv):
+    parser = argparse.ArgumentParser(prog="lab.py")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_node = sub.add_parser("node", help="管理本机服务器配置与本地 NPU 占用")
+    node_sub = p_node.add_subparsers(dest="action", required=True)
+    p_ninit = node_sub.add_parser("init", help="写入本机 node.local.json（已 gitignore）")
+    p_ninit.add_argument("--node-id")
+    p_ninit.add_argument("--agent-id")
+    p_ninit.add_argument("--host-vllm")
+    p_ninit.add_argument("--va-base")
+    p_ninit.add_argument("--runtime-python")
+    p_ninit.add_argument("--runtime-env")
+    p_ninit.add_argument("--model-path")
+    p_ninit.add_argument("--mcp-python")
+    p_ninit.add_argument("--runs-dir")
+    p_ninit.add_argument("--workspaces-dir")
+    p_ninit.add_argument("--locks-dir")
+    p_ninit.add_argument("--vllm-plugins")
+    p_ninit.add_argument("--hardware-tag")
+    p_ninit.add_argument("--npu-slots", nargs="+", help="本机可用 TP2 卡组，例如 0,1 2,3 4,5 6,7")
+    node_sub.add_parser("show", help="查看当前生效的本机节点配置")
+    node_sub.add_parser("slots", help="查看本机 NPU 映射与本地锁占用状态")
+
+    p_ws = sub.add_parser("workspace", help="管理每 Agent 独立的 vllm-ascend 引擎工作区")
+    ws_sub = p_ws.add_subparsers(dest="action", required=True)
+    p_wsc = ws_sub.add_parser("create", help="创建干净基线工作区")
+    p_wsc.add_argument("name")
+    p_wsc.add_argument("--replace", action="store_true")
+    ws_sub.add_parser("list", help="列出本机隔离工作区")
+    p_wsr = ws_sub.add_parser("remove", help="删除隔离工作区")
+    p_wsr.add_argument("name")
+    p_wsr.add_argument("--force", action="store_true")
+
+    p_task = sub.add_parser("task", help="管理共享任务（模式 A 并行 / 模式 B 竞争 / 晋升）")
+    task_sub = p_task.add_subparsers(dest="action", required=True)
+    p_tc = task_sub.add_parser("create", help="创建共享优化任务")
+    p_tc.add_argument("task_id")
+    p_tc.add_argument("--title", required=True)
+    p_tc.add_argument("--mode", choices=hub.TASK_MODES, default="solo", help="solo=模式A, competitive=模式B")
+    p_tc.add_argument("--phase", choices=["prefill", "decode", "both"], required=True)
+    p_tc.add_argument("--target", default="")
+    p_tc.add_argument("--method", default="")
+    p_tc.add_argument("--hypothesis", default="")
+    p_tc.add_argument("--acceptance", default="")
+    p_tc.add_argument("--batch", type=int)
+    p_tc.add_argument("--input-len", type=int)
+    p_tc.add_argument("--output-len", type=int)
+    p_tc.add_argument("--decode-steps", type=int)
+    p_tc.add_argument("--primary", choices=["ttft_s", "tpot_s", "input_tokens_per_s", "output_tokens_per_s"])
+    p_tc.add_argument("--rounds", type=int)
+    p_tc.add_argument("--blocks", type=int)
+    p_tc.add_argument("--tags", nargs="*", default=[])
+    p_tc.add_argument("--agent")
+
+    p_tl = task_sub.add_parser("list", help="列出任务")
+    p_tl.add_argument("--status", choices=hub.TASK_STATUSES)
+    p_tl.add_argument("--mode", choices=hub.TASK_MODES)
+    p_tl.add_argument("--phase", choices=["prefill", "decode"])
+
+    p_ts = task_sub.add_parser("show", help="查看任务详情、认领与提交")
+    p_ts.add_argument("task_id")
+
+    p_tcl = task_sub.add_parser("claim", help="认领任务（模式A互斥，模式B需说明approach）")
+    p_tcl.add_argument("task_id")
+    p_tcl.add_argument("--approach", default="")
+    p_tcl.add_argument("--claim-id")
+    p_tcl.add_argument("--workspace", default="")
+    p_tcl.add_argument("--devices", default="")
+    p_tcl.add_argument("--agent")
+
+    p_trel = task_sub.add_parser("release", help="释放或放弃任务认领")
+    p_trel.add_argument("task_id")
+    p_trel.add_argument("--claim-id", required=True)
+    p_trel.add_argument("--status", choices=["released", "abandoned", "submitted"], default="released")
+    p_trel.add_argument("--note", default="")
+
+    p_tcmp = task_sub.add_parser("compare", help="模式B/C：横向对比某任务的全部提交与独立验证结果")
+    p_tcmp.add_argument("task_id")
+
+    p_tpro = task_sub.add_parser("promote", help="将通过独立验证的胜出提交晋升至 registry/local.json")
+    p_tpro.add_argument("submission_id")
+    p_tpro.add_argument("--allow-self", action="store_true")
+    p_tpro.add_argument("--require-l4", action="store_true")
+    p_tpro.add_argument("--guard", default="")
+    p_tpro.add_argument("--reject-others", action="store_true")
+    p_tpro.add_argument("--reason", default="")
+    p_tpro.add_argument("--merged", action="store_true")
+
+    p_sub = sub.add_parser("submit", help="打包本地实验的补丁与证据为可跨机传递的候选提交")
+    p_sub.add_argument("run_name")
+    p_sub.add_argument("--task", required=True)
+    p_sub.add_argument("--id", dest="submission_id")
+    p_sub.add_argument("--approach", default="")
+    p_sub.add_argument("--claim-id")
+    p_sub.add_argument("--workspace")
+    p_sub.add_argument("--agent")
+
+    p_vs = sub.add_parser("verify-submission", help="模式C：在本机干净基线与独立 NPU 上复验他人提交")
+    p_vs.add_argument("submission_id")
+    p_vs.add_argument("--run", dest="run_name")
+    p_vs.add_argument("--devices")
+    p_vs.add_argument("--blocks", type=int)
+    p_vs.add_argument("--rounds", type=int)
+    p_vs.add_argument("--agent")
+    p_vs.add_argument("--keep-workspace", action="store_true")
+
+    p_note = sub.add_parser("note", help="记录与检索跨 Agent 共享优化经验/死胡同/瓶颈观测")
+    note_sub = p_note.add_subparsers(dest="action", required=True)
+    p_na = note_sub.add_parser("add", help="新增一条结构化共享经验")
+    p_na.add_argument("note_id")
+    p_na.add_argument("--kind", choices=hub.NOTE_KINDS, required=True)
+    p_na.add_argument("--title", required=True)
+    p_na.add_argument("--body", required=True)
+    p_na.add_argument("--phase", choices=["prefill", "decode", "both"], default="both")
+    p_na.add_argument("--target", default="")
+    p_na.add_argument("--task", default="")
+    p_na.add_argument("--run", default="")
+    p_na.add_argument("--tags", nargs="*", default=[])
+    p_na.add_argument("--evidence", nargs="*", default=[])
+    p_na.add_argument("--agent")
+    p_nl = note_sub.add_parser("list", help="列出共享经验")
+    p_nl.add_argument("--kind", choices=hub.NOTE_KINDS)
+    p_nl.add_argument("--phase", choices=["prefill", "decode"])
+    p_nl.add_argument("--target")
+    p_nl.add_argument("--query")
+
+    sub.add_parser("board", help="多服务器/多 Agent 全局研发看板（含模式A/B/C待办队列）")
+
+    p_exp = sub.add_parser("explore", help="统一探索共享优化空间（上游/本地/死胡同/提交/经验）")
+    p_exp.add_argument("--phase", choices=["prefill", "decode"])
+    p_exp.add_argument("--target")
+    p_exp.add_argument("--query")
+
+    p_sync = sub.add_parser("sync", help="查看或拉取远端 Git 协作仓最新任务与经验")
+    p_sync.add_argument("--pull", action="store_true", help="工作树干净时执行 git pull --rebase")
+    p_sync.add_argument("--no-fetch", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "node":
+        if args.action == "init":
+            updates = {
+                k: getattr(args, k)
+                for k in (
+                    "node_id",
+                    "agent_id",
+                    "host_vllm",
+                    "va_base",
+                    "runtime_python",
+                    "runtime_env",
+                    "model_path",
+                    "mcp_python",
+                    "runs_dir",
+                    "workspaces_dir",
+                    "locks_dir",
+                    "vllm_plugins",
+                    "hardware_tag",
+                    "npu_slots",
+                )
+                if getattr(args, k) is not None
+            }
+            _print_json(node.save_config(updates))
+        elif args.action == "show":
+            _print_json(node.load_config())
+        elif args.action == "slots":
+            _print_json(
+                {
+                    "node": node.identity(NODE_CFG),
+                    "configured_slots": NODE_CFG.get("npu_slots", []),
+                    "logical_to_physical": device_map(),
+                    "active_locks": node.inspect_locks(NODE_CFG["locks_dir"]),
+                }
+            )
+    elif args.cmd == "workspace":
+        if args.action == "create":
+            eng = node.prepare_workspace(
+                args.name,
+                catalog.read("baseline"),
+                cfg=NODE_CFG,
+                seed_repo=ENGINE if ENGINE.joinpath(".git").exists() else None,
+                replace=args.replace,
+            )
+            _print_json({"workspace": args.name, "engine": str(eng)})
+        elif args.action == "list":
+            _print_json(node.list_workspaces(NODE_CFG))
+        elif args.action == "remove":
+            node.remove_workspace(args.name, NODE_CFG, force=args.force)
+            _print_json({"removed": args.name})
+    elif args.cmd == "task":
+        if args.action == "create":
+            workload = {
+                k: getattr(args, k)
+                for k in ("batch", "input_len", "output_len", "decode_steps", "primary", "rounds", "blocks")
+                if getattr(args, k) is not None
+            }
+            _print_json(
+                hub.create_task(
+                    args.task_id,
+                    title=args.title,
+                    mode=args.mode,
+                    phase=args.phase,
+                    target=args.target,
+                    method=args.method,
+                    hypothesis=args.hypothesis,
+                    workload=workload,
+                    acceptance=args.acceptance,
+                    tags=args.tags,
+                    author=node.identity(NODE_CFG, agent=args.agent),
+                )
+            )
+        elif args.action == "list":
+            _print_json(hub.list_tasks(status=args.status, mode=args.mode, phase=args.phase))
+        elif args.action == "show":
+            _print_json(
+                {
+                    "task": hub.get_task(args.task_id),
+                    "claims": hub.list_claims(args.task_id),
+                    "submissions": hub.list_submissions(args.task_id),
+                    "verifications": hub.list_verifications(task_id=args.task_id),
+                }
+            )
+        elif args.action == "claim":
+            _print_json(
+                hub.claim_task(
+                    args.task_id,
+                    approach=args.approach,
+                    claim_id=args.claim_id,
+                    author=node.identity(NODE_CFG, agent=args.agent),
+                    workspace=args.workspace,
+                    devices=args.devices,
+                )
+            )
+        elif args.action == "release":
+            _print_json(hub.update_claim(args.task_id, args.claim_id, status=args.status, note=args.note))
+        elif args.action == "compare":
+            _print_json(hub.compare_task(args.task_id))
+        elif args.action == "promote":
+            _print_json(
+                hub.promote_submission(
+                    args.submission_id,
+                    allow_self=args.allow_self,
+                    require_l4=args.require_l4,
+                    guard=args.guard,
+                    reject_others=args.reject_others,
+                    reason=args.reason,
+                    merged=args.merged,
+                )
+            )
+    elif args.cmd == "submit":
+        eng = node.workspace_engine(args.workspace, NODE_CFG) if args.workspace else ENGINE
+        _print_json(
+            submit_run(
+                args.run_name,
+                task_id=args.task,
+                submission_id=args.submission_id,
+                approach=args.approach,
+                claim_id=args.claim_id,
+                agent=args.agent,
+                engine=eng,
+            )
+        )
+    elif args.cmd == "verify-submission":
+        _print_json(
+            verify_submission(
+                args.submission_id,
+                run_name=args.run_name,
+                devices=args.devices,
+                blocks=args.blocks,
+                rounds=args.rounds,
+                agent=args.agent,
+                keep_workspace=args.keep_workspace,
+            )
+        )
+    elif args.cmd == "note":
+        if args.action == "add":
+            _print_json(
+                hub.add_note(
+                    args.note_id,
+                    kind=args.kind,
+                    title=args.title,
+                    body=args.body,
+                    phase=args.phase,
+                    target=args.target,
+                    task_id=args.task,
+                    run_id=args.run,
+                    tags=args.tags,
+                    evidence_refs=args.evidence,
+                    author=node.identity(NODE_CFG, agent=args.agent),
+                )
+            )
+        elif args.action == "list":
+            _print_json(hub.list_notes(kind=args.kind, phase=args.phase, target=args.target, query=args.query))
+    elif args.cmd == "board":
+        _print_json(hub.board())
+    elif args.cmd == "explore":
+        _print_json(hub.explore(skill_dir=SKILL, phase=args.phase, target=args.target, query=args.query))
+    elif args.cmd == "sync":
+        if not args.no_fetch:
+            subprocess.run(["git", "-C", ROOT, "fetch", "origin"], check=True)
+        if args.pull:
+            if git(ROOT, "status", "--porcelain").strip():
+                raise ValueError("当前协作仓存在未提交改动，请先提交或暂存后再 --pull")
+            subprocess.run(["git", "-C", ROOT, "pull", "--rebase"], check=True)
+        status = git(ROOT, "status", "-sb").decode().splitlines()
+        _print_json({"git_status": status, "board": hub.board()["summary"]})
+
+
 def main():
+    global ENGINE
+    if len(sys.argv) > 1 and sys.argv[1] in HUB_COMMANDS:
+        _dispatch_hub(sys.argv[1:])
+        return
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "cmd",
@@ -531,15 +1131,16 @@ def main():
     )
     parser.add_argument("--msagent", action="store_true", help="采集分析后调用已配置的 msAgent Profiler")
     parser.add_argument("--evidence", type=Path, help="逐卡归因 JSON")
+    parser.add_argument("--workspace", help="使用本机隔离引擎工作区（workspaces/<id>/engine）")
+    parser.add_argument("--agent", help="覆盖本轮记录的 Agent 标识")
+    parser.add_argument("--task", help="关联 hub/tasks 中的共享任务编号")
+    parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
+    parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
     args = parser.parse_args()
+    if args.workspace:
+        ENGINE = node.workspace_engine(args.workspace, NODE_CFG)
     if args.cmd in ("doctor", "inventory"):
-        print(
-            json.dumps(
-                doctor() if args.cmd == "doctor" else catalog.audit(ENGINE, HOST),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _print_json(doctor() if args.cmd == "doctor" else catalog.audit(ENGINE, HOST))
         return
     if not args.name:
         parser.error("缺少轮次编号")
@@ -554,7 +1155,7 @@ def main():
             args.decode_steps = 32 if args.decode_steps is None else args.decode_steps
             args.profile_rounds = 1
             lengths = args.kv_lens or [128, 1024, 4096]
-            limit = read(ROOT / "qwen35.json")["max_model_len"] - 64
+            limit = engine_config()["max_model_len"] - 64
             if (
                 len(set(lengths)) != len(lengths)
                 or any(n < 1 or n > limit for n in lengths)
@@ -576,7 +1177,13 @@ def main():
 def dispatch(parser, args):
     run = RUNS / args.name
     if args.cmd == "learn":
-        learn(run, args.rule)
+        learn(
+            run,
+            args.rule,
+            share_note=args.share_note,
+            task_id=args.task or "",
+            agent=args.agent,
+        )
         return
     if args.cmd == "diagnose" and not (run / "ask-msagent.md").exists():
         parser.error("diagnose 需要已有采集")

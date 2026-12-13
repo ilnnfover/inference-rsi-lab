@@ -37,6 +37,17 @@ def audit(engine, host):
                 )
             )
             continue
+        if item.get("patch_only"):
+            rows.append(
+                dict(
+                    item,
+                    implemented="patch_only",
+                    enabled=False,
+                    runtime_verified=bool(item.get("verifications")),
+                    performance_verified=bool(item.get("verifications")),
+                )
+            )
+            continue
         target = pkg / item["target"]
         text = target.read_text()
         for symbol in item["flags"] or [item["symbol"]]:
@@ -51,7 +62,7 @@ def audit(engine, host):
                 performance_verified=None,
             )
         )
-    if set(pin["enabled"]) - {r["id"] for r in rows if r["flags"] and r["implemented"]}:
+    if set(pin["enabled"]) - {r["id"] for r in rows if r["flags"] and r["implemented"] is True}:
         raise ValueError("存在不可激活的基线开关")
     return rows
 
@@ -90,6 +101,8 @@ def review(engine, diagnosis, change, phase):
             raise ValueError(f"已有相同候选 {item['id']}，请复用或说明增强差异")
     if len(exact) > 1 or (action == "reuse" and not exact):
         raise ValueError("复用需唯一匹配已登记开关")
+    if action == "reuse" and exact[0].get("patch_only"):
+        raise ValueError(f"候选 {exact[0]['id']} 尚未合入基线，不可空补丁复用，请用 verify-submission 复验")
     if action == "reuse" and (exact[0]["method"].casefold() != method or exact[0]["target"] != target):
         raise ValueError("复用时 method 与 target 必须和登记一致")
     if action == "extend" and exact:
@@ -126,6 +139,8 @@ def switches(flag=None, active=False):
     enabled = read("baseline")["enabled"]
     for item in inventory():
         if item["source"] == "rejected" or not item["flags"]:
+            continue
+        if item.get("patch_only") and flag not in item["flags"]:
             continue
         for key in item["flags"]:
             on = (item["id"] in enabled and key == item["flags"][0]) or (key == flag and active)

@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-pin() { python -c 'import json,sys; print(json.load(open("registry/baseline.json"))[sys.argv[1]])' "$1"; }
-base=/root/npu-stack/git/va-partial
+py="${RSI_PYTHON:-python3}"
+pin() { "$py" -c 'import json,sys; print(json.load(open("registry/baseline.json"))[sys.argv[1]])' "$1"; }
+node_val() { "$py" -c 'import node,sys; print(node.load_config()[sys.argv[1]])' "$1"; }
+base="${RSI_VA_BASE:-$(node_val va_base)}"
+dest_engine="${1:-${RSI_ENGINE_DIR:-engine}}"
 commit=$(pin development)
 ref=$(pin reference)
 url=$(pin repository)
 # Never follow a moving branch or replace a user checkout.
-if [[ ! -e engine ]]; then
-    stage=$(mktemp -d .engine-XXXXXXXX)
+if [[ ! -e "$dest_engine" ]]; then
+    mkdir -p "$(dirname "$dest_engine")"
+    stage=$(mktemp -d "$(dirname "$dest_engine")/.engine-XXXXXXXX")
     git init -q -b rsi-dev "$stage"
     git -C "$stage" remote add origin "$url"
     git -C "$stage" fetch --no-tags --depth=30 "$url" "$commit"
     git -C "$stage" switch -c rsi-dev "$commit"
     git -C "$stage" branch baseline "$ref"
-    mv -T "$stage" engine
+    mv -T "$stage" "$dest_engine"
 fi
-head=$(git -C engine rev-parse HEAD)
-if [[ "$head" == "$ref" && -z "$(git -C engine status --porcelain)" ]]; then
-    git -C engine fetch --no-tags --depth=30 "$url" "$commit"
-    git -C engine switch -c rsi-dev "$commit"
+head=$(git -C "$dest_engine" rev-parse HEAD)
+if [[ "$head" == "$ref" && -z "$(git -C "$dest_engine" status --porcelain)" ]]; then
+    git -C "$dest_engine" fetch --no-tags --depth=30 "$url" "$commit"
+    git -C "$dest_engine" switch -c rsi-dev "$commit"
 elif [[ "$head" != "$commit" ]]; then
     echo '非固定提交或有未保存改动，保留现场，跳过切换' >&2
     exit 1
 fi
-git -C engine merge-base --is-ancestor "$ref" "$commit"
+git -C "$dest_engine" merge-base --is-ancestor "$ref" "$commit"
 for file in "$base"/vllm_ascend/{_version.py,*.so}; do
-    dest="engine/vllm_ascend/${file##*/}"
+    [[ -e "$file" ]] || continue
+    dest="$dest_engine/vllm_ascend/${file##*/}"
     [[ -e "$dest" ]] || cp "$file" "$dest"
 done
-python lab.py doctor
+ASCEND_QWEN_SOURCE="$dest_engine" "$py" lab.py doctor

@@ -17,9 +17,10 @@ def prompts(plan, index):
 
 
 async def run(folder, arm):
+    vllm_host = os.environ.get("ASCEND_VLLM_HOST", "/root/npu-stack/git/vllm-partial")
     for name, path in [
         ("vllm_ascend", os.environ["ASCEND_QWEN_SOURCE"]),
-        ("vllm", "/root/npu-stack/git/vllm-partial"),
+        ("vllm", vllm_host),
     ]:
         src = Path(importlib.util.find_spec(name).origin).resolve()
         if not src.is_relative_to(Path(path).resolve()):
