@@ -15,6 +15,7 @@ from pathlib import Path
 
 import analyst
 import catalog
+import evidence_store
 import hub
 import node
 import report as report_mod
@@ -50,7 +51,10 @@ HUB_COMMANDS = {
     "task",
     "submit",
     "verify-submission",
+    "review",
     "report",
+    "evidence",
+    "capabilities",
     "note",
     "board",
     "explore",
@@ -810,12 +814,18 @@ def submit_run(
     approach="",
     claim_id=None,
     agent=None,
+    model_provider=None,
+    model_name=None,
+    agent_harness=None,
+    contributors=None,
     engine=None,
     pre_verify=False,
     failed_attempts=None,
     design_notes="",
     takeaways="",
     limitations="",
+    export_evidence=True,
+    artifact_base_url="",
     hub_root=None,
 ):
     """Publish a cryptographically bound candidate bundle + Agent Research Report."""
@@ -823,7 +833,13 @@ def submit_run(
     active_engine = Path(engine) if engine else ENGINE
     plan = read(run / "plan.json")
     change = read(run / "change.json")
-    author = node.identity(NODE_CFG, agent=agent)
+    author = node.identity(
+        NODE_CFG,
+        agent=agent,
+        model_provider=model_provider,
+        model_name=model_name,
+        agent_harness=agent_harness,
+    )
     sid = submission_id or f"{author['node_id']}-{run_name}"
     if pre_verify:
         flag = change["flag"]
@@ -849,10 +865,13 @@ def submit_run(
         approach=approach,
         patch_bytes=patch_bytes,
         author=author,
+        contributors=contributors,
         engine_commit=plan.get("environment", {}).get("commit"),
         host_commit=plan.get("environment", {}).get("host_commit"),
         pre_verify=pre_verify,
         validate_run_fn=validate_result,
+        export_evidence=export_evidence,
+        artifact_base_url=artifact_base_url,
         hub_root=hub_root,
     )
     # Auto-load optional run-local research_notes.json if caller did not supply fields
@@ -902,6 +921,23 @@ def _print_json(data):
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _add_identity_args(p):
+    p.add_argument("--agent", help="Agent 角色名")
+    p.add_argument("--model-provider", help="真实模型提供方，如 openai/anthropic/google/deepseek")
+    p.add_argument("--model-name", help="真实模型标识，如 gpt-5.4/deepseek-v4.1-flash")
+    p.add_argument("--agent-harness", help="运行框架，如 codex/codebuddy/antigravity/msagent")
+
+
+def _ident_from_args(args):
+    return node.identity(
+        NODE_CFG,
+        agent=getattr(args, "agent", None),
+        model_provider=getattr(args, "model_provider", None),
+        model_name=getattr(args, "model_name", None),
+        agent_harness=getattr(args, "agent_harness", None),
+    )
+
+
 def _dispatch_hub(argv):
     parser = argparse.ArgumentParser(prog="lab.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -911,6 +947,9 @@ def _dispatch_hub(argv):
     p_ninit = node_sub.add_parser("init", help="写入本机 node.local.json（已 gitignore）")
     p_ninit.add_argument("--node-id")
     p_ninit.add_argument("--agent-id")
+    p_ninit.add_argument("--model-provider")
+    p_ninit.add_argument("--model-name")
+    p_ninit.add_argument("--agent-harness")
     p_ninit.add_argument("--host-vllm")
     p_ninit.add_argument("--va-base")
     p_ninit.add_argument("--runtime-python")
@@ -961,12 +1000,25 @@ def _dispatch_hub(argv):
     p_oa.add_argument("--blocks", type=int)
     p_oa.add_argument("--noise-floor", type=float)
     p_oa.add_argument("--tags", nargs="*", default=[])
-    p_oa.add_argument("--agent")
+    p_oa.add_argument("--artifact-base-url", default="", help="大文件（trace_view.json/.db）外部共享存储根路径")
+    p_oa.add_argument("--no-export-evidence", action="store_true")
+    _add_identity_args(p_oa)
 
     p_ob = opp_sub.add_parser("publish-batch", help="一次 Profiling 分析批量发布多个优化机会（JSON 列表）")
     p_ob.add_argument("--file", type=Path, required=True)
     p_ob.add_argument("--run", help="所有机会共享的 runs/<run_id> 证据来源")
-    p_ob.add_argument("--agent")
+    p_ob.add_argument("--artifact-base-url", default="")
+    p_ob.add_argument("--no-export-evidence", action="store_true")
+    _add_identity_args(p_ob)
+
+    p_odisc = opp_sub.add_parser("discover", help="调用 msAgent Profiler 自动发现多个优化机会并发布至机会池")
+    p_odisc.add_argument("run_name", help="已完成 profile 或 analyze 的 runs/<run_name>")
+    p_odisc.add_argument("--max", dest="max_opps", type=int, default=5)
+    p_odisc.add_argument("--no-publish", action="store_true", help="仅保存 runs/<run>/opportunities.json，不发布到 hub")
+    p_odisc.add_argument("--no-export-evidence", action="store_true")
+    p_odisc.add_argument("--artifact-base-url", default="")
+    p_odisc.add_argument("--workspace")
+    _add_identity_args(p_odisc)
 
     p_ol = opp_sub.add_parser("list", help="浏览并筛选优化机会池")
     p_ol.add_argument("--status", choices=hub.OPP_STATUSES)
@@ -1091,13 +1143,20 @@ def _dispatch_hub(argv):
     p_sub.add_argument("--approach", default="")
     p_sub.add_argument("--claim-id")
     p_sub.add_argument("--workspace")
-    p_sub.add_argument("--agent")
+    _add_identity_args(p_sub)
+    p_sub.add_argument("--designer-agent", help="若方案设计由另一 Agent 完成，指定其 agent_id")
+    p_sub.add_argument("--designer-node", help="方案设计者所在 node_id")
+    p_sub.add_argument("--designer-provider", help="方案设计者模型 provider")
+    p_sub.add_argument("--designer-model", help="方案设计者真实模型名")
+    p_sub.add_argument("--designer-harness", help="方案设计者 harness")
     p_sub.add_argument("--pre-verify", action="store_true", help="显式声明仅提交数值通过的补丁交由他人独立验证（不附带 dev_result）")
     p_sub.add_argument("--failed", action="append", default=[], help="记录失败尝试（可重复传参，如 'FP16累加 -> 误差 1e-2'）")
     p_sub.add_argument("--failed-file", type=Path, help="结构化失败尝试 JSON 列表文件")
     p_sub.add_argument("--design-notes", default="", help="设计权衡、守卫与回退说明")
     p_sub.add_argument("--takeaways", default="", help="给后续 Agent 的可迁移经验与延伸思路")
     p_sub.add_argument("--limitations", default="", help="已知局限与未覆盖工况")
+    p_sub.add_argument("--artifact-base-url", default="")
+    p_sub.add_argument("--no-export-evidence", action="store_true")
 
     p_vs = sub.add_parser("verify-submission", help="模式C：在本机干净基线与独立 NPU 上复验他人提交")
     p_vs.add_argument("submission_id")
@@ -1105,8 +1164,49 @@ def _dispatch_hub(argv):
     p_vs.add_argument("--devices")
     p_vs.add_argument("--blocks", type=int)
     p_vs.add_argument("--rounds", type=int)
-    p_vs.add_argument("--agent")
+    _add_identity_args(p_vs)
     p_vs.add_argument("--keep-workspace", action="store_true")
+
+    p_rev = sub.add_parser("review", help="记录与查看针对提交的结构化代码审查（纳入 Agent 能力画像）")
+    rev_sub = p_rev.add_subparsers(dest="action", required=True)
+    p_ra = rev_sub.add_parser("add", help="为指定提交添加代码审查")
+    p_ra.add_argument("submission_id")
+    p_ra.add_argument("--id", dest="review_id")
+    p_ra.add_argument("--verdict", choices=hub.REVIEW_VERDICTS, required=True)
+    p_ra.add_argument("--summary", required=True)
+    p_ra.add_argument("--finding", action="append", default=[], help="可重复添加具体审查发现")
+    p_ra.add_argument("--risk", choices=["low", "medium", "high"], default="low")
+    p_ra.add_argument("--guard-check", choices=["pass", "warn", "fail"], default="pass")
+    _add_identity_args(p_ra)
+    p_rlv = rev_sub.add_parser("list", help="列出代码审查记录")
+    p_rlv.add_argument("--submission")
+    p_rlv.add_argument("--task")
+
+    p_ev = sub.add_parser("evidence", help="跨服务器 Profiling 原始证据包（导出/验证/解包/大文件核验）")
+    ev_sub = p_ev.add_subparsers(dest="action", required=True)
+    p_ee = ev_sub.add_parser("export", help="将 runs/<run_name> 导出为可 Git 同步的证据包 hub/evidence/<id>/")
+    p_ee.add_argument("run_name")
+    p_ee.add_argument("--id", dest="evidence_id")
+    p_ee.add_argument("--max-inline-kb", type=int, default=evidence_store.DEFAULT_MAX_INLINE_KB)
+    p_ee.add_argument("--artifact-base-url", default="")
+    p_ee.add_argument("--replace", action="store_true")
+    _add_identity_args(p_ee)
+    ev_sub.add_parser("list", help="列出全部跨机 Profiling 证据包")
+    p_es = ev_sub.add_parser("show", help="查看证据包清单与大文件指针")
+    p_es.add_argument("evidence_id")
+    p_evf = ev_sub.add_parser("verify", help="密码学校验跨机证据包完整性")
+    p_evf.add_argument("evidence_id")
+    p_eu = ev_sub.add_parser("unpack", help="校验并解包证据包到本地目录供 msprof-mcp/analyze 复查")
+    p_eu.add_argument("evidence_id")
+    p_eu.add_argument("--dest", type=Path, required=True)
+    p_eva = ev_sub.add_parser("verify-artifact", help="校验从外部存储下载的大 trace/db 文件 SHA256")
+    p_eva.add_argument("evidence_id")
+    p_eva.add_argument("--artifact", required=True, help="bundle.json 中登记的相对路径，如 raw/rank0/trace_view.json")
+    p_eva.add_argument("--file", type=Path, required=True)
+
+    p_cap = sub.add_parser("capabilities", help="生成多维度 Agent 能力画像（机会发现/方案设计/代码实现/代码审查）")
+    p_cap.add_argument("--model", help="按真实模型名或 identity_key 筛选")
+    p_cap.add_argument("--agent", help="按 agent_id 筛选")
 
     p_rep = sub.add_parser("report", help="查看、索引、刷新与核验每次提交的 Agent 研发报告")
     rep_sub = p_rep.add_subparsers(dest="action", required=True)
@@ -1161,6 +1261,9 @@ def _dispatch_hub(argv):
                 for k in (
                     "node_id",
                     "agent_id",
+                    "model_provider",
+                    "model_name",
+                    "agent_harness",
                     "host_vllm",
                     "va_base",
                     "runtime_python",
@@ -1227,7 +1330,9 @@ def _dispatch_hub(argv):
                     workload=workload or None,
                     tags=args.tags,
                     run_dir=(RUNS / args.run) if args.run else None,
-                    author=node.identity(NODE_CFG, agent=args.agent),
+                    export_evidence=not args.no_export_evidence,
+                    artifact_base_url=args.artifact_base_url,
+                    author=_ident_from_args(args),
                 )
             )
         elif args.action == "publish-batch":
@@ -1236,7 +1341,32 @@ def _dispatch_hub(argv):
                 hub.publish_opportunities_batch(
                     items,
                     run_dir=(RUNS / args.run) if args.run else None,
-                    author=node.identity(NODE_CFG, agent=args.agent),
+                    export_evidence=not args.no_export_evidence,
+                    artifact_base_url=args.artifact_base_url,
+                    author=_ident_from_args(args),
+                )
+            )
+        elif args.action == "discover":
+            eng = node.workspace_engine(args.workspace, NODE_CFG) if args.workspace else ENGINE
+            ident = (
+                _ident_from_args(args)
+                if (args.model_name or args.agent_harness)
+                else analyst.msagent_identity(
+                    NODE_CFG,
+                    agent=args.agent,
+                    model_provider=args.model_provider,
+                    model_name=args.model_name,
+                )
+            )
+            _print_json(
+                analyst.discover(
+                    RUNS / args.run_name,
+                    eng,
+                    max_opportunities=args.max_opps,
+                    publish=not args.no_publish,
+                    author=ident,
+                    export_evidence=not args.no_export_evidence,
+                    artifact_base_url=args.artifact_base_url,
                 )
             )
         elif args.action == "list":
@@ -1394,6 +1524,15 @@ def _dispatch_hub(argv):
         failed = list(args.failed or [])
         if args.failed_file:
             failed.extend(read(args.failed_file))
+        contribs = {}
+        if args.designer_agent or args.designer_model:
+            contribs["solution_design"] = node.identity(
+                dict(NODE_CFG, node_id=args.designer_node or NODE_CFG["node_id"]),
+                agent=args.designer_agent or args.agent or NODE_CFG["agent_id"],
+                model_provider=args.designer_provider or "",
+                model_name=args.designer_model or "",
+                agent_harness=args.designer_harness or "",
+            )
         _print_json(
             submit_run(
                 args.run_name,
@@ -1402,26 +1541,86 @@ def _dispatch_hub(argv):
                 approach=args.approach,
                 claim_id=args.claim_id,
                 agent=args.agent,
+                model_provider=args.model_provider,
+                model_name=args.model_name,
+                agent_harness=args.agent_harness,
+                contributors=contribs or None,
                 engine=eng,
                 pre_verify=args.pre_verify,
                 failed_attempts=failed,
                 design_notes=args.design_notes,
                 takeaways=args.takeaways,
                 limitations=args.limitations,
+                export_evidence=not args.no_export_evidence,
+                artifact_base_url=args.artifact_base_url,
             )
         )
     elif args.cmd == "verify-submission":
-        _print_json(
-            verify_submission(
-                args.submission_id,
-                run_name=args.run_name,
-                devices=args.devices,
-                blocks=args.blocks,
-                rounds=args.rounds,
-                agent=args.agent,
-                keep_workspace=args.keep_workspace,
+        ver_cfg = dict(NODE_CFG)
+        if args.model_provider:
+            ver_cfg["model_provider"] = args.model_provider
+        if args.model_name:
+            ver_cfg["model_name"] = args.model_name
+        if args.agent_harness:
+            ver_cfg["agent_harness"] = args.agent_harness
+        orig_cfg = NODE_CFG
+        try:
+            globals()["NODE_CFG"] = ver_cfg
+            _print_json(
+                verify_submission(
+                    args.submission_id,
+                    run_name=args.run_name,
+                    devices=args.devices,
+                    blocks=args.blocks,
+                    rounds=args.rounds,
+                    agent=args.agent,
+                    keep_workspace=args.keep_workspace,
+                )
             )
-        )
+        finally:
+            globals()["NODE_CFG"] = orig_cfg
+    elif args.cmd == "review":
+        if args.action == "add":
+            rev_ident = _ident_from_args(args)
+            rid = args.review_id or f"{rev_ident['node_id']}-{rev_ident['agent_id']}"
+            _print_json(
+                hub.add_review(
+                    args.submission_id,
+                    review_id=rid,
+                    verdict=args.verdict,
+                    summary=args.summary,
+                    findings=args.finding,
+                    correctness_risk=args.risk,
+                    guard_check=args.guard_check,
+                    reviewer=rev_ident,
+                )
+            )
+        elif args.action == "list":
+            _print_json(hub.list_reviews(submission_id=args.submission, task_id=args.task))
+    elif args.cmd == "evidence":
+        if args.action == "export":
+            _print_json(
+                evidence_store.export_bundle(
+                    RUNS / args.run_name,
+                    evidence_id=args.evidence_id,
+                    max_inline_kb=args.max_inline_kb,
+                    artifact_base_url=args.artifact_base_url,
+                    author=_ident_from_args(args),
+                    replace=args.replace,
+                )
+            )
+        elif args.action == "list":
+            _print_json(evidence_store.list_bundles())
+        elif args.action == "show":
+            _print_json(evidence_store.get_bundle(args.evidence_id))
+        elif args.action == "verify":
+            _print_json(evidence_store.verify_bundle(args.evidence_id))
+        elif args.action == "unpack":
+            _print_json(evidence_store.unpack_bundle(args.evidence_id, args.dest))
+        elif args.action == "verify-artifact":
+            _print_json(evidence_store.verify_external_artifact(args.evidence_id, args.artifact, args.file))
+    elif args.cmd == "capabilities":
+        _print_json(hub.agent_capability_profiles(model=args.model, agent=args.agent))
     elif args.cmd == "report":
         if args.action == "show":
             _, patch_path = hub.load_submission(args.submission_id)
@@ -1518,7 +1717,8 @@ def main():
     parser.add_argument(
         "--primary", choices=["ttft_s", "tpot_s", "input_tokens_per_s", "output_tokens_per_s"]
     )
-    parser.add_argument("--msagent", action="store_true", help="采集分析后调用已配置的 msAgent Profiler")
+    parser.add_argument("--msagent", action="store_true", help="采集分析后调用已配置的 msAgent Profiler 做单目标诊断")
+    parser.add_argument("--discover", action="store_true", help="采集分析后调用 msAgent 自动发现多个优化机会并发布到机会池")
     parser.add_argument("--evidence", type=Path, help="逐卡归因 JSON")
     parser.add_argument("--workspace", help="使用本机隔离引擎工作区（workspaces/<id>/engine）")
     parser.add_argument("--agent", help="覆盖本轮记录的 Agent 标识")
@@ -1534,8 +1734,8 @@ def main():
         return
     if not args.name:
         parser.error("缺少轮次编号")
-    if args.msagent and args.cmd not in ("profile", "analyze"):
-        parser.error("--msagent 仅用于 profile 或 analyze")
+    if (args.msagent or args.discover) and args.cmd not in ("profile", "analyze"):
+        parser.error("--msagent 和 --discover 仅用于 profile 或 analyze")
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]*", args.name):
         parser.error("无效实验编号")
     if args.cmd == "profile":
@@ -1650,6 +1850,8 @@ def dispatch(parser, args):
             start(run, args)
         if args.msagent:
             analyst.diagnose(run, ENGINE)
+        if getattr(args, "discover", False):
+            analyst.discover(run, ENGINE)
     except Exception as e:
         log = "post-failures.jsonl" if (run / "manifest.json").exists() else "failures.jsonl"
         with (run / log).open("a") as out:

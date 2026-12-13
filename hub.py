@@ -3,10 +3,12 @@
 import datetime as dt
 import hashlib
 import json
+import statistics
 import subprocess
 from pathlib import Path
 
 import catalog
+import evidence_store
 import node
 from evidence import digest, save
 
@@ -18,7 +20,8 @@ CLAIM_STATUSES = ("active", "submitted", "released", "abandoned", "transferred")
 NOTE_KINDS = ("bottleneck", "insight", "dead_end", "technique", "handoff", "decision")
 OPP_PRIORITIES = ("high", "medium", "low")
 OPP_STATUSES = ("open", "claimed", "dismissed", "completed")
-SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "notes")
+REVIEW_VERDICTS = ("approve", "request_changes", "comment")
+SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "reviews", "evidence", "notes")
 WORKLOAD_KEYS = (
     "phase",
     "batch",
@@ -154,7 +157,7 @@ def collect_evidence_digests(run, manifest=None):
 
 
 def submission_binding_sha256(meta):
-    """Cryptographically bind patch, commits, workload, environment, evidence digests, and dev_result."""
+    """Cryptographically bind patch, commits, contributors, workload, env, evidence digests, and dev_result."""
     payload = {
         "submission_id": meta["submission_id"],
         "task_id": meta["task_id"],
@@ -167,6 +170,8 @@ def submission_binding_sha256(meta):
         "action": meta["action"],
         "target": meta["target"],
         "method": meta["method"],
+        "author": meta["author"],
+        "contributors": meta.get("contributors"),
         "workload_sha256": meta["workload_sha256"],
         "plan_sha256": meta["plan_sha256"],
         "environment_sha256": meta["environment_sha256"],
@@ -174,7 +179,26 @@ def submission_binding_sha256(meta):
         "change_sha256": meta["change_sha256"],
         "diagnosis_sha256": meta["diagnosis_sha256"],
         "evidence_digests": meta["evidence_digests"],
+        "evidence_bundle": meta.get("evidence_bundle"),
         "dev_result": meta["dev_result"],
+    }
+    return canonical_sha256(payload)
+
+
+def review_binding_sha256(record):
+    payload = {
+        "schema_version": record["schema_version"],
+        "review_id": record["review_id"],
+        "submission_id": record["submission_id"],
+        "task_id": record["task_id"],
+        "patch_sha256": record["patch_sha256"],
+        "reviewer": record["reviewer"],
+        "independent": record["independent"],
+        "verdict": record["verdict"],
+        "summary": record["summary"],
+        "findings": record["findings"],
+        "correctness_risk": record["correctness_risk"],
+        "guard_check": record["guard_check"],
     }
     return canonical_sha256(payload)
 
@@ -836,6 +860,21 @@ def update_claim(task_id, claim_id, *, status, note="", hub_root=None):
     return record
 
 
+def _normalize_identity(ident):
+    if not ident:
+        return None
+    out = dict(ident)
+    out.setdefault("node_id", "unknown")
+    out.setdefault("agent_id", "unknown")
+    out.setdefault("hardware_tag", "")
+    out.setdefault("model_provider", "")
+    out.setdefault("model_name", "")
+    out.setdefault("agent_harness", "")
+    out["model_declared"] = bool(str(out.get("model_name", "")).strip())
+    out["identity_key"] = node.format_identity_key(out)
+    return out
+
+
 def publish_submission(
     run_dir,
     *,
@@ -844,17 +883,20 @@ def publish_submission(
     approach="",
     patch_bytes,
     author=None,
+    contributors=None,
     engine_commit=None,
     host_commit=None,
     pre_verify=False,
     validate_run_fn=None,
+    export_evidence=True,
+    artifact_base_url="",
     hub_root=None,
 ):
-    """Export a cryptographically bound candidate bundle for Mode B competition or Mode C verification."""
+    """Export a cryptographically bound candidate bundle with per-stage contributors and portable evidence."""
     base = ensure_layout(hub_root)
     sid = node.sanitize_id(submission_id, "submission_id")
     task = get_task(task_id, base)
-    author = author or node.identity()
+    author = _normalize_identity(author or node.identity())
     ensure_no_claim_conflict(task["task_id"], author, base)
 
     run = Path(run_dir)
@@ -949,6 +991,54 @@ def publish_submission(
             dev_result["attribution_verdict"] = _read_json(run / "attribution.json").get("verdict")
             dev_result["attribution_sha256"] = digest(run / "attribution.json")
 
+    # Resolve per-stage contributors: discovery, design, implementation
+    discovery_author = None
+    opp_bundle = None
+    if task.get("opportunity_id"):
+        opp_path = base / "opportunities" / f"{task['opportunity_id']}.json"
+        if opp_path.is_file():
+            opp_obj = _read_json(opp_path)
+            discovery_author = opp_obj.get("author")
+            opp_bundle = opp_obj.get("evidence_bundle")
+    if discovery_author is None and (run / "diagnosis.meta.json").is_file():
+        discovery_author = _read_json(run / "diagnosis.meta.json").get("author_identity")
+
+    design_author = None
+    for c in list_claims(task["task_id"], base):
+        if (
+            (c["owner"]["node_id"], c["owner"]["agent_id"]) == (author["node_id"], author["agent_id"])
+            and c.get("transferred_from")
+        ):
+            design_author = c["transferred_from"].get("owner")
+            break
+
+    explicit_contrib = contributors or {}
+    stage_contributors = {
+        "opportunity_discovery": _normalize_identity(
+            explicit_contrib.get("opportunity_discovery") or discovery_author or author
+        ),
+        "solution_design": _normalize_identity(
+            explicit_contrib.get("solution_design") or design_author or author
+        ),
+        "code_implementation": _normalize_identity(
+            explicit_contrib.get("code_implementation") or author
+        ),
+    }
+
+    evidence_bundle = opp_bundle
+    if export_evidence and ((run / "profile.json").is_file() or (run / "raw").is_dir()):
+        exported = evidence_store.export_bundle(
+            run,
+            evidence_id=run.name,
+            artifact_base_url=artifact_base_url,
+            author=stage_contributors["opportunity_discovery"],
+            hub_root=base,
+        )
+        evidence_bundle = {
+            "evidence_id": exported["evidence_id"],
+            "bundle_sha256": exported["bundle_sha256"],
+        }
+
     sub_dir = base / "submissions" / sid
     if sub_dir.exists():
         raise ValueError(f"提交编号已存在: {sid}")
@@ -957,13 +1047,14 @@ def publish_submission(
     patch_path.write_bytes(patch_bytes)
 
     record = {
-        "schema_version": 3,
+        "schema_version": 4,
         "submission_id": sid,
         "submission_kind": submission_kind,
         "task_id": task["task_id"],
         "mode": task["mode"],
         "approach": approach.strip() or change.get("flag", ""),
         "author": author,
+        "contributors": stage_contributors,
         "source_run": run.name,
         "submitted_at": node.utc_now(),
         "base_commit": base_commit,
@@ -990,6 +1081,7 @@ def publish_submission(
         "change_sha256": digest(run / "change.json"),
         "review_sha256": digest(run / "review.json"),
         "evidence_digests": ev_digests,
+        "evidence_bundle": evidence_bundle,
         "dev_result": dev_result,
         "status": "submitted",
     }
@@ -1144,7 +1236,8 @@ def record_verification(
     path = base / "verifications" / f"{sid}__{vid}.json"
     if path.exists():
         raise ValueError(f"验证记录已存在: {sid}__{vid}")
-    author = submission["author"]
+    author = _normalize_identity(submission["author"])
+    verifier = _normalize_identity(verifier)
     independent = (verifier["node_id"] != author["node_id"]) or (
         verifier["agent_id"] != author["agent_id"]
     )
@@ -1510,6 +1603,9 @@ def create_opportunity(
     tags=None,
     run_dir=None,
     evidence=None,
+    evidence_bundle=None,
+    export_evidence=True,
+    artifact_base_url="",
     author=None,
     hub_root=None,
 ):
@@ -1537,11 +1633,25 @@ def create_opportunity(
     if path.exists():
         raise ValueError(f"优化机会编号已存在: {oid}")
 
+    norm_author = _normalize_identity(author or node.identity())
     ev = dict(evidence or {})
     run_wl = None
+    bundle_ref = evidence_bundle
     if run_dir is not None:
         extracted, run_wl = _extract_run_evidence(run_dir)
         ev = dict(extracted, **ev)
+        if bundle_ref is None and export_evidence:
+            exported = evidence_store.export_bundle(
+                run_dir,
+                evidence_id=Path(run_dir).name,
+                artifact_base_url=artifact_base_url,
+                author=norm_author,
+                hub_root=base,
+            )
+            bundle_ref = {
+                "evidence_id": exported["evidence_id"],
+                "bundle_sha256": exported["bundle_sha256"],
+            }
     ev["observation"] = observation.strip()
 
     wl_phase = "decode" if phase == "both" else phase
@@ -1564,7 +1674,7 @@ def create_opportunity(
     pin = catalog.read("baseline")
     now_iso = node.utc_now()
     record = {
-        "schema_version": 1,
+        "schema_version": 2,
         "opportunity_id": oid,
         "title": title.strip(),
         "status": "open",
@@ -1574,6 +1684,7 @@ def create_opportunity(
         "method": method.strip(),
         "ops": sorted({o.strip() for o in (ops or []) if o.strip()}),
         "evidence": ev,
+        "evidence_bundle": bundle_ref,
         "hypothesis": hypothesis.strip(),
         "falsifier": falsifier.strip(),
         "expected_impact": expected_impact.strip(),
@@ -1583,7 +1694,7 @@ def create_opportunity(
         "tags": sorted({t.strip() for t in (tags or []) if t.strip()}),
         "baseline_commit": pin["development"],
         "host_commit": pin["host"],
-        "author": author or node.identity(),
+        "author": norm_author,
         "created_at": now_iso,
         "updated_at": now_iso,
         "linked_task_id": None,
@@ -1594,7 +1705,16 @@ def create_opportunity(
     return record
 
 
-def publish_opportunities_batch(items, *, run_dir=None, author=None, hub_root=None):
+def publish_opportunities_batch(
+    items,
+    *,
+    run_dir=None,
+    author=None,
+    evidence_bundle=None,
+    export_evidence=True,
+    artifact_base_url="",
+    hub_root=None,
+):
     """Let one Profiling Agent publish multiple opportunities from a single analysis atomically."""
     if not isinstance(items, list) or not items:
         raise ValueError("批量发布需要非空 JSON 列表")
@@ -1607,6 +1727,21 @@ def publish_opportunities_batch(items, *, run_dir=None, author=None, hub_root=No
         if (base / "opportunities" / f"{oid}.json").exists():
             raise ValueError(f"优化机会已存在: {oid}")
         seen.add(oid)
+
+    norm_author = _normalize_identity(author or node.identity())
+    shared_bundle = evidence_bundle
+    if shared_bundle is None and run_dir is not None and export_evidence:
+        exported = evidence_store.export_bundle(
+            run_dir,
+            evidence_id=Path(run_dir).name,
+            artifact_base_url=artifact_base_url,
+            author=norm_author,
+            hub_root=base,
+        )
+        shared_bundle = {
+            "evidence_id": exported["evidence_id"],
+            "bundle_sha256": exported["bundle_sha256"],
+        }
 
     created = []
     try:
@@ -1628,7 +1763,10 @@ def publish_opportunities_batch(items, *, run_dir=None, author=None, hub_root=No
                 tags=item.get("tags"),
                 run_dir=item.get("run_dir") or run_dir,
                 evidence=item.get("evidence"),
-                author=author,
+                evidence_bundle=item.get("evidence_bundle") or shared_bundle,
+                export_evidence=export_evidence,
+                artifact_base_url=artifact_base_url,
+                author=norm_author,
                 hub_root=base,
             )
             created.append(rec)
@@ -1812,6 +1950,261 @@ def dismiss_opportunity(opportunity_id, *, reason, author=None, record_dead_end=
             hub_root=base,
         )
     return {"opportunity": opp, "note": note}
+
+
+def add_review(
+    submission_id,
+    *,
+    review_id,
+    verdict,
+    summary,
+    findings=None,
+    correctness_risk="low",
+    guard_check="pass",
+    reviewer=None,
+    hub_root=None,
+):
+    """Record a cryptographically bound code review for a submission and refresh its report."""
+    base = ensure_layout(hub_root)
+    if verdict not in REVIEW_VERDICTS:
+        raise ValueError(f"审查结论应为 {REVIEW_VERDICTS}，实际为 {verdict!r}")
+    if correctness_risk not in ("low", "medium", "high"):
+        raise ValueError("correctness_risk 应为 low、medium 或 high")
+    if guard_check not in ("pass", "warn", "fail"):
+        raise ValueError("guard_check 应为 pass、warn 或 fail")
+    if not summary or not summary.strip():
+        raise ValueError("代码审查缺少 summary")
+    sub, _ = load_submission(submission_id, base)
+    rid = node.sanitize_id(review_id, "review_id")
+    path = base / "reviews" / f"{sub['submission_id']}__{rid}.json"
+    if path.exists():
+        raise ValueError(f"审查记录已存在: {sub['submission_id']}__{rid}")
+    rev_ident = _normalize_identity(reviewer or node.identity())
+    impl = _normalize_identity((sub.get("contributors") or {}).get("code_implementation") or sub["author"])
+    independent = (rev_ident["node_id"] != impl["node_id"]) or (rev_ident["agent_id"] != impl["agent_id"])
+    norm_findings = [str(f).strip() for f in (findings or []) if str(f).strip()]
+    record = {
+        "schema_version": 1,
+        "review_id": rid,
+        "submission_id": sub["submission_id"],
+        "task_id": sub["task_id"],
+        "patch_sha256": sub["patch_sha256"],
+        "reviewer": rev_ident,
+        "independent": independent,
+        "reviewed_at": node.utc_now(),
+        "verdict": verdict,
+        "summary": summary.strip(),
+        "findings": norm_findings,
+        "correctness_risk": correctness_risk,
+        "guard_check": guard_check,
+    }
+    record["review_binding_sha256"] = review_binding_sha256(record)
+    save(path, record)
+    if (base / "submissions" / sub["submission_id"] / "report.json").is_file():
+        import report as report_mod
+
+        report_mod.refresh_report(sub["submission_id"], hub_root=base)
+    return record
+
+
+def list_reviews(submission_id=None, task_id=None, hub_root=None):
+    base = Path(hub_root) if hub_root else HUB
+    items = [data for data, _ in _iter_json(base / "reviews")]
+    if submission_id:
+        items = [r for r in items if r["submission_id"] == submission_id]
+    if task_id:
+        items = [r for r in items if r["task_id"] == task_id]
+    return items
+
+
+def validate_review_record(record, submission):
+    if record["submission_id"] != submission["submission_id"]:
+        raise ValueError("审查记录与提交编号不匹配")
+    if record["patch_sha256"] != submission["patch_sha256"]:
+        raise ValueError(f"审查记录 {record['review_id']} 的补丁哈希与提交不一致")
+    if record.get("review_binding_sha256") != review_binding_sha256(record):
+        raise ValueError(f"审查记录 {record['review_id']} 绑定校验失败（疑似被篡改）")
+
+
+def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
+    """Build objective 4-dimension Agent Capability Profiles grouped by real model identity."""
+    base = Path(hub_root) if hub_root else HUB
+    profiles = {}
+
+    def bucket(raw_ident):
+        ident = _normalize_identity(raw_ident)
+        key = ident["identity_key"]
+        if key not in profiles:
+            profiles[key] = {
+                "identity_key": key,
+                "model_declared": ident["model_declared"],
+                "model_provider": ident["model_provider"],
+                "model_name": ident["model_name"],
+                "agent_harness": ident["agent_harness"],
+                "observed_agents": set(),
+                "observed_nodes": set(),
+                "opportunity_discovery": {
+                    "published": 0,
+                    "claimed": 0,
+                    "completed": 0,
+                    "dismissed": 0,
+                    "with_evidence_bundle": 0,
+                },
+                "solution_design": {
+                    "submitted": 0,
+                    "independent_review_signals": 0,
+                    "verified_faster": 0,
+                    "promoted": 0,
+                    "failed_attempts_documented": 0,
+                    "dead_ends_shared": 0,
+                    "_gains": [],
+                },
+                "code_implementation": {
+                    "submitted": 0,
+                    "verified_runs": 0,
+                    "token_exact_passes": 0,
+                    "off_path_parity_passes": 0,
+                    "no_regression_count": 0,
+                },
+                "code_review_and_verification": {
+                    "code_reviews_submitted": 0,
+                    "independent_code_reviews": 0,
+                    "changes_requested": 0,
+                    "findings_raised": 0,
+                    "independent_verifications_run": 0,
+                    "bugs_or_regressions_caught": 0,
+                    "l4_attestations_completed": 0,
+                },
+            }
+        entry = profiles[key]
+        entry["observed_agents"].add(ident["agent_id"])
+        entry["observed_nodes"].add(ident["node_id"])
+        return entry
+
+    # 1. Opportunity discovery
+    for opp in list_opportunities(base):
+        p = bucket(opp.get("author"))
+        d = p["opportunity_discovery"]
+        d["published"] += 1
+        if opp["status"] in ("claimed", "completed"):
+            d["claimed"] += 1
+        if opp["status"] == "completed":
+            d["completed"] += 1
+        if opp["status"] == "dismissed":
+            d["dismissed"] += 1
+        if opp.get("evidence_bundle"):
+            d["with_evidence_bundle"] += 1
+
+    # Notes (dead_ends shared)
+    for note in list_notes(base):
+        if note["kind"] == "dead_end":
+            p = bucket(note.get("author"))
+            p["solution_design"]["dead_ends_shared"] += 1
+
+    # 2 & 3. Solution design & Code implementation across submissions + verifications + tasks
+    tasks_by_id = {t["task_id"]: t for t in list_tasks(base)}
+    verifs_by_sub = {}
+    for v in list_verifications(hub_root=base):
+        verifs_by_sub.setdefault(v["submission_id"], []).append(v)
+
+    for sub in list_submissions(hub_root=base):
+        sid = sub["submission_id"]
+        contribs = sub.get("contributors") or {}
+        designer = contribs.get("solution_design") or sub["author"]
+        implementer = contribs.get("code_implementation") or sub["author"]
+        dp = bucket(designer)["solution_design"]
+        ip = bucket(implementer)["code_implementation"]
+        dp["submitted"] += 1
+        ip["submitted"] += 1
+
+        # Count documented failed attempts from report.json if present
+        rpath = base / "submissions" / sid / "report.json"
+        if rpath.is_file():
+            rep = _read_json(rpath)
+            dp["failed_attempts_documented"] += len(
+                (rep.get("what_failed") or {}).get("author_attempts", [])
+            )
+
+        sub_verifs = [v for v in verifs_by_sub.get(sid, []) if v["patch_sha256"] == sub["patch_sha256"]]
+        indep = [v for v in sub_verifs if v["independent"]]
+        primary = sub["workload"]["primary"]
+        if any(v["verdict"] == "review_signal" for v in indep):
+            dp["independent_review_signals"] += 1
+        if any(v.get("attribution_verdict") == "verified_faster" for v in indep):
+            dp["verified_faster"] += 1
+        if tasks_by_id.get(sub["task_id"], {}).get("promoted_submission") == sid:
+            dp["promoted"] += 1
+        for v in indep:
+            gain_val = (v.get("gains") or {}).get(primary)
+            if isinstance(gain_val, (int, float)):
+                dp["_gains"].append(gain_val)
+
+        # Implementation quality evaluated on independent verifications (or dev_result if no indep yet)
+        eval_records = indep or ([sub["dev_result"]] if sub.get("dev_result") else [])
+        for rec in eval_records:
+            ip["verified_runs"] += 1
+            if rec.get("mismatches_count", 0) == 0:
+                ip["token_exact_passes"] += 1
+            if rec.get("baseline_check_verdict") in (None, "within_noise") and rec.get("verdict") not in (
+                "patch_regression",
+                "patch_tokens",
+                "patch_shift",
+                "patch_inconclusive",
+            ):
+                ip["off_path_parity_passes"] += 1
+            if rec.get("verdict") not in ("regression", "patch_regression", "reject_tokens", "patch_tokens"):
+                ip["no_regression_count"] += 1
+
+    # 4. Code review & Independent verification
+    for rev in list_reviews(hub_root=base):
+        cp = bucket(rev.get("reviewer"))["code_review_and_verification"]
+        cp["code_reviews_submitted"] += 1
+        if rev.get("independent"):
+            cp["independent_code_reviews"] += 1
+        if rev.get("verdict") == "request_changes":
+            cp["changes_requested"] += 1
+        cp["findings_raised"] += len(rev.get("findings") or [])
+
+    for v in list_verifications(hub_root=base):
+        cp = bucket(v.get("verifier"))["code_review_and_verification"]
+        if v.get("independent"):
+            cp["independent_verifications_run"] += 1
+            if v.get("verdict") in (
+                "reject_tokens",
+                "regression",
+                "patch_regression",
+                "patch_tokens",
+                "patch_shift",
+            ) or v.get("attribution_verdict") in ("not_activated", "correctness_failed"):
+                cp["bugs_or_regressions_caught"] += 1
+        if v.get("attribution_verdict") is not None:
+            cp["l4_attestations_completed"] += 1
+
+    # Finalize derived rates and apply optional filters
+    results = []
+    m_filter = model.casefold() if model else None
+    a_filter = agent.casefold() if agent else None
+    for entry in profiles.values():
+        entry["observed_agents"] = sorted(entry["observed_agents"])
+        entry["observed_nodes"] = sorted(entry["observed_nodes"])
+        if m_filter and m_filter not in entry["identity_key"].casefold() and m_filter not in entry["model_name"].casefold():
+            continue
+        if a_filter and not any(a_filter in a.casefold() for a in entry["observed_agents"]):
+            continue
+        od = entry["opportunity_discovery"]
+        od["conversion_rate"] = round(od["completed"] / od["published"], 4) if od["published"] else None
+        od["false_positive_rate"] = round(od["dismissed"] / od["published"], 4) if od["published"] else None
+        sd = entry["solution_design"]
+        gains = sd.pop("_gains")
+        sd["median_primary_gain"] = round(statistics.median(gains), 6) if gains else None
+        ci = entry["code_implementation"]
+        ci["token_exact_rate"] = round(ci["token_exact_passes"] / ci["verified_runs"], 4) if ci["verified_runs"] else None
+        ci["off_path_parity_rate"] = (
+            round(ci["off_path_parity_passes"] / ci["verified_runs"], 4) if ci["verified_runs"] else None
+        )
+        results.append(entry)
+    results.sort(key=lambda r: (not r["model_declared"], r["identity_key"]))
+    return {"profiles_count": len(results), "profiles": results}
 
 
 def add_note(

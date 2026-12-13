@@ -16,19 +16,23 @@ python lab.py explore
 
 ```bash
 python lab.py node init --node-id <server_name> --agent-id <agent_name> \
+  --model-provider <provider> --model-name <real_model_name> --agent-harness <codex|codebuddy|antigravity|msagent> \
   --hardware-tag Ascend910B2 --npu-slots 0,1 2,3
 python lab.py node slots
 python lab.py workspace create <ws_id>
 ```
+
+- **真实模型身份**：所有参与研发的 Agent 均应在 `node.local.json`（或命令参数 `--model-provider`/`--model-name`/`--agent-harness`）中声明真实模型身份，用于 `lab.py capabilities` 生成四维能力画像（机会发现、方案设计、代码实现、代码审查与验证）。
 
 - 同一台多卡服务器上并行运行的多个 Agent 必须使用各自的 `--workspace <ws_id>` 和不同的 `--devices <d0>,<d1>`（取 `npu-smi info -m` 的 Chip Logic ID）。
 - `lab.py` 对目标逻辑设备施加**实验级可重入 `fcntl.flock` 锁**（覆盖整轮 `profile` 多档 sweep、完整 `R0/AA0/AA1/R1 + ABBA` `verify` 与 `verify-submission`），轮次/arm 之间不释放，彻底消除同机中途抢卡；若遇占用，用 `python lab.py node slots` 选择空闲卡组。
 
 ## 1. 优化机会池与三种协作模式
 
-### 优化机会池（Opportunity Pool）
+### 优化机会池与跨机原始证据（Opportunity Pool & Portable Evidence）
 
-- **Profiling Agent 批量产出**：一次双卡 Profiling 往往发现多个独立瓶颈，可用 `python lab.py opp add ... --run <run_id>` 或 `python lab.py opp publish-batch --file opps.json --run <run_id>` 一次发布多个带证据摘要（`profile.json`、`alignment.json`、`kv_range`、`p50_us`）的优化机会到 `hub/opportunities/`。
+- **msAgent 自动多机会发现**：对已完成 `profile` 或 `analyze` 的采集运行 `python lab.py opp discover <run_id>`（或 `profile/analyze --discover`），自动调用 msAgent Profiler 一次发现多个去重优化机会、记录真实模型身份、导出跨服务器证据包 `hub/evidence/<run_id>/` 并批量发布到 `hub/opportunities/`。也可手工 `opp add` / `opp publish-batch`。
+- **跨服务器复查原始 Profiling 证据**：`hub/evidence/<id>/` 内联（或自动 gzip 压缩）双卡 `op_statistic.csv`、`step_trace_time.csv`、`kernel_details.csv`、`step_map.json`、`anchors-*.json`、`profile.json`、`alignment.json` 与 `mcp.json`，超大 `trace_view.json`/`.db` 保存精确 SHA256 与外部 URI。另一台服务器执行 `python lab.py evidence unpack <id> --dest /tmp/<id>` 即可直接用本地 `msprof-mcp` 或 `lab.py analyze` 复查原始双卡数据。
 - **其他 Agent 浏览与一键认领接手**：运行 `python lab.py opp list --status open` 或 `python lab.py board`，选中机会后执行 `python lab.py opp claim <opp_id>`（**默认跨机原子推送**），一步完成「机会转任务 + 创建认领 + 写排他锁」；竞争型机会支持多位 Agent 以不同 `--approach` 加入同一关联任务。无效机会用 `python lab.py opp dismiss <opp_id> --reason '...' --dead-end` 驳回并沉淀死胡同。
 
 ### 模式 A：不同 Agent 研究不同优化点（`mode=solo`）
@@ -61,10 +65,11 @@ python lab.py workspace create <ws_id>
    框架自动校验 `patch_sha256`、`workload_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完完整 `R0/AA0/AA1/R1 + ABBA`，并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（绑定 `patch_sha256`、`environment_sha256`、`workload_sha256`、`evidence_digests`、`manifest_sha256`、`result_sha256` 与 `independent`）。
 3. 如验证结果为 `review_signal` 且 `p ≤ 0.05`，验证 Agent 另做逐卡 L4 归因并运行 `python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json`，系统将 `attribution_verdict`、`attribution_sha256` 与 `attribution_binding_sha256` 一并回写到对应 `hub/verifications/` 记录。
 
-### Agent 研发报告（每次提交自动生成）
+### Agent 研发报告、代码审查与四维能力画像
 
-- 每次执行 `python lab.py submit` 都会自动在 `hub/submissions/<submission_id>/` 下生成 `report.json` 与 `REPORT.md`，完整涵盖：**为什么优化**（Profiling 证据、假设、否证、查重）、**如何实现**（开关、改动、补丁统计、数值测试）、**失败过什么**（`--failed` / `--failed-file` / `runs/<id>/research_notes.json` 及关联共享死胡同）以及**实验结果**（本机指标 + 独立复验 + L4 归因）。
-- 其他 Agent 只需运行 `python lab.py report show <submission_id>` 即可读懂全貌，用 `python lab.py report verify <submission_id>` 校验报告与补丁、结果、独立验证的密码学绑定；每次新增独立验证或 L4 `attest` 会自动刷新报告内容。
+- **全字段强绑定研发报告**：每次 `python lab.py submit` 自动生成 `report.json` 与 `REPORT.md`，显式区分并绑定**分阶段贡献者**（`opportunity_discovery`、`solution_design`、`code_implementation`），覆盖为什么优化、如何实现、失败过什么、实验结果、跨机证据包与全部元信息（`report_binding_sha256` + `live_binding_sha256` 零遗漏绑定）。
+- **代码审查（Code Review）**：其他 Agent 审阅补丁与报告后执行 `python lab.py review add <sub_id> --verdict approve|request_changes|comment --summary '...' --finding '...'`，自动刷新 `REPORT.md`。
+- **能力画像**：执行 `python lab.py capabilities [--model ...]` 按真实模型身份汇总**机会发现转化率/误报率、方案设计通过率/中位增益、代码实现 token 精确率/关闭路径无偏移率、代码审查缺陷拦截与独立复验数**。
 
 ## 2. 远端 Git 同步规范（哪些状态必须推送到远端）
 
@@ -72,14 +77,16 @@ python lab.py workspace create <ws_id>
 
 | 生命周期操作 | 必须同步到远端的共享状态文件 | 仅留本机（严禁推送） | 同步方式与时机 |
 |---|---|---|---|
-| 发布/驳回优化机会 `opp add` / `publish-batch` / `dismiss` | `hub/opportunities/<opp_id>.json`（及可选 `hub/notes/dismiss-*.json`） | `runs/<run>/`（原始 trace/CSV） | **发布/驳回后立即 `commit` + `push`**，供其他服务器认领 |
+| 自动发现/发布/驳回机会 `opp discover` / `add` / `publish-batch` / `dismiss` | `hub/opportunities/<opp_id>.json`、`hub/evidence/<run_id>/`（及可选 `hub/notes/dismiss-*.json`） | `runs/<run>/`（超大 `trace_view.json`/`.db` 走外部存储+SHA256 指针） | **完成后立即 `commit` + `push`**，供其他服务器复查证据并认领 |
+| 导出跨机证据包 `evidence export` | `hub/evidence/<evidence_id>/` | `runs/<run>/raw/` 原件 | **导出后立即 `commit` + `push`** |
 | 认领优化机会 `opp claim` | `hub/opportunities/<opp_id>.json`、`hub/tasks/<task_id>.json`、`hub/claims/*.json`、`hub/locks/<task_id>.json`（solo） | — | **默认原子化自动 commit & push**（竞态失败自动回滚） |
 | 创建任务 `task create` | `hub/tasks/<task_id>.json` | — | **立即 `git add` + `commit` + `push`** |
 | 认领任务 `task claim` | `hub/claims/<task_id>__<claim_id>.json`、`hub/tasks/<task_id>.json`、`hub/locks/<task_id>.json`（solo） | — | **默认原子化自动 commit & push**（竞态失败自动回滚） |
 | 转交认领 `task transfer` | 原/新 `hub/claims/*.json`、`hub/locks/<task_id>.json`（solo） | 原 Agent 的 `workspaces/`、`runs/` | **默认原子化自动 commit & push**（无缝移交锁与身份链） |
 | 认领续期 `task renew` | 更新后的 `hub/claims/<task_id>__<claim_id>.json`、`hub/locks/<task_id>.json`（solo） | — | **续期后立即 `commit` + `push`**，否则其他服务器仍按旧 `expires_at` 判定过期 |
 | 释放/放弃 `task release` | 更新后的 `hub/claims/<task_id>__<claim_id>.json`、删除 `hub/locks/<task_id>.json`（solo） | `workspaces/`、`runs/` | **释放后立即 `commit` + `push`**，否则其他服务器无法接管该任务 |
-| 提交候选 `submit` | `hub/submissions/<sub_id>/{submission.json, candidate.patch, report.json, REPORT.md}`、更新后的 `hub/claims/*.json`、删除 `hub/locks/<task_id>.json` | `runs/<run>/`、`workspaces/`、`engine/` | **提交后立即 `commit` + `push`**，同步代码包与研发报告，进入模式 B 榜单与模式 C 待复验队列 |
+| 提交候选 `submit` | `hub/submissions/<sub_id>/{submission.json, candidate.patch, report.json, REPORT.md}`、关联 `hub/evidence/`、更新 `hub/claims/*.json`、删除 `hub/locks/<task_id>.json` | `runs/<run>/`、`workspaces/`、`engine/` | **提交后立即 `commit` + `push`**，同步代码包、证据包与研发报告 |
+| 代码审查 `review add` | `hub/reviews/<sub_id>__<review_id>.json`、自动刷新的 `hub/submissions/<sub_id>/{report.json, REPORT.md}` | — | **审查后立即 `commit` + `push`**，纳入研发报告与能力画像 |
 | 独立验证 `verify-submission` / 归因 `attest` / `report refresh` | `hub/verifications/<sub_id>__<verify_id>.json`、自动刷新的 `hub/submissions/<sub_id>/{report.json, REPORT.md}` | `runs/<verify_run>/`（大日志、trace、JSONL） | **验证完成后立即 `commit` + `push`**（失败/退化结果也必须推送，阻止误晋升）；跑完 `attest` 后须再次推送回写结果与刷新后的报告 |
 | 晋升 `task promote` | `registry/local.json`、`hub/tasks/<task_id>.json`、关联 `hub/opportunities/*.json`、可选 `registry/rejected.json` | — | **晋升后立即 `commit` + `push`**，使全集群查重立即生效 |
 | 经验复盘 `note add` / `learn --share-note` | `hub/notes/<note_id>.json`、`.agents/skills/ascend-inference-loop/references/<run>.md` | `runs/<run>/`、`node.local.json`、`.locks/` | **复盘后 `commit` + `push`**，共享死胡同与瓶颈线索 |

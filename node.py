@@ -31,6 +31,9 @@ DEFAULTS = {
     "locks_dir": str(ROOT / ".locks"),
     "vllm_plugins": DEFAULT_PLUGINS,
     "hardware_tag": "",
+    "model_provider": "",
+    "model_name": "",
+    "agent_harness": "",
     "npu_slots": [],
 }
 ENV_MAP = {
@@ -47,6 +50,9 @@ ENV_MAP = {
     "locks_dir": "RSI_LOCKS_DIR",
     "vllm_plugins": "RSI_VLLM_PLUGINS",
     "hardware_tag": "RSI_HARDWARE_TAG",
+    "model_provider": "RSI_MODEL_PROVIDER",
+    "model_name": "RSI_MODEL_NAME",
+    "agent_harness": "RSI_AGENT_HARNESS",
 }
 SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 _HELD_LOCKS = {}
@@ -119,15 +125,41 @@ def save_config(updates, config_path=None):
     return load_config(path)
 
 
-def identity(cfg=None, *, agent=None):
+def format_identity_key(ident):
+    provider = str(ident.get("model_provider", "")).strip()
+    model = str(ident.get("model_name", "")).strip()
+    harness = str(ident.get("agent_harness", "")).strip()
+    if model:
+        base = f"{provider}/{model}" if provider else model
+        return f"{base}@{harness}" if harness else base
+    return f"{ident.get('node_id', 'unknown')}/{ident.get('agent_id', 'unknown')}"
+
+
+def identity(
+    cfg=None,
+    *,
+    agent=None,
+    model_provider=None,
+    model_name=None,
+    agent_harness=None,
+):
     cfg = cfg or load_config()
     node_id = sanitize_id(cfg["node_id"], "node_id")
     agent_id = sanitize_id(agent or cfg["agent_id"], "agent_id")
-    return {
+    provider = (model_provider if model_provider is not None else cfg.get("model_provider", "")).strip()
+    model = (model_name if model_name is not None else cfg.get("model_name", "")).strip()
+    harness = (agent_harness if agent_harness is not None else cfg.get("agent_harness", "")).strip()
+    ident = {
         "node_id": node_id,
         "agent_id": agent_id,
         "hardware_tag": cfg.get("hardware_tag", ""),
+        "model_provider": provider,
+        "model_name": model,
+        "agent_harness": harness,
+        "model_declared": bool(model),
     }
+    ident["identity_key"] = format_identity_key(ident)
+    return ident
 
 
 def resolve_mcp_python(cfg=None, root=ROOT):
