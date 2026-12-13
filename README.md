@@ -181,20 +181,22 @@ python lab.py sync --pull
 python lab.py board
 python lab.py explore --phase decode
 
-# 模式 A：不同 Agent 互斥认领不同优化点（mode=solo）
+# 模式 A：不同 Agent 互斥认领不同优化点（mode=solo，--atomic 跨机原子抢锁）
 python lab.py task create t-gdn-unpack --title "Decode GDN unpack 优化" --mode solo --phase decode --target ops/gdn.py
-python lab.py task claim t-gdn-unpack --workspace ws-a --devices 0,1
+python lab.py task claim t-gdn-unpack --atomic --workspace ws-a --devices 0,1
+python lab.py task conflicts
 
-# 模式 B：多 Agent 竞争实现同一优化（mode=competitive，需不同 --approach）
-python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --target ops/fused_moe/shared_experts.py
-python lab.py task claim t-moe-epi --approach triton-fused --workspace ws-b1 --devices 2,3
-# 各自完成后提交，横向对比并晋升通过独立验证的胜出方案
+# 模式 B：多 Agent 竞争实现同一优化（mode=competitive 自动锁定 Workload）
+python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --decode-steps 32 --blocks 5 --rounds 7 --target ops/fused_moe/shared_experts.py
+python lab.py task claim t-moe-epi --atomic --approach triton-fused --workspace ws-b1 --devices 2,3
+python lab.py profile s1-d01 --task t-moe-epi --use-task-workload --workspace ws-b1 --devices 2,3
+# 完成 verify 后提交（补丁与 manifest/result 强绑定），横向对比并晋升通过独立验证的胜出方案
 python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --workspace ws-b1
 python lab.py task compare t-moe-epi
 python lab.py task promote <winning_submission_id> --reject-others
 
-# 模式 C：Agent 1 开发提交，Agent 2 在另一台服务器或另一卡组独立复验
-python lab.py submit s1-d02 --task t-gdn-unpack --workspace ws-a
+# 模式 C：Agent 1 开发提交（默认需已 verify；纯代码交接显式加 --pre-verify），Agent 2 独立复验
+python lab.py submit s1-d02 --task t-gdn-unpack --workspace ws-a --pre-verify
 python lab.py verify-submission <submission_id> --devices 4,5
 
 # 沉淀跨 Agent 共享经验与死胡同

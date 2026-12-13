@@ -49,6 +49,7 @@ ENV_MAP = {
     "hardware_tag": "RSI_HARDWARE_TAG",
 }
 SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+_HELD_LOCKS = {}
 
 
 def utc_now():
@@ -262,15 +263,45 @@ def remove_workspace(workspace_id, cfg=None, *, force=False):
     shutil.rmtree(engine.parent)
 
 
+def _write_lock_metadata(fh, payload):
+    fh.seek(0)
+    fh.truncate()
+    fh.write(json.dumps(payload, ensure_ascii=False))
+    fh.flush()
+
+
 @contextmanager
 def acquire_devices(devices, owner, locks_dir):
-    """Acquire non-blocking OS-level locks for each logical NPU ID in sorted order."""
-    locks_root = Path(locks_dir)
+    """Acquire re-entrant, non-blocking OS locks for each logical NPU ID in sorted order.
+
+    An outer experiment (profile / verify / verify-submission) holds the lock continuously
+    across all arms (R0, AA0, AA1, R1, ABBA). Inner execute() calls re-enter without
+    releasing the OS flock between arms, updating only the active stage/arm metadata.
+    """
+    locks_root = Path(locks_dir).resolve()
     locks_root.mkdir(parents=True, exist_ok=True)
     ordered = sorted(set(devices), key=lambda x: int(x))
-    handles = []
+    acquired_new = []
+    reentered = []
     try:
         for dev in ordered:
+            key = (str(locks_root), dev)
+            if key in _HELD_LOCKS:
+                entry = _HELD_LOCKS[key]
+                prev_payload = dict(entry["payload"])
+                same_run = bool(owner.get("run")) and prev_payload.get("run") == owner.get("run")
+                same_sweep = bool(owner.get("sweep")) and prev_payload.get("sweep") == owner.get("sweep")
+                if not (same_run or same_sweep):
+                    raise RuntimeError(
+                        f"NPU 逻辑设备 {dev} 已被本机其他任务占用（{json.dumps(prev_payload, ensure_ascii=False)}），"
+                        "请选择其他空闲设备组，或执行 `python lab.py node slots` 查看占用"
+                    )
+                entry["depth"] += 1
+                updated = dict(prev_payload, **owner, device=dev, pid=os.getpid(), updated_at=utc_now())
+                entry["payload"] = updated
+                _write_lock_metadata(entry["fh"], updated)
+                reentered.append((key, prev_payload))
+                continue
             lock_path = locks_root / f"npu-{dev}.lock"
             fh = lock_path.open("a+")
             try:
@@ -283,31 +314,42 @@ def acquire_devices(devices, owner, locks_dir):
                     f"NPU 逻辑设备 {dev} 已被本机其他任务占用（{holder or lock_path}），"
                     "请选择其他空闲设备组，或执行 `python lab.py node slots` 查看占用"
                 ) from None
-            fh.seek(0)
-            fh.truncate()
             payload = dict(owner, device=dev, pid=os.getpid(), acquired_at=utc_now())
-            fh.write(json.dumps(payload, ensure_ascii=False))
-            fh.flush()
-            handles.append((lock_path, fh))
+            _write_lock_metadata(fh, payload)
+            _HELD_LOCKS[key] = {"fh": fh, "path": lock_path, "depth": 1, "payload": payload}
+            acquired_new.append(key)
         yield ordered
     finally:
-        for _, fh in reversed(handles):
-            try:
-                fh.seek(0)
-                fh.truncate()
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            finally:
-                fh.close()
+        for key, prev_payload in reversed(reentered):
+            entry = _HELD_LOCKS.get(key)
+            if entry is not None:
+                entry["depth"] -= 1
+                entry["payload"] = prev_payload
+                _write_lock_metadata(entry["fh"], prev_payload)
+        for key in reversed(acquired_new):
+            entry = _HELD_LOCKS.pop(key, None)
+            if entry is not None:
+                fh = entry["fh"]
+                try:
+                    fh.seek(0)
+                    fh.truncate()
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    fh.close()
 
 
 def inspect_locks(locks_dir):
-    """Report currently active local NPU locks without disturbing running holders."""
-    locks_root = Path(locks_dir)
+    """Report currently active local NPU locks (both external processes and this process)."""
+    locks_root = Path(locks_dir).resolve()
     if not locks_root.is_dir():
         return {}
     active = {}
     for lock_path in sorted(locks_root.glob("npu-*.lock")):
         dev = lock_path.stem.removeprefix("npu-")
+        key = (str(locks_root), dev)
+        if key in _HELD_LOCKS:
+            active[dev] = dict(_HELD_LOCKS[key]["payload"], depth=_HELD_LOCKS[key]["depth"])
+            continue
         fh = lock_path.open("a+")
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

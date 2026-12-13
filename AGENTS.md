@@ -22,32 +22,34 @@ python lab.py workspace create <ws_id>
 ```
 
 - 同一台多卡服务器上并行运行的多个 Agent 必须使用各自的 `--workspace <ws_id>` 和不同的 `--devices <d0>,<d1>`（取 `npu-smi info -m` 的 Chip Logic ID）。
-- `lab.py` 在执行前会自动对目标逻辑设备加进程级非阻塞锁（`fcntl.flock`），避免同机抢卡；若遇占用，用 `python lab.py node slots` 选择空闲卡组。
+- `lab.py` 对目标逻辑设备施加**实验级可重入 `fcntl.flock` 锁**（覆盖整轮 `profile` 多档 sweep、完整 `R0/AA0/AA1/R1 + ABBA` `verify` 与 `verify-submission`），轮次/arm 之间不释放，彻底消除同机中途抢卡；若遇占用，用 `python lab.py node slots` 选择空闲卡组。
 
 ## 1. 三种协作模式
 
 ### 模式 A：不同 Agent 研究不同优化点（`mode=solo`）
 
 1. 先查 `python lab.py explore --phase <prefill|decode>` 确认未与上游、已有提交或死胡同重复。
-2. 创建或认领 `solo` 任务：`python lab.py task create <task_id> --mode solo ...`、`python lab.py task claim <task_id> --workspace <ws_id> --devices 0,1`。
-3. `solo` 任务同一时间只允许一位活跃认领者，阻止无意撞车；若中途切换方向，先 `task release` 并在 `hub/notes/` 留下交接或死胡同记录。
+2. 创建或**原子认领** `solo` 任务：`python lab.py task create <task_id> --mode solo ...`、`python lab.py task claim <task_id> --atomic --workspace <ws_id> --devices 0,1`。
+3. `solo` 任务写入单文件锁 `hub/locks/<task_id>.json` 并带租约（默认 24h，可 `task renew` 续期）。`--atomic` 通过 `git fetch + commit + fast-forward push` 做跨服务器原子抢锁，竞态失败自动回滚；若离线合并产生双活跃认领，`lab.py board` / `task conflicts` 按 `(claimed_at, claim_id)` 确定胜出者并阻断败者继续 `profile`/`submit`。若中途切换方向，先 `task release` 并在 `hub/notes/` 留下交接或死胡同记录。
 
 ### 模式 B：多个 Agent 竞争实现同一个优化（`mode=competitive`）
 
-1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode ...`，锁定共同负载契约。
-2. 多位 Agent（可在不同服务器）分别认领同一任务，但**必须填写不同的 `--approach`**（说明算法/kernel/融合思路差异）并在各自独立工作区使用独立的 `qwen35_*` 开关。
-3. 各自提交候选包：`python lab.py submit <run_id> --task <task_id> --approach <approach>`。
+1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --decode-steps 32 --blocks 5 --rounds 7 ...`。**竞争任务必须指定具体阶段并自动锁定 Workload（生成 `workload_sha256`）**。
+2. 多位 Agent（可在不同服务器）分别认领同一任务（推荐 `--atomic`），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload`、`submit`、`verify-submission` 与 `task compare` 全链路强制校验 Workload 一致，禁止私改 `batch/input_len/blocks/rounds`。
+3. 各自提交候选包：`python lab.py submit <run_id> --task <task_id> --approach <approach>`（默认强制要求已完成 `verify` 且 `candidate.patch` 与 `manifest.json`/`result.json` 密码学绑定）。
 4. 用 `python lab.py task compare <task_id>` 查看横向榜单。**跨服务器绝对收益仅作初筛排序；决赛对比须在同一台服务器、同一对 NPU 上复验。**
 5. 胜出方案通过独立验证后执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
 
 ### 模式 C：一个 Agent 开发，另一个 Agent 独立验证
 
-1. **开发 Agent**：在隔离工作区完成 `profile` → `diagnose` → `check` → 编码与独立数值测试（`numerical_passed: true`），可选择本机先 `verify` 或在数值测试通过后直接 `python lab.py submit <run_id> --task <task_id>` 导出 `hub/submissions/<sub_id>/{submission.json, candidate.patch}`，推送 Git。
+1. **开发 Agent**：在隔离工作区完成 `profile` → `diagnose` → `check` → 编码与独立数值测试（`numerical_passed: true`）。
+   - 默认在完成 `verify` 后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result` 并用 `binding_sha256` 强绑定 `candidate.patch`、`manifest.json` 与 `result.json`。
+   - 仅当开发机无空闲 NPU 做纯代码交接时，可显式使用 `python lab.py submit <run_id> --task <task_id> --pre-verify`（标记 `submission_kind: pre_verify_patch`，不附带 `dev_result`）。
 2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，运行单命令独立复验：
    ```bash
    python lab.py verify-submission <submission_id> --devices 0,1
    ```
-   框架自动在干净基线 `432430529` 的临时工作区校验 `patch_sha256`、执行 `git apply`、复核开关与规则、运行完整无插桩 `R0/AA0/AA1/R1 + ABBA`，并写入 `hub/verifications/<submission_id>__<verify_id>.json`（自动标记 `independent: true/false`）。
+   框架自动校验 `patch_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完完整 `R0/AA0/AA1/R1 + ABBA`，并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（含 `patch_sha256`、`workload_sha256`、`manifest_sha256`、`result_sha256`、`binding_sha256` 与 `independent` 标记）。
 3. 如验证结果为 `review_signal` 且 `p ≤ 0.05`，验证 Agent 另做逐卡 L4 归因并运行 `python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json`，结果自动回写到对应 `hub/verifications/` 记录。
 
 ## 2. 单轮研发纪律（所有模式共用）

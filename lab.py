@@ -169,10 +169,15 @@ def reference_source(plan, engine=None):
         check()
 
 
-def execute(run, arm, plan, *, source=None, engine=None):
-    devices = plan["devices"].split(",")
+def _parse_tp2_devices(devices_str):
+    devices = devices_str.split(",")
     if len(set(devices)) != 2 or len(devices) != 2 or not all(x.isdecimal() for x in devices):
         raise ValueError("TP2 需要两个不同的设备编号")
+    return devices
+
+
+def execute(run, arm, plan, *, source=None, engine=None):
+    devices = _parse_tp2_devices(plan["devices"])
     active_engine = Path(engine) if engine else ENGINE
     is_ref = arm in ("R0", "R1")
     if is_ref != (source is not None) or (is_ref and source.resolve() == active_engine.resolve()):
@@ -203,6 +208,8 @@ def execute(run, arm, plan, *, source=None, engine=None):
         "run": run.name,
         "arm": arm,
     }
+    if plan.get("sweep"):
+        owner["sweep"] = plan["sweep"]
     with node.acquire_devices(devices, owner, NODE_CFG["locks_dir"]):
         start = now()
         with (run / (arm + ".log")).open("x") as log:
@@ -279,8 +286,12 @@ def start(run, args):
         plan.update(engine=engine_config(), devices=devices)
         agent_name = getattr(args, "agent", None)
         plan["node"] = node.identity(NODE_CFG, agent=agent_name)
+        if getattr(args, "sweep", None):
+            plan["sweep"] = args.sweep
+        task = None
         if getattr(args, "task", None):
-            hub.get_task(args.task)
+            task = hub.get_task(args.task)
+            hub.ensure_no_claim_conflict(args.task, plan["node"])
             plan["task_id"] = args.task
         if getattr(args, "workspace", None):
             plan["workspace"] = args.workspace
@@ -310,6 +321,8 @@ def start(run, args):
             baseline=catalog.switches(),
             order=schedule(args.blocks),
         )
+        if task is not None:
+            hub.assert_workload_matches(task, plan, context="profile")
         save(run / "inventory.json", catalog.audit(ENGINE, HOST))
         plan["environment"] = snapshot(plan)
         raw = run / "raw"
@@ -320,7 +333,17 @@ def start(run, args):
             shutil.copyfile(EXAMPLE / name, run / name)
         finish(run, plan)
     else:
-        execute(run, "profile", plan)
+        exp_owner = {
+            "node_id": plan["node"]["node_id"],
+            "agent_id": plan["node"]["agent_id"],
+            "run": run.name,
+            "scope": "experiment",
+            "stage": "profile",
+        }
+        if plan.get("sweep"):
+            exp_owner["sweep"] = plan["sweep"]
+        with node.acquire_devices(_parse_tp2_devices(plan["devices"]), exp_owner, NODE_CFG["locks_dir"]):
+            execute(run, "profile", plan)
         handoff(run, raw, args.csv)
         inputs = evidence_files(run)
         save(run / "inputs.json", {k: v for k, v in inputs.items() if k != "diagnosis.json"})
@@ -421,8 +444,18 @@ def verify(run):
 
     if plan["order"] != schedule(plan["blocks"]):
         raise ValueError("缺少未打补丁的基线测量，请重新采集")
+    exp_owner = {
+        "node_id": plan.get("node", {}).get("node_id", NODE_CFG["node_id"]),
+        "agent_id": plan.get("node", {}).get("agent_id", NODE_CFG["agent_id"]),
+        "run": run.name,
+        "scope": "experiment",
+        "stage": "verify",
+    }
     check()
-    with reference_source(plan) as source:
+    with (
+        node.acquire_devices(_parse_tp2_devices(plan["devices"]), exp_owner, NODE_CFG["locks_dir"]),
+        reference_source(plan) as source,
+    ):
         for label in plan["order"]:
             if label in ("R0", "R1"):
                 execute(run, label, plan, source=source)
@@ -472,11 +505,23 @@ def verify_submission(
 ):
     """Mode C: independently verify a portable submission on this server's own NPUs and clean baseline."""
     sub, patch_path = hub.load_submission(submission_id, hub_root)
+    task = hub.get_task(sub["task_id"], hub_root)
     pin = catalog.read("baseline")
     if sub["base_commit"] != pin["development"] or sub["host_commit"] != pin["host"]:
         raise ValueError(
             f"提交基线与当前仓库锁定基线不一致: sub=({sub['base_commit']},{sub['host_commit']})"
         )
+    wl = sub["workload"]
+    if task.get("workload_locked"):
+        hub.assert_workload_matches(task, wl, context="提交")
+        if blocks is not None and blocks != task["workload"]["blocks"]:
+            raise ValueError(
+                f"竞争任务 {task['task_id']} 已锁定 Workload，禁止覆盖 --blocks（锁定值 {task['workload']['blocks']}）"
+            )
+        if rounds is not None and rounds != task["workload"]["rounds"]:
+            raise ValueError(
+                f"竞争任务 {task['task_id']} 已锁定 Workload，禁止覆盖 --rounds（锁定值 {task['workload']['rounds']}）"
+            )
     verifier = node.identity(NODE_CFG, agent=agent)
     verify_id = node.sanitize_id(
         run_name or f"v-{verifier['node_id']}-{verifier['agent_id']}-{submission_id}"[:64],
@@ -490,7 +535,6 @@ def verify_submission(
     ws_id = node.sanitize_id(f"verify-{verify_id}"[:64], "workspace")
     ws_engine = node.prepare_workspace(ws_id, pin, cfg=NODE_CFG, seed_repo=ENGINE, replace=True)
     try:
-        wl = sub["workload"]
         chosen_blocks = blocks if blocks is not None else wl["blocks"]
         chosen_rounds = rounds if rounds is not None else wl["rounds"]
         chosen_devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
@@ -516,6 +560,7 @@ def verify_submission(
         }
         if wl.get("decode_steps") is not None:
             plan["decode_steps"] = wl["decode_steps"]
+        hub.assert_workload_matches(task, plan, context="独立验证")
         save(run / "inventory.json", catalog.audit(ws_engine, HOST))
         plan["environment"] = snapshot(plan, engine=ws_engine, host=HOST)
         save(run / "plan.json", plan)
@@ -559,8 +604,19 @@ def verify_submission(
             ):
                 raise ValueError("独立验证期间环境或补丁发生变化，终止配对")
 
+        exp_owner = {
+            "node_id": verifier["node_id"],
+            "agent_id": verifier["agent_id"],
+            "run": run.name,
+            "scope": "experiment",
+            "stage": "verify-submission",
+            "submission_id": sub["submission_id"],
+        }
         check()
-        with reference_source(plan, engine=ws_engine) as clean_src:
+        with (
+            node.acquire_devices(_parse_tp2_devices(chosen_devices), exp_owner, NODE_CFG["locks_dir"]),
+            reference_source(plan, engine=ws_engine) as clean_src,
+        ):
             for label in plan["order"]:
                 if label in ("R0", "R1"):
                     execute(run, label, plan, source=clean_src, engine=ws_engine)
@@ -572,7 +628,8 @@ def verify_submission(
                 if label == "R1" and baseline_check(run, plan)["verdict"] != "within_noise":
                     break
         finish(run, plan)
-        result = read(run / "result.json")
+        result = validate_result(run)
+        manifest = read(run / "manifest.json")
         record = hub.record_verification(
             sub,
             verify_id=verify_id,
@@ -581,6 +638,8 @@ def verify_submission(
             plan=plan,
             result=result,
             manifest_sha256=digest(run / "manifest.json"),
+            result_sha256=digest(run / "result.json"),
+            manifest_patch_sha256=manifest.get("candidate.patch"),
             hub_root=hub_root,
         )
         return record
@@ -732,18 +791,17 @@ def submit_run(
     claim_id=None,
     agent=None,
     engine=None,
+    pre_verify=False,
     hub_root=None,
 ):
-    """Publish a portable candidate bundle from a local run (pre-verify or post-verify)."""
+    """Publish a cryptographically bound candidate bundle from a local run."""
     run = RUNS / run_name
     active_engine = Path(engine) if engine else ENGINE
     plan = read(run / "plan.json")
     change = read(run / "change.json")
     author = node.identity(NODE_CFG, agent=agent)
     sid = submission_id or f"{author['node_id']}-{run_name}"
-    if (run / "candidate.patch").is_file():
-        patch_bytes = (run / "candidate.patch").read_bytes()
-    else:
+    if pre_verify:
         flag = change["flag"]
         if flag.startswith("qwen35_"):
             config = (active_engine / "vllm_ascend/ascend_config.py").read_text()
@@ -752,6 +810,13 @@ def submit_run(
         if git(active_engine, "ls-files", "--others", "--exclude-standard").strip():
             raise ValueError("请先用 git add -N 标记引擎新增文件，使其进入补丁")
         patch_bytes = git(active_engine, "diff", "--binary", "HEAD")
+    else:
+        if not (run / "candidate.patch").is_file():
+            raise ValueError(
+                f"提交补丁必须绑定已完成的 verify 实验结果（缺少 {run / 'candidate.patch'}）；"
+                "请先执行 `python lab.py verify`，或仅在模式 C 纯代码交接时显式加 `--pre-verify`"
+            )
+        patch_bytes = (run / "candidate.patch").read_bytes()
 
     record = hub.publish_submission(
         run,
@@ -762,10 +827,14 @@ def submit_run(
         author=author,
         engine_commit=plan.get("environment", {}).get("commit"),
         host_commit=plan.get("environment", {}).get("host_commit"),
+        pre_verify=pre_verify,
+        validate_run_fn=validate_result,
         hub_root=hub_root,
     )
     if claim_id:
-        hub.update_claim(task_id, claim_id, status="submitted", note=f"submission={record['submission_id']}", hub_root=hub_root)
+        hub.update_claim(
+            task_id, claim_id, status="submitted", note=f"submission={record['submission_id']}", hub_root=hub_root
+        )
     else:
         for c in hub.list_claims(task_id, hub_root, active_only=True):
             if (c["owner"]["node_id"], c["owner"]["agent_id"]) == (author["node_id"], author["agent_id"]):
@@ -835,6 +904,8 @@ def _dispatch_hub(argv):
     p_tc.add_argument("--primary", choices=["ttft_s", "tpot_s", "input_tokens_per_s", "output_tokens_per_s"])
     p_tc.add_argument("--rounds", type=int)
     p_tc.add_argument("--blocks", type=int)
+    p_tc.add_argument("--noise-floor", type=float)
+    p_tc.add_argument("--lock-workload", action="store_true", help="即使为 solo 任务也锁定 Workload")
     p_tc.add_argument("--tags", nargs="*", default=[])
     p_tc.add_argument("--agent")
 
@@ -846,19 +917,30 @@ def _dispatch_hub(argv):
     p_ts = task_sub.add_parser("show", help="查看任务详情、认领与提交")
     p_ts.add_argument("task_id")
 
-    p_tcl = task_sub.add_parser("claim", help="认领任务（模式A互斥，模式B需说明approach）")
+    p_tcl = task_sub.add_parser("claim", help="认领任务（模式A互斥+锁文件，支持 --atomic 跨机原子抢锁）")
     p_tcl.add_argument("task_id")
     p_tcl.add_argument("--approach", default="")
     p_tcl.add_argument("--claim-id")
     p_tcl.add_argument("--workspace", default="")
     p_tcl.add_argument("--devices", default="")
+    p_tcl.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
+    p_tcl.add_argument("--atomic", action="store_true", help="通过 fetch + commit + push 执行跨服务器原子认领，竞争失败自动回滚")
+    p_tcl.add_argument("--remote", default="origin")
+    p_tcl.add_argument("--branch")
     p_tcl.add_argument("--agent")
+
+    p_tren = task_sub.add_parser("renew", help="为活跃认领续期")
+    p_tren.add_argument("task_id")
+    p_tren.add_argument("--claim-id", required=True)
+    p_tren.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
 
     p_trel = task_sub.add_parser("release", help="释放或放弃任务认领")
     p_trel.add_argument("task_id")
     p_trel.add_argument("--claim-id", required=True)
     p_trel.add_argument("--status", choices=["released", "abandoned", "submitted"], default="released")
     p_trel.add_argument("--note", default="")
+
+    task_sub.add_parser("conflicts", help="检查跨服务器合并后的认领冲突及确定性胜出者")
 
     p_tcmp = task_sub.add_parser("compare", help="模式B/C：横向对比某任务的全部提交与独立验证结果")
     p_tcmp.add_argument("task_id")
@@ -872,7 +954,7 @@ def _dispatch_hub(argv):
     p_tpro.add_argument("--reason", default="")
     p_tpro.add_argument("--merged", action="store_true")
 
-    p_sub = sub.add_parser("submit", help="打包本地实验的补丁与证据为可跨机传递的候选提交")
+    p_sub = sub.add_parser("submit", help="打包本地实验的补丁与强绑定证据为可跨机传递的候选提交")
     p_sub.add_argument("run_name")
     p_sub.add_argument("--task", required=True)
     p_sub.add_argument("--id", dest="submission_id")
@@ -880,6 +962,7 @@ def _dispatch_hub(argv):
     p_sub.add_argument("--claim-id")
     p_sub.add_argument("--workspace")
     p_sub.add_argument("--agent")
+    p_sub.add_argument("--pre-verify", action="store_true", help="显式声明仅提交数值通过的补丁交由他人独立验证（不附带 dev_result）")
 
     p_vs = sub.add_parser("verify-submission", help="模式C：在本机干净基线与独立 NPU 上复验他人提交")
     p_vs.add_argument("submission_id")
@@ -975,7 +1058,7 @@ def _dispatch_hub(argv):
         if args.action == "create":
             workload = {
                 k: getattr(args, k)
-                for k in ("batch", "input_len", "output_len", "decode_steps", "primary", "rounds", "blocks")
+                for k in ("batch", "input_len", "output_len", "decode_steps", "primary", "rounds", "blocks", "noise_floor")
                 if getattr(args, k) is not None
             }
             _print_json(
@@ -991,6 +1074,7 @@ def _dispatch_hub(argv):
                     acceptance=args.acceptance,
                     tags=args.tags,
                     author=node.identity(NODE_CFG, agent=args.agent),
+                    lock_workload=args.lock_workload,
                 )
             )
         elif args.action == "list":
@@ -999,24 +1083,39 @@ def _dispatch_hub(argv):
             _print_json(
                 {
                     "task": hub.get_task(args.task_id),
+                    "lock": hub.get_task_lock(args.task_id),
                     "claims": hub.list_claims(args.task_id),
                     "submissions": hub.list_submissions(args.task_id),
                     "verifications": hub.list_verifications(task_id=args.task_id),
                 }
             )
         elif args.action == "claim":
-            _print_json(
-                hub.claim_task(
-                    args.task_id,
-                    approach=args.approach,
-                    claim_id=args.claim_id,
-                    author=node.identity(NODE_CFG, agent=args.agent),
-                    workspace=args.workspace,
-                    devices=args.devices,
+            claim_kwargs = {
+                "approach": args.approach,
+                "claim_id": args.claim_id,
+                "author": node.identity(NODE_CFG, agent=args.agent),
+                "workspace": args.workspace,
+                "devices": args.devices,
+                "lease_hours": args.lease_hours,
+            }
+            if args.atomic:
+                _print_json(
+                    hub.atomic_claim_git(
+                        ROOT,
+                        args.task_id,
+                        remote=args.remote,
+                        branch=args.branch,
+                        **claim_kwargs,
+                    )
                 )
-            )
+            else:
+                _print_json(hub.claim_task(args.task_id, **claim_kwargs))
+        elif args.action == "renew":
+            _print_json(hub.renew_claim(args.task_id, args.claim_id, lease_hours=args.lease_hours))
         elif args.action == "release":
             _print_json(hub.update_claim(args.task_id, args.claim_id, status=args.status, note=args.note))
+        elif args.action == "conflicts":
+            _print_json(hub.detect_claim_conflicts())
         elif args.action == "compare":
             _print_json(hub.compare_task(args.task_id))
         elif args.action == "promote":
@@ -1042,6 +1141,7 @@ def _dispatch_hub(argv):
                 claim_id=args.claim_id,
                 agent=args.agent,
                 engine=eng,
+                pre_verify=args.pre_verify,
             )
         )
     elif args.cmd == "verify-submission":
@@ -1087,7 +1187,14 @@ def _dispatch_hub(argv):
                 raise ValueError("当前协作仓存在未提交改动，请先提交或暂存后再 --pull")
             subprocess.run(["git", "-C", ROOT, "pull", "--rebase"], check=True)
         status = git(ROOT, "status", "-sb").decode().splitlines()
-        _print_json({"git_status": status, "board": hub.board()["summary"]})
+        overview = hub.board()
+        _print_json(
+            {
+                "git_status": status,
+                "board": overview["summary"],
+                "claim_conflicts": overview["claim_conflicts"],
+            }
+        )
 
 
 def main():
@@ -1134,6 +1241,7 @@ def main():
     parser.add_argument("--workspace", help="使用本机隔离引擎工作区（workspaces/<id>/engine）")
     parser.add_argument("--agent", help="覆盖本轮记录的 Agent 标识")
     parser.add_argument("--task", help="关联 hub/tasks 中的共享任务编号")
+    parser.add_argument("--use-task-workload", action="store_true", help="profile 时直接套用 --task 锁定的 Workload 参数")
     parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
     args = parser.parse_args()
@@ -1149,6 +1257,19 @@ def main():
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]*", args.name):
         parser.error("无效实验编号")
     if args.cmd == "profile":
+        if args.use_task_workload:
+            if not args.task:
+                parser.error("--use-task-workload 需要配合 --task 使用")
+            wl = hub.get_task(args.task)["workload"]
+            args.phase = wl["phase"]
+            args.batch = wl["batch"]
+            args.rounds = wl["rounds"]
+            args.blocks = wl["blocks"]
+            args.noise_floor = wl["noise_floor"]
+            args.primary = wl["primary"]
+            if wl["phase"] == "decode":
+                args.kv_lens = [wl["input_len"]]
+                args.decode_steps = wl["decode_steps"]
         if args.phase == "decode":
             if args.profile_rounds is not None:
                 parser.error("Decode 使用单批连续窗口，请用 --decode-steps")
@@ -1165,8 +1286,20 @@ def main():
             runs = [(args.name if len(lengths) == 1 else f"{args.name}-kv{n}", n) for n in lengths]
             if any((RUNS / name).exists() for name, _ in runs):
                 parser.error("已有该编号，请使用新编号")
-            for name, n in runs:
-                dispatch(parser, argparse.Namespace(**(vars(args) | {"kv_len": n, "name": name})))
+            sweep_devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
+            sweep_owner = {
+                "node_id": NODE_CFG["node_id"],
+                "agent_id": args.agent or NODE_CFG["agent_id"],
+                "sweep": args.name,
+                "scope": "experiment_sweep",
+                "stage": "profile",
+            }
+            with node.acquire_devices(_parse_tp2_devices(sweep_devices), sweep_owner, NODE_CFG["locks_dir"]):
+                for name, n in runs:
+                    dispatch(
+                        parser,
+                        argparse.Namespace(**(vars(args) | {"kv_len": n, "name": name, "sweep": args.name})),
+                    )
             return
         args.profile_rounds = 5 if args.profile_rounds is None else args.profile_rounds
     if args.kv_lens is not None or args.decode_steps is not None:
