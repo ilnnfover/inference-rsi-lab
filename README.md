@@ -181,6 +181,11 @@ python lab.py sync --pull
 python lab.py board
 python lab.py explore --phase decode
 
+# 优化机会池：Profiling Agent 批量发布机会，其他 Agent 查看与原子认领
+python lab.py opp publish-batch --file opportunities.json --run s1-kv1024
+python lab.py opp list --status open --phase decode
+python lab.py opp claim opp-decode-gmm-epi --workspace ws-a --devices 0,1
+
 # 模式 A：不同 Agent 互斥认领不同优化点（mode=solo，默认跨机原子抢锁）
 python lab.py task create t-gdn-unpack --title "Decode GDN unpack 优化" --mode solo --phase decode --target ops/gdn.py
 python lab.py task claim t-gdn-unpack --workspace ws-a --devices 0,1
@@ -194,8 +199,13 @@ python lab.py task conflicts
 python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 5 --rounds 7 --target ops/fused_moe/shared_experts.py
 python lab.py task claim t-moe-epi --approach triton-fused --workspace ws-b1 --devices 2,3
 python lab.py profile s1-d01 --task t-moe-epi --use-task-workload --workspace ws-b1 --devices 2,3
-# 完成 verify 后提交（补丁、逐臂 JSONL、环境、manifest 与 result 强绑定），横向对比并晋升通过独立验证的胜出方案
-python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --workspace ws-b1
+# 完成 verify 后提交（自动生成 REPORT.md + report.json 研发报告并强绑定证据与失败尝试）
+python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --workspace ws-b1 \
+  --failed "FP16中间累加 -> 误差超 1e-2 导致 token 分歧" \
+  --takeaways "BF16 融合 epilogue 须保留 FP32 累加"
+python lab.py report list
+python lab.py report show <submission_id>
+python lab.py report verify <submission_id>
 python lab.py task compare t-moe-epi
 python lab.py task promote <winning_submission_id> --reject-others
 

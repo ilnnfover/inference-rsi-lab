@@ -17,6 +17,7 @@ import analyst
 import catalog
 import hub
 import node
+import report as report_mod
 from alignment import validate_capture
 from evidence import (
     analyze,
@@ -45,9 +46,11 @@ MCP = node.resolve_mcp_python(NODE_CFG, ROOT)
 HUB_COMMANDS = {
     "node",
     "workspace",
+    "opp",
     "task",
     "submit",
     "verify-submission",
+    "report",
     "note",
     "board",
     "explore",
@@ -809,9 +812,13 @@ def submit_run(
     agent=None,
     engine=None,
     pre_verify=False,
+    failed_attempts=None,
+    design_notes="",
+    takeaways="",
+    limitations="",
     hub_root=None,
 ):
-    """Publish a cryptographically bound candidate bundle from a local run."""
+    """Publish a cryptographically bound candidate bundle + Agent Research Report."""
     run = RUNS / run_name
     active_engine = Path(engine) if engine else ENGINE
     plan = read(run / "plan.json")
@@ -847,6 +854,32 @@ def submit_run(
         pre_verify=pre_verify,
         validate_run_fn=validate_result,
         hub_root=hub_root,
+    )
+    # Auto-load optional run-local research_notes.json if caller did not supply fields
+    merged_failed = list(failed_attempts or [])
+    if (run / "research_notes.json").is_file():
+        notes_data = read(run / "research_notes.json")
+        if not merged_failed and notes_data.get("failed_attempts"):
+            merged_failed = notes_data["failed_attempts"]
+        design_notes = design_notes or notes_data.get("design_notes", "")
+        takeaways = takeaways or notes_data.get("takeaways", "")
+        limitations = limitations or notes_data.get("limitations", "")
+
+    _, patch_path = hub.load_submission(record["submission_id"], hub_root)
+    rep = report_mod.generate_report(
+        record,
+        patch_path,
+        run_dir=run,
+        failed_attempts=merged_failed,
+        design_notes=design_notes,
+        takeaways=takeaways,
+        limitations=limitations,
+        hub_root=hub_root,
+    )
+    record = dict(
+        record,
+        report_md=f"hub/submissions/{record['submission_id']}/REPORT.md",
+        report_binding_sha256=rep["report_binding_sha256"],
     )
     if claim_id:
         hub.update_claim(
@@ -902,6 +935,69 @@ def _dispatch_hub(argv):
     p_wsr = ws_sub.add_parser("remove", help="删除隔离工作区")
     p_wsr.add_argument("name")
     p_wsr.add_argument("--force", action="store_true")
+
+    p_opp = sub.add_parser("opp", help="优化机会池：Profiling Agent 批量发布机会，其他 Agent 浏览、认领与接手")
+    opp_sub = p_opp.add_subparsers(dest="action", required=True)
+    p_oa = opp_sub.add_parser("add", help="发布单个基于 Profiling 证据的优化机会")
+    p_oa.add_argument("opportunity_id")
+    p_oa.add_argument("--title", required=True)
+    p_oa.add_argument("--phase", choices=["prefill", "decode", "both"], required=True)
+    p_oa.add_argument("--target", required=True)
+    p_oa.add_argument("--observation", required=True)
+    p_oa.add_argument("--hypothesis", required=True)
+    p_oa.add_argument("--falsifier", required=True)
+    p_oa.add_argument("--method", default="")
+    p_oa.add_argument("--priority", choices=hub.OPP_PRIORITIES, default="medium")
+    p_oa.add_argument("--ops", nargs="*", default=[])
+    p_oa.add_argument("--expected-impact", default="")
+    p_oa.add_argument("--mode", choices=hub.TASK_MODES, default="solo")
+    p_oa.add_argument("--run", help="关联本地 runs/<run_id> 自动提取 profile/alignment 证据摘要与 Workload")
+    p_oa.add_argument("--batch", type=int)
+    p_oa.add_argument("--input-len", type=int)
+    p_oa.add_argument("--output-len", type=int)
+    p_oa.add_argument("--decode-steps", type=int)
+    p_oa.add_argument("--primary", choices=["ttft_s", "tpot_s", "input_tokens_per_s", "output_tokens_per_s"])
+    p_oa.add_argument("--rounds", type=int)
+    p_oa.add_argument("--blocks", type=int)
+    p_oa.add_argument("--noise-floor", type=float)
+    p_oa.add_argument("--tags", nargs="*", default=[])
+    p_oa.add_argument("--agent")
+
+    p_ob = opp_sub.add_parser("publish-batch", help="一次 Profiling 分析批量发布多个优化机会（JSON 列表）")
+    p_ob.add_argument("--file", type=Path, required=True)
+    p_ob.add_argument("--run", help="所有机会共享的 runs/<run_id> 证据来源")
+    p_ob.add_argument("--agent")
+
+    p_ol = opp_sub.add_parser("list", help="浏览并筛选优化机会池")
+    p_ol.add_argument("--status", choices=hub.OPP_STATUSES)
+    p_ol.add_argument("--phase", choices=["prefill", "decode"])
+    p_ol.add_argument("--priority", choices=hub.OPP_PRIORITIES)
+    p_ol.add_argument("--target")
+    p_ol.add_argument("--op")
+    p_ol.add_argument("--query")
+
+    p_os = opp_sub.add_parser("show", help="查看优化机会详情及关联任务")
+    p_os.add_argument("opportunity_id")
+
+    p_oc = opp_sub.add_parser("claim", help="认领优化机会（自动创建或加入关联任务，默认跨机原子推送）")
+    p_oc.add_argument("opportunity_id")
+    p_oc.add_argument("--task-id")
+    p_oc.add_argument("--mode", choices=hub.TASK_MODES)
+    p_oc.add_argument("--approach", default="")
+    p_oc.add_argument("--claim-id")
+    p_oc.add_argument("--workspace", default="")
+    p_oc.add_argument("--devices", default="")
+    p_oc.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
+    p_oc.add_argument("--local-only", action="store_true")
+    p_oc.add_argument("--remote", default="origin")
+    p_oc.add_argument("--branch")
+    p_oc.add_argument("--agent")
+
+    p_od = opp_sub.add_parser("dismiss", help="驳回无效/已覆盖的优化机会")
+    p_od.add_argument("opportunity_id")
+    p_od.add_argument("--reason", required=True)
+    p_od.add_argument("--dead-end", action="store_true", help="同步写入 hub/notes dead_end 防止重复探索")
+    p_od.add_argument("--agent")
 
     p_task = sub.add_parser("task", help="管理共享任务（模式 A 并行 / 模式 B 竞争 / 晋升）")
     task_sub = p_task.add_subparsers(dest="action", required=True)
@@ -988,7 +1084,7 @@ def _dispatch_hub(argv):
     p_tpro.add_argument("--reason", default="")
     p_tpro.add_argument("--merged", action="store_true")
 
-    p_sub = sub.add_parser("submit", help="打包本地实验的补丁与强绑定证据为可跨机传递的候选提交")
+    p_sub = sub.add_parser("submit", help="打包本地实验的补丁、强绑定证据与自动生成的研发报告")
     p_sub.add_argument("run_name")
     p_sub.add_argument("--task", required=True)
     p_sub.add_argument("--id", dest="submission_id")
@@ -997,6 +1093,11 @@ def _dispatch_hub(argv):
     p_sub.add_argument("--workspace")
     p_sub.add_argument("--agent")
     p_sub.add_argument("--pre-verify", action="store_true", help="显式声明仅提交数值通过的补丁交由他人独立验证（不附带 dev_result）")
+    p_sub.add_argument("--failed", action="append", default=[], help="记录失败尝试（可重复传参，如 'FP16累加 -> 误差 1e-2'）")
+    p_sub.add_argument("--failed-file", type=Path, help="结构化失败尝试 JSON 列表文件")
+    p_sub.add_argument("--design-notes", default="", help="设计权衡、守卫与回退说明")
+    p_sub.add_argument("--takeaways", default="", help="给后续 Agent 的可迁移经验与延伸思路")
+    p_sub.add_argument("--limitations", default="", help="已知局限与未覆盖工况")
 
     p_vs = sub.add_parser("verify-submission", help="模式C：在本机干净基线与独立 NPU 上复验他人提交")
     p_vs.add_argument("submission_id")
@@ -1006,6 +1107,20 @@ def _dispatch_hub(argv):
     p_vs.add_argument("--rounds", type=int)
     p_vs.add_argument("--agent")
     p_vs.add_argument("--keep-workspace", action="store_true")
+
+    p_rep = sub.add_parser("report", help="查看、索引、刷新与核验每次提交的 Agent 研发报告")
+    rep_sub = p_rep.add_subparsers(dest="action", required=True)
+    p_rs = rep_sub.add_parser("show", help="查看提交的 Markdown 或 JSON 研发报告")
+    p_rs.add_argument("submission_id")
+    p_rs.add_argument("--json", dest="as_json", action="store_true")
+    p_rl = rep_sub.add_parser("list", help="列出所有提交的研发报告索引")
+    p_rl.add_argument("--task")
+    p_rl.add_argument("--phase", choices=["prefill", "decode"])
+    p_rl.add_argument("--verdict")
+    p_rr = rep_sub.add_parser("refresh", help="将最新独立验证与 L4 归因刷新回 report.json 和 REPORT.md")
+    p_rr.add_argument("submission_id")
+    p_rv = rep_sub.add_parser("verify", help="密码学核验研发报告与补丁、结果、独立验证的一致性")
+    p_rv.add_argument("submission_id")
 
     p_note = sub.add_parser("note", help="记录与检索跨 Agent 共享优化经验/死胡同/瓶颈观测")
     note_sub = p_note.add_subparsers(dest="action", required=True)
@@ -1088,6 +1203,89 @@ def _dispatch_hub(argv):
         elif args.action == "remove":
             node.remove_workspace(args.name, NODE_CFG, force=args.force)
             _print_json({"removed": args.name})
+    elif args.cmd == "opp":
+        if args.action == "add":
+            workload = {
+                k: getattr(args, k)
+                for k in ("batch", "input_len", "output_len", "decode_steps", "primary", "rounds", "blocks", "noise_floor")
+                if getattr(args, k) is not None
+            }
+            _print_json(
+                hub.create_opportunity(
+                    args.opportunity_id,
+                    title=args.title,
+                    phase=args.phase,
+                    target=args.target,
+                    observation=args.observation,
+                    hypothesis=args.hypothesis,
+                    falsifier=args.falsifier,
+                    method=args.method,
+                    priority=args.priority,
+                    ops=args.ops,
+                    expected_impact=args.expected_impact,
+                    recommended_mode=args.mode,
+                    workload=workload or None,
+                    tags=args.tags,
+                    run_dir=(RUNS / args.run) if args.run else None,
+                    author=node.identity(NODE_CFG, agent=args.agent),
+                )
+            )
+        elif args.action == "publish-batch":
+            items = read(args.file)
+            _print_json(
+                hub.publish_opportunities_batch(
+                    items,
+                    run_dir=(RUNS / args.run) if args.run else None,
+                    author=node.identity(NODE_CFG, agent=args.agent),
+                )
+            )
+        elif args.action == "list":
+            _print_json(
+                hub.list_opportunities(
+                    status=args.status,
+                    phase=args.phase,
+                    priority=args.priority,
+                    target=args.target,
+                    op=args.op,
+                    query=args.query,
+                )
+            )
+        elif args.action == "show":
+            opp = hub.get_opportunity(args.opportunity_id)
+            linked = hub.get_task(opp["linked_task_id"]) if opp.get("linked_task_id") else None
+            _print_json({"opportunity": opp, "linked_task": linked})
+        elif args.action == "claim":
+            claim_kwargs = {
+                "task_id": args.task_id,
+                "mode": args.mode,
+                "approach": args.approach,
+                "claim_id": args.claim_id,
+                "author": node.identity(NODE_CFG, agent=args.agent),
+                "workspace": args.workspace,
+                "devices": args.devices,
+                "lease_hours": args.lease_hours,
+            }
+            if not args.local_only:
+                _print_json(
+                    hub.atomic_claim_opportunity_git(
+                        ROOT,
+                        args.opportunity_id,
+                        remote=args.remote,
+                        branch=args.branch,
+                        **claim_kwargs,
+                    )
+                )
+            else:
+                _print_json(hub.claim_opportunity(args.opportunity_id, **claim_kwargs))
+        elif args.action == "dismiss":
+            _print_json(
+                hub.dismiss_opportunity(
+                    args.opportunity_id,
+                    reason=args.reason,
+                    author=node.identity(NODE_CFG, agent=args.agent),
+                    record_dead_end=args.dead_end,
+                )
+            )
     elif args.cmd == "task":
         if args.action == "create":
             workload = {
@@ -1193,6 +1391,9 @@ def _dispatch_hub(argv):
             )
     elif args.cmd == "submit":
         eng = node.workspace_engine(args.workspace, NODE_CFG) if args.workspace else ENGINE
+        failed = list(args.failed or [])
+        if args.failed_file:
+            failed.extend(read(args.failed_file))
         _print_json(
             submit_run(
                 args.run_name,
@@ -1203,6 +1404,10 @@ def _dispatch_hub(argv):
                 agent=args.agent,
                 engine=eng,
                 pre_verify=args.pre_verify,
+                failed_attempts=failed,
+                design_notes=args.design_notes,
+                takeaways=args.takeaways,
+                limitations=args.limitations,
             )
         )
     elif args.cmd == "verify-submission":
@@ -1217,6 +1422,20 @@ def _dispatch_hub(argv):
                 keep_workspace=args.keep_workspace,
             )
         )
+    elif args.cmd == "report":
+        if args.action == "show":
+            _, patch_path = hub.load_submission(args.submission_id)
+            sub_dir = patch_path.parent
+            if args.as_json:
+                _print_json(read(sub_dir / "report.json"))
+            else:
+                print((sub_dir / "REPORT.md").read_text(), end="")
+        elif args.action == "list":
+            _print_json(report_mod.list_reports(task_id=args.task, phase=args.phase, verdict=args.verdict))
+        elif args.action == "refresh":
+            _print_json(report_mod.refresh_report(args.submission_id))
+        elif args.action == "verify":
+            _print_json(report_mod.verify_report(args.submission_id))
     elif args.cmd == "note":
         if args.action == "add":
             _print_json(
