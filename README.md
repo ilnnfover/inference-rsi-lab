@@ -52,10 +52,11 @@ python lab.py diagnose offline01
 
 ### 新实验
 
-按 [环境说明](../优化环境说明书.md) 选择空闲设备，从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，每个长度五组 ABBA 共需 24 个独立计时进程（含四次对照），另有一个采集进程。
+按 [环境说明](../优化环境说明书.md) 选择空闲设备，使用 `npu-smi info -m` 的 Chip Logic ID 设置 ASCEND_RT_VISIBLE_DEVICES。doctor 和 plan.json 中的 logical_to_physical 保存逻辑号与物理设备的映射。从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，每个长度五组 ABBA 共需 24 个独立计时进程（含四次对照），另有一个采集进程。
 
 ```bash
 npu-smi info
+npu-smi info -m
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-steps 32 --rounds 7 --blocks 5 --primary tpot_s --msagent
 ```
@@ -71,6 +72,14 @@ python lab.py profile d02 --phase decode --batch 32 --kv-lens 128 1024 4096 --de
 逐档执行 diagnose、check 和 verify。若多个长度验证同一补丁，在改动前先完成各档 check，随后保持相同补丁逐档验证。各档结果分别报告，不混算收益。
 
 **Decode 采集窗口**使用单批持续生成。仅采集进程启用 [StepWorker](step_worker.py)。先根据原始 prompt 长度、已计算位置和本步调度区间判断每个请求的阶段。区间完整落在 prompt 内属于 Prefill，完整落在 prompt 后属于 Decode，跨界或多阶段同批记 mixed，缺失元数据记 unknown。单独记录推测 token 数。预热结束后只准备采集，等全批都进入 Decode 再同步设备并启动 Profiler，连续采集固定请求集合的 `--decode-steps` 步（默认 32，范围 1 到 63）。遇到其他阶段或请求变化即停止，步数不足或双卡不一致时拒绝分析。
+
+本机 torch_npu 的 TP Worker 为守护进程，仅负责采集。为避免停止采集时的 Python 模块跟踪异常，默认关闭 torch_profiler_with_stack。launch.sh 在 Worker 退出后用独立进程同步调用 `torch_npu.profiler.profiler.analyse`，再读取两份 op_statistic.csv 和 step_trace_time.csv。如果已有完整原始采集、缺少导出表，可在 NPU 环境单独运行以下命令。保留失败记录，重新分析用新编号。
+
+```bash
+run="$PWD/runs/d01"
+(source /root/.venvs/vllm-ascend-npu.env && python -c 'from torch_npu.profiler.profiler import analyse; import sys; analyse(sys.argv[1])' "$run/raw")
+python lab.py analyze d01-recovered --raw "$run/raw"
+```
 
 raw/step_map.json 保存逻辑步、每请求实际已计算的 KV 长度和推测 token 数。分块调度时不同请求可能先后进入 Decode，因此采集窗口内的实际 KV 范围以 alignment.json 的 kv_range 为准。raw/skipped-*.json 记录窗口前跳过的步。测量进程不启用 Profiler，整批输出吞吐仍包含首 token 阶段，诊断 Decode 优先看 TPOT。
 

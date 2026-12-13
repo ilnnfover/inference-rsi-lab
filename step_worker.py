@@ -34,6 +34,12 @@ class StepWorker(NPUWorker):
     def _stop_window(self):
         if self._recording:
             torch_npu.npu.synchronize()
+            # This torch_npu release cannot parse inside daemon TP workers.
+            # Keep native trace finalization, leave table export to launch.sh.
+            wrapper = getattr(self, "profiler", None)
+            controller = getattr(getattr(wrapper, "profiler", None), "action_controller", None)
+            if controller is not None:
+                controller.on_trace_ready = None
             super().profile(False, self._prefix)
             self._recording = False
         self._closed = True

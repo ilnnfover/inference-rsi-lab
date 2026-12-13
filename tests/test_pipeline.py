@@ -170,6 +170,31 @@ class Pipeline(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyst.parse(trace)
 
+    def test_container_logic_ids(self):
+        rows = "NPU ID Chip ID Chip Logic ID Chip Name\n5 0 0 Ascend 910B2\n5 1 - Mcu\n6 0 1 Ascend 910B2\n"
+        with (
+            patch("lab.Path.glob", return_value=[Path("/dev/davinci5")]),
+            patch("lab.subprocess.check_output", return_value=rows),
+        ):
+            mapping = lab.device_map()
+        self.assertEqual(mapping, {"0": "5", "1": "6"})
+        plan = {
+            "devices": "0,1",
+            "baseline": catalog.switches(),
+            "environment": {"runtime": {"logical_to_physical": mapping}},
+        }
+        with (
+            patch("lab.subprocess.run") as proc,
+            patch(
+                "lab.Path.exists", autospec=True, side_effect=lambda p: p.name in ("davinci5", "davinci6")
+            ),
+        ):
+            proc.return_value.returncode = 0
+            lab.execute(self.root, "profile", plan)
+            self.assertEqual(proc.call_args.kwargs["env"]["ASCEND_RT_VISIBLE_DEVICES"], "0,1")
+            with self.assertRaises(RuntimeError):
+                lab.execute(self.root, "R0", dict(plan, devices="5,6"), source=self.root / "clean")
+
     def test_real_runner_environment(self):
         arms = {
             name: catalog.switches("VLLM_HUST_GDN_DECODE_PREPROCESS", name == "B1") for name in ("B0", "B1")

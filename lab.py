@@ -54,6 +54,18 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args])
 
 
+def device_map():
+    """ASCEND_RT_VISIBLE_DEVICES uses device logic IDs, /dev uses physical IDs."""
+    if not any(Path("/dev").glob("davinci[0-9]*")):
+        return {}
+    rows = subprocess.check_output(["npu-smi", "info", "-m"], text=True, timeout=45)
+    return {
+        fields[2]: fields[0]
+        for line in rows.splitlines()
+        if len(fields := line.split()) >= 4 and all(v.isdecimal() for v in fields[:3])
+    }
+
+
 def doctor():
     rows = catalog.audit(ENGINE, HOST)
     runtime = Path("/root/.venvs/vllm-ascend-npu/bin/python")
@@ -79,7 +91,8 @@ def doctor():
         "extensions": {p.name: digest(p) for p in files},
         "runtime_verified": None,
         "msagent": analyst.binary(),
-        "devices": [str(p) for p in Path("/dev").glob("davinci[0-9]*")],
+        "devices": sorted(str(p) for p in Path("/dev").glob("davinci[0-9]*")),
+        "logical_to_physical": device_map(),
     }
 
 
@@ -161,7 +174,12 @@ def execute(run, arm, plan, *, source=None):
         check = subprocess.run(
             ["npu-smi", "info"], stdout=log, stderr=subprocess.STDOUT, check=False, timeout=45
         )
-        if check.returncode or any(not Path("/dev/davinci" + d).exists() for d in devices):
+        mapping = plan.get("environment", {}).get("runtime", {}).get("logical_to_physical", {})
+        if (
+            check.returncode
+            or any(not Path("/dev/davinci" + mapping.get(d, d)).exists() for d in devices)
+            or (mapping and not set(devices) <= mapping.keys())
+        ):
             raise RuntimeError(f"NPU 不可用，请检查 {log.name}")
         proc = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
     save(

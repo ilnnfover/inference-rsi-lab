@@ -43,6 +43,9 @@ async def run(folder, arm):
             "profiler": "torch",
             "torch_profiler_dir": str(folder / "raw"),
             "ignore_frontend": True,
+            # The pinned Ascend wrapper maps this to Python module tracing.
+            # Keep CPU/NPU events and manual ProfilerStep markers without it.
+            "torch_profiler_with_stack": False,
         }
     print("additional_config", config)
     args = AsyncEngineArgs(**plan["engine"], additional_config=config, **extra)
@@ -111,7 +114,9 @@ async def run(folder, arm):
                         print("token mismatch, stopping", arm, i)
                         break
     finally:
-        engine.shutdown()
+        engine.shutdown(timeout=60)
+        # Release the reference captured by request() before interpreter teardown.
+        engine = None
 
 
 if __name__ == "__main__":

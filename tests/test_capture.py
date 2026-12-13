@@ -149,12 +149,15 @@ class Capture(unittest.TestCase):
             (Path(root) / "plan.json").write_text(json.dumps(plan))
             worker.profiler_config = SimpleNamespace(torch_profiler_dir=str(Path(root) / "raw"))
             worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_mode="full"))
+            controller = SimpleNamespace(on_trace_ready=lambda: None)
+            worker.profiler = SimpleNamespace(profiler=SimpleNamespace(action_controller=controller))
             worker.rank = 0
             worker.profile(True)
             for out in (step(0, 7, 8), step(7), step(8), step(9), step(10), step(11)):
                 worker.execute_model(out)
             worker.profile(False)
             self.assertEqual(calls, [7, 1, "sync", "start", 1, 1, "sync", "stop", 1, 1])
+            self.assertIsNone(controller.on_trace_ready)
             self.assertEqual(len(lab.read(Path(root) / "raw/anchors-0.json")), 2)
 
     def test_reference_excludes_local_patch(self):
