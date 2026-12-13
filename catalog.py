@@ -38,10 +38,12 @@ def audit(engine, host):
             )
             continue
         if item.get("patch_only"):
+            same_base = item.get("base_commit") in (None, pin["development"])
             rows.append(
                 dict(
                     item,
-                    implemented="patch_only",
+                    implemented="patch_only" if same_base else "other_baseline",
+                    baseline_matches=same_base,
                     enabled=False,
                     runtime_verified=item.get("runtime_verified"),
                     performance_verified=item.get("performance_verified"),
@@ -85,10 +87,16 @@ def review(engine, diagnosis, change, phase):
     action = change["action"]
     if action not in ("reuse", "extend", "new"):
         raise ValueError("action 应为 reuse、extend 或 new")
+    pin = read("baseline")
     matches = []
     exact = []
     for item in inventory():
+        other_base = bool(
+            item.get("patch_only") and item.get("base_commit") and item["base_commit"] != pin["development"]
+        )
         same_flag = flag in item["flags"]
+        if other_base and not same_flag:
+            continue
         same_method = item["method"].casefold() == method
         same_target = item["target"] == target
         if same_flag or same_method or same_target:
@@ -113,7 +121,7 @@ def review(engine, diagnosis, change, phase):
         raise ValueError("需要说明已有实现的命中、回退或差异")
     if not exact and not re.fullmatch(r"qwen35_\w+", flag):
         raise ValueError("新增开关必须是 qwen35_* 布尔配置，环境变量仅允许已登记项")
-    if exact and exact[0]["id"] in read("baseline")["enabled"]:
+    if exact and exact[0]["id"] in pin["enabled"]:
         raise ValueError("候选已在冻结基线开启，需先独立制定消融实验")
     config = engine / "vllm_ascend/ascend_config.py"
     if not exact and config.exists():
@@ -149,8 +157,8 @@ def switches(flag=None, active=False):
                 env[key] = "1" if on else "0"
             else:
                 config[key] = on
-    for flag in sorted(flags - config.keys() - env.keys()):
-        if not re.fullmatch(r"qwen35_\w+", flag):
+    for extra_flag in sorted(flags - config.keys() - env.keys()):
+        if not re.fullmatch(r"qwen35_\w+", extra_flag):
             raise ValueError("未登记的开关")
-        config[flag] = active
+        config[extra_flag] = active
     return {"additional_config": config, "env": env}

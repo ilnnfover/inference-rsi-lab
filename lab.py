@@ -573,7 +573,7 @@ def _combination(ids, hub_root):
         if owner["id"] in used or owner["id"] in pin["enabled"]:
             raise ValueError(f"重复或已启用开关 {flag}")
         used.add(owner["id"])
-        parts.append(dict(id=sid, flag=flag, owner=owner["id"], patch_sha256=sub["patch_sha256"]))
+        parts.append({"id": sid, "flag": flag, "owner": owner["id"], "patch_sha256": sub["patch_sha256"]})
         patches.append(path)
     return parts, patches, workload
 
@@ -614,8 +614,10 @@ def combine(ids, run_name, devices=None, *, hub_root=None):
         save(run / "diagnosis.json", {"submissions": ids})
         save(run / "change.json", {"flags": flags})
         save(run / "review.json", {"combination": parts})
-        save(run / "arms.json", dict(reference=plan["baseline"], B0=catalog.switches(flags),
-                                     B1=catalog.switches(flags, True)))
+        save(
+            run / "arms.json",
+            {"reference": plan["baseline"], "B0": catalog.switches(flags), "B1": catalog.switches(flags, True)},
+        )
         return _measure_candidate(run, plan, engine, patch)
 
 
@@ -624,13 +626,13 @@ def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub
         raise ValueError("需人工确认 --confirm")
     result = validate_result(run)
     plan = read(run / "plan.json")
-    parts, patches, wl = _combination([p["id"] for p in plan.get("combination", [])], hub_root)
+    parts, _, wl = _combination([p["id"] for p in plan.get("combination", [])], hub_root)
     flags = [p["flag"] for p in parts]
     arms = read(run / "arms.json")
     if (plan["combination"] != parts or hub.workload_sha256(plan) != hub.workload_sha256(wl)
             or plan["baseline"] != catalog.switches() or plan["order"] != schedule(plan["blocks"])
             or plan["environment"]["registry"] != catalog.fingerprint()
-            or arms != dict(reference=catalog.switches(), B0=catalog.switches(flags), B1=catalog.switches(flags, True))
+            or arms != {"reference": catalog.switches(), "B0": catalog.switches(flags), "B1": catalog.switches(flags, True)}
             or result["verdict"] != "review_signal" or result["sign_test_p"] > 0.05):
         raise ValueError("组合未通过验证或基线已变化")
     records = {}
@@ -642,11 +644,18 @@ def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub
         records[flag] = record
     if set(records) != set(flags):
         raise ValueError("需要每个开关的组合双卡归因")
-    recipe = dict(version=share, parent=catalog.read("baseline").get("version"),
-                  base_commit=plan["environment"]["commit"], host=plan["environment"]["host_commit"],
-                  parts=parts, run=run.name, manifest=digest(run / "manifest.json"),
-                  patch_sha256=digest(run / "candidate.patch"), switches_sha256=hub.canonical_sha256(arms["B1"]),
-                  attribution_sha256=hub.canonical_sha256(records))
+    recipe = {
+        "version": share,
+        "parent": catalog.read("baseline").get("version"),
+        "base_commit": plan["environment"]["commit"],
+        "host": plan["environment"]["host_commit"],
+        "parts": parts,
+        "run": run.name,
+        "manifest": digest(run / "manifest.json"),
+        "patch_sha256": digest(run / "candidate.patch"),
+        "switches_sha256": hub.canonical_sha256(arms["B1"]),
+        "attribution_sha256": hub.canonical_sha256(records),
+    }
     return _materialize(workspace, [recipe], hub_root, publish=share, evidence=records)
 
 
@@ -735,11 +744,16 @@ def _materialize(workspace, chain, hub_root, *, publish=None, evidence=None):
         for index, entry in enumerate(chain):
             name = "registry" if index == len(chain) - 1 else f"registry-{index}"
             pin = _install_layer(engine, entry, engine / ".git" / name, hub_root)
-        save(dest / "baseline-source.json", dict(source=chain[-1], evidence=evidence))
+        save(dest / "baseline-source.json", {"source": chain[-1], "evidence": evidence})
         if publish:
             path.parent.mkdir(parents=True, exist_ok=True)
             save(path, dict(chain[-1], sha256=hub.canonical_sha256(chain[-1])))
-        return dict(workspace=workspace, version=pin["version"], development=pin["development"], enabled=pin["enabled"])
+        return {
+            "workspace": workspace,
+            "version": pin["version"],
+            "development": pin["development"],
+            "enabled": pin["enabled"],
+        }
     except Exception:
         shutil.rmtree(dest)
         raise
@@ -770,18 +784,16 @@ def _select_workspace(workspace):
         raise ValueError("工作区开关与共享基线不一致")
 
 
-def verify_submission(
+def _preflight_verification(
     submission_id,
     *,
     run_name=None,
-    devices=None,
     blocks=None,
     rounds=None,
     agent=None,
-    keep_workspace=False,
     hub_root=None,
 ):
-    """Mode C: independently verify a portable submission on this server's own NPUs and clean baseline."""
+    """Validate submission, baseline, locked workload and local run path before acquiring a remote lease."""
     sub, patch_path = hub.load_submission(submission_id, hub_root)
     task = hub.get_task(sub["task_id"], hub_root)
     pin = catalog.read("baseline")
@@ -809,6 +821,29 @@ def verify_submission(
     run = RUNS / verify_id
     if run.exists():
         raise ValueError(f"本地实验目录已存在，请用 --run 指定新编号: {run}")
+    return sub, patch_path, task, pin, wl, verifier, verify_id, run
+
+
+def verify_submission(
+    submission_id,
+    *,
+    run_name=None,
+    devices=None,
+    blocks=None,
+    rounds=None,
+    agent=None,
+    keep_workspace=False,
+    hub_root=None,
+):
+    """Mode C: independently verify a portable submission on this server's own NPUs and clean baseline."""
+    sub, patch_path, task, pin, wl, verifier, verify_id, run = _preflight_verification(
+        submission_id,
+        run_name=run_name,
+        blocks=blocks,
+        rounds=rounds,
+        agent=agent,
+        hub_root=hub_root,
+    )
     run.mkdir(parents=True, exist_ok=False)
 
     root = Path(NODE_CFG["workspaces_dir"]).resolve()
@@ -1813,6 +1848,13 @@ def _dispatch_hub(argv):
         orig_cfg = NODE_CFG
         try:
             globals()["NODE_CFG"] = ver_cfg
+            _preflight_verification(
+                args.submission_id,
+                run_name=args.run_name,
+                blocks=args.blocks,
+                rounds=args.rounds,
+                agent=args.agent,
+            )
             lease = nullcontext({}) if args.local_only or args.parallel else hub.verification_lease(
                 args.submission_id, node.identity(ver_cfg, agent=args.agent), hours=args.lease_hours
             )
@@ -1901,7 +1943,6 @@ def _dispatch_hub(argv):
 
 
 def main():
-    global ENGINE
     if len(sys.argv) > 1 and sys.argv[1] in HUB_COMMANDS:
         _dispatch_hub(sys.argv[1:])
         return

@@ -151,7 +151,13 @@ class OpportunitiesAndReports(unittest.TestCase):
             for declared, actual in [("decode", "prefill"), ("prefill", "decode")]:
                 with self.assertRaisesRegex(ValueError, f"{declared}.*{actual}"):
                     hub.create_task("bad", title="bad", phase=declared, workload={"phase": actual})
-            meta = dict(title="op", target="ops/gdn.py", observation="a", hypothesis="b", falsifier="c")
+            meta = {
+                "title": "op",
+                "target": "ops/gdn.py",
+                "observation": "a",
+                "hypothesis": "b",
+                "falsifier": "c",
+            }
             with self.assertRaisesRegex(ValueError, "decode.*prefill"):
                 hub.create_opportunity("bad", phase="both", run_dir=self.prof_run,
                                        workload={"phase": "prefill"}, **meta)

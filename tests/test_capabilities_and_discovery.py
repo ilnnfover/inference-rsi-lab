@@ -159,8 +159,16 @@ class CapabilitiesAndDiscovery(unittest.TestCase):
 
     def test_duplicate_publish_and_claim_after_offline_sync(self):
         with patch.object(hub, "HUB", self.hub_root):
-            args = dict(phase="decode", title="GDN", target="ops/gdn.py", method="pack",
-                        observation="x", hypothesis="Pack input", falsifier="z", recommended_mode="competitive")
+            args = {
+                "phase": "decode",
+                "title": "GDN",
+                "target": "ops/gdn.py",
+                "method": "pack",
+                "observation": "x",
+                "hypothesis": "Pack input",
+                "falsifier": "z",
+                "recommended_mode": "competitive",
+            }
             first = hub.create_opportunity("a", **args)
             with self.assertRaisesRegex(ValueError, "已有机会 a"):
                 hub.create_opportunity("b", **dict(args, target="vllm_ascend/ops/gdn.py", hypothesis="pack  INPUT"))

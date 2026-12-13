@@ -273,18 +273,22 @@ python lab.py profile next02 --workspace next01 --phase decode --input-len 1024 
 通过上述验证后，给 `advance-baseline` 增加 `--share` 创建不可覆盖的版本清单。这里只共享补丁引用、来源和摘要。原始证据留在实测机器，重建不会重新测量收益。
 
 ```bash
-# 服务器 A
-python lab.py advance-baseline combo01 --workspace dev-v2 --share v2 --confirm \
+# 服务器 A：生成只读基准工作区 base-v2 并共享版本清单
+python lab.py advance-baseline combo01 --workspace base-v2 --share v2 --confirm \
   --evidence runs/combo01/gdn.json runs/combo01/moe.json
 git add hub/baselines/v2.json
 git commit -m "Share verified baseline v2"
 git push
 
-# 服务器 B
+# 为每个新任务从 v2 单独拉出干净开发工作区（勿直接改写只读基准 base-v2）
+python lab.py checkout-baseline v2 --workspace ws-task1
+python lab.py task claim t-on-v2 --workspace ws-task1 --devices 0,1
+
+# 服务器 B：重建只读基准工作区复验（或单独 checkout-baseline 拉开发工作区）
 python lab.py sync --pull
 python lab.py checkout-baseline v2 --workspace review-v2
 python lab.py inventory --workspace review-v2
 python lab.py verify-submission sub-on-v2 --workspace review-v2 --devices 0,1
 ```
 
-在 A 上创建任务、认领、采集、检查、验证、提交新候选及组合时都指定 `--workspace dev-v2`，并按原流程同步任务和提交。B 使用它自己的 `--workspace review-v2`。重建按父版本顺序应用补丁，核对源码树、引擎提交、宿主和开关，版本不符时停止。要发布下一版，在 `advance-baseline` 中加 `--from-workspace dev-v2 --workspace dev-v3 --share v3`。回退时重新选择旧工作区或用新工作区重建旧版本。省略工作区即可回到仓库的原始研发基线。
+请将 `base-v2` / `review-v2` 保持为**干净的只读基准工作区**（用于创建任务、`verify-submission`、`combine` 与 `advance-baseline --from-workspace`）；每个具体开发任务先用 `checkout-baseline v2 --workspace <ws-task>` 建出独立开发工作区，再执行 `task claim --workspace <ws-task>`、修改源码、`profile`、`check`、`verify` 与 `submit`，避免工作树变脏影响后续组合与基线升级。重建按父版本顺序应用补丁，核对源码树、引擎提交、宿主和开关，版本不符时停止。不同基线的未合入候选在 `inventory` 中会以 `implemented: "other_baseline"` 标出。要发布下一版，在 `advance-baseline` 中加 `--from-workspace base-v2 --workspace base-v3 --share v3`。回退时重新选择旧工作区或用新工作区重建旧版本；省略 `--workspace` 即可回到仓库原始研发基线。

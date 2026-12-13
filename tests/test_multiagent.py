@@ -218,7 +218,8 @@ class MultiAgentSystem(unittest.TestCase):
         files = {"candidate.patch": sub["patch_sha256"], "manifest.json": "a" * 64, "result.json": "b" * 64}
         hub.record_verification(
             sub, verify_id=name, run_id=name, verifier={"node_id": "b", "agent_id": "verifier"},
-            plan=hub.confirmation(sub["workload"]), result=dict(verdict=verdict, sign_test_p=0.03125, gains={"tpot_s": gain}),
+            plan=hub.confirmation(sub["workload"]),
+            result={"verdict": verdict, "sign_test_p": 0.03125, "gains": {"tpot_s": gain}},
             manifest_sha256=files["manifest.json"], result_sha256=files["result.json"],
             evidence_digests={"files": files, "arm_jsonl": {"R0.jsonl": "c" * 64}},
             attribution_verdict=hit, attribution_sha256="e" * 64 if hit else None,
@@ -238,7 +239,7 @@ class MultiAgentSystem(unittest.TestCase):
 
     def test_two_block_competition_confirms_with_five(self):
         self._use_local_lab()
-        workload = dict(batch=1, input_len=32, output_len=2, decode_steps=1, rounds=3, blocks=2)
+        workload = {"batch": 1, "input_len": 32, "output_len": 2, "decode_steps": 1, "rounds": 3, "blocks": 2}
         hub.create_opportunity("a", title="a", phase="decode", observation="slow", target="ops/gdn.py",
                                hypothesis="fuse", falsifier="no improvement", workload=workload,
                                recommended_mode="competitive")
@@ -306,22 +307,20 @@ class MultiAgentSystem(unittest.TestCase):
         lab.git(b, "config", "user.name", "test")
         lab.git(b, "config", "user.email", "test@local")
         owner = node.identity(self.node_cfg)
-        with self.assertRaisesRegex(RuntimeError, "interrupted"):
-            with hub.verification_lease("gdn", owner, hub_root=a / "hub"):
-                lab.git(b, "pull", "-q", "--ff-only")
-                self.assertEqual(hub.board(b / "hub")["tasks"][0]["stage"], "verifying")
-                self.assertFalse(hub.explore(b / "hub")["suggested_next_actions"])
-                with self.assertRaisesRegex(ValueError, "正在复验"):
-                    with hub.verification_lease("gdn", owner, hub_root=b / "hub"):
-                        self.fail("duplicate verifier")
-                # Simulate an unrelated push while the first node is still measuring.
-                lab.git(b, "commit", "--allow-empty", "-qm", "other work")
-                lab.git(b, "push", "-q")
-                raise RuntimeError("interrupted")
+        with self.assertRaisesRegex(RuntimeError, "interrupted"), hub.verification_lease("gdn", owner, hub_root=a / "hub"):
+            lab.git(b, "pull", "-q", "--ff-only")
+            self.assertEqual(hub.board(b / "hub")["tasks"][0]["stage"], "verifying")
+            self.assertFalse(hub.explore(b / "hub")["suggested_next_actions"])
+            with self.assertRaisesRegex(ValueError, "正在复验"), hub.verification_lease("gdn", owner, hub_root=b / "hub"):
+                self.fail("duplicate verifier")
+            # Simulate an unrelated push while the first node is still measuring.
+            lab.git(b, "commit", "--allow-empty", "-qm", "other work")
+            lab.git(b, "push", "-q")
+            raise RuntimeError("interrupted")
         lab.git(b, "pull", "-q", "--ff-only")
         self.assertFalse(hub.active_verifications(b / "hub"))
         stale = b / "hub/verification_claims/old.json"
-        hub._write_atomic(stale, dict(submission_id="gdn", owner=owner, expires_at="2000-01-01T00:00:00Z"))
+        hub._write_atomic(stale, {"submission_id": "gdn", "owner": owner, "expires_at": "2000-01-01T00:00:00Z"})
         lab.git(b, "add", str(stale))
         lab.git(b, "commit", "-qm", "stale lease")
         lab.git(b, "push", "-q")
@@ -332,6 +331,83 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(hub.board(a / "hub")["tasks"][0]["stage"], "attest")
         self.assertFalse(hub.active_verifications(a / "hub"))
         self.assertFalse(lab.git(b, "status", "--porcelain"))
+
+        # 1. Local preflight errors (e.g. existing run dir) must fail BEFORE pushing any Git lease commit.
+        head_before = lab.git(b, "rev-parse", "HEAD").decode().strip()
+        with patch.object(hub, "HUB", b / "hub"), self.assertRaisesRegex(ValueError, "本地实验目录已存在"):
+            lab._dispatch_hub(["verify-submission", "gdn", "--run", "remote-verify", "--agent", "other"])
+        self.assertEqual(lab.git(b, "rev-parse", "HEAD").decode().strip(), head_before)
+
+        # 2. Rebase conflict on release must abort rebase, keep local measured commit, and raise clear error.
+        lab.git(a, "pull", "-q", "--ff-only")
+        with self.assertRaisesRegex(RuntimeError, "变基失败"), hub.verification_lease(
+            "gdn", owner, hub_root=a / "hub"
+        ) as lease_res:
+            lab.git(b, "pull", "-q", "--ff-only")
+            # Server B edits REPORT.md concurrently while A is measuring.
+            (b / "hub/submissions/gdn/REPORT.md").write_text("concurrent-review-from-b\n")
+            lab.git(b, "add", "hub/submissions/gdn/REPORT.md")
+            lab.git(b, "commit", "-qm", "concurrent review")
+            lab.git(b, "push", "-q")
+            # Server A produces a verification result and conflicting REPORT.md update.
+            (a / "hub/verifications/gdn__vconflict.json").write_text('{"verify_id": "vconflict"}\n')
+            (a / "hub/submissions/gdn/REPORT.md").write_text("measured-report-from-a\n")
+            lease_res["verify_id"] = "vconflict"
+        self.assertFalse((a / ".git/rebase-merge").exists())
+        self.assertFalse((a / ".git/rebase-apply").exists())
+        self.assertTrue((a / "hub/verifications/gdn__vconflict.json").is_file())
+
+        # 3. Body exception must NOT be masked even when release push fails (e.g. remote unreachable).
+        for f in (b / "hub/verification_claims").glob("*.json"):
+            f.unlink()
+        lab.git(b, "add", "-A", "hub/verification_claims")
+        lab.git(b, "commit", "-qm", "clear conflict lease")
+        lab.git(b, "push", "-q")
+        lab.git(a, "fetch", "origin", "main")
+        lab.git(a, "reset", "--hard", "origin/main")
+        with self.assertRaisesRegex(RuntimeError, "original-npu-crash"), hub.verification_lease(
+            "gdn", owner, hub_root=a / "hub"
+        ):
+            lab.git(a, "remote", "set-url", "origin", str(self.root / "missing-remote.git"))
+            raise RuntimeError("original-npu-crash")
+
+    def test_versioned_baseline_catalog_isolation(self):
+        self._use_local_lab()
+        other_entry = {
+            "id": "sub-on-v2",
+            "base_commit": "f" * 40,
+            "phase": "decode",
+            "target": "ops/gdn.py",
+            "method": "v2-only-method",
+            "flags": ["qwen35_v2_only"],
+            "patch_only": True,
+            "runtime_verified": True,
+            "performance_verified": True,
+        }
+        hub._write_atomic(self.registry / "local.json", [other_entry])
+        rows = catalog.audit(self.seed_engine, self.host_repo)
+        v2_row = next(r for r in rows if r["id"] == "sub-on-v2")
+        self.assertEqual(v2_row["implemented"], "other_baseline")
+        self.assertFalse(v2_row["baseline_matches"])
+
+        # Same (target, method) with a fresh flag is allowed on the original baseline.
+        diag = {
+            "author": "msagent",
+            "observation": "obs",
+            "hypothesis": "hyp",
+            "falsifier": "fal",
+            "target": "vllm_ascend/ops/gdn.py",
+            "method": "v2-only-method",
+        }
+        decision = catalog.review(
+            self.seed_engine, diag, {"flag": "qwen35_v1_fresh", "action": "new", "review": ""}, "decode"
+        )
+        self.assertEqual(decision["matches"], [])
+        # Reusing the exact same qwen35_* flag across baselines is still blocked to keep registry flags unique.
+        with self.assertRaisesRegex(ValueError, "已有相同候选 sub-on-v2"):
+            catalog.review(
+                self.seed_engine, diag, {"flag": "qwen35_v2_only", "action": "new", "review": "dup"}, "decode"
+            )
 
     def test_rank_uses_confirmed_median_and_failure_veto(self):
         self._use_local_lab()
@@ -377,11 +453,11 @@ class MultiAgentSystem(unittest.TestCase):
             self.assertEqual(hub.board()["tasks"][0]["stage"], stage)
             actions = hub.explore()["suggested_next_actions"]
             self.assertEqual([a["stage"] for a in actions], [stage])
-            for filters in (dict(phase="prefill"), dict(target="moe"), dict(query="unrelated")):
+            for filters in ({"phase": "prefill"}, {"target": "moe"}, {"query": "unrelated"}):
                 self.assertFalse(hub.explore(**filters)["suggested_next_actions"])
             row, = hub.agent_capability_profiles(agent=self.node_cfg["agent_id"])["profiles"]
             counts = row["code_implementation"]["by_direction"]["gdn"]
-            self.assertEqual(counts, dict(effective=effective, evaluated=evaluated))
+            self.assertEqual(counts, {"effective": effective, "evaluated": evaluated})
 
         check("verify")
         self._verification(sub, "noise", "within_noise")
@@ -399,9 +475,28 @@ class MultiAgentSystem(unittest.TestCase):
         evidence = []
         for flag in flags:
             path = run / f"{flag}.json"
-            ranks = {r: dict(file="R0.jsonl", sha256=digest(run / "R0.jsonl"), shape=[1],
-                             expected=1, B0=0, B1=1, fallback=0, duration_us=1) for r in ("0", "1")}
-            save(path, dict(flag=flag, manifest_sha256=digest(run / "manifest.json"), numerical_passed=True, ranks=ranks))
+            ranks = {
+                r: {
+                    "file": "R0.jsonl",
+                    "sha256": digest(run / "R0.jsonl"),
+                    "shape": [1],
+                    "expected": 1,
+                    "B0": 0,
+                    "B1": 1,
+                    "fallback": 0,
+                    "duration_us": 1,
+                }
+                for r in ("0", "1")
+            }
+            save(
+                path,
+                {
+                    "flag": flag,
+                    "manifest_sha256": digest(run / "manifest.json"),
+                    "numerical_passed": True,
+                    "ranks": ranks,
+                },
+            )
             evidence.append(path)
         return evidence
 

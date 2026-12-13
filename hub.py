@@ -5,6 +5,7 @@ import hashlib
 import json
 import statistics
 import subprocess
+import sys
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -589,7 +590,7 @@ def active_verifications(base):
 
 
 @contextmanager
-def verification_lease(submission_id, owner, *, hours=6, hub_root=None):
+def verification_lease(submission_id, owner, *, hours=6, remote="origin", hub_root=None):
     """A successful fast-forward push is required before the first NPU operation."""
     base = Path(hub_root or HUB)
     repo = base.parent
@@ -605,34 +606,79 @@ def verification_lease(submission_id, owner, *, hours=6, hub_root=None):
         if current:
             raise ValueError(f"{sid} 正在复验，持有至 {current['expires_at']}")
         expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
-        claim = dict(submission_id=sid, owner=owner, expires_at=expiry.isoformat())
+        claim = {"submission_id": sid, "owner": owner, "expires_at": expiry.isoformat()}
         _write_atomic(path, claim)
         return claim, [path]
 
-    lease = _git_atomic_commit_push(repo, base, acquire, commit_message=lambda _: f"Claim verification {sid}")
+    lease = _git_atomic_commit_push(
+        repo,
+        base,
+        acquire,
+        commit_message=lambda _: f"Claim verification {sid}",
+        remote=remote,
+    )
     result = {}
+    body_exc = None
     try:
         yield result
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
-        # Publish the result and release together. Never reset measured results on push failure.
-        paths = [path]
-        if result.get("verify_id"):
-            paths.append(base / "verifications" / f"{sid}__{result['verify_id']}.json")
-            for name in ("report.json", "REPORT.md"):
-                report = base / "submissions" / sid / name
-                if report.is_file():
-                    paths.append(report)
-        path.unlink()
-        rel = [str(p.relative_to(repo)) for p in paths]
-        git = ["git", "-C", repo]
-        subprocess.run([*git, "add", "-A", "--", *rel], check=True)
-        subprocess.run([*git, "commit", "--only", "-qm", f"Release verification {sid}", "--", *rel], check=True)
-        branch = lease["branch"]
-        push = [*git, "push", "origin", f"HEAD:{branch}"]
-        if subprocess.run(push, capture_output=True).returncode:
-            # Another server may have published unrelated work during measurement.
-            subprocess.run([*git, "pull", "--rebase", "origin", branch], check=True)
-            subprocess.run(push, check=True)
+        # Publish the result and release together. Never reset measured results or mask body errors.
+        release_err = None
+        try:
+            paths = [path]
+            if result.get("verify_id"):
+                paths.append(base / "verifications" / f"{sid}__{result['verify_id']}.json")
+                for name in ("report.json", "REPORT.md"):
+                    report = base / "submissions" / sid / name
+                    if report.is_file():
+                        paths.append(report)
+            path.unlink(missing_ok=True)
+            rel = [str(p.relative_to(repo)) for p in paths]
+            git = ["git", "-C", repo]
+            subprocess.run([*git, "add", "-A", "--", *rel], check=True)
+            staged = subprocess.run([*git, "diff", "--cached", "--quiet", "--", *rel], check=False)
+            if staged.returncode != 0:
+                subprocess.run(
+                    [*git, "commit", "--only", "-qm", f"Release verification {sid}", "--", *rel],
+                    check=True,
+                )
+            branch = lease["branch"]
+            push_remote = lease["remote"]
+            push = [*git, "push", push_remote, f"HEAD:{branch}"]
+            pushed = subprocess.run(push, capture_output=True, text=True, check=False)
+            if pushed.returncode != 0:
+                # Another server may have published unrelated work during measurement.
+                rebased = subprocess.run(
+                    [*git, "pull", "--rebase", push_remote, branch],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if rebased.returncode != 0:
+                    subprocess.run([*git, "rebase", "--abort"], capture_output=True, check=False)
+                    detail = (rebased.stderr or rebased.stdout).strip()
+                    raise RuntimeError(
+                        f"复验结果已保留在本地提交，但与 {push_remote}/{branch} 变基失败（已自动中止 rebase），"
+                        f"请手工执行 `git pull --rebase {push_remote} {branch}` 解决冲突后再 `git push`：\n{detail}"
+                    )
+                pushed2 = subprocess.run(push, capture_output=True, text=True, check=False)
+                if pushed2.returncode != 0:
+                    detail = (pushed2.stderr or pushed2.stdout).strip()
+                    raise RuntimeError(
+                        f"复验结果已保留在本地提交，但推送到 {push_remote}/{branch} 失败，请手工执行 `git push`：\n{detail}"
+                    )
+        except (subprocess.CalledProcessError, OSError, RuntimeError, ValueError) as exc:
+            release_err = exc
+            if body_exc is not None:
+                print(
+                    f"[警告] 复验异常退出且自动释放/推送租约失败（保留原始异常与本地提交）：{exc}",
+                    file=sys.stderr,
+                )
+        if release_err is not None and body_exc is None:
+            raise release_err
 
 
 def claim_task(
@@ -1573,8 +1619,13 @@ def evaluate_submission(sub, records, task, *, allow_self=False):
         stage = "retest" if independent else "verify"
     primary = sub["workload"]["primary"]
     gains = [(v.get("gains") or {}).get(primary) for v in confirmed]
-    return dict(stage=stage, failures=failures, signals=signals, confirmed=confirmed,
-                gains=[g for g in gains if isinstance(g, (int, float))])
+    return {
+        "stage": stage,
+        "failures": failures,
+        "signals": signals,
+        "confirmed": confirmed,
+        "gains": [g for g in gains if isinstance(g, (int, float))],
+    }
 
 
 def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True):
@@ -2154,7 +2205,7 @@ def _assessment(sub, records, task, base):
             sub, _ = load_submission(sub["submission_id"], base)
         return evaluate_submission(sub, records, task)
     except (ValueError, KeyError, TypeError, OSError):
-        return dict(stage="inspect", gains=[], signals=[], confirmed=[])
+        return {"stage": "inspect", "gains": [], "signals": [], "confirmed": []}
 
 
 def _directions(sub, task):
@@ -2615,7 +2666,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
         ids = [a["submission_id"] for a in overview["submission_actions"]
                if a["stage"] == stage and (a["task_id"] in task_ids or a["submission_id"] in sub_ids)]
         if ids:
-            next_actions.append(dict(mode="C", stage=stage, action=action, detail=detail, items=ids))
+            next_actions.append({"mode": "C", "stage": stage, "action": action, "detail": detail, "items": ids})
     competing = [x for x in overview["tasks"] if x["mode"] == "competitive" and x["status"] in ("open", "active")]
     if competing:
         next_actions.append(

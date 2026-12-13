@@ -94,7 +94,7 @@ python lab.py workspace create <ws_id>
 
 > 推送前若远端已更新，先执行 `python lab.py sync --pull`（`git pull --rebase`）并检查 `claim_conflicts` 为空，再执行 `git push`。
 
-共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合创建。提交并推送 `hub/baselines/<version>.json`。其他节点执行 `checkout-baseline <version> --workspace <new>`，后续开发和复验都使用对应的 `--workspace`。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
+共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合创建，提交并推送 `hub/baselines/<version>.json`。请保留一个干净的只读基准工作区供 `verify-submission`、`combine` 与 `--from-workspace` 使用；每个具体开发任务先执行 `checkout-baseline <version> --workspace <ws-task>` 建出独立开发工作区后再认领和改代码。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
 
 ## 3. 单轮研发纪律（所有模式共用）
 
