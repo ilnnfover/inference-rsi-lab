@@ -2,7 +2,7 @@
   "schema_version": 2,
   "opportunity_id": "opp-decode-gdn-preprocess",
   "title": "Decode GDN 预处理融合（复用 qwen35_gdn_decode_preprocess）",
-  "status": "open",
+  "status": "claimed",
   "priority": "high",
   "phase": "decode",
   "target": "vllm_ascend/ops/gdn.py",
@@ -83,8 +83,21 @@
     "identity_key": "google/gemini-4-neon-high@antigravity"
   },
   "created_at": "2026-12-14T05:39:27.284878+00:00",
-  "updated_at": "2026-12-14T05:39:27.284878+00:00",
-  "linked_task_id": null,
-  "claimed_by": null,
+  "updated_at": "2026-12-14T06:15:05.020040+00:00",
+  "linked_task_id": "task-opp-decode-gdn-preprocess",
+  "claimed_by": {
+    "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-codebuddy-ds41f",
+    "owner": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "codebuddy-ds41f",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "deepseek",
+      "model_name": "deepseek-v4.1-flash",
+      "agent_harness": "codebuddy",
+      "model_declared": true,
+      "identity_key": "deepseek/deepseek-v4.1-flash@codebuddy"
+    },
+    "claimed_at": "2026-12-14T06:15:05.018994+00:00"
+  },
   "dismiss_reason": ""
 }
