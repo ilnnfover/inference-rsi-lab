@@ -16,12 +16,12 @@
   "approach": "gdn-prefill-fused-triton",
   "workspace": "ws-gdn-prefill",
   "devices": "0,1",
-  "status": "active",
+  "status": "submitted",
   "claimed_at": "2026-12-14T15:16:43.217558+00:00",
-  "updated_at": "2026-12-14T15:16:43.217558+00:00",
+  "updated_at": "2026-12-14T17:00:09.214635+00:00",
   "expires_at": "2026-12-14T21:16:43.217558+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "submission=coder-user-hust-lss-auto-88767b8df-nljjg-r-gdn-prefill-01"
 }

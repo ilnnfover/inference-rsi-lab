@@ -1,0 +1,727 @@
+diff --git a/tests/ut/ops/test_qwen35_gdn_prefill_fused.py b/tests/ut/ops/test_qwen35_gdn_prefill_fused.py
+new file mode 100644
+index 0000000..b3a9bfa
+--- /dev/null
++++ b/tests/ut/ops/test_qwen35_gdn_prefill_fused.py
+@@ -0,0 +1,162 @@
++"""Unit and NPU numerical tests for Qwen3.5 GDN Prefill fused Triton kernels."""
++
++from __future__ import annotations
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++import torch_npu  # noqa: F401
++from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
++
++import vllm_ascend.ops  # noqa: F401
++from vllm_ascend.ascend_config import AscendConfig
++from vllm_ascend.device.device_op import DeviceOperator
++from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
++from vllm_ascend.ops.triton.gdn_prefill_fused import (
++    fused_gdn_prefill_preprocess,
++    fused_gdn_prefill_preprocess_supported,
++    fused_ssm_state_gather_clear_cast,
++    fused_ssm_state_scatter_cast,
++    qwen35_gdn_strided_gated_rmsnorm_fake,
++    strided_z_gated_rmsnorm_supported,
++)
++from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
++from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
++
++
++def test_config_default_off():
++    field = AscendConfig.__dataclass_fields__["qwen35_gdn_prefill_fused"]
++    assert field.default is False
++
++
++def test_support_guards():
++    assert fused_gdn_prefill_preprocess_supported(8, 16, 128) is True
++    assert fused_gdn_prefill_preprocess_supported(3, 6, 128) is False
++    assert fused_gdn_prefill_preprocess_supported(8, 16, 64) is False
++
++    w_fp32 = torch.ones(128, dtype=torch.float32)
++    w_bf16 = torch.ones(128, dtype=torch.bfloat16)
++    norm_ok = SimpleNamespace(
++        weight=w_fp32, bias=None, norm_before_gate=True, group_size=None, activation="silu"
++    )
++    assert strided_z_gated_rmsnorm_supported(norm_ok, 16, 128) is True
++    norm_bf16 = SimpleNamespace(
++        weight=w_bf16, bias=None, norm_before_gate=True, group_size=128, activation="swish"
++    )
++    assert strided_z_gated_rmsnorm_supported(norm_bf16, 16, 128) is True
++    norm_bad = SimpleNamespace(
++        weight=w_fp32, bias=None, norm_before_gate=False, group_size=None, activation="silu"
++    )
++    assert strided_z_gated_rmsnorm_supported(norm_bad, 16, 128) is False
++
++
++def test_gdn_prefill_preprocess_bit_exact():
++    device = torch.device("npu:0")
++    torch.npu.set_device(device)
++    init_device_properties_triton()
++
++    for num_tokens in (1, 32, 1024, 8192):
++        torch.manual_seed(42 + num_tokens)
++        packed = torch.randn(num_tokens, 4096, device=device, dtype=torch.bfloat16)
++        a = torch.randn(num_tokens, 16, device=device, dtype=torch.bfloat16)
++        b = torch.randn(num_tokens, 16, device=device, dtype=torch.bfloat16)
++        a_log = torch.randn(16, device=device, dtype=torch.float32)
++        dt_bias = torch.randn(16, device=device, dtype=torch.bfloat16)
++
++        # Reference baseline
++        q_r, k_r, v_r = torch.split(packed, [1024, 1024, 2048], dim=-1)
++        q_r = l2norm_fwd(q_r.contiguous().reshape(1, num_tokens, 8, 128)).squeeze(0).contiguous()
++        k_r = l2norm_fwd(k_r.contiguous().reshape(1, num_tokens, 8, 128)).squeeze(0).contiguous()
++        v_r = v_r.contiguous().reshape(num_tokens, 16, 128)
++        g_r, beta_r = DeviceOperator.fused_gdn_gating(a_log, a, b, dt_bias)
++        g_r = g_r.squeeze(0).to(torch.float32).contiguous()
++        beta_r = beta_r.squeeze(0).to(v_r.dtype).contiguous()
++
++        q_f, k_f, v_f, g_f, beta_f = fused_gdn_prefill_preprocess(packed, a, b, a_log, dt_bias, 8)
++        for name, ref, fus in [
++            ("q", q_r, q_f),
++            ("k", k_r, k_f),
++            ("v", v_r, v_f),
++            ("g", g_r, g_f),
++            ("beta", beta_r, beta_f),
++        ]:
++            assert ref.shape == fus.shape and ref.dtype == fus.dtype
++            assert torch.isfinite(fus).all()
++            diff = (ref.float() - fus.float()).abs().max().item()
++            assert diff == 0.0, f"T={num_tokens} {name} diff={diff}"
++
++
++def test_ssm_state_gather_and_scatter_bit_exact():
++    device = torch.device("npu:0")
++    torch.npu.set_device(device)
++
++    torch.manual_seed(123)
++    ssm_ref = torch.randn(64, 16, 128, 128, device=device, dtype=torch.float32)
++    ssm_fus = ssm_ref.clone()
++    idx = torch.tensor([2, 7, 15, 31, 40, 55, 60, 63], device=device, dtype=torch.int64)
++
++    # 1. All False (first-chunk skip gather)
++    hi_false = torch.zeros(8, device=device, dtype=torch.bool)
++    ref_init = ssm_ref[idx]
++    clear_ssm_states(ref_init, hi_false)
++    ref_init = ref_init.to(torch.bfloat16).contiguous()
++    fus_init = fused_ssm_state_gather_clear_cast(ssm_fus, idx, hi_false, has_any_initial_state=False)
++    assert (ref_init - fus_init).abs().max().item() == 0.0
++
++    # 2. Mixed True/False (continuation / prefix reuse)
++    hi_mixed = torch.tensor([True, False, True, False, False, True, False, True], device=device, dtype=torch.bool)
++    ref_mixed = ssm_ref[idx]
++    clear_ssm_states(ref_mixed, hi_mixed)
++    ref_mixed = ref_mixed.to(torch.bfloat16).contiguous()
++    fus_mixed = fused_ssm_state_gather_clear_cast(ssm_fus, idx, hi_mixed, has_any_initial_state=True)
++    assert (ref_mixed - fus_mixed).abs().max().item() == 0.0
++
++    # 3. Scatter + Cast
++    last_state = torch.randn(8, 16, 128, 128, device=device, dtype=torch.bfloat16)
++    ssm_ref[idx] = last_state.to(torch.float32)
++    fused_ssm_state_scatter_cast(ssm_fus, idx, last_state)
++    assert (ssm_ref - ssm_fus).abs().max().item() == 0.0
++
++
++def test_strided_z_gated_rmsnorm_bit_exact_and_compile():
++    device = torch.device("npu:0")
++    torch.npu.set_device(device)
++
++    for w_dtype in (torch.float32, torch.bfloat16):
++        w = torch.randn(128, device=device, dtype=w_dtype)
++        for num_tokens in (1, 32, 2048, 8192):
++            torch.manual_seed(99 + num_tokens)
++            mixed_qkvz = torch.randn(num_tokens, 6144, device=device, dtype=torch.bfloat16)
++            core_out = torch.randn(num_tokens, 16, 128, device=device, dtype=torch.bfloat16)
++
++            fake = qwen35_gdn_strided_gated_rmsnorm_fake(core_out, mixed_qkvz, w, 4096, 1e-6)
++            assert fake.shape == (num_tokens, 2048)
++
++            _, z = mixed_qkvz.split([4096, 2048], dim=-1)
++            z_flat = z.reshape(num_tokens, 16, 128).reshape(-1, 128)
++            ref = layer_norm_fwd_npu(
++                core_out.reshape(-1, 128),
++                w,
++                None,
++                eps=1e-6,
++                z=z_flat,
++                group_size=128,
++                norm_before_gate=True,
++                is_rms_norm=True,
++            )[0].reshape(num_tokens, 2048)
++
++            fus = torch.ops.vllm.qwen35_gdn_strided_gated_rmsnorm(core_out, mixed_qkvz, w, 4096, 1e-6)
++            assert torch.isfinite(fus).all()
++            diff = (ref - fus).abs().max().item()
++            assert diff == 0.0, f"T={num_tokens} w_dtype={w_dtype} diff={diff}"
++
++    @torch.compile(fullgraph=True)
++    def compiled_fn(x, qkvz, weight):
++        return torch.ops.vllm.qwen35_gdn_strided_gated_rmsnorm(x, qkvz, weight, 4096, 1e-6)
++
++    w = torch.randn(128, device=device, dtype=torch.float32)
++    qkvz = torch.randn(64, 6144, device=device, dtype=torch.bfloat16)
++    x = torch.randn(64, 16, 128, device=device, dtype=torch.bfloat16)
++    y = compiled_fn(x, qkvz, w)
++    assert y.shape == (64, 2048) and torch.isfinite(y).all()
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 31b032c..8bdb9b4 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -389,6 +389,7 @@ class AscendConfig:
+     enable_prefill_mc2: bool = False
+     multistream_overlap_shared_expert: bool = False
+     qwen35_gdn_decode_preprocess: bool = False
++    qwen35_gdn_prefill_fused: bool = False
+     enable_kv_nz: bool = False
+     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
+     enable_reduce_sample: bool = False
+diff --git a/vllm_ascend/ops/gdn.py b/vllm_ascend/ops/gdn.py
+index 2cd40cf..9b1bdf3 100644
+--- a/vllm_ascend/ops/gdn.py
++++ b/vllm_ascend/ops/gdn.py
+@@ -55,6 +55,13 @@ from vllm_ascend.ops.triton.gdn_decode_preprocess import (
+     fused_gdn_decode_preprocess,
+     fused_gdn_decode_preprocess_supported,
+ )
++from vllm_ascend.ops.triton.gdn_prefill_fused import (
++    fused_gdn_prefill_preprocess,
++    fused_gdn_prefill_preprocess_supported,
++    fused_ssm_state_gather_clear_cast,
++    fused_ssm_state_scatter_cast,
++    strided_z_gated_rmsnorm_supported,
++)
+ from vllm_ascend.ops.triton.mamba.causal_conv1d import extract_last_width
+ 
+ # W3-F2 (2026-10-15): merge in_proj_ba into in_proj_qkvz -> one MatMulV2 per
+@@ -129,6 +136,24 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention, HpcModule):
+ 
+         由 model_loader 的 HpcModule 协议在权重加载后、dynamo 编译/图捕获前调用。
+         """
++        try:
++            self._gdn_prefill_fused = bool(get_ascend_config().qwen35_gdn_prefill_fused)
++        except Exception:
++            self._gdn_prefill_fused = False
++        self._gdn_strided_z_norm_ready = bool(
++            self._gdn_prefill_fused
++            and not hasattr(self, "in_proj_qkv")
++            and not getattr(self, "gqa_interleaved_layout", True)
++            and not (_MERGE_GDN_INPROJ and getattr(self, "_w3f2_merged", False))
++            and not _GDN_UNPACK_FUSED
++            and not is_output_norm_enabled()
++            and hasattr(self, "norm")
++            and strided_z_gated_rmsnorm_supported(
++                self.norm,
++                self.num_v_heads // self.tp_size,
++                self.head_v_dim,
++            )
++        )
+         if os.environ.get(_PACK_CONV_ENV) == "1":
+             try:
+                 _pack_conv_weights(self.conv1d)
+@@ -295,6 +320,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention, HpcModule):
+         3. Output projection
+         """
+         num_tokens = hidden_states.size(0)
++        strided_z_qkvz: torch.Tensor | None = None
++        strided_z_offset: int = 0
++        use_strided_z_norm = getattr(self, "_gdn_strided_z_norm_ready", False)
+         if hasattr(self, "in_proj_qkv"):
+             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
+             ba, _ = self.in_proj_ba(hidden_states)
+@@ -332,6 +360,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention, HpcModule):
+                     if _GDN_UNPACK_FUSED and not ba_split_by_tp:
+                         mixed_qkv, b, a = gdn_unpack(mixed_qkvz, ba, qkv_size, half)
+                         z = mixed_qkvz[:, qkv_size:].reshape(num_tokens, -1, self.head_v_dim)
++                    elif use_strided_z_norm:
++                        mixed_qkv = mixed_qkvz[:, :qkv_size]
++                        strided_z_qkvz = mixed_qkvz
++                        strided_z_offset = qkv_size
++                        z = None
++                        b, a = self._split_ba_for_tp(ba)
++                        b = b.contiguous()
++                        a = a.contiguous()
+                     else:
+                         mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+                         z = z.reshape(z.size(0), -1, self.head_v_dim)
+@@ -376,7 +412,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention, HpcModule):
+         # ============================================================
+         # Part 3: Output Projection
+         # ============================================================
+-        if is_output_norm_enabled() and output_norm_fusable(core_attn_out, z, self.norm):
++        if strided_z_qkvz is not None:
++            core_attn_out = torch.ops.vllm.qwen35_gdn_strided_gated_rmsnorm(
++                core_attn_out,
++                strided_z_qkvz,
++                self.norm.weight,
++                strided_z_offset,
++                float(getattr(self.norm, "eps", 1e-6)),
++            )
++        elif is_output_norm_enabled() and output_norm_fusable(core_attn_out, z, self.norm):
+             core_attn_out = gdn_output_norm_rearrange(
+                 core_attn_out,
+                 z,
+@@ -605,6 +649,65 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention, HpcModule):
+             maybe_save_kv_layer_to_connector("", [])
+             return
+ 
++        if (
++            spec_sequence_masks is None
++            and attn_metadata.num_prefills > 0
++            and attn_metadata.num_decodes == 0
++            and mixed_qkv_non_spec is not None
++            and mixed_qkv_non_spec.device.type == "npu"
++            and mixed_qkv_non_spec.dtype == a.dtype == b.dtype == torch.bfloat16
++            and ssm_state.dtype == torch.float32
++            and get_pcp_group().world_size == 1
++            and get_ascend_config().qwen35_gdn_prefill_fused
++            and AscendGatedDeltaNetAttention._probe_fused_chunk()
++            and fused_gdn_prefill_preprocess_supported(
++                self.num_k_heads // self.tp_size,
++                self.num_v_heads // self.tp_size,
++                self.head_k_dim,
++            )
++            and self.head_k_dim == self.head_v_dim == 128
++            and mixed_qkv_non_spec.stride(-1) == a.stride(-1) == b.stride(-1) == 1
++        ):
++            prefill_query_start_loc = attn_metadata.prefill_query_start_loc
++            prefill_state_indices = attn_metadata.prefill_state_indices
++            prefill_has_initial_state = attn_metadata.prefill_has_initial_state
++            assert prefill_query_start_loc is not None
++            assert prefill_state_indices is not None
++            assert prefill_has_initial_state is not None
++
++            q, k, v, g, beta = fused_gdn_prefill_preprocess(
++                mixed_qkv_non_spec,
++                a,
++                b,
++                self.A_log,
++                self.dt_bias,
++                self.num_k_heads // self.tp_size,
++            )
++            has_any_init = getattr(attn_metadata, "prefill_has_any_initial_state", True)
++            initial_state = fused_ssm_state_gather_clear_cast(
++                ssm_state,
++                prefill_state_indices,
++                prefill_has_initial_state,
++                has_any_initial_state=has_any_init,
++            )
++            actual_seq_lengths = getattr(attn_metadata, "prefill_actual_seq_lengths", None)
++            if actual_seq_lengths is None:
++                actual_seq_lengths = torch.diff(prefill_query_start_loc).to(torch.int32)
++            o, last_recurrent_state = torch_npu.npu_chunk_gated_delta_rule(
++                q,
++                k,
++                v,
++                beta=beta,
++                initial_state=initial_state,
++                actual_seq_lengths=actual_seq_lengths,
++                scale=self.head_k_dim**-0.5,
++                g=g,
++            )
++            fused_ssm_state_scatter_cast(ssm_state, prefill_state_indices, last_recurrent_state)
++            core_attn_out[:num_actual_tokens] = o
++            maybe_save_kv_layer_to_connector("", [])
++            return
++
+         query_spec, key_spec, value_spec = _rearrange_mixed_qkv(self, mixed_qkv_spec)
+         query_non_spec, key_non_spec, value_non_spec = _rearrange_mixed_qkv(self, mixed_qkv_non_spec)
+ 
+diff --git a/vllm_ascend/ops/gdn_attn_builder.py b/vllm_ascend/ops/gdn_attn_builder.py
+index 3ef3ceb..667e958 100644
+--- a/vllm_ascend/ops/gdn_attn_builder.py
++++ b/vllm_ascend/ops/gdn_attn_builder.py
+@@ -33,6 +33,7 @@ from vllm.v1.attention.backends.utils import (
+ )
+ from vllm.v1.kv_cache_interface import AttentionSpec
+ 
++from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.ops.triton.fla.utils import (
+     prepare_chunk_indices,
+     prepare_chunk_offsets,
+@@ -738,6 +739,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+             chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64
+             chunk_offsets = non_spec_chunked_prefill_metadata.chunk_offsets_chunk64
+ 
++        prefill_has_any_initial_state = True
++        prefill_actual_seq_lengths: torch.Tensor | None = None
+         if num_prefills > 0:
+             (
+                 has_initial_state,
+@@ -758,6 +761,21 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+                 prefill_has_initial_state = has_initial_state[num_decodes:]
+             else:
+                 prefill_has_initial_state = has_initial_state
++            if get_ascend_config().qwen35_gdn_prefill_fused:
++                seq_lens_cpu_ub = m.seq_lens_cpu_upper_bound
++                if seq_lens_cpu_ub is not None and spec_sequence_masks_cpu is None:
++                    q_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
++                    n_reqs = q_lens_cpu.numel()
++                    if seq_lens_cpu_ub.numel() >= n_reqs:
++                        req_seq_ub = seq_lens_cpu_ub[:n_reqs]
++                        if num_decodes > 0:
++                            req_seq_ub = req_seq_ub[num_decodes:]
++                            q_lens_cpu = q_lens_cpu[num_decodes:]
++                        prefill_has_any_initial_state = bool((req_seq_ub > q_lens_cpu).any().item())
++                if prefill_query_start_loc_cpu is not None:
++                    prefill_actual_seq_lengths = torch.diff(prefill_query_start_loc_cpu).to(
++                        device=query_start_loc.device, dtype=torch.int32, non_blocking=True
++                    )
+         else:
+             has_initial_state = None
+ 
+@@ -866,6 +884,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+             batch_ptr=batch_ptr,
+             token_chunk_offset_ptr=token_chunk_offset_ptr,
+         )
++        attn_metadata.prefill_has_any_initial_state = prefill_has_any_initial_state
++        attn_metadata.prefill_actual_seq_lengths = prefill_actual_seq_lengths
+         attn_metadata = self._attach_non_spec_prefill_metadata(
+             attn_metadata,
+             non_spec_chunked_prefill_metadata,
+diff --git a/vllm_ascend/ops/triton/gdn_prefill_fused.py b/vllm_ascend/ops/triton/gdn_prefill_fused.py
+new file mode 100644
+index 0000000..ee04f80
+--- /dev/null
++++ b/vllm_ascend/ops/triton/gdn_prefill_fused.py
+@@ -0,0 +1,338 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
++"""Bit-identical fused Triton kernels for Qwen3.5 GDN Prefill on Ascend NPU.
++
++Fuses four memory-bound vector stages around ``npu_chunk_gated_delta_rule``:
++1. ``fused_gdn_prefill_preprocess``: replaces ``rearrange_mixed_qkv`` +
++   ``fused_gdn_gating`` + ``l2norm_fwd(q)`` + ``l2norm_fwd(k)`` + contiguous
++   copies with a single 48-core persistent Triton launch.
++2. ``fused_ssm_state_gather_clear_cast``: skips FP32 ``ssm_state`` gather/clear
++   entirely on first-chunk prefills (allocating BF16 zeros directly), and fuses
++   gather + clear + BF16 cast on continuation/mixed batches.
++3. ``fused_ssm_state_scatter_cast``: fuses BF16->FP32 cast and indexed scatter
++   into ``ssm_state`` (replacing ``Cast`` + ``IndexPutV2``).
++4. ``torch.ops.vllm.qwen35_gdn_strided_gated_rmsnorm``: reads strided ``z``
++   directly from ``mixed_qkvz[:, qkv_size:]`` (eliminating the non-contiguous
++   ``TensorMove`` copy) and supports both FP32 and BF16 ``norm.weight``.
++"""
++
++from __future__ import annotations
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++_HEAD_SIZE = 128
++_DEFAULT_VECTOR_CORES = 48
++_SSM_BLOCK_SIZE = 8192
++
++
++def _vector_core_num() -> int:
++    try:
++        return int(torch.npu.get_device_properties(torch.npu.current_device()).vector_core_num)
++    except Exception:
++        return _DEFAULT_VECTOR_CORES
++
++
++def fused_gdn_prefill_preprocess_supported(key_heads: int, value_heads: int, head_dim: int = _HEAD_SIZE) -> bool:
++    return (
++        head_dim == _HEAD_SIZE
++        and key_heads > 0
++        and value_heads > 0
++        and value_heads % key_heads == 0
++        and (key_heads & (key_heads - 1)) == 0
++        and (value_heads & (value_heads - 1)) == 0
++    )
++
++
++def strided_z_gated_rmsnorm_supported(norm_layer: object, value_heads: int, head_dim: int = _HEAD_SIZE) -> bool:
++    if head_dim != _HEAD_SIZE or value_heads <= 0 or (value_heads & (value_heads - 1)) != 0:
++        return False
++    weight = getattr(norm_layer, "weight", None)
++    if weight is None or weight.ndim != 1 or weight.numel() != head_dim:
++        return False
++    if weight.dtype not in (torch.float32, torch.bfloat16):
++        return False
++    if getattr(norm_layer, "bias", None) is not None:
++        return False
++    if not getattr(norm_layer, "norm_before_gate", True):
++        return False
++    group_size = getattr(norm_layer, "group_size", None)
++    if group_size not in (None, head_dim):
++        return False
++    activation = getattr(norm_layer, "activation", "silu")
++    if activation not in ("silu", "swish"):
++        return False
++    return True
++
++
++@triton.jit
++def _gdn_prefill_preprocess_kernel(
++    packed_ptr,
++    a_ptr,
++    b_ptr,
++    a_log_ptr,
++    dt_bias_ptr,
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    g_ptr,
++    beta_ptr,
++    num_tokens,
++    packed_stride,
++    a_stride,
++    b_stride,
++    KEY_HEADS: tl.constexpr,
++    VAL_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    NUM_PROGS: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    k_offs = tl.arange(0, KEY_HEADS)[:, None] * HEAD_DIM + tl.arange(0, HEAD_DIM)[None, :]
++    v_offs = tl.arange(0, VAL_HEADS)[:, None] * HEAD_DIM + tl.arange(0, HEAD_DIM)[None, :]
++    h_offs = tl.arange(0, VAL_HEADS)
++
++    neg_exp_alog = -tl.exp(tl.load(a_log_ptr + h_offs).to(tl.float32))
++    dt_bias = tl.load(dt_bias_ptr + h_offs).to(tl.float32)
++
++    k_base_off = KEY_HEADS * HEAD_DIM
++    v_base_off = 2 * KEY_HEADS * HEAD_DIM
++
++    for token in range(pid, num_tokens, NUM_PROGS):
++        p_base = token * packed_stride
++        q = tl.load(packed_ptr + p_base + k_offs).to(tl.float32)
++        k = tl.load(packed_ptr + p_base + k_base_off + k_offs).to(tl.float32)
++        q *= tl.rsqrt(tl.sum(q * q, axis=1) + 1.0e-6)[:, None]
++        k *= tl.rsqrt(tl.sum(k * k, axis=1) + 1.0e-6)[:, None]
++
++        qk_dst = token * (KEY_HEADS * HEAD_DIM) + k_offs
++        tl.store(q_ptr + qk_dst, q.to(tl.bfloat16))
++        tl.store(k_ptr + qk_dst, k.to(tl.bfloat16))
++
++        v = tl.load(packed_ptr + p_base + v_base_off + v_offs)
++        tl.store(v_ptr + token * (VAL_HEADS * HEAD_DIM) + v_offs, v)
++
++        x = tl.load(a_ptr + token * a_stride + h_offs).to(tl.float32) + dt_bias
++        softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
++        gb_dst = token * VAL_HEADS + h_offs
++        tl.store(g_ptr + gb_dst, neg_exp_alog * softplus)
++        tl.store(
++            beta_ptr + gb_dst,
++            tl.sigmoid(tl.load(b_ptr + token * b_stride + h_offs).to(tl.float32)).to(tl.bfloat16),
++        )
++
++
++def fused_gdn_prefill_preprocess(
++    packed: torch.Tensor,
++    a: torch.Tensor,
++    b: torch.Tensor,
++    a_log: torch.Tensor,
++    dt_bias: torch.Tensor,
++    key_heads: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    num_tokens = packed.shape[0]
++    val_heads = a.shape[1]
++    q = packed.new_empty((num_tokens, key_heads, _HEAD_SIZE))
++    k = packed.new_empty((num_tokens, key_heads, _HEAD_SIZE))
++    v = packed.new_empty((num_tokens, val_heads, _HEAD_SIZE))
++    g = packed.new_empty((num_tokens, val_heads), dtype=torch.float32)
++    beta = packed.new_empty((num_tokens, val_heads))
++    num_progs = max(1, min(_vector_core_num(), num_tokens))
++    _gdn_prefill_preprocess_kernel[(num_progs,)](
++        packed,
++        a,
++        b,
++        a_log,
++        dt_bias,
++        q,
++        k,
++        v,
++        g,
++        beta,
++        num_tokens,
++        packed.stride(0),
++        a.stride(0),
++        b.stride(0),
++        KEY_HEADS=key_heads,
++        VAL_HEADS=val_heads,
++        HEAD_DIM=_HEAD_SIZE,
++        NUM_PROGS=num_progs,
++    )
++    return q, k, v, g, beta
++
++
++@triton.jit
++def _gather_clear_cast_ssm_persistent(
++    src_ptr,
++    dst_ptr,
++    idx_ptr,
++    has_init_ptr,
++    num_reqs,
++    state_elems: tl.constexpr,
++    BLOCK: tl.constexpr,
++    NUM_PROGS: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    blocks_per_req = (state_elems + BLOCK - 1) // BLOCK
++    total_blocks = num_reqs * blocks_per_req
++    zeros = tl.zeros((BLOCK,), dtype=tl.bfloat16)
++    for b in range(pid, total_blocks, NUM_PROGS):
++        req = b // blocks_per_req
++        blk = b - req * blocks_per_req
++        has_init = tl.load(has_init_ptr + req)
++        offs = blk * BLOCK + tl.arange(0, BLOCK)
++        mask = offs < state_elems
++        if has_init:
++            slot = tl.load(idx_ptr + req).to(tl.int64)
++            if slot >= 0:
++                val = tl.load(src_ptr + slot * state_elems + offs, mask=mask).to(tl.bfloat16)
++                tl.store(dst_ptr + req * state_elems + offs, val, mask=mask)
++            else:
++                tl.store(dst_ptr + req * state_elems + offs, zeros, mask=mask)
++        else:
++            tl.store(dst_ptr + req * state_elems + offs, zeros, mask=mask)
++
++
++def fused_ssm_state_gather_clear_cast(
++    ssm_state: torch.Tensor,
++    state_indices: torch.Tensor,
++    has_initial_state: torch.Tensor,
++    *,
++    has_any_initial_state: bool = True,
++) -> torch.Tensor:
++    num_reqs = state_indices.shape[0]
++    state_shape = ssm_state.shape[1:]
++    if not has_any_initial_state:
++        return torch.zeros((num_reqs, *state_shape), dtype=torch.bfloat16, device=ssm_state.device)
++
++    out = torch.empty((num_reqs, *state_shape), dtype=torch.bfloat16, device=ssm_state.device)
++    state_elems = int(ssm_state[0].numel())
++    num_progs = _vector_core_num()
++    _gather_clear_cast_ssm_persistent[(num_progs,)](
++        ssm_state,
++        out,
++        state_indices,
++        has_initial_state,
++        num_reqs,
++        state_elems=state_elems,
++        BLOCK=_SSM_BLOCK_SIZE,
++        NUM_PROGS=num_progs,
++    )
++    return out
++
++
++@triton.jit
++def _scatter_cast_ssm_persistent(
++    dst_ptr,
++    src_ptr,
++    idx_ptr,
++    num_reqs,
++    state_elems: tl.constexpr,
++    BLOCK: tl.constexpr,
++    NUM_PROGS: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    blocks_per_req = (state_elems + BLOCK - 1) // BLOCK
++    total_blocks = num_reqs * blocks_per_req
++    for b in range(pid, total_blocks, NUM_PROGS):
++        req = b // blocks_per_req
++        blk = b - req * blocks_per_req
++        slot = tl.load(idx_ptr + req).to(tl.int64)
++        if slot >= 0:
++            offs = blk * BLOCK + tl.arange(0, BLOCK)
++            mask = offs < state_elems
++            val = tl.load(src_ptr + req * state_elems + offs, mask=mask).to(tl.float32)
++            tl.store(dst_ptr + slot * state_elems + offs, val, mask=mask)
++
++
++def fused_ssm_state_scatter_cast(
++    ssm_state: torch.Tensor,
++    state_indices: torch.Tensor,
++    last_recurrent_state: torch.Tensor,
++) -> None:
++    num_reqs = state_indices.shape[0]
++    state_elems = int(ssm_state[0].numel())
++    num_progs = _vector_core_num()
++    _scatter_cast_ssm_persistent[(num_progs,)](
++        ssm_state,
++        last_recurrent_state.contiguous(),
++        state_indices,
++        num_reqs,
++        state_elems=state_elems,
++        BLOCK=_SSM_BLOCK_SIZE,
++        NUM_PROGS=num_progs,
++    )
++
++
++@triton.jit
++def _strided_z_rmsnorm_gated_kernel(
++    x_ptr,
++    z_ptr,
++    w_ptr,
++    out_ptr,
++    num_tokens,
++    z_row_stride,
++    z_col_offset,
++    VAL_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    EPS: tl.constexpr,
++    NUM_PROGS: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    w = tl.load(w_ptr + tl.arange(0, HEAD_DIM)).to(tl.float32)
++    h_offs = tl.arange(0, VAL_HEADS)[:, None] * HEAD_DIM + tl.arange(0, HEAD_DIM)[None, :]
++    for token in range(pid, num_tokens, NUM_PROGS):
++        base = token * (VAL_HEADS * HEAD_DIM)
++        x = tl.load(x_ptr + base + h_offs).to(tl.float32)
++        z = tl.load(z_ptr + token * z_row_stride + z_col_offset + h_offs).to(tl.float32)
++        rstd = tl.rsqrt(tl.sum(x * x, axis=1) / HEAD_DIM + EPS)[:, None]
++        y = x * rstd * w[None, :]
++        y = y * (z * tl.sigmoid(z))
++        tl.store(out_ptr + base + h_offs, y.to(tl.bfloat16))
++
++
++def qwen35_gdn_strided_gated_rmsnorm(
++    core_attn_out: torch.Tensor,
++    mixed_qkvz: torch.Tensor,
++    weight: torch.Tensor,
++    qkv_size: int,
++    eps: float,
++) -> torch.Tensor:
++    num_tokens, val_heads, head_dim = core_attn_out.shape
++    out = core_attn_out.new_empty((num_tokens, val_heads * head_dim))
++    if num_tokens == 0:
++        return out
++    num_progs = max(1, min(_vector_core_num(), num_tokens))
++    _strided_z_rmsnorm_gated_kernel[(num_progs,)](
++        core_attn_out,
++        mixed_qkvz,
++        weight,
++        out,
++        num_tokens,
++        mixed_qkvz.stride(0),
++        qkv_size,
++        VAL_HEADS=val_heads,
++        HEAD_DIM=head_dim,
++        EPS=eps,
++        NUM_PROGS=num_progs,
++    )
++    return out
++
++
++def qwen35_gdn_strided_gated_rmsnorm_fake(
++    core_attn_out: torch.Tensor,
++    mixed_qkvz: torch.Tensor,
++    weight: torch.Tensor,
++    qkv_size: int,
++    eps: float,
++) -> torch.Tensor:
++    return core_attn_out.new_empty((core_attn_out.shape[0], core_attn_out.shape[1] * core_attn_out.shape[2]))
++
++
++direct_register_custom_op(
++    op_name="qwen35_gdn_strided_gated_rmsnorm",
++    op_func=qwen35_gdn_strided_gated_rmsnorm,
++    fake_impl=qwen35_gdn_strided_gated_rmsnorm_fake,
++    mutates_args=[],
++    dispatch_key="PrivateUse1",
++)
