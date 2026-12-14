@@ -1,0 +1,17 @@
+{
+  "schema_version": 2,
+  "task_id": "task-opp-decode-bf16-weight-nz",
+  "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-antigravity-main",
+  "owner": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "claimed_at": "2026-12-14T06:15:29.700437+00:00",
+  "expires_at": "2026-12-15T06:15:29.700437+00:00"
+}

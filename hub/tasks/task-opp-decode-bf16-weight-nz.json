@@ -1,0 +1,49 @@
+{
+  "schema_version": 2,
+  "task_id": "task-opp-decode-bf16-weight-nz",
+  "title": "Decode BF16 权重离线转 FRACTAL_NZ（weight_nz_mode=2 / 封装独立开关验证）",
+  "mode": "solo",
+  "status": "active",
+  "phase": "decode",
+  "target": "vllm_ascend/ops/fused_moe/routed_experts.py",
+  "method": "bf16-weight-fractal-nz",
+  "hypothesis": "在 910B2 BF16 路径下通过独立开关启用权重离线 FRACTAL_NZ 转换（对齐 weight_nz_mode=2），可减少 GroupedMatmul 与 MatMulV2 的 Cube MTE1/MTE2 格式转换开销，降低 Decode TPOT。",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+  "workload_locked": false,
+  "confirmation": null,
+  "acceptance": "BF16 NZ 转换导致 OOM 或算子回退/报错；token 对拍分歧；或无插桩 ABBA 实测 tpot_s 未改善或出现退化。",
+  "tags": [
+    "decode",
+    "matmul",
+    "moe",
+    "nz",
+    "wave2"
+  ],
+  "baseline_version": null,
+  "baseline_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "created_by": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-14T06:15:29.699033+00:00",
+  "opportunity_id": "opp-decode-bf16-weight-nz",
+  "promoted_submission": null
+}
