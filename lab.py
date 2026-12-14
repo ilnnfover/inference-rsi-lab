@@ -63,6 +63,7 @@ HUB_COMMANDS = {
     "board",
     "explore",
     "evidence",
+    "host",
     "sync",
 }
 
@@ -1994,8 +1995,8 @@ def _dispatch_hub(argv):
         if NODE_CFG.get("evidence_dir"):
             data["split_batch"] = split_batch.lookup(*split_batch.checkout(NODE_CFG), **filters)
         _print_json(data)
-    elif args.cmd == "evidence":
-        _print_json(split_batch.dispatch(args, NODE_CFG, RUNS, validate_result))
+    elif args.cmd in ("evidence", "host"):
+        _print_json(split_batch.dispatch(args, NODE_CFG, RUNS, validate_result, ENGINE))
     elif args.cmd == "sync":
         if not args.no_fetch:
             subprocess.run(["git", "-C", ROOT, "fetch", "origin"], check=True)

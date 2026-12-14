@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import catalog
+import delivery
 import hub
 import lab
 import node
@@ -556,6 +557,118 @@ class MultiAgentSystem(unittest.TestCase):
             )
             evidence.append(path)
         return evidence
+
+    def _delivery_run(self, independent=False):
+        self._use_local_lab()
+        self.enterContext(patch.object(split_batch, "CACHE", self.root / "cache"))
+        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
+        self.enterContext(patch.object(lab, "execute", self._simulate))
+        hub.create_task("fusion", title="fusion", phase="decode")
+        hub.claim_task("fusion", author=node.identity(self.node_cfg))
+        ws = node.prepare_workspace("dev", catalog.read("baseline"), cfg=self.node_cfg, seed_repo=self.seed_engine)
+        self._make_dev_run("dev", ws, "qwen35_test", "ops/gdn.py", "fuse",
+                           "def step(cfg):\n    return cfg.qwen35_test\n")
+        lab.submit_run("dev", task_id="fusion", submission_id="fusion", engine=ws, pre_verify=True)
+        lab.verify_submission("fusion", run_name="private", agent="other" if independent else None)
+        run = self.runs / "private"
+        lab.attest(run, self._proofs(run, ["qwen35_test"])[0])
+        pin = dict(catalog.read("baseline"), repository=f"https://github.com/{delivery.HOST}.git",
+                   branch=delivery.BASE)
+        hub._write_atomic(self.registry / "baseline.json", pin)
+        return run
+
+    def test_host_draft_from_self_verified_run(self):
+        run = self._delivery_run()
+
+        def host(action, *extra):
+            with patch.object(lab, "_print_json") as output:
+                lab._dispatch_hub(["host", action, "private", *extra])
+                return output.call_args.args[0]
+
+        with patch.object(delivery, "github", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "晋升"):
+                host("export")
+            hub.promote_submission("fusion", allow_self=True)
+            (self.seed_engine / "vllm_ascend/ops/gdn.py").write_text("private edit")
+            info = host("export")
+            self.assertEqual(info, host("check"))
+            self.assertIn("(self)", info["body"])
+            self.assertEqual(Path(info["preview"]).read_bytes(), (run / "candidate.patch").read_bytes())
+            with self.assertRaisesRegex(ValueError, "SHA256"):
+                host("pr", "--confirm-public-sha256", "wrong")
+        replies = [
+            {"sha": self.base_commit, "commit": {"tree": {"sha": "base"}}},
+            {"sha": info["tree"]}, [], {"sha": "head"}, {}, [],
+            {"head": {"sha": "head"}, "base": {"ref": delivery.BASE}, "number": 17,
+             "html_url": "url", "state": "open"},
+        ]
+        with patch.object(delivery, "github", side_effect=replies) as api:
+            result = host("pr", "--confirm-public-sha256", info["sha256"])
+            self.assertEqual(result["pr"]["number"], 17)
+            self.assertTrue(all(call.args[0] == delivery.HOST for call in api.call_args_list))
+            self.assertNotIn("private", str(api.call_args_list))
+            self.assertTrue(api.call_args.kwargs["draft"])
+            self.assertEqual(api.call_args.kwargs["base"], delivery.BASE)
+            self.assertEqual({f["path"] for f in api.call_args_list[1].kwargs["tree"]},
+                             {"vllm_ascend/ascend_config.py", "vllm_ascend/ops/gdn.py"})
+        Path(info["preview"]).write_text("edited")
+        with self.assertRaisesRegex(ValueError, "预览"):
+            host("check")
+        self._verification(hub.load_submission("fusion")[0], "later", verdict="regression")
+        with self.assertRaisesRegex(ValueError, "失败"):
+            host("export")
+
+    def test_delivery_rejects_default_on_and_unrelated_files(self):
+        config = self.seed_engine / "vllm_ascend/ascend_config.py"
+        target = self.seed_engine / "vllm_ascend/ops/gdn.py"
+        target.write_text("def step(cfg):\n    return cfg.qwen35_test\n")
+        original = config.read_text()
+
+        def build():
+            data = lab.git(self.seed_engine, "diff", "--binary", "HEAD")
+            delivery.code_tree(self.seed_engine, self.base_commit, data, "qwen35_test", "ops/gdn.py")
+
+        config.write_text(original + "    qwen35_test: bool = True\n")
+        with self.assertRaisesRegex(ValueError, "默认关闭"):
+            build()
+        config.write_text(original + "    qwen35_test: bool = False\n")
+        target.write_text("# cfg.qwen35_test\n")
+        with self.assertRaisesRegex(ValueError, "调用点"):
+            build()
+        (self.seed_engine / ".gitignore").write_text("private")
+        with self.assertRaisesRegex(ValueError, "交付范围"):
+            build()
+
+    def test_link_verifies_exact_promoted_tree(self):
+        run = self._delivery_run(independent=True)
+        hub.promote_submission("fusion")
+        record = split_batch.research_record(run, lab.validate_result)
+        proposal, _, _ = delivery.prepare(self.seed_engine, run, record)
+        self.assertIn("(independent)", proposal["body"])
+        pr = {"head": {"sha": "a" * 40}, "base": {"ref": delivery.BASE}, "number": 42, "state": "open"}
+        commit = {"tree": {"sha": proposal["tree"]}, "parents": [{"sha": self.base_commit}]}
+
+        def archive():
+            return split_batch.archive(self.root, "base", run, lab.validate_result, "export",
+                                       host_pr=42, engine=self.seed_engine)
+
+        with patch.object(delivery, "host_api", side_effect=[pr, commit]), patch.object(
+            split_batch, "render_index", return_value="index"
+        ), patch.object(split_batch, "git", return_value=""):
+            result = archive()
+            public = json.loads(Path(result["preview"]).read_bytes())
+            self.assertEqual(public["host_pr"]["head"], "a" * 40)
+            self.assertEqual(public["host_pr"]["flag"], "qwen35_test")
+            self.assertEqual(public["host_commits"]["vllm-ascend"], self.base_commit)
+            self.assertIsNone(public["acceptance_passed"])
+            self.assertNotIn("private", str(public))
+        for changed in ({"tree": {"sha": "other"}}, {"parents": [{"sha": "other"}]}):
+            with patch.object(delivery, "host_api", side_effect=[pr, dict(commit, **changed)]):
+                with self.assertRaisesRegex(ValueError, "宿主 PR"):
+                    archive()
+        (run / "qwen35_test-1.csv").write_text("tampered")
+        with self.assertRaisesRegex(ValueError, "无效归因"):
+            archive()
 
     def test_single_self_promotion_upgrade_and_late_failure(self):
         self._use_local_lab()

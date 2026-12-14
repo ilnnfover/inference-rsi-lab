@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+import delivery
 import hub
 import node
 from evidence import assess_attribution, digest, save, schedule
@@ -112,25 +113,21 @@ def lookup(root, commit, key=None, *, phase=None, target=None, query=None):
                 "performance_verdict",
                 "manifest_sha256",
                 "measurement",
+                "host_pr",
             )
             if k in row
         }
-        if (
-            key
-            and key not in (Path(path).stem, row.get("candidate"), row.get("operator"))
-            and not any(item["operator"] == row.get("operator") for item in items)
-        ):
+        link = row.get("host_pr") or {}
+        aliases = (Path(path).stem, row.get("candidate"), row.get("operator"), link.get("flag"))
+        registered = any(item["operator"] == row.get("operator") for item in items)
+        if key and key not in aliases and not registered:
             continue
         if phase and (row.get("workload") or {}).get("phase") not in (None, phase):
             continue
-        if target and not any(item["operator"] == row.get("operator") for item in items):
+        if target and target.casefold() not in link.get("target", "").casefold() and not registered:
             continue
         summary["source"] = f"{URL}/blob/{commit}/{path}"
-        if (
-            not query
-            or query.casefold() in json.dumps(summary, ensure_ascii=False).casefold()
-            or any(item["operator"] == row.get("operator") for item in items)
-        ):
+        if not query or query.casefold() in json.dumps(summary, ensure_ascii=False).casefold() or registered:
             history.append(summary)
     return {"repository": REPO, "commit": commit, "operators": items, "history": history}
 
@@ -184,6 +181,8 @@ def research_record(run, validate_result, rank_dir=None):
     def read(name):
         return json.loads((run / name).read_bytes())
 
+    if run.is_symlink() or (run / "manifest.json").is_symlink():
+        raise ValueError("实验目录不接受符号链接")
     plan = read("plan.json")
     if plan.get("mode") != "live" or plan.get("combination"):
         raise ValueError("仅归档实机单项实验")
@@ -227,9 +226,10 @@ def research_record(run, validate_result, rank_dir=None):
     proof = attribution(run, result, flag, rank_dir)
     engine = plan.get("engine", {})
     hardware = plan.get("node", {}).get("hardware_tag", "")
+    graph = (engine.get("compilation_config") or {}).get("cudagraph_mode")
     # Split-Batch reserves top-level patch_sha256 for an actual checked-in patch.
     return {
-        "schema": "rsi-research/v1",
+        "schema": "rsi-research/v2",
         "candidate": op or "experimental-" + hub.canonical_sha256(flag)[:16],
         "operator": op,
         "scope": "in_process_diagnostic",
@@ -242,6 +242,12 @@ def research_record(run, validate_result, rank_dir=None):
             "dtype": engine.get("dtype") if engine.get("dtype") in ("bfloat16", "float16") else None,
             "tp": engine.get("tensor_parallel_size")
             if type(engine.get("tensor_parallel_size")) is int
+            else None,
+            "configured_graph": graph
+            if graph in ("NONE", "FULL", "PIECEWISE", "FULL_AND_PIECEWISE")
+            else None,
+            "model_files_sha256": hub.canonical_sha256(env["model_files"])
+            if env.get("model_files")
             else None,
             "engine_sha256": hub.canonical_sha256(engine),
         },
@@ -262,9 +268,16 @@ def research_record(run, validate_result, rank_dir=None):
             "stopped_at": result.get("stopped_at"),
             "requests": result["requests"],
             "token_mismatches": len(result["mismatches"]),
-            "median_b1_over_b0": result.get("median") if "gains" in result else None,
-            "gains": result.get("gains"),
-            "noise": result.get("noise"),
+            # Keep names and values separate under the target's benchmark data policy.
+            "metrics": [
+                {
+                    "name": name,
+                    "median_b1_over_b0": result["median"][name],
+                    "gain": gain,
+                    "noise": result["noise"][name],
+                }
+                for name, gain in sorted(result.get("gains", {}).items())
+            ],
             "sign_test_p": result.get("sign_test_p"),
         },
         "attribution": proof,
@@ -293,60 +306,31 @@ def render_index(root, commit, path, payload):
 
 
 def api(endpoint, **body):
-    cmd = ["gh", "api", "--hostname", "github.com", f"repos/{REPO}/{endpoint}"]
-    if body:
-        cmd.extend(["--method", "POST", "--input", "-"])
-    return json.loads(subprocess.check_output(cmd, input=hub.canonical_bytes(body) if body else None))
+    return delivery.github(REPO, endpoint, **body)
 
 
 def publish(commit, path, payload, index, sha):
-    """Create a new ref on the public base. Never push Lab objects or update an existing ref."""
-    branch = f"openbitfun/rsi-{sha[:24]}"
-    title = f"Archive in-process diagnostic {sha[:12]}"
-    base = api(f"commits/{BRANCH}")
-    if base["sha"] != commit:
-        raise ValueError("证据仓库已更新，请重新 sync、export 和 check")
-    files = {path: payload.decode(), "INDEX.md": index}
-    tree = api(
-        "git/trees",
-        base_tree=base["commit"]["tree"]["sha"],
-        tree=[
-            {"path": name, "mode": "100644", "type": "blob", "content": content}
-            for name, content in files.items()
-        ],
-    )["sha"]
-    refs = api(f"git/matching-refs/heads/{branch}")
-    ref = next((r for r in refs if r["ref"] == f"refs/heads/{branch}"), None)
-    if ref:
-        head = ref["object"]["sha"]
-        existing = api(f"git/commits/{head}")
-        if existing["tree"]["sha"] != tree or [p["sha"] for p in existing["parents"]] != [commit]:
-            raise ValueError("已有同名分支，内容或父提交冲突")
-    else:
-        head = api("git/commits", message=title, tree=tree, parents=[commit])["sha"]
-        api("git/refs", ref=f"refs/heads/{branch}", sha=head)
-    prs = api(f"pulls?state=all&base={BRANCH}&head={REPO.split('/')[0]}:{branch}")
-    pr = (
-        prs[0]
-        if prs
-        else api(
-            "pulls",
-            title=title,
-            head=branch,
-            base=BRANCH,
-            body="仅归档进程内单项研发结果。服务与 MOD 验收状态保持不变。",
-            draft=True,
-        )
+    return delivery.draft(
+        api,
+        REPO,
+        f"openbitfun/rsi-{sha[:24]}",
+        BRANCH,
+        commit,
+        {path: payload.decode(), "INDEX.md": index},
+        f"Archive in-process diagnostic {sha[:12]}",
+        "仅归档进程内单项研发结果。服务与 MOD 验收状态保持不变。",
     )
-    if pr["head"]["sha"] != head or pr["base"]["ref"] != BRANCH:
-        raise ValueError("PR 回读不匹配")
-    return {"url": pr["html_url"], "number": pr["number"], "head": head, "state": pr["state"]}
 
 
-def archive(root, commit, run, validate_result, action, *, rank_dir=None, confirm=None):
-    if run.is_symlink() or (run / "manifest.json").is_symlink():
-        raise ValueError("实验目录不接受符号链接")
+def archive(
+    root, commit, run, validate_result, action, *, rank_dir=None, confirm=None, host_pr=None, engine=None
+):
     record = research_record(run, validate_result, rank_dir)
+    if host_pr is not None:
+        if host_pr <= 0:
+            raise ValueError("需要正整数宿主 PR 编号")
+        record["host_pr"] = delivery.link(engine, run, record, host_pr)
+        record["candidate"] = record["operator"] or record["host_pr"]["flag"]
     op = record["operator"]
     if op:
         lookup(root, commit, op)
@@ -373,6 +357,10 @@ def archive(root, commit, run, validate_result, action, *, rank_dir=None, confir
     if preview.is_symlink() or not preview.is_file() or preview.read_bytes() != payload:
         raise ValueError("预览缺失或已更改，请先导出并核对")
     index = render_index(root, commit, path, payload)
+    # Mirror the target's pinned organization policy for new JSON and generated index lines.
+    measured = re.compile(r"(?:ttft|tpot|throughput|latency|tokens/s|实测|吞吐|延迟).{0,60}\d", re.I)
+    if measured.search(payload.decode()) or measured.search(index):
+        raise ValueError("公开摘要违反 Split-Batch 基准数据政策")
     if receipt.exists():
         previous = json.loads(receipt.read_bytes())
         if any(previous.get(k) != info[k] for k in ("repository", "path", "sha256", "manifest_sha256")):
@@ -395,15 +383,28 @@ def add_parser(sub):
     )
     commands.add_parser("sync", help="同步本机证据仓库")
     commands.add_parser("lookup", help="查询算子或历史记录").add_argument("key", nargs="?")
-    for action in ("export", "check", "pr"):
-        parser = commands.add_parser(action)
-        parser.add_argument("run")
-        parser.add_argument("--rank-dir", type=Path, help="逐卡文件基目录，默认实验目录")
-        if action == "pr":
-            parser.add_argument("--confirm-public-sha256", required=True, help="确认向公开仓库发布预览文件")
+    host = sub.add_parser("host", help="向 vllm-ascend-hust 交付已晋升补丁").add_subparsers(
+        dest="action", required=True
+    )
+    for group in (commands, host):
+        for action in ("export", "check", "pr"):
+            parser = group.add_parser(action)
+            parser.add_argument("run", help="本机实验编号，宿主交付使用已晋升的正式复验")
+            parser.add_argument("--rank-dir", type=Path, help="逐卡文件基目录，默认实验目录")
+            if group is commands:
+                parser.add_argument("--host-pr", type=int, help="联网核对并关联宿主 PR 编号")
+            if action == "pr":
+                parser.add_argument("--confirm-public-sha256", required=True, help="确认向公开仓库发布预览")
 
 
-def dispatch(args, config, runs, validate_result):
+def dispatch(args, config, runs, validate_result, engine):
+    confirm = getattr(args, "confirm_public_sha256", None)
+    if args.cmd == "host":
+        run = runs / node.sanitize_id(args.run)
+        record = research_record(run, validate_result, args.rank_dir)
+        return delivery.deliver(engine, run, record, CACHE, args.action, confirm)
+    if config.get("local_parent") and getattr(args, "host_pr", None) is not None:
+        raise ValueError("本机父工作区不关联公开宿主 PR")
     root, commit = checkout(config, sync=args.action == "sync")
     if args.action in ("sync", "lookup"):
         return lookup(root, commit, getattr(args, "key", None))
@@ -414,5 +415,7 @@ def dispatch(args, config, runs, validate_result):
         validate_result,
         args.action,
         rank_dir=args.rank_dir,
-        confirm=getattr(args, "confirm_public_sha256", None),
+        confirm=confirm,
+        host_pr=args.host_pr,
+        engine=engine,
     )

@@ -155,6 +155,10 @@ class SplitBatch(unittest.TestCase):
             self.assertEqual(record["verdict"], "within_noise")
             self.assertIsNone(record["acceptance_passed"])
             self.assertNotIn("patch_sha256", record)
+            self.assertEqual(record["schema"], "rsi-research/v2")
+            metrics = {m["name"]: m for m in record["measurement"]["metrics"]}
+            self.assertEqual(metrics["tpot_s"]["gain"], 0)
+            self.assertNotRegex(preview.read_text(), r"(?i)(ttft|tpot|throughput|latency|tokens/s|实测|吞吐|延迟).{0,60}\d")
             self.assertEqual(info, self.archive("check"))
             self.assertEqual(sb.git(self.repo, "status", "--porcelain"), "")
             with self.assertRaisesRegex(ValueError, "SHA256"):
@@ -162,6 +166,17 @@ class SplitBatch(unittest.TestCase):
             preview.write_text("edited")
             with self.assertRaisesRegex(ValueError, "预览"):
                 self.archive("check")
+
+    def test_lookup_linked_candidate_without_operator_registration(self):
+        save(self.repo / sb.HISTORY / "linked.json", {
+            "operator": None, "candidate": "qwen35_new", "workload": {"phase": "decode"},
+            "host_pr": {"flag": "qwen35_new", "target": "ops/new.py", "head": "a" * 40},
+        })
+        sb.git(self.repo, "add", ".")
+        sb.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "link")
+        data = sb.lookup(self.repo, "HEAD", "qwen35_new", target="new.py", phase="decode")
+        self.assertEqual(data["operators"], [])
+        self.assertEqual(data["history"][0]["host_pr"]["head"], "a" * 40)
 
     def test_publish_only_index_and_preview_once(self):
         measurement(self.run, mismatch=True)
