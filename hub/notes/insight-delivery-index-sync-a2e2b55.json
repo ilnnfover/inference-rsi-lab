@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "note_id": "insight-delivery-index-sync-a2e2b55",
+  "kind": "insight",
+  "phase": "both",
+  "target": "registry/upstream.json",
+  "task_id": "",
+  "run_id": "",
+  "title": "对齐交付仓 vllm-ascend-split-batch-hust@a2e2b55 DELIVERY_INDEX 已有结论（避免重复造轮子）",
+  "body": "核对最终验收交付仓 vllm-ascend-split-batch-hust@a2e2b55 的 DELIVERY_INDEX.json：1) gdn_decode_preprocess (qwen35_gdn_decode_preprocess) 已完成 L0(3.59x@M32)/L3/L4，当前 serving_status=pending_outer_loop，最需补齐端到端配对测量；2) gdn_conv_pack (VLLM_HUST_D4_CONV_PACK) 在旧 cudagraph_mode=NONE 服务测得 within_noise（FULL_AND_PIECEWISE 下仍可复核）；3) gate_fp32 (VLLM_HUST_GATE_FP32=1, plugin_carrier) 已实现并测得 within_noise（与 opp-decode-moe-router-fp32 重叠，勿重复实现）；4) gdn_split_fusion/moe_epilogue/gdn_merge_inproj/gdn_split_ba/gdn_output_norm_fusion 均已登记 within_noise；5) opp-decode-bf16-weight-nz、opp-prefill-comm-overlap、opp-prefill-gdn-skip-zero-gather、opp-decode-gdn-empty-out 为尚未登记的新优化方向。所有筛选出显著收益的候选最终需按交付仓 AGENTS.md 落盘 ops/<op>/、DELIVERY_INDEX.json 与宿主 fork based/split-batch-baseline 并执行 MOD 五数据集验收。",
+  "tags": [
+    "acceptance",
+    "delivery-index",
+    "handoff",
+    "sync"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-14T08:00:57.073621+00:00"
+}
