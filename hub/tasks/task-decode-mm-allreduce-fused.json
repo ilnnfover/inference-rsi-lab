@@ -3,7 +3,7 @@
   "task_id": "task-decode-mm-allreduce-fused",
   "title": "Decode TP2 RowParallelLinear MatMul+AllReduce 通算融合（qwen35_mm_allreduce_fused）",
   "mode": "solo",
-  "status": "open",
+  "status": "active",
   "phase": "decode",
   "target": "vllm_ascend/ops/linear.py",
   "method": "decode-tp2-mm-allreduce-fused",
