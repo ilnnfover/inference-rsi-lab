@@ -1,0 +1,170 @@
+{
+  "schema_version": 4,
+  "submission_id": "coder-user-hust-lss-auto-88767b8df-nljjg-r-bf16-nz-01",
+  "submission_kind": "verified_run",
+  "task_id": "task-opp-decode-bf16-weight-nz",
+  "mode": "solo",
+  "approach": "qwen35_bf16_weight_nz",
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "contributors": {
+    "opportunity_discovery": {
+      "node_id": "srv-a",
+      "agent_id": "antigravity-a1",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    },
+    "solution_design": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "antigravity-main",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    },
+    "code_implementation": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "antigravity-main",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    }
+  },
+  "source_run": "r-bf16-nz-01",
+  "submitted_at": "2026-12-14T09:57:33.645748+00:00",
+  "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "361f9bbc0f916b2f7025923db03578c912427aa93a29914490dedca499e57769",
+  "patch_bytes": 7225,
+  "flag": "qwen35_bf16_weight_nz",
+  "action": "new",
+  "target": "ops/fused_moe/routed_experts.py",
+  "method": "bf16-weight-fractal-nz",
+  "phase": "decode",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01,
+    "profile_rounds": 1
+  },
+  "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+  "plan_sha256": "716153ad2ead103d2777099ffe4371585da16623f65a08f833962e35354bcc57",
+  "environment_sha256": "890686bd0df5a1af156402118ea17eaee0b8d95645ca88d1a2274eff32a880e7",
+  "diagnosis": {
+    "author": "antigravity-main (gemini-4-neon-high)",
+    "observation": "本机 r-bf16-nz-01（decode, batch=32, input_len=1024, output_len=64, decode_steps=32, FULL_AND_PIECEWISE, TP2）双卡 anchored 对齐 32 步（kv_range=[1024,1059], p50_us=27652.625, p95_us=59508.975, worst_us=68161.0）。kernel_details.csv 实测：rank0 GroupedMatmul 共 2560 次（80 次/步，对应 40 层 GMM1+GMM2）耗时 7487.5 us/步（占 P50 Stage 27.1%），rank1 2560 次耗时 7483.5 us/步（27.1%）；两卡权重输入格式均为 NCL（非 FRACTAL_NZ），形状为 [256,2048,512] 与 [256,256,2048]。另在单卡 910B2 L0 实测确认：MoE GroupedMatmul BF16 权重离线转 FRACTAL_NZ 逐 bit 等价（max_diff=0.0），Decode B32 GMM1 加速 1.229x（233.6->190.1us）、GMM2 加速 1.221x（122.3->100.2us），Prefill 8K GMM1 1.143x / GMM2 1.067x；而 Linear 标量门控 [1,2048] 转 NZ 会触发 EZ1001 报错且普通 MatMulV2 转 NZ 略慢（0.979x/0.972x），因此应仅对 routed_experts.py 的 3D MoE BF16 权重转 FRACTAL_NZ。",
+    "hypothesis": "新增默认关闭布尔开关 qwen35_bf16_weight_nz，在 AscendUnquantizedFusedMoEMethod.process_weights_after_loading 中仅将 3D BF16/FP16 MoE 路由权重（w13_weight/w2_weight）离线转为 ACL_FORMAT_FRACTAL_NZ（同时保留 weight_nz_mode=0 回退与 Linear ND 路径），可在逐 bit 等价前提下将每步 80 次 GroupedMatmul 耗时显著压缩，降低无插桩 Decode TPOT 约 4.5%-6.0%（同时加速 Prefill MoE）。",
+    "falsifier": "单卡/NPUGraph 数值单测或 verify 出现任意 token 分歧或 NaN/Inf；开启后出现 OOM 或算子报错；R0/R1/AA0/AA1 关闭路径对照不通过；或无插桩 ABBA 主指标 tpot_s 未超出波动带（within_noise）或出现退化。",
+    "target": "vllm_ascend/ops/fused_moe/routed_experts.py",
+    "method": "bf16-weight-fractal-nz",
+    "missing": ""
+  },
+  "change": {
+    "flag": "qwen35_bf16_weight_nz",
+    "action": "new",
+    "review": "已检索 registry/upstream.json、local.json、rejected.json 与 vllm-ascend-split-batch-hust@a2e2b55 DELIVERY_INDEX.json：routed_experts.py 现有路径仅在 weight_nz_mode=2（全局）或 enable_fused_mc2 时转 NZ，尚无独立布尔开关；全局 weight_nz_mode=2 会触发 linear.py shared_expert_gate [1,2048] EZ1001 崩溃且使 MatMulV2 变慢。本候选新增默认关闭开关 qwen35_bf16_weight_nz，精准作用于 AscendUnquantizedFusedMoEMethod 3D BF16/FP16 路由权重，与现有上游及交付仓均无重复。",
+    "change": "在 vllm_ascend/ascend_config.py 新增默认关闭布尔配置 qwen35_bf16_weight_nz: bool = False；在 vllm_ascend/ops/fused_moe/routed_experts.py 新增 _maybe_trans_moe_bf16_nz 辅助函数并在 AscendUnquantizedFusedMoEMethod.process_weights_after_loading 调用，仅当开关开启、weight_nz_mode!=0、非 meta、BF16/FP16 且 3D 非退化形状（shape[-1]>1 且 shape[-2]>1）时将 w13_weight/w2_weight 离线转为 ACL_FORMAT_FRACTAL_NZ，关闭路径与边界条件保持原 maybe_trans_nz 行为，不触碰 Linear 权重。新增单测 tests/ut/ops/test_qwen35_bf16_weight_nz.py（已 git add -N 纳入 diff）。",
+    "test": "bash -lc 'source /root/.venvs/vllm-ascend-npu.env && ASCEND_RT_VISIBLE_DEVICES=0 PYTHONPATH=/root/workspace/vllm-workspace/inference-rsi-lab/workspaces/ws-bf16-nz/engine:/root/npu-stack/git/vllm-partial pytest -v --noconftest /root/workspace/vllm-workspace/inference-rsi-lab/workspaces/ws-bf16-nz/engine/tests/ut/ops/test_qwen35_bf16_weight_nz.py'：5/5 PASSED（24.13s），验证 OFF 路径与 weight_nz_mode=0/FP32/2D/n=1/meta 守卫保持 ND、ON 路径转为 ACL_FORMAT_FRACTAL_NZ，以及 GMM1/GMM2 四档形状（8/256/1024 tokens）eager 与 NPUGraph capture/replay（含输入变更）逐 bit 一致（atol=0.0, rtol=0.0，无 NaN/Inf）。",
+    "numerical_passed": true
+  },
+  "review": {
+    "action": "new",
+    "flag": "qwen35_bf16_weight_nz",
+    "matches": [],
+    "review": "已检索 registry/upstream.json、local.json、rejected.json 与 vllm-ascend-split-batch-hust@a2e2b55 DELIVERY_INDEX.json：routed_experts.py 现有路径仅在 weight_nz_mode=2（全局）或 enable_fused_mc2 时转 NZ，尚无独立布尔开关；全局 weight_nz_mode=2 会触发 linear.py shared_expert_gate [1,2048] EZ1001 崩溃且使 MatMulV2 变慢。本候选新增默认关闭开关 qwen35_bf16_weight_nz，精准作用于 AscendUnquantizedFusedMoEMethod 3D BF16/FP16 路由权重，与现有上游及交付仓均无重复。",
+    "registry_sha256": "623ec9dbcce83f60233a3515a0b28c157b63982ada52291cbffc6b8a494a60af",
+    "target": "ops/fused_moe/routed_experts.py",
+    "method": "bf16-weight-fractal-nz",
+    "diagnosis_sha256": "5e629b6beb59728ec40b689396c7add3c906325e9f0b0cdded5d680ba0b4f450",
+    "inputs_sha256": "3b755e40081d30d43f6df9b317b18306eaf31d56fecb4d61c4fe56bd71878cfb",
+    "agent_files": {}
+  },
+  "diagnosis_sha256": "5e629b6beb59728ec40b689396c7add3c906325e9f0b0cdded5d680ba0b4f450",
+  "change_sha256": "4c5a16537ad6317151ad83dde013ee5f734c677e4645abd6bc5429653e199639",
+  "review_sha256": "02c25f434fe3b2baa264101b5524f2c5528db3f90b57a9d82f59310cea8fac90",
+  "evidence_digests": {
+    "files": {
+      "plan.json": "716153ad2ead103d2777099ffe4371585da16623f65a08f833962e35354bcc57",
+      "arms.json": "6ed01b1b560a524b62a92c0417e7df8be9f3279160580c060cbe87dcee7d18e4",
+      "inputs.json": "3b755e40081d30d43f6df9b317b18306eaf31d56fecb4d61c4fe56bd71878cfb",
+      "profile.json": "d287ab46f15b30b7e251e1ec8c5f2234b4a90842770857e830ea3445a62eccad",
+      "alignment.json": "e92d7506452b3d44f7f351293fca17640b24144e988e66c47f128e663d260217",
+      "diagnosis.json": "5e629b6beb59728ec40b689396c7add3c906325e9f0b0cdded5d680ba0b4f450",
+      "change.json": "4c5a16537ad6317151ad83dde013ee5f734c677e4645abd6bc5429653e199639",
+      "review.json": "02c25f434fe3b2baa264101b5524f2c5528db3f90b57a9d82f59310cea8fac90",
+      "candidate.patch": "361f9bbc0f916b2f7025923db03578c912427aa93a29914490dedca499e57769",
+      "result.json": "afec5f9caa84ee8b7037a32366b11caf692601a60ae5bc51d872f1789b9fa3e1",
+      "manifest.json": "7780d775c0e901bae862728f2ff4b62001d802a25bd9b1b7ed20f965826a22a1"
+    },
+    "arm_jsonl": {
+      "00-0-B0.jsonl": "394c1f20431649607e6163ddafe896cb0e1c23831724310ef0f8aae0217b6efd",
+      "00-0-B1.jsonl": "6fe1d6784eb6ee960c696cfca489aba52f028fd1bc2531f3434332a4fd18c580",
+      "00-1-B0.jsonl": "897243249bc53ea1520af281d39b164fafcc1b9a541e40c1724ee836706c39aa",
+      "00-1-B1.jsonl": "a761b9389ca9b002031e7854cbea6f5caa252e9380c0ea5f6e284b85ca6d0dcd",
+      "01-0-B0.jsonl": "884cc6d340d471a13fead7712ade822b947ab6a8f84a4a7e4e309895d0aca093",
+      "01-0-B1.jsonl": "5c37e7c6d567e78ece526420a108c85373bdcba3aca05b045339f2ed0f8111bc",
+      "01-1-B0.jsonl": "b79c8c00b46add0ad93c20287e327ea51483105194a0399b4e5b27f24873e292",
+      "01-1-B1.jsonl": "04f6c8f727692a522252a0f6e4e248fcd799383aed166729b78349d2e2dc5d23",
+      "AA0.jsonl": "78182c2ae0a9bf72cff26715ed663b436482162815407bafb5e84afaeef9e393",
+      "AA1.jsonl": "dcd953c43ecc056f252a143741a65c6b01a7fefb29edcfda3556b278f2f349d1",
+      "R0.jsonl": "759f7ecb449c2ccd8834bbb7f79b60eb0c5bfc8a7118502b0b928d65aa3ad41c",
+      "R1.jsonl": "474445d1c5f884c535c9036862934ca65e802d7b854a0faa4762213f26f5549a"
+    }
+  },
+  "dev_result": {
+    "patch_sha256": "361f9bbc0f916b2f7025923db03578c912427aa93a29914490dedca499e57769",
+    "manifest_sha256": "7780d775c0e901bae862728f2ff4b62001d802a25bd9b1b7ed20f965826a22a1",
+    "result_sha256": "afec5f9caa84ee8b7037a32366b11caf692601a60ae5bc51d872f1789b9fa3e1",
+    "verdict": "within_noise",
+    "primary": "tpot_s",
+    "gains": {
+      "output_tokens_per_s": 0.017657426933839204,
+      "ttft_s": 0.011193632982967161,
+      "tpot_s": 0.018951436021821477
+    },
+    "median": {
+      "output_tokens_per_s": 1.0176574269338392,
+      "ttft_s": 0.9888063670170328,
+      "tpot_s": 0.9810485639781785
+    },
+    "noise": {
+      "output_tokens_per_s": 0.07840461402144219,
+      "ttft_s": 0.02295260635557827,
+      "tpot_s": 0.10688665600814957
+    },
+    "block_gains": [
+      0.022448937906371036,
+      0.017193677763321757
+    ],
+    "baseline_check_verdict": "within_noise",
+    "sign_test_p": 1.0,
+    "mismatches_count": 0,
+    "requests": 896
+  },
+  "status": "submitted",
+  "binding_sha256": "dda76ae8499570b952f8ff5c0f307cbdde94cb2f9240cc65b9c6024ddd6ba2ee"
+}

@@ -16,12 +16,12 @@
   "approach": "bf16-weight-fractal-nz",
   "workspace": "ws-bf16-nz",
   "devices": "0,1",
-  "status": "active",
+  "status": "submitted",
   "claimed_at": "2026-12-14T06:15:29.700437+00:00",
-  "updated_at": "2026-12-14T06:15:29.700437+00:00",
+  "updated_at": "2026-12-14T09:57:33.657232+00:00",
   "expires_at": "2026-12-15T06:15:29.700437+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "submission=coder-user-hust-lss-auto-88767b8df-nljjg-r-bf16-nz-01"
 }
