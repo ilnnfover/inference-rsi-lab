@@ -16,12 +16,12 @@
   "approach": "prefill-k2-dbo",
   "workspace": "ws-prefill-dbo",
   "devices": "0,1",
-  "status": "active",
+  "status": "released",
   "claimed_at": "2026-12-14T14:29:44.862727+00:00",
-  "updated_at": "2026-12-14T14:29:44.862727+00:00",
+  "updated_at": "2026-12-14T15:10:39.071372+00:00",
   "expires_at": "2026-12-14T20:29:44.862727+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "真机冒烟证实 K=2 DBO (8192->2x4096) 触发 2/32 1-ULP token 翻转且拆散 PIECEWISE 图反降 4%，释放认领并转向逐 bit 等价高收益方向 qwen35_gdn_prefill_fused。"
 }
