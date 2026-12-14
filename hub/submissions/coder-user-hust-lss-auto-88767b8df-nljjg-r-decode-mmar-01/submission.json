@@ -1,0 +1,170 @@
+{
+  "schema_version": 4,
+  "submission_id": "coder-user-hust-lss-auto-88767b8df-nljjg-r-decode-mmar-01",
+  "submission_kind": "verified_run",
+  "task_id": "task-decode-mm-allreduce-fused",
+  "mode": "solo",
+  "approach": "mm-allreduce-fused-decode",
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "contributors": {
+    "opportunity_discovery": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "antigravity-main",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    },
+    "solution_design": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "antigravity-main",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    },
+    "code_implementation": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "antigravity-main",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    }
+  },
+  "source_run": "r-decode-mmar-01",
+  "submitted_at": "2026-12-14T14:18:39.820762+00:00",
+  "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "bb7e3cee2af589189224c6a1336c61555bc2f542db38b7afba61e865da431d5a",
+  "patch_bytes": 13436,
+  "flag": "qwen35_mm_allreduce_fused",
+  "action": "new",
+  "target": "ops/linear.py",
+  "method": "decode-tp2-mm-allreduce-fused",
+  "phase": "decode",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01,
+    "profile_rounds": 1
+  },
+  "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+  "plan_sha256": "6079b0f8bf3144970fee0ed1f51595a5495ec1fd48fc9e7eab76e1fb904fbccd",
+  "environment_sha256": "e7e875388c86727248f4dd55de37780383ad49e1084454cafbf831c940c4872e",
+  "diagnosis": {
+    "author": "antigravity-main (gemini-4-neon-high)",
+    "observation": "本机 r-decode-mmar-01（decode, batch=32, input_len=1024, output_len=64, decode_steps=32, FULL_AND_PIECEWISE, TP2）双卡 anchored 对齐 32 步（kv_range=[1024,1059], p50_us=27526.375, p95_us=61103.7, worst_us=75453.5）。step_trace_time.csv 与 kernel_details.csv 实测：每步 81 次 hcom_allReduce_，P50 未重叠通信 rank0=3103.9us / rank1=3141.2us（占 P50 Stage 11.3%-11.4%，Overlapped=0.0us），kernel 均耗 rank0=7255.9us/步 / rank1=4587.4us/步；MatMulV2/V3 271 次/步共 rank0=3820.8us / rank1=3764.4us。此前在同机双卡 910B2 L0 实测验证：torch_npu.npu_mm_all_reduce_base 在 Decode B32 GDN out_proj [32,2048]x[2048,2048] 上由 182.9us 降至 91.4us（2.001x，省 91.5us/层，max_diff=0.000000），支持 w.t() 零拷贝视图与 NPUGraph capture/replay，且已在 Prefill（r-prefill-comm-01）取得 review_signal（-2.19% TTFT, 0/896 分歧）。",
+    "hypothesis": "复用同一默认关闭开关 qwen35_mm_allreduce_fused（vllm_ascend/ops/linear.py 注册 torch.ops.vllm.unquantized_mm_all_reduce 调用 torch_npu.npu_mm_all_reduce_base），在 Decode B32 将 40 层 out_proj/o_proj 的分离 MatMulV2 + AllReduce 融合为单次通算核，可在逐 bit 等价与零额外显存前提下消除小消息启动与集合通信往返开销，显著降低 Decode TPOT（理论 ~2-3.5ms/步，约 7%-13%）。",
+    "falsifier": "双卡/NPUGraph 数值单测或 verify 出现逐请求 token 分歧、NaN/Inf 或图捕获失败；R0/R1/AA0/AA1 关闭路径对照不通过；或无插桩 Decode ABBA 主指标 tpot_s 未改善或出现退化。",
+    "target": "vllm_ascend/ops/linear.py",
+    "method": "decode-tp2-mm-allreduce-fused",
+    "missing": ""
+  },
+  "change": {
+    "flag": "qwen35_mm_allreduce_fused",
+    "action": "new",
+    "review": "已核查 registry/upstream.json、local.json、rejected.json 与 vllm-ascend-split-batch-hust@a2e2b55 DELIVERY_INDEX.json：该开关尚未合入基线或登记表；本轮复用刚刚在 Prefill r-prefill-comm-01 获得 review_signal 的同一 candidate.patch（sha256 bb7e3cee...），在 Decode 阶段独立评估其对 Decode TPOT 与吞吐的净收益。",
+    "change": "原样应用 r-prefill-comm-01 的 candidate.patch（sha256 bb7e3cee2af589189224c6a1336c61555bc2f542db38b7afba61e865da431d5a）：在 vllm_ascend/ascend_config.py 新增默认关闭开关 qwen35_mm_allreduce_fused: bool = False；在 vllm_ascend/ops/linear.py 注册无图断裂自定义算子 torch.ops.vllm.unquantized_mm_all_reduce（调用 torch_npu.npu_mm_all_reduce_base，复用 weight.t() 零拷贝视图），在 AscendRowParallelLinear 中仅对 TP>1、reduce_results、无偏置/skip_bias_add、BF16/FP16 且权重为 ND 格式的 40 层 out_proj/o_proj 启用通算融合，关闭路径与不满足条件路径保持原 super().forward()。附单测 tests/ut/ops/test_qwen35_mm_allreduce_fused.py（已 git add -N）。",
+    "test": "在 ws-decode-mmar 复跑全量测试：1) 单卡 pytest（ASCEND_RT_VISIBLE_DEVICES=0 pytest -v --noconftest .../test_qwen35_mm_allreduce_fused.py）2/2 PASSED（23.31s）；2) 双卡 TP2 torchrun（ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 .../test_qwen35_mm_allreduce_fused.py）4/4 形状全部通过（含 Decode (32,2048)->2048 max_diff=0.000000，Prefill (8192,2048)/(8192,1024) max_diff=0.000000，3D (4,256,2048) max_diff=0.007812，eager/torch.compile(fullgraph=True)/NPUGraph replay 均与 eager 逐 bit 一致，无 NaN/Inf）。",
+    "numerical_passed": true
+  },
+  "review": {
+    "action": "new",
+    "flag": "qwen35_mm_allreduce_fused",
+    "matches": [],
+    "review": "已核查 registry/upstream.json、local.json、rejected.json 与 vllm-ascend-split-batch-hust@a2e2b55 DELIVERY_INDEX.json：该开关尚未合入基线或登记表；本轮复用刚刚在 Prefill r-prefill-comm-01 获得 review_signal 的同一 candidate.patch（sha256 bb7e3cee...），在 Decode 阶段独立评估其对 Decode TPOT 与吞吐的净收益。",
+    "registry_sha256": "623ec9dbcce83f60233a3515a0b28c157b63982ada52291cbffc6b8a494a60af",
+    "target": "ops/linear.py",
+    "method": "decode-tp2-mm-allreduce-fused",
+    "diagnosis_sha256": "9e290ddf2fd0607c64b33fed5d4ab87629c980f3cae6effc01d6518d790b9129",
+    "inputs_sha256": "b1c75dd56bca0e8543b3a3b38fff0d872897de2dcb096303abb5358f7deac56a",
+    "agent_files": {}
+  },
+  "diagnosis_sha256": "9e290ddf2fd0607c64b33fed5d4ab87629c980f3cae6effc01d6518d790b9129",
+  "change_sha256": "319216f023141dadf57f27225e882d9cae2721ab4275532cf26be6cc7551599d",
+  "review_sha256": "3605b2283e8060e19ff9b68295aa62b12e998936b22970bc1cf2d9bd4d611161",
+  "evidence_digests": {
+    "files": {
+      "plan.json": "6079b0f8bf3144970fee0ed1f51595a5495ec1fd48fc9e7eab76e1fb904fbccd",
+      "arms.json": "400413a39a2185c2f87ec709cbf1198dfe0671abd5c1c57d7ab05b772d1d8e01",
+      "inputs.json": "b1c75dd56bca0e8543b3a3b38fff0d872897de2dcb096303abb5358f7deac56a",
+      "profile.json": "95ecc04ec532526cd2a2edc1688a1ab86bf41bf0d1a3af5cd8a30326b9964176",
+      "alignment.json": "4d7742bc7190cfb365ae195c7722aa0638c8ac5ff56905afae69155b2f549563",
+      "diagnosis.json": "9e290ddf2fd0607c64b33fed5d4ab87629c980f3cae6effc01d6518d790b9129",
+      "change.json": "319216f023141dadf57f27225e882d9cae2721ab4275532cf26be6cc7551599d",
+      "review.json": "3605b2283e8060e19ff9b68295aa62b12e998936b22970bc1cf2d9bd4d611161",
+      "candidate.patch": "bb7e3cee2af589189224c6a1336c61555bc2f542db38b7afba61e865da431d5a",
+      "result.json": "9d242fdfa5b2b80100d71c285489da4e15d3d858f202c8ea75de7ffc666c2d31",
+      "manifest.json": "666933275ecc7ec3fbb5f644e6e3b42ea41b4f90b7163803e495aa7661adee6b"
+    },
+    "arm_jsonl": {
+      "00-0-B0.jsonl": "60e8b3e692b239febaff817da21ac39f353ac1bdcd3393854df271e0c941cc82",
+      "00-0-B1.jsonl": "62297cdd7a74e3ba94080a0cf37623646be027e747d37a6765a37abcc66b073a",
+      "00-1-B0.jsonl": "cfbd735efbb6f4a46cd54eecba2003105c8b5bfc930c8b4567c3ef32b23d6d79",
+      "00-1-B1.jsonl": "9f1b1980a6fb23a21db5fd37023ac5cc8809b0bd5316f79d6bee321e03135593",
+      "01-0-B0.jsonl": "22fa134034eb736a3d79e5c981f1586cdf292a6ce49e259fa5203c2560b82a57",
+      "01-0-B1.jsonl": "76370eb51a60e2d9647d9c693154a9274c681374dd7a1e691dbbb07c91ffeb27",
+      "01-1-B0.jsonl": "073f6af772066e2cf353c829b9edcd16a1341bb7e15c14ded29750ffff55cea3",
+      "01-1-B1.jsonl": "f5ef2fe4d57dc29d9d2ddffdc89a433922abc3465cb3a62ce50ae7c07ef5c05d",
+      "AA0.jsonl": "3f6a732b80343ffd959de3d183125e68a880ea58dd1f1b880f7f5208797c7fa7",
+      "AA1.jsonl": "33d7e3649d99879e3e78e945d2d4a0b028aad16b8843d07f556d067a97d5a1d9",
+      "R0.jsonl": "cc731bfb52b0272d34456263ddef3d982e6e46a2810ccfa9c8adf033a2f260d7",
+      "R1.jsonl": "7c823760df5a19912de819c443e3a9a37f82e4dd39f3790bef3962bc9b912b89"
+    }
+  },
+  "dev_result": {
+    "patch_sha256": "bb7e3cee2af589189224c6a1336c61555bc2f542db38b7afba61e865da431d5a",
+    "manifest_sha256": "666933275ecc7ec3fbb5f644e6e3b42ea41b4f90b7163803e495aa7661adee6b",
+    "result_sha256": "9d242fdfa5b2b80100d71c285489da4e15d3d858f202c8ea75de7ffc666c2d31",
+    "verdict": "within_noise",
+    "primary": "tpot_s",
+    "gains": {
+      "output_tokens_per_s": -0.010720329594169686,
+      "ttft_s": 0.01323638630398416,
+      "tpot_s": -0.022443707517807887
+    },
+    "median": {
+      "output_tokens_per_s": 0.9892796704058303,
+      "ttft_s": 0.9867636136960158,
+      "tpot_s": 1.0224437075178079
+    },
+    "noise": {
+      "output_tokens_per_s": 0.03169001319301258,
+      "ttft_s": 0.02550762170095599,
+      "tpot_s": 0.04477198018253262
+    },
+    "block_gains": [
+      0.007533494153170006,
+      -0.02721503826567373
+    ],
+    "baseline_check_verdict": "within_noise",
+    "sign_test_p": 1.0,
+    "mismatches_count": 0,
+    "requests": 896
+  },
+  "status": "submitted",
+  "binding_sha256": "c0598d2daaf238d70bbb38ab09e9a704a5d56a4eb05bfe5ad36822a69e70bf81"
+}
