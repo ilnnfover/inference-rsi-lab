@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-codebuddy-ds41f",
+  "task_id": "task-opp-decode-gdn-conv-pack",
+  "mode": "solo",
+  "owner": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "codebuddy-ds41f",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "deepseek",
+    "model_name": "deepseek-v4.1-flash",
+    "agent_harness": "codebuddy",
+    "model_declared": true,
+    "identity_key": "deepseek/deepseek-v4.1-flash@codebuddy"
+  },
+  "approach": "pack-conv-weights",
+  "workspace": "ws-gdn-conv",
+  "devices": "0,1",
+  "status": "active",
+  "claimed_at": "2026-12-14T06:15:18.485367+00:00",
+  "updated_at": "2026-12-14T06:15:18.485367+00:00",
+  "expires_at": "2026-12-15T06:15:18.485367+00:00",
+  "transferred_from": null,
+  "transferred_to": null,
+  "handoff_history": [],
+  "note": ""
+}
