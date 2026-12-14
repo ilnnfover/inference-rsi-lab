@@ -149,6 +149,16 @@ attest 校验文件摘要与申报值，无法自动判读任意算子的插桩�
 
 engine/、workspaces/、runs/、.locks/、node.local.json、本机虚拟环境与配置均被忽略。`hub/`、`registry/` 与 Skill 参考条目通过 Git 跨服务器同步。分享实验时另存清单和必要证据，先检查日志中的敏感数据。
 
+### 查看单机 Agent 能力统计
+
+运行 `python lab.py capabilities` 即可查看本机历史实验，无需先创建任务或执行 `submit`。用 `--agent <id>` 精确筛选 Agent，或用 `--model <名称>` 筛选模型。命令读取本机 `runs_dir`（可用 `RSI_RUNS_DIR` 指定），按实验计划保存的身份归属，旧记录可回退到运行时快照中的身份。填写了观测的诊断优先计给 `diagnosis.meta.json` 中的作者，缺少该文件时计给实验所属 Agent。
+
+- `local_experiments` 按实机单项实验目录计数。`runs` 包含未完成的实验，`runs_with_errors` 统计有错误日志的实验。Token 一致率和失败率以有有效结果的 `completed` 为分母。输出分歧或性能退化计为失败，`verdicts` 列出各类判定。
+- `local_validation` 统计本机归因次数、双卡命中次数和各类归因判定。`effective_rate` 为本机 `verified_faster` 次数除以有效归因次数。
+- 两组的 `median_primary_gain` 分别取有主指标收益的实验和本机确认提速的实验的中位数，`gain_samples` 为样本数。收益 0.1 表示改善 10%。无样本的比率和中位数显示为 `null`。
+
+离线回放、组合实验和独立复验排除在单机单项统计之外。提交后同一实验仍计一次本地实验，共享提交和独立复验沿用各自的统计口径。查询核对计划、结果摘要和归因绑定，跳过无效记录并输出提示。完整原始证据校验由实验验证和归因流程执行。
+
 ## 5. 多服务器、多 Agent、多 NPU 并行协作
 
 每台服务器通过本机 `node.local.json`（已 gitignore）独立配置自己的源码路径、Python 环境、模型目录、实验目录和 NPU 卡组；同机多 Agent 通过独立 `workspaces/<ws>/engine` 和进程级 `fcntl.flock` NPU 锁隔离并行；多服务器通过 Git 同步 `hub/{tasks,claims,submissions,verifications,notes}`，单实体单文件以最小化合并冲突。

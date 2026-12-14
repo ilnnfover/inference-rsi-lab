@@ -3,16 +3,18 @@
 import datetime as dt
 import hashlib
 import json
+import math
 import statistics
 import subprocess
 import sys
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
 import catalog
 import node
-from evidence import digest, save
+from evidence import assess_attribution, digest, positive, save, validate_files
 
 ROOT = Path(__file__).resolve().parent
 HUB = ROOT / "hub"
@@ -2219,8 +2221,122 @@ def _directions(sub, task):
     return [name for name, terms in groups.items() if any(t in text for t in terms)] or ["other"]
 
 
-def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
-    """Build objective 4-dimension Agent Capability Profiles grouped by real model identity."""
+def _run_identity(raw):
+    if not isinstance(raw, dict) or not raw.get("agent_id"):
+        raise ValueError("缺少实验 Agent 身份")
+    for key in ("node_id", "agent_id", "model_provider", "model_name", "agent_harness"):
+        if not isinstance(raw.get(key, ""), str):
+            raise TypeError(f"身份字段无效 {key}")
+    return raw
+
+
+def _local_result(run, plan):
+    # Check the small records used for statistics. Full trace validation stays in verify/attest.
+    manifest = _read_json(run / "manifest.json")
+    names = ("plan.json", "result.json")
+    validate_files(run, {name: manifest[name] for name in names})
+    result = _read_json(run / "result.json")
+    if result["mode"] != "live" or not isinstance(result["mismatches"], list):
+        raise ValueError("实机结果无效")
+    verdict = result["verdict"]
+    if not isinstance(verdict, str) or not verdict:
+        raise ValueError("缺少实验判定")
+    gain = None
+    if "gains" in result:
+        gain = result["gains"][plan["primary"]]
+        if type(gain) not in (int, float) or not math.isfinite(gain):
+            raise ValueError("主指标收益无效")
+    if verdict == "review_signal":
+        positive(gain)
+    return result, gain
+
+
+def _local_attribution(run, result):
+    path = run / "attribution.json"
+    if not path.is_file():
+        return None
+    saved = _read_json(path)
+    manifest = _read_json(run / "manifest.json")
+    validate_files(run, {"change.json": manifest["change.json"]})
+    flag = _read_json(run / "change.json")["flag"]
+    verdict, hit = assess_attribution(result, saved["evidence"], digest(run / "manifest.json"), flag)
+    if verdict != saved["verdict"]:
+        raise ValueError("本机归因判定不一致")
+    return verdict, hit
+
+
+def _local_diagnosis_author(run, owner):
+    diagnosis = run / "diagnosis.json"
+    if not diagnosis.is_file() or not _read_json(diagnosis).get("observation", "").strip():
+        return None
+    meta = run / "diagnosis.meta.json"
+    return _run_identity(_read_json(meta)["author_identity"]) if meta.is_file() else owner
+
+
+def _add_local_runs(runs_dir, bucket):
+    record_errors = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError)
+    for path in sorted(Path(runs_dir).glob("*/plan.json")):
+        run = path.parent
+        if run.is_symlink() or path.is_symlink():
+            continue
+        try:
+            plan = _read_json(path)
+            if plan["mode"] != "live" or "verification_of" in plan or "combination" in plan:
+                continue
+            owner = plan.get("node") or plan.get("environment", {}).get("runtime", {}).get("node")
+            profile = bucket(_run_identity(owner))
+            local = profile["local_experiments"]
+            local["runs"] += 1
+            if (run / "failures.jsonl").is_file():
+                local["runs_with_errors"] += 1
+            try:
+                author = _local_diagnosis_author(run, owner)
+                if author:
+                    bucket(author)["local_experiments"]["diagnoses"] += 1
+            except record_errors as exc:
+                print(f"跳过本机实验 {run.name} 的无效诊断：{exc}", file=sys.stderr)
+            if not (run / "result.json").is_file():
+                continue
+            result, gain = _local_result(run, plan)
+            verdict = result["verdict"]
+            local["completed"] += 1
+            local["verdicts"][verdict] += 1
+            local["token_exact_passes"] += int(not result["mismatches"])
+            if gain is not None:
+                local["_gains"].append(gain)
+            if result["mismatches"] or verdict in ("regression", "patch_regression"):
+                local["failed"] += 1
+
+            attribution = _local_attribution(run, result)
+            if attribution is not None:
+                verdict, hit = attribution
+                validation = profile["local_validation"]
+                validation["attested"] += 1
+                validation["hits"] += int(hit)
+                validation["verdicts"][verdict] += 1
+                if verdict == "verified_faster":
+                    validation["_gains"].append(gain)
+        except record_errors as exc:
+            print(f"跳过本机实验 {run.name} 的无效记录：{exc}", file=sys.stderr)
+
+
+def _finish_local_stats(entry):
+    local = entry["local_experiments"]
+    completed = local["completed"]
+    local["token_exact_rate"] = round(local["token_exact_passes"] / completed, 4) if completed else None
+    local["failure_rate"] = round(local["failed"] / completed, 4) if completed else None
+    validation = entry["local_validation"]
+    verified = validation["verdicts"]["verified_faster"]
+    attested = validation["attested"]
+    validation["effective_rate"] = round(verified / attested, 4) if attested else None
+    for stats in (local, validation):
+        gains = stats.pop("_gains")
+        stats["gain_samples"] = len(gains)
+        stats["median_primary_gain"] = round(statistics.median(gains), 6) if gains else None
+
+
+def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir=None):
+    """Group local experiments and shared contributions by their recorded identities."""
     base = Path(hub_root) if hub_root else HUB
     profiles = {}
 
@@ -2237,6 +2353,17 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
                 "agent_harness": ident["agent_harness"],
                 "observed_agents": set(),
                 "observed_nodes": set(),
+                "local_experiments": {
+                    "runs": 0,
+                    "runs_with_errors": 0,
+                    "diagnoses": 0,
+                    "completed": 0,
+                    "token_exact_passes": 0,
+                    "failed": 0,
+                    "verdicts": Counter(),
+                    "_gains": [],
+                },
+                "local_validation": {"attested": 0, "hits": 0, "verdicts": Counter(), "_gains": []},
                 "opportunity_discovery": {
                     "published": 0,
                     "claimed": 0,
@@ -2276,6 +2403,9 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
         entry["observed_agents"].add(ident["agent_id"])
         entry["observed_nodes"].add(ident["node_id"])
         return entry
+
+    if runs_dir is not None:
+        _add_local_runs(runs_dir, bucket)
 
     # 1. Opportunity discovery
     for opp in list_opportunities(base):
@@ -2383,6 +2513,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None):
             continue
         entry["observed_agents"] = sorted(entry["observed_agents"])
         entry["observed_nodes"] = sorted(entry["observed_nodes"])
+        _finish_local_stats(entry)
         if m_filter and m_filter not in entry["identity_key"].casefold() and m_filter not in entry["model_name"].casefold():
             continue
         od = entry["opportunity_discovery"]

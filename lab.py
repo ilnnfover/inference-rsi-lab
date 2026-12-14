@@ -21,13 +21,13 @@ import report as report_mod
 from alignment import validate_capture
 from evidence import (
     analyze,
+    assess_attribution,
     baseline_check,
     candidate,
     compare,
     digest,
     evaluate,
     evidence_files,
-    positive,
     save,
     schedule,
     validate_files,
@@ -1021,38 +1021,9 @@ def learn(run, rule, *, share_note=False, note_kind="insight", task_id="", agent
 
 
 def _attribution_verdict(run, file, result, record, flag):
-    if result["mode"] != "live" or result["mismatches"]:
-        raise ValueError("未得到有效实机测量")
-    if (
-        record["manifest_sha256"] != digest(run / "manifest.json")
-        or record["flag"] != flag
-    ):
-        raise ValueError("归因证据不属于本次测量")
-    if set(record["ranks"]) != {"0", "1"}:
-        raise ValueError("需要两卡证据")
-    hit = True
-    for r in record["ranks"].values():
-        if (
-            not isinstance(r["shape"], list)
-            or not r["shape"]
-            or any(type(v) is not int or v < 1 for v in r["shape"])
-            or any(type(r[k]) is not int or r[k] < 0 for k in ("expected", "B0", "B1", "fallback"))
-            or r["expected"] == 0
-            or digest(file.parent / r["file"]) != r["sha256"]
-        ):
-            raise ValueError("无效归因证据")
-        if r["B1"]:
-            positive(r["duration_us"])
-        hit &= r["B0"] == 0 and r["B1"] == r["expected"] and r["fallback"] == 0
-    verdict = result["verdict"] if hit else "not_activated"
-    if verdict == "review_signal":
-        verdict = (
-            "verified_faster"
-            if result["sign_test_p"] <= 0.05 and record["numerical_passed"] is True
-            else "needs_retest"
-        )
-    if record["numerical_passed"] is not True:
-        verdict = "correctness_failed"
+    verdict, _ = assess_attribution(
+        result, record, digest(run / "manifest.json"), flag, evidence_dir=file.parent
+    )
     return verdict
 
 
@@ -1479,7 +1450,7 @@ def _dispatch_hub(argv):
     p_rlv.add_argument("--submission")
     p_rlv.add_argument("--task")
 
-    p_cap = sub.add_parser("capabilities", help="生成多维度 Agent 能力画像（机会发现/方案设计/代码实现/代码审查）")
+    p_cap = sub.add_parser("capabilities", help="汇总本机实验、归因及共享研发记录，生成 Agent 能力画像")
     p_cap.add_argument("--model", help="按真实模型名或 identity_key 筛选")
     p_cap.add_argument("--agent", help="按各阶段贡献者的 agent_id 精确匹配")
 
@@ -1886,7 +1857,7 @@ def _dispatch_hub(argv):
         elif args.action == "list":
             _print_json(hub.list_reviews(submission_id=args.submission, task_id=args.task))
     elif args.cmd == "capabilities":
-        _print_json(hub.agent_capability_profiles(model=args.model, agent=args.agent))
+        _print_json(hub.agent_capability_profiles(model=args.model, agent=args.agent, runs_dir=RUNS))
     elif args.cmd == "report":
         if args.action == "show":
             _, patch_path = hub.load_submission(args.submission_id)
