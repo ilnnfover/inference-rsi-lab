@@ -324,3 +324,39 @@ def evaluate(run, plan):
         "mismatches": [],
         "attribution": "unverified",
     }
+
+
+def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None):
+    """Recompute the L4 decision. Only the original attest call has the source directory."""
+    if result["mode"] != "live" or result["mismatches"]:
+        raise ValueError("未得到有效实机测量")
+    if record["manifest_sha256"] != manifest_sha256 or record["flag"] != flag:
+        raise ValueError("归因证据不属于本次测量")
+    if set(record["ranks"]) != {"0", "1"}:
+        raise ValueError("需要两卡证据")
+    hit = True
+    for r in record["ranks"].values():
+        if (
+            not isinstance(r["shape"], list)
+            or not r["shape"]
+            or any(type(v) is not int or v < 1 for v in r["shape"])
+            or any(type(r[k]) is not int or r[k] < 0 for k in ("expected", "B0", "B1", "fallback"))
+            or r["expected"] == 0
+            or not r["file"]
+            or not r["sha256"]
+            or (evidence_dir is not None and digest(evidence_dir / r["file"]) != r["sha256"])
+        ):
+            raise ValueError("无效归因证据")
+        if r["B1"]:
+            positive(r["duration_us"])
+        hit &= r["B0"] == 0 and r["B1"] == r["expected"] and r["fallback"] == 0
+    verdict = result["verdict"] if hit else "not_activated"
+    if verdict == "review_signal":
+        verdict = (
+            "verified_faster"
+            if result["sign_test_p"] <= 0.05 and record["numerical_passed"] is True
+            else "needs_retest"
+        )
+    if record["numerical_passed"] is not True:
+        verdict = "correctness_failed"
+    return verdict, hit
