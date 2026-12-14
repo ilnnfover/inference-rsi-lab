@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "note_id": "bottleneck-long-kv-fia-scaling",
+  "kind": "bottleneck",
+  "phase": "decode",
+  "target": "vllm_ascend/attention/attention_v1.py",
+  "task_id": "",
+  "run_id": "s01-kv4096",
+  "title": "Full Attention 随 KV 线性增长：4K 占 8.7%，外推 16K 验收窗口将达 20%-25%",
+  "body": "10 层 Full Attention(GQA 8Q:1KV per rank, head_dim=256, LBHNC) 的 FusedInferAttentionScore 耗时随 KV 线性增长：kv128=0.38ms(1.8%) -> kv1024=0.77ms(3.4%) -> kv4096=2.17ms(8.7%)。外推至正式验收 16K 连续窗口将升至 ~7.5-8.5ms/step(20%-25%)，与 GroupedMatmul 并列主力瓶颈。建议在有卡后补充 16K 采集并核查 attention_v1.py 是否命中 FIAv2(npu_fused_infer_attention_score_v2)。",
+  "tags": [
+    "16k",
+    "attention",
+    "long-context"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "antigravity-a1",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini@antigravity"
+  },
+  "created_at": "2026-12-14T05:39:57.434269+00:00"
+}

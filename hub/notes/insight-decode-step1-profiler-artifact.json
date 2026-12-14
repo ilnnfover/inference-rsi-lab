@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "note_id": "insight-decode-step1-profiler-artifact",
+  "kind": "insight",
+  "phase": "decode",
+  "target": "vllm_ascend/worker/worker.py",
+  "task_id": "",
+  "run_id": "s01-kv1024",
+  "title": "Decode 采集窗口首步最慢（+20~44ms）确认为 Profiler 启动瞬态伪影",
+  "body": "对比 s01-kv128/1024/4096 双卡 step_trace_time.csv：Step 1 与 Step 2 的 Computing 几乎一致(如 kv1024: 23.07 vs 22.58ms)，但 Step 1 双卡 Free 均固定暴增至 13.0-14.5ms(稳态 1.1-1.3ms)，系 StepWorker 首次 npu.synchronize()+profiler.start() 引入；同时先就绪一侧在首个 AllReduce 等待对端导致单侧 Comm 突增。分析稳态计算瓶颈时应以 Step 2-32 为准。",
+  "tags": [
+    "decode",
+    "profiling",
+    "step1"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "antigravity-a1",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini@antigravity"
+  },
+  "created_at": "2026-12-14T05:39:57.254693+00:00"
+}

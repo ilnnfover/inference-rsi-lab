@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-split-qkv-rope",
+  "kind": "dead_end",
+  "phase": "both",
+  "target": "vllm_ascend/patch/worker/patch_qwen3_5.py",
+  "task_id": "",
+  "run_id": "s01-kv1024",
+  "title": "VLLM_HUST_SPLIT_QKV_ROPE_FUSED 在 Qwen3.5-35B-A3B 上为死代码分支",
+  "body": "patch_qwen3_5.py:46-78 中 _uses_multimodal_rope(self) 检查 'qwen3_5' in model_type 且含 mrope_section，在 Qwen3.5-35B-A3B 上恒为 True。因此基线 B0 已无条件运行 triton_split_qkv_rmsnorm_mrope（s01-kv1024 Step 2 实测 10次/113.6us，p02 实测 60次），永远不会进入 elif _SPLIT_QKV_ROPE_FUSED_ON 分支。无需安排实机验证。",
+  "tags": [
+    "attention",
+    "dead-code",
+    "upstream"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "antigravity-a1",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini@antigravity"
+  },
+  "created_at": "2026-12-14T05:39:56.360969+00:00"
+}

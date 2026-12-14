@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-gdn-output-norm-f32-fallback",
+  "kind": "dead_end",
+  "phase": "both",
+  "target": "vllm_ascend/ops/gdn_epilogue.py",
+  "task_id": "",
+  "run_id": "s01-kv1024",
+  "title": "VLLM_HUST_GDN_OUTPUT_NORM_FUSED 因 norm.weight 为 F32 高概率静默回退且上限极低",
+  "body": "核查 Qwen3.5-35B-A3B safetensors 权重头，layers.*.linear_attn.norm.weight 原始精度为 F32，而 gdn_epilogue.py:403 的 output_norm_fusable 强校验 norm_module.weight.dtype is torch.bfloat16，加载未转 BF16 时将 100% 静默回退。即便命中，Decode s01-kv1024 Step 2 中 30x _layer_norm_fwd_1pass_kernel_npu 仅占 169.5us (0.6%)，优先级极低，不建议优先验证。",
+  "tags": [
+    "fallback",
+    "gdn",
+    "upstream"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "antigravity-a1",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini@antigravity"
+  },
+  "created_at": "2026-12-14T05:39:56.540570+00:00"
+}

@@ -1,0 +1,90 @@
+{
+  "schema_version": 2,
+  "opportunity_id": "opp-prefill-comm-overlap",
+  "title": "Prefill TP2 未重叠 AllReduce（148.8ms / 33.1%）通算融合与重叠优化",
+  "status": "open",
+  "priority": "high",
+  "phase": "prefill",
+  "target": "vllm_ascend/ops/linear.py",
+  "method": "prefill-tp2-comm-compute-overlap",
+  "ops": [
+    "ChunkGatedDeltaRule",
+    "GroupedMatmul",
+    "MatMulV3",
+    "hcom_allReduce_"
+  ],
+  "evidence": {
+    "run_id": "p02",
+    "plan_sha256": "845fd079f727cb379094eb19501d1134a2fb2d1c64a0b0ba75c66971ce98a530",
+    "profile_sha256": "0f65e9d47bb57b1b155d3365c01c876edc5a4afe0562ba5ea41f7d0d68d635ed",
+    "top_ops": {
+      "0": [
+        "ChunkGatedDeltaRule",
+        "GroupedMatmul",
+        "MatMulV3",
+        "AddRmsNormBias",
+        "MoeInitRoutingV3"
+      ],
+      "1": [
+        "ChunkGatedDeltaRule",
+        "GroupedMatmul",
+        "MatMulV3",
+        "AddRmsNormBias",
+        "MoeInitRoutingV3"
+      ]
+    },
+    "alignment_sha256": "9b1927b53a9bf43a76b9e50ca30f1c413b17eb53403fe8d064c9553232fba684",
+    "alignment_status": "anchored",
+    "step_summary": {
+      "samples": 2,
+      "kv_range": [
+        0,
+        0
+      ],
+      "p50_us": 148342.0,
+      "p95_us": 158771.65,
+      "worst_us": 159930.5
+    },
+    "observation": "p02 Step 3 (8x8192, Stage=449.3ms) 中 81 次 hcom_allReduce_ 合计 148.77ms(r0)/158.02ms(r1)，占 Stage 33.1%，Overlapped=0ms。单次 33.55MB 搬运实测 HCCS/SDMA 带宽 19.06 GB/s（物理链路线速）。本机 torch_npu 已内置 npu_mm_all_reduce_base、npu_mm_reduce_scatter_base、npu_all_gather_base_mm，引擎亦有 multistream_overlap_shared_expert 与 enable_sp 路径。"
+  },
+  "hypothesis": "通过竞争探索通算融合（npu_mm_all_reduce_base / enable_sp+npu_mm_reduce_scatter_base）、共享专家多流重叠（multistream_overlap_shared_expert）或 8192 双微批流水（DBO），可将暴露的 149ms AllReduce 隐藏进 ChunkGatedDeltaRule/GroupedMatmul/MatMulV3 计算，使 Prefill TTFT 降低 >=5%-15%。",
+  "falsifier": "重叠/融合路径在 FULL_AND_PIECEWISE 图模式下不兼容或引入显存 OOM；出现 token 分歧；或固定 chunk 多窗口实测下 TTFT 未能降低 >=5%。",
+  "expected_impact": "攻克 Prefill 第一大瓶颈（148.8ms/449.3ms=33.1%，19.06 GB/s HCCS 线速上限），潜在降 TTFT 10%-22% 并撬动总吞吐 >=+10%",
+  "recommended_mode": "competitive",
+  "workload": {
+    "phase": "prefill",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 1,
+    "decode_steps": null,
+    "primary": "ttft_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343",
+  "tags": [
+    "comm-overlap",
+    "competitive",
+    "prefill",
+    "wave3"
+  ],
+  "baseline_version": null,
+  "baseline_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "antigravity-a1",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini@antigravity"
+  },
+  "created_at": "2026-12-14T05:39:28.400562+00:00",
+  "updated_at": "2026-12-14T05:39:28.400562+00:00",
+  "linked_task_id": null,
+  "claimed_by": null,
+  "dismiss_reason": ""
+}

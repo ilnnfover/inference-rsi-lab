@@ -1,0 +1,90 @@
+{
+  "schema_version": 2,
+  "opportunity_id": "opp-decode-moe-router-fp32",
+  "title": "MoE Router 预缓存 gate.weight_fp32 消除每步 40 次权重 Cast",
+  "status": "open",
+  "priority": "medium",
+  "phase": "decode",
+  "target": "vllm_ascend/ops/fused_moe/fused_moe.py",
+  "method": "cache-router-weight-fp32",
+  "ops": [
+    "Cast",
+    "MatMulV2"
+  ],
+  "evidence": {
+    "run_id": "s01-kv1024",
+    "plan_sha256": "fe9dc68e57f44c24bf96403d5b9b2a72048159dfd37c74e16e929037e9e86170",
+    "profile_sha256": "b96bd3c5c45f900ee2781e9545ec6160d2d95e292345438663607253b203dc76",
+    "top_ops": {
+      "0": [
+        "GroupedMatmul",
+        "MatMulV2",
+        "RecurrentGatedDeltaRule",
+        "MoeInitRoutingV3",
+        "FusedInferAttentionScore"
+      ],
+      "1": [
+        "GroupedMatmul",
+        "MatMulV2",
+        "RecurrentGatedDeltaRule",
+        "MoeInitRoutingV3",
+        "FusedInferAttentionScore"
+      ]
+    },
+    "alignment_sha256": "bd7a72f579ecc15d308c4bbe6aabe0ce99bc2b0dc1d4ab5adf7615f62cbee4b6",
+    "alignment_status": "anchored",
+    "step_summary": {
+      "samples": 32,
+      "kv_range": [
+        1024,
+        1060
+      ],
+      "p50_us": 26671.375,
+      "p95_us": 27656.725,
+      "worst_us": 44336.5
+    },
+    "observation": "s01-kv1024 Step 2 中 Cast 共 128 次(505.6us)，其中 40 次 Cast('256,2048', BF16->FP32) 耗时 166.0us，40 次 Cast('32,2048', BF16->FP32) 耗时 279.7us。查 fused_moe.py:250-253，因模型未预先构造 gate.weight_fp32，每步 40 层重复执行 gate.weight.to(torch.float32) 及 shared_hidden_states.float()。"
+  },
+  "hypothesis": "在权重加载后一次性缓存 gate.weight_fp32（并在默认关闭的 qwen35_* 开关控制下启用），可消除每步 40 次 [256,2048] 权重 Cast，进一步复用到 FP32 激活可共消 ~446 us/step 且数值等价。",
+  "falsifier": "数值测试或 verify 出现 token 分歧；显存余量不足；或 L4 归因未消除 Cast[256,2048] / ABBA 收益在波动带内。",
+  "expected_impact": "预缓存 40 层 gate.weight_fp32（仅 ~80MB HBM）bit-identical 省 166 us/step；若进一步复用 norm FP32 激活可共省 446 us/step (~1.7%)",
+  "recommended_mode": "solo",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+  "tags": [
+    "bit-identical",
+    "cast",
+    "decode",
+    "moe",
+    "new",
+    "wave2"
+  ],
+  "baseline_version": null,
+  "baseline_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "antigravity-a1",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini@antigravity"
+  },
+  "created_at": "2026-12-14T05:39:27.840094+00:00",
+  "updated_at": "2026-12-14T05:39:27.840094+00:00",
+  "linked_task_id": null,
+  "claimed_by": null,
+  "dismiss_reason": ""
+}

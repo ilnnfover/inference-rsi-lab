@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-ep2-prefill-alltoall",
+  "kind": "dead_end",
+  "phase": "prefill",
+  "target": "vllm_ascend/ops/fused_moe/",
+  "task_id": "",
+  "run_id": "p02",
+  "title": "2x910B2 勿盲目开启 EP2（enable_expert_parallel=True）：Prefill 通信量暴涨 8 倍",
+  "body": "p02 Step 3 (8x8192) 实测双卡单条 HCCS 链路带宽为 19.06 GB/s，当前 TP2 AllReduce 每次 33.55MB 已占 148.8ms (33.1%)。若开启 EP2，8192 tokens x top-8 x 2048 x 2B x 50% 跨卡路由导致 AllToAll dispatch+combine 流量约 268MB/层（当前 AllReduce 的 8 倍），在 19 GB/s 链路上会严重恶化 TTFT。不建议将 EP2 作为通用服务组合。",
+  "tags": [
+    "ep2",
+    "hccs",
+    "moe",
+    "prefill"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "antigravity-a1",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini@antigravity"
+  },
+  "created_at": "2026-12-14T05:39:56.719312+00:00"
+}

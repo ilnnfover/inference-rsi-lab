@@ -1,0 +1,88 @@
+{
+  "schema_version": 2,
+  "opportunity_id": "opp-decode-gdn-empty-out",
+  "title": "GDN core_attn_out 无 padding 时改用 torch.empty 消除每步 30 次 ZerosLike",
+  "status": "open",
+  "priority": "medium",
+  "phase": "decode",
+  "target": "vllm_ascend/ops/gdn.py",
+  "method": "avoid-zeros-core-attn-out",
+  "ops": [
+    "ZerosLike"
+  ],
+  "evidence": {
+    "run_id": "s01-kv1024",
+    "plan_sha256": "fe9dc68e57f44c24bf96403d5b9b2a72048159dfd37c74e16e929037e9e86170",
+    "profile_sha256": "b96bd3c5c45f900ee2781e9545ec6160d2d95e292345438663607253b203dc76",
+    "top_ops": {
+      "0": [
+        "GroupedMatmul",
+        "MatMulV2",
+        "RecurrentGatedDeltaRule",
+        "MoeInitRoutingV3",
+        "FusedInferAttentionScore"
+      ],
+      "1": [
+        "GroupedMatmul",
+        "MatMulV2",
+        "RecurrentGatedDeltaRule",
+        "MoeInitRoutingV3",
+        "FusedInferAttentionScore"
+      ]
+    },
+    "alignment_sha256": "bd7a72f579ecc15d308c4bbe6aabe0ce99bc2b0dc1d4ab5adf7615f62cbee4b6",
+    "alignment_status": "anchored",
+    "step_summary": {
+      "samples": 32,
+      "kv_range": [
+        1024,
+        1060
+      ],
+      "p50_us": 26671.375,
+      "p95_us": 27656.725,
+      "worst_us": 44336.5
+    },
+    "observation": "s01-kv1024 Step 2 中 30 个 GDN 层执行 gdn.py:361 core_attn_out=torch.zeros((32,16,128))，产生 30 次 ZerosLike 耗时 247.2us (0.93% Stage)；在无 padding 步中 core_attn_out[:num_actual_tokens]=result 紧接着全量覆写整个张量。Prefill p02 Step 3 中 ZerosLike[8192,16,128] 亦占 600us。"
+  },
+  "hypothesis": "在默认关闭的 qwen35_* 开关下，当 num_actual_tokens==num_tokens（或仅对 padding 尾部清零）时用 torch.empty 替代 torch.zeros，可零数值误差消除 30 次 ZerosLike 核。",
+  "falsifier": "在带图 padding 的 batch 中引入 NaN/脏值导致数值或 token 校验失败；或 L4 归因未消除 ZerosLike / 收益在波动带内。",
+  "expected_impact": "消除 30x ZerosLike[32,16,128]，bit-identical 净省 ~247 us/step (~0.9% TPOT)；Prefill 亦省 ~600 us/step",
+  "recommended_mode": "solo",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+  "tags": [
+    "bit-identical",
+    "decode",
+    "gdn",
+    "new",
+    "wave2"
+  ],
+  "baseline_version": null,
+  "baseline_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "antigravity-a1",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini@antigravity"
+  },
+  "created_at": "2026-12-14T05:39:28.026913+00:00",
+  "updated_at": "2026-12-14T05:39:28.026913+00:00",
+  "linked_task_id": null,
+  "claimed_by": null,
+  "dismiss_reason": ""
+}
