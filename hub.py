@@ -2826,13 +2826,16 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
 
     refs = []
     skill_refs = (Path(skill_dir) if skill_dir else ROOT / ".agents/skills/ascend-inference-loop") / "references"
-    if skill_refs.is_dir():
-        for md in sorted(skill_refs.glob("*.md")):
+    for directory in (skill_refs, base / "references"):
+        for md in sorted(directory.glob("*.md")):
             text = md.read_text()
             if q and q not in text.casefold() and q not in md.name.casefold():
                 continue
-            first_line = next((line.strip("# ").strip() for line in text.splitlines() if line.strip()), md.name)
-            refs.append({"file": md.name, "heading": first_line})
+            heading = next((line.strip("# ").strip() for line in text.splitlines() if line.strip()), md.name)
+            ref = {"file": md.name, "heading": heading}
+            if directory != skill_refs:
+                ref["source"] = "local"
+            refs.append(ref)
 
     overview = board(base)
     task_stages = {x["task_id"]: x["stage"] for x in overview["tasks"]}

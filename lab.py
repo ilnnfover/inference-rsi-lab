@@ -1059,7 +1059,13 @@ def learn(run, rule, *, share_note=False, note_kind="insight", task_id="", agent
     plan = read(run / "plan.json")
     if not rule or not rule.strip() or "\n" in rule:
         raise ValueError("需填写一条复核后的可迁移诊断建议")
-    dest = SKILL / "references" / (run.name + ".md")
+    parent = plan.get("environment", {}).get("local_parent")
+    if parent != NODE_CFG.get("local_parent"):
+        raise ValueError("复盘须在原实验的本机父工作区执行")
+    references = (hub.HUB if parent else SKILL) / "references"
+    if parent:
+        references.mkdir(parents=True, exist_ok=True)
+    dest = references / (run.name + ".md")
     with dest.open("x") as out:
         out.write(summarize(run, plan, result) + "\n复核建议（仅供诊断）\n\n" + rule.strip() + "\n")
     print(dest)

@@ -663,6 +663,11 @@ class MultiAgentSystem(unittest.TestCase):
         (pkg / "ops/moe.py").write_text("# qwen35_moe")
         hub._write_atomic(dev / "change.json", dict(change, change="moe", numerical_passed=True, test="passed"))
         local("verify", "dev2")
+        local("learn", "dev2", "--rule", "private rule")
+        with lab.local_parent("v1"):
+            self.assertEqual(hub.explore(query="private rule")["skill_references"][0]["source"], "local")
+        with self.assertRaisesRegex(ValueError, "复盘须"):
+            lab.learn(dev, "private rule")
         with self.assertRaisesRegex(ValueError, "本机研发基线"):
             lab.submit_run("dev2", task_id="second")
         local("submit", "dev2", "--task", "second", "--id", "moe")
