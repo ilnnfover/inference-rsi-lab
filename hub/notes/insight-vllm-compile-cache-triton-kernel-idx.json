@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "note_id": "insight-vllm-compile-cache-triton-kernel-idx",
+  "kind": "insight",
+  "phase": "both",
+  "target": "launch.sh",
+  "task_id": "",
+  "run_id": "",
+  "title": "同工作区复用 vLLM torch_compile_cache 触发 Triton kernel_idx 0 缺失崩溃（已按臂隔离）",
+  "body": "r-gdn-pre-01 实测：profile 写入 /root/.cache/vllm-cache/torch_compile_cache/<hash>/computation_graph.py 后，R0 因临时路径 .engine-ref-* 命中冷编译成功，但 AA0 复用了同一工作区缓存并在 PIECEWISE 图捕获崩溃（AssertionError: Kernel index 0 not found in id_to_kernel，因 pickled triton_kernel_wrapper_functional 的 kernel_idx 未在新进程 kernel_side_table 注册）。已在 launch.sh 为每次非 export 臂分配独立临时 VLLM_CACHE_ROOT 并在退出时清理，使 R0/AA0/AA1/R1/B0/B1 编译路径完全对称且避免复现。",
+  "tags": [
+    "compile-cache",
+    "npugraph",
+    "rsi",
+    "triton"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-14T06:54:03.588051+00:00"
+}
