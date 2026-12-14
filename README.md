@@ -69,7 +69,7 @@ python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-step
 python lab.py profile d02 --phase decode --batch 32 --kv-lens 128 1024 4096 --decode-steps 32
 ```
 
-逐档执行 diagnose、check 和 verify。若多个长度验证同一补丁，在改动前先完成各档 check，随后保持相同补丁逐档验证。各档结果分别报告，不混算收益。
+Decode 在所有档位采集结束后统一释放本机设备锁，再逐档导出、分析、诊断和发现机会。逐档执行 diagnose、check 和 verify。若多个长度验证同一补丁，在改动前先完成各档 check，随后保持相同补丁逐档验证。各档结果分别报告，不混算收益。
 
 **Decode 采集窗口**使用单批持续生成。仅采集进程启用 [StepWorker](step_worker.py)。先根据原始 prompt 长度、已计算位置和本步调度区间判断每个请求的阶段。区间完整落在 prompt 内属于 Prefill，完整落在 prompt 后属于 Decode，跨界或多阶段同批记 mixed，缺失元数据记 unknown。单独记录推测 token 数。预热结束后只准备采集，等全批都进入 Decode 再同步设备并启动 Profiler，连续采集固定请求集合的 `--decode-steps` 步（默认 32，范围 1 到 63）。遇到其他阶段或请求变化即停止，步数不足或双卡不一致时拒绝分析。
 
@@ -108,6 +108,20 @@ cat runs/d01/lesson.md
 ```
 
 verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。失败记录见 failures.jsonl。已开始计时的编号不可重跑。
+
+### 在本机恢复实验和复盘
+
+```bash
+python lab.py next
+python lab.py next d01
+python lab.py learn d01 --draft
+```
+
+`next` 只读列出本地轮次、阶段、建议命令、是否需要 NPU 和判断依据。省略编号会列出所有候选。设备状态根据锁文件和本机进程判断，实际执行时重新抢锁。若 `verify` 抢锁失败，可用原编号重试，已有日志保留。计时已开始且中断时保留证据，使用新编号重采。
+
+`learn --draft` 将已有结果、失败日志或归因中的现象整理到 `runs/.drafts/<编号>.json`。重复执行返回同一文件，保留手工编辑。草稿只记录证据位置和简短现象，环境错误与候选表现分开。人工补充原因、适用和重试条件。有完整可复算结果时，可按下文的 `learn --rule` 另行确认复盘建议。
+
+每个计时进程的 `<arm>.timing.json` 记录引擎构造、预热和实际请求批次耗时（秒）及完成轮数。`<arm>.command.json` 的 `process_s` 记录启动脚本到进程退出的总时长，包含上述耗时。对同一负载比较双卡成本时可汇总各臂进程秒数乘 2，另计进程之间的锁占用时间。提前停止的实验只统计实际执行的臂和轮次。
 
 ### 关闭路径与无补丁源码的对照
 
@@ -265,7 +279,19 @@ python lab.py verify-submission sub-gdn --run verify-gdn-b --devices 0,1
 
 ### 组合实测与可选研发基线
 
-选择两个或更多已晋升、仍为 `patch_only` 的提交。它们须来自相同引擎和宿主版本、同一推理场景，且各自在该场景下通过独立复验。组合重新冻结测量参数，取各候选有效复验及初筛设置中的较大值。按参数顺序在临时工作区应用补丁，冲突时停止。先对照无补丁源码和全部关闭的路径，再按 ABBA 比较全部关闭与全部开启。组合记录保存在本机实验目录，不写入单项成绩。
+单 Agent 可以用同一身份执行正式复验，逐卡归因达标后用 `--allow-self` 晋升。登记的 `verification_level` 为 `self`，`task compare` 显示 `self_verified`，独立复验成绩只取独立证据。单个候选可以在自复验所在节点推进本机基线。
+
+```bash
+python lab.py verify-submission sub-gdn --run own01 --local-only
+python lab.py attest own01 --evidence runs/own01/l4.json
+python lab.py task promote sub-gdn --allow-self
+python lab.py combine sub-gdn --run single01 --devices 0,1
+python lab.py advance-baseline single01 --workspace next01 --confirm --evidence runs/single01/gdn.json
+```
+
+请为 `own01` 和 `single01` 分别准备与当轮清单绑定的双卡归因证据。补充独立复验和归因后，重新执行 `python lab.py task promote sub-gdn` 即可原地升级为 `independent`，保留历史复验编号。失败记录会阻止升级和基线推进。发布共享版本需要独立证据，升级后按新清单重新实测。
+
+多方案组合时选择两个或更多已晋升、仍为 `patch_only` 的提交。它们须来自相同引擎和宿主版本、同一推理场景，且各自在该场景下通过独立复验。组合重新冻结测量参数，取各候选有效复验及初筛设置中的较大值。按参数顺序在临时工作区应用补丁，冲突时停止。先对照无补丁源码和全部关闭的路径，再按 ABBA 比较全部关闭与全部开启。组合记录保存在本机实验目录，不写入单项成绩。
 
 ```bash
 python lab.py combine sub-gdn sub-moe --run combo01 --devices 0,1

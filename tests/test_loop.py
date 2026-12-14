@@ -208,6 +208,8 @@ class Loop(unittest.TestCase):
 
         with (
             patch.object(lab, "ENGINE", src),
+            tempfile.TemporaryDirectory() as locks,
+            patch.dict(lab.NODE_CFG, locks_dir=locks),
             patch.object(lab, "reference_source", return_value=nullcontext(self.run / "clean")),
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab, "git", side_effect=lambda _, cmd, *args: b"diff" if cmd == "diff" else b""),
@@ -257,7 +259,18 @@ class Loop(unittest.TestCase):
                 lab.verify(self.run)
             change = lab.read(self.run / "change.json")
             (self.run / "change.json").write_text(json.dumps(dict(change, numerical_passed=True)))
+            with (
+                lab.node.acquire_devices(["0", "1"], {"run": "busy"}, lab.NODE_CFG["locks_dir"]),
+                self.assertRaisesRegex(RuntimeError, "占用"),
+                lab.record_failure(self.run, "verify"),
+            ):
+                lab.verify(self.run)
+            for filename in ("candidate.patch", "arms.json", "R0.jsonl"):
+                self.assertFalse((self.run / filename).exists())
+            self.assertTrue((self.run / "failures.jsonl").exists())
             lab.verify(self.run)
+            with self.assertRaisesRegex(ValueError, "未执行"):
+                lab.verify(self.run)
             arms = lab.read(self.run / "arms.json")
             self.assertFalse(arms["B0"]["additional_config"]["qwen35_trial"])
             self.assertTrue(arms["B1"]["additional_config"]["qwen35_trial"])

@@ -1528,6 +1528,7 @@ def compare_task(task_id, hub_root=None):
                 ),
                 "independent_verifications": len(indep),
                 "stage": assessment["stage"],
+                "verification_level": assessment["verification_level"],
                 "failures": assessment["failures"],
                 "independent_review_signals": len(assessment["signals"]),
                 "independent_verified_faster": len(confirmed),
@@ -1551,7 +1552,7 @@ def compare_task(task_id, hub_root=None):
         )
 
     def sort_key(r):
-        rank = {"promote": 4, "attest": 3, "retest": 2, "verify": 1, "revise": 0}
+        rank = {"promote": 5, "self_verified": 4, "attest": 3, "retest": 2, "verify": 1, "revise": 0}
         gain = r["median_independent_gain"]
         return rank[r["stage"]], gain if gain is not None else float("-inf"), r["gain_samples"]
 
@@ -1606,26 +1607,35 @@ def evaluate_submission(sub, records, task, *, allow_self=False):
             assert_workload_matches(task, v["workload"], context="独立验证", formal=True)
         if _failed(v):
             failures.append(v["verify_id"])
-        if v["independent"] or allow_self:
+        if v["independent"]:
             independent.append(v)
-    signals = [v for v in independent if v["verdict"] == "review_signal"]
+    signals = [v for v in records if v["verdict"] == "review_signal"]
     strong = [v for v in signals if _significant(v) and v["workload"]["blocks"] >= 5]
-    confirmed = [v for v in strong if v.get("attribution_verdict") == "verified_faster"]
+    hits = [v for v in strong if v.get("attribution_verdict") == "verified_faster"]
+    confirmed = [v for v in hits if v["independent"]]
+    self_confirmed = [v for v in hits if not v["independent"]]
+    level = None
     if failures:
-        stage, confirmed = "revise", []
+        stage, confirmed, self_confirmed = "revise", [], []
     elif confirmed:
-        stage = "promote"
-    elif any(not v.get("attribution_verdict") for v in strong):
-        stage = "attest"
+        stage, level = "promote", "independent"
     else:
-        stage = "retest" if independent else "verify"
+        if self_confirmed:
+            level = "self"
+        if any(v["independent"] and not v.get("attribution_verdict") for v in strong):
+            stage = "attest"
+        elif self_confirmed and task.get("promoted_submission") == sub["submission_id"]:
+            stage = "self_verified"
+        else:
+            stage = "retest" if independent else "verify"
     primary = sub["workload"]["primary"]
     gains = [(v.get("gains") or {}).get(primary) for v in confirmed]
     return {
         "stage": stage,
         "failures": failures,
-        "signals": signals,
-        "confirmed": confirmed,
+        "signals": [v for v in signals if v["independent"] or allow_self],
+        "verification_level": level,
+        "confirmed": confirmed + self_confirmed if allow_self else confirmed,
         "gains": [g for g in gains if isinstance(g, (int, float))],
     }
 
@@ -1662,12 +1672,17 @@ def promote_submission(
     reg = Path(registry_dir) if registry_dir else catalog.REGISTRY
     sub, task, passing, _ = promotion_evidence(submission_id, base, allow_self=allow_self, require_l4=require_l4)
     hits = [v for v in passing if v.get("attribution_verdict") == "verified_faster"]
-    confirmed = [v for v in hits if _significant(v)]
+    confirmed = [v for v in hits if _significant(v) and v["workload"]["blocks"] >= 5]
+    independent = any(v["independent"] for v in confirmed)
+    level = "independent" if independent else "self" if confirmed else "screen"
     local_path = reg / "local.json"
     local_items = _read_json(local_path) if local_path.is_file() else []
     item_id = sub["submission_id"]
-    if any(x["id"] == item_id or sub["flag"] in x.get("flags", []) for x in local_items):
-        raise ValueError(f"registry/local.json 已存在 {item_id} 或开关 {sub['flag']}")
+    previous = next((x for x in local_items if x["id"] == item_id), None)
+    if any(x["id"] != item_id and sub["flag"] in x.get("flags", []) for x in local_items):
+        raise ValueError(f"registry/local.json 已存在开关 {sub['flag']}")
+    if task.get("promoted_submission") not in (None, item_id):
+        raise ValueError("该任务已晋升其他提交")
     entry = {
         "id": item_id,
         "base_commit": sub["base_commit"],
@@ -1683,19 +1698,34 @@ def promote_submission(
         "workload_sha256": sub.get("workload_sha256"),
         "verifications": [v["verify_id"] for v in passing],
         "runtime_verified": True if hits else None,
-        "performance_verified": True if confirmed else None,
+        "performance_verified": True if independent else None,
+        "verification_level": level,
     }
-    local_items.append(entry)
+    if previous is not None:
+        for key in ("submission_id", "task_id", "base_commit", "patch_sha256", "workload_sha256", "flags"):
+            if previous.get(key) != entry[key]:
+                raise ValueError(f"已有登记与当前提交的 {key} 不一致")
+        if previous.get("verification_level") == "independent" and not independent:
+            raise ValueError("原独立复验证据缺失，拒绝降级")
+        entry["verifications"] = list(dict.fromkeys(previous["verifications"] + entry["verifications"]))
+        previous.update({key: entry[key] for key in (
+            "verifications", "verification_level", "performance_verified", "runtime_verified"
+        )})
+        entry = previous
+    else:
+        local_items.append(entry)
     _write_atomic(local_path, local_items)
 
     task["status"] = "promoted"
     task["promoted_submission"] = sub["submission_id"]
-    task["promoted_at"] = node.utc_now()
+    if not task.get("promoted_at"):
+        task["promoted_at"] = node.utc_now()
+    task["verification_level"] = level
     _write_atomic(base / "tasks" / f"{task['task_id']}.json", task)
     if task.get("opportunity_id"):
         opp_path = base / "opportunities" / f"{task['opportunity_id']}.json"
-        if opp_path.is_file():
-            opp = _read_json(opp_path)
+        opp = _read_json(opp_path) if opp_path.is_file() else None
+        if opp and opp.get("completed_submission") != item_id:
             opp["status"] = "completed"
             opp["completed_submission"] = sub["submission_id"]
             opp["updated_at"] = node.utc_now()
@@ -2465,7 +2495,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
                 counts["effective"] += int(stage == "promote")
         if stage == "promote":
             dp["verified_faster"] += 1
-        if tasks_by_id.get(sub["task_id"], {}).get("promoted_submission") == sid:
+        if stage == "promote" and tasks_by_id.get(sub["task_id"], {}).get("promoted_submission") == sid:
             dp["promoted"] += 1
         if result["gains"]:
             dp["_gains"].append(statistics.median(result["gains"]))
@@ -2689,6 +2719,7 @@ def board(hub_root=None):
                 "submissions": len(t_subs),
                 "independent_verifications": len(t_verifs),
                 "promoted_submission": t.get("promoted_submission"),
+                "verification_level": t.get("verification_level"),
             }
         )
 

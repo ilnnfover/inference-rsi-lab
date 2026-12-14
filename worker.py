@@ -57,7 +57,9 @@ async def run(folder, arm):
         output_kind=RequestOutputKind.CUMULATIVE,
         detokenize=False,
     )
+    init_start = time.perf_counter()
     engine = AsyncLLM.from_engine_args(args)
+    timing = {"engine_init_s": time.perf_counter() - init_start, "measurement_s": 0.0, "rounds": 0}
 
     async def request(prompt, ident):
         start, first = time.perf_counter(), None
@@ -75,6 +77,9 @@ async def run(folder, arm):
         start = time.perf_counter()
         rows = await asyncio.gather(*(request(p, f"{i}-{j}") for j, p in enumerate(inputs)))
         elapsed = time.perf_counter() - start
+        if i >= 0:
+            timing["measurement_s"] += elapsed
+            timing["rounds"] += 1
         return {
             "batch": len(inputs),
             "round": i,
@@ -85,7 +90,9 @@ async def run(folder, arm):
         }
 
     try:
+        warmup_start = time.perf_counter()
         await measure(-1)
+        timing["warmup_s"] = time.perf_counter() - warmup_start
         if arm == "profile":
             await engine.start_profile()
             try:
@@ -118,6 +125,8 @@ async def run(folder, arm):
         engine.shutdown(timeout=60)
         # Release the reference captured by request() before interpreter teardown.
         engine = None
+    with (folder / f"{arm}.timing.json").open("x") as out:
+        json.dump(timing, out, allow_nan=False)
 
 
 if __name__ == "__main__":
