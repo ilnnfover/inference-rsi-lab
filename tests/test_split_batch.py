@@ -1,0 +1,264 @@
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import catalog
+import lab
+import split_batch as sb
+from evidence import candidate, digest, save, schedule
+
+FLAG = "qwen35_gdn_decode_preprocess"
+OP = "gdn_decode_preprocess"
+
+
+def measurement(run, *, mismatch=False, faster=False):
+    run.mkdir()
+    plan = {
+        "mode": "live",
+        "phase": "decode",
+        "batch": 1,
+        "rounds": 3,
+        "blocks": 5,
+        "noise_floor": 0.01,
+        "primary": "tpot_s",
+        "input_len": 32,
+        "output_len": 2,
+        "decode_steps": 1,
+        "environment": {"commit": "1" * 40, "host_commit": "2" * 40, "source": "/private-machine"},
+        "node": {"agent_id": "private-agent"},
+        "baseline": catalog.switches(),
+        "order": schedule(5),
+    }
+    save(run / "plan.json", plan)
+    save(
+        run / "change.json",
+        {"flag": FLAG, "action": "reuse", "numerical_passed": True, "test": "private-test"},
+    )
+    save(run / "review.json", {"flag": FLAG})
+    (run / "candidate.patch").write_bytes(b"")
+    save(
+        run / "arms.json",
+        {"reference": plan["baseline"], "B0": catalog.switches(FLAG), "B1": catalog.switches(FLAG, True)},
+    )
+    for arm in plan["order"]:
+        failed = mismatch and candidate(arm)
+        with (run / f"{arm}.jsonl").open("w") as stream:
+            for i in range(3):
+                row = {
+                    "round": i,
+                    "batch": 1,
+                    "prompt_sha256": "private-prompt",
+                    "output_tokens_per_s": 100,
+                    "requests": [
+                        {
+                            "tokens": [1, int(failed)],
+                            "ttft_s": 1,
+                            "e2e_s": 1.8 if faster and candidate(arm) else 2,
+                        }
+                    ],
+                }
+                print(json.dumps(row), file=stream)
+        if failed:
+            break
+    with contextlib.redirect_stdout(io.StringIO()):
+        lab.finish(run, plan)
+
+
+class SplitBatch(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.run = self.root / "private-run"
+        self.repo = self.root / "repo"
+        self.cfg = {"evidence_dir": str(self.repo)}
+        self.enterContext(patch.object(sb, "CACHE", self.root / "cache"))
+        self.enterContext(patch.dict(sb.CONFIG, operator_mapping={"gdn-decode-preprocess": OP}))
+        self.repo.mkdir()
+        sb.git(self.repo, "init", "-q", "-b", "main")
+        sb.git(self.repo, "remote", "add", "origin", sb.URL)
+        op = {
+            "id": OP,
+            "gate_env": "VLLM_HUST_GDN_DECODE_PREPROCESS=1",
+            "evidence": f"ops/{OP}/evidence.json",
+            "serving_status": "pending_outer_loop",
+        }
+        save(self.repo / "DELIVERY_INDEX.json", {"operators": [op]})
+        (self.repo / op["evidence"]).parent.mkdir(parents=True)
+        save(self.repo / op["evidence"], {"operator_name": OP})
+        (self.repo / sb.HISTORY).mkdir(parents=True)
+        save(self.repo / sb.HISTORY / "old.json", {"operator": OP, "verdict": "regression"})
+        script = self.repo / "tools/operator_tools/experiment_index.py"
+        script.parent.mkdir(parents=True)
+        script.write_text('from pathlib import Path\nPath("INDEX.md").write_text("test index")\n')
+        sb.CONFIG["index_script_sha256"] = digest(script)
+        sb.git(self.repo, "add", ".")
+        sb.git(
+            self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "test"
+        )
+        sb.git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.commit = sb.git(self.repo, "rev-parse", "HEAD")
+
+    def archive(self, action, **kwargs):
+        return sb.archive(self.repo, self.commit, self.run, lab.validate_result, action, **kwargs)
+
+    def test_no_access_to_profiler_does_not_block_evidence_commands(self):
+        with (
+            patch.dict(os.environ, MSPROF_PYTHON=""),
+            patch.object(Path, "is_file", side_effect=PermissionError),
+        ):
+            python = sb.node.resolve_mcp_python(sb.node.DEFAULTS, self.root)
+            self.assertEqual(python, self.root / ".msagent-venv/bin/python")
+
+    def test_stale_public_base_stops_before_writing(self):
+        with (
+            patch.object(sb, "api", return_value={"sha": "changed"}) as api,
+            self.assertRaisesRegex(ValueError, "已更新"),
+        ):
+            sb.publish(self.commit, "history.json", b"{}", "index", "abc")
+        api.assert_called_once_with("commits/main")
+
+    def test_read_only_lookup_and_filters(self):
+        (self.repo / "DELIVERY_INDEX.json").write_text("invalid local edit")
+        root, commit = sb.checkout(self.cfg)
+        self.assertEqual(commit, self.commit)
+        for key in ("gdn-decode-preprocess", OP, FLAG):
+            data = sb.lookup(root, commit, key)
+            self.assertEqual(data["operators"][0]["serving_status"], "pending_outer_loop")
+            self.assertEqual(data["history"][0]["verdict"], "regression")
+        self.assertFalse(sb.lookup(root, commit, phase="prefill")["operators"])
+        self.assertFalse(sb.lookup(root, commit, target="other")["history"])
+        self.assertFalse(sb.lookup(root, commit, query="other")["operators"])
+        with self.assertRaisesRegex(ValueError, "干净"):
+            sb.checkout(self.cfg, sync=True)
+        with (
+            patch.dict(sb.CONFIG, operator_mapping={"gdn-decode-preprocess": "wrong"}),
+            self.assertRaisesRegex(ValueError, "门控"),
+        ):
+            sb.lookup(root, commit)
+        sb.git(root, "remote", "set-url", "origin", "https://example.org/other")
+        with self.assertRaisesRegex(ValueError, "origin"):
+            sb.checkout(self.cfg)
+
+    def test_offline_export_check_and_publish_guard(self):
+        measurement(self.run)
+        with patch.object(sb, "api", side_effect=AssertionError):
+            info = self.archive("export")
+            preview = Path(info["preview"])
+            self.assertNotIn("private", preview.read_text())
+            record = json.loads(preview.read_text())
+            self.assertEqual(record["verdict"], "within_noise")
+            self.assertIsNone(record["acceptance_passed"])
+            self.assertNotIn("patch_sha256", record)
+            self.assertEqual(info, self.archive("check"))
+            self.assertEqual(sb.git(self.repo, "status", "--porcelain"), "")
+            with self.assertRaisesRegex(ValueError, "SHA256"):
+                self.archive("pr", confirm="wrong")
+            preview.write_text("edited")
+            with self.assertRaisesRegex(ValueError, "预览"):
+                self.archive("check")
+
+    def test_publish_only_index_and_preview_once(self):
+        measurement(self.run, mismatch=True)
+        info = self.archive("export")
+        self.assertEqual(json.loads(Path(info["preview"]).read_text())["verdict"], "reject_tokens")
+        replies = [
+            {"sha": self.commit, "commit": {"tree": {"sha": "base"}}},
+            {"sha": "tree"},
+            [],
+            {"sha": "head"},
+            {},
+            [],
+            {
+                "head": {"sha": "head"},
+                "base": {"ref": "main"},
+                "number": 42,
+                "html_url": "url",
+                "state": "open",
+            },
+        ]
+        with patch.object(sb, "api", side_effect=replies) as api:
+            published = self.archive("pr", confirm=info["sha256"])
+            self.assertEqual(published["pr"]["number"], 42)
+            self.assertEqual(published, self.archive("pr", confirm=info["sha256"]))
+            self.assertEqual(api.call_count, 7)
+            files = api.call_args_list[1].kwargs["tree"]
+            self.assertEqual({f["path"] for f in files}, {"INDEX.md", info["path"]})
+            self.assertNotIn("private", str(api.call_args_list))
+            self.assertTrue(api.call_args_list[-1].kwargs["draft"])
+
+    def test_binding_and_replay(self):
+        measurement(self.run)
+        with (
+            patch.dict(sb.CONFIG, index_script_sha256="wrong"),
+            self.assertRaisesRegex(ValueError, "索引工具"),
+        ):
+            self.archive("export")
+        manifest = self.run / "manifest.json"
+        data = json.loads(manifest.read_bytes())
+        del data["AA0.jsonl"]
+        manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "逐臂"):
+            self.archive("export")
+        (self.run / "candidate.patch").write_text("tampered")
+        with self.assertRaisesRegex(ValueError, "变化"):
+            self.archive("export")
+        (self.run / "plan.json").write_text('{"mode":"replay"}')
+        with self.assertRaisesRegex(ValueError, "实机"):
+            self.archive("export")
+
+    def test_rejects_unrelated_switch_even_with_rehashed_manifest(self):
+        measurement(self.run)
+        path = self.run / "arms.json"
+        arms = json.loads(path.read_bytes())
+        arms["B1"]["additional_config"]["unrelated"] = True
+        path.write_text(json.dumps(arms))
+        manifest = self.run / "manifest.json"
+        binding = json.loads(manifest.read_bytes())
+        binding["arms.json"] = digest(path)
+        manifest.write_text(json.dumps(binding))
+        with self.assertRaisesRegex(ValueError, "单个开关"):
+            self.archive("export")
+
+    def test_attribution_rechecked(self):
+        measurement(self.run, faster=True)
+        ranks = {}
+        for rank in ("0", "1"):
+            path = self.run / f"private-{rank}"
+            path.write_text(rank)
+            ranks[rank] = {
+                "file": path.name,
+                "sha256": digest(path),
+                "shape": [1],
+                "expected": 1,
+                "B0": 0,
+                "B1": 1,
+                "fallback": 0,
+                "duration_us": 1,
+            }
+        proof = {
+            "flag": FLAG,
+            "numerical_passed": True,
+            "manifest_sha256": digest(self.run / "manifest.json"),
+            "ranks": ranks,
+        }
+        save(self.run / "l4.json", proof)
+        with contextlib.redirect_stdout(io.StringIO()):
+            lab.attest(self.run, self.run / "l4.json")
+        record = sb.research_record(self.run, lab.validate_result)
+        self.assertEqual(record["verdict"], "verified_faster")
+        self.assertNotIn("private", str(record))
+        path.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "无效归因"):
+            sb.research_record(self.run, lab.validate_result)
+        ranks["1"] = ranks["0"]
+        (self.run / "attribution.json").write_text(
+            json.dumps({"evidence": proof, "verdict": "verified_faster"})
+        )
+        with self.assertRaisesRegex(ValueError, "独立"):
+            sb.research_record(self.run, lab.validate_result)

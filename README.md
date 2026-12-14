@@ -163,6 +163,38 @@ attest 校验文件摘要与申报值，无法自动判读任意算子的插桩�
 
 engine/、workspaces/、runs/、.locks/、node.local.json、本机虚拟环境与配置均被忽略。`hub/`、`registry/` 与 Skill 参考条目通过 Git 跨服务器同步。分享实验时另存清单和必要证据，先检查日志中的敏感数据。
 
+### 关联 Split-Batch 研发证据
+
+为本机指定独立的 [Split-Batch](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust) 克隆。可用环境变量 `RSI_EVIDENCE_DIR` 覆盖路径。未配置时原有实验和 `explore` 流程不变。
+
+```bash
+python lab.py node init --evidence-dir "$HOME/vllm-ascend-split-batch-hust"
+python lab.py evidence sync
+python lab.py evidence lookup gdn-unpack
+python lab.py explore --phase decode --query gdn-conv-pack
+```
+
+`sync` 在目录不存在时克隆，已有仓库须为干净的目标 main 分支，只允许快进。其余查询离线读取该克隆的 `origin/main` 快照，输出完整提交号和来源链接。`lookup` 支持 Lab ID、目标算子 ID、开关别名或历史文件名（不含扩展名），省略参数可列出全部。映射见 [registry/evidence.json](registry/evidence.json)。核对宿主版本、硬件、形状和负载后再决定是否复测，在候选 review 中说明条件变化。服务标签取自交付索引，研发记录单列，历史结论只适用于原工况。
+
+已完成 `verify` 或 `verify-submission` 的单项实机实验可归档，包括 Token 分歧、性能退化和噪声内结果。仅做过采集、尚未计时、回放和组合实验不适用。若需要归因，先执行 `attest`。逐卡文件默认相对实验目录解析，原归因文件在别处时给以下各命令传入相同的 `--rank-dir`。两张卡必须有各自的文件。
+
+```bash
+python lab.py evidence export d01
+python lab.py evidence check d01
+```
+
+两条命令均在本地复核清单、补丁、单开关配置、逐臂测量和已有归因。在临时目录用已核对 SHA256 的目标索引脚本重建并检查 `INDEX.md`。脚本升级须先审查再更新登记指纹。预览保存在 Lab 忽略的 `.evidence/<sha256>/`，查看输出的 `preview` 文件。导出不改原实验、目标工作树或远端。
+
+**公开发布前必须审阅预览。** 仅在获准对外发布这份记录后，用 GitHub CLI 和目标仓库写权限创建草稿 PR，手动填入核对过的完整摘要。不要把这一步串入自动实验循环。
+
+```bash
+python lab.py evidence pr d01 --confirm-public-sha256 <已核对的摘要>
+```
+
+- PR 只写 `docs/optimization-history/rsi-*.json` 和 `INDEX.md`。公开内容包括双宿主提交、负载、测量统计、逐卡数值摘要和来源指纹。未映射的开关只显示摘要。私有运行编号、Agent 身份原文、路径、补丁内容、日志和原始采集均留本机。
+- `archive_uri` 是清单 SHA256 的内容标识，原件仍由实验节点保存。用本机 `receipt.json` 的运行编号、清单摘要、路径和 PR 提交追溯。合并后重新 `sync` 和 `check`，命中相同内容时返回目标快照的永久链接。新归因会生成新摘要。
+- 本机实验、自复验、独立复验分开登记。结果仅适用于进程内负载，`acceptance_passed` 始终为空。服务验收另按目标规范执行，不改 `ops/` 或 `DELIVERY_INDEX.json`。
+
 ### 查看单机 Agent 能力统计
 
 运行 `python lab.py capabilities` 即可查看本机历史实验，无需先创建任务或执行 `submit`。用 `--agent <id>` 精确筛选 Agent，或用 `--model <名称>` 筛选模型。命令读取本机 `runs_dir`（可用 `RSI_RUNS_DIR` 指定），按实验计划保存的身份归属，旧记录可回退到运行时快照中的身份。填写了观测的诊断优先计给 `diagnosis.meta.json` 中的作者，缺少该文件时计给实验所属 Agent。

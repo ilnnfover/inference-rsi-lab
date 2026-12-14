@@ -12,6 +12,7 @@ import catalog
 import hub
 import lab
 import node
+import split_batch
 from evidence import candidate, digest, save, schedule
 
 
@@ -566,6 +567,8 @@ class MultiAgentSystem(unittest.TestCase):
             own = lab.verify_submission("gdn", run_name="own")
             self.assertEqual(hub.board()["tasks"][0]["stage"], "attest_self")
             self.assertFalse(own["independent"])
+            public = split_batch.research_record(self.runs / "own", lab.validate_result)
+            self.assertEqual(public["provenance"]["verification"], "self")
             lab.attest(self.runs / "own", self._proofs(self.runs / "own", [sub["flag"]])[0])
             with self.assertRaisesRegex(ValueError, "独立"):
                 hub.promote_submission("gdn")
@@ -596,6 +599,8 @@ class MultiAgentSystem(unittest.TestCase):
                 self.assertEqual(catalog.switches(), lab.read(single / "arms.json")["B1"])
             other = lab.verify_submission("gdn", agent="other", run_name="indep")
             self.assertTrue(other["independent"])
+            public = split_batch.research_record(self.runs / "indep", lab.validate_result)
+            self.assertEqual(public["provenance"]["verification"], "independent")
             lab.attest(self.runs / "indep", self._proofs(self.runs / "indep", [sub["flag"]])[0])
             promoted = hub.promote_submission("gdn")["promoted"]
             self.assertEqual(promoted["verification_level"], "independent")
