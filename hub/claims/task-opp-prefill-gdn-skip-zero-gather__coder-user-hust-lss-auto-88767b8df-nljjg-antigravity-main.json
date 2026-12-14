@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-antigravity-main",
+  "task_id": "task-opp-prefill-gdn-skip-zero-gather",
+  "mode": "solo",
+  "owner": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "approach": "gdn-prefill-fused-triton",
+  "workspace": "ws-gdn-prefill",
+  "devices": "0,1",
+  "status": "active",
+  "claimed_at": "2026-12-14T15:16:43.217558+00:00",
+  "updated_at": "2026-12-14T15:16:43.217558+00:00",
+  "expires_at": "2026-12-14T21:16:43.217558+00:00",
+  "transferred_from": null,
+  "transferred_to": null,
+  "handoff_history": [],
+  "note": ""
+}

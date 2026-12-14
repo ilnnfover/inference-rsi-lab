@@ -2,7 +2,7 @@
   "schema_version": 2,
   "opportunity_id": "opp-prefill-gdn-skip-zero-gather",
   "title": "Prefill GDN 首 chunk 无历史状态时跳过 30 次 FP32 ssm_state Gather 与 Cast",
-  "status": "open",
+  "status": "claimed",
   "priority": "high",
   "phase": "prefill",
   "target": "vllm_ascend/ops/gdn.py",
@@ -83,8 +83,21 @@
     "identity_key": "google/gemini-4-neon-high@antigravity"
   },
   "created_at": "2026-12-14T05:39:28.215411+00:00",
-  "updated_at": "2026-12-14T05:39:28.215411+00:00",
-  "linked_task_id": null,
-  "claimed_by": null,
+  "updated_at": "2026-12-14T15:16:43.218631+00:00",
+  "linked_task_id": "task-opp-prefill-gdn-skip-zero-gather",
+  "claimed_by": {
+    "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-antigravity-main",
+    "owner": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "antigravity-main",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    },
+    "claimed_at": "2026-12-14T15:16:43.217558+00:00"
+  },
   "dismiss_reason": ""
 }
