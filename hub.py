@@ -683,6 +683,20 @@ def verification_lease(submission_id, owner, *, hours=6, remote="origin", hub_ro
             raise release_err
 
 
+def _new_claim_id(base, tid, requested, default):
+    """Never reuse the file of a prior lease, including on transfer back to a previous owner."""
+    cid = node.sanitize_id(requested or default, "claim_id")
+    path = base / "claims" / f"{tid}__{cid}.json"
+    if not path.exists():
+        return cid
+    existing = _read_json(path)
+    if existing["status"] == "active" and not is_claim_expired(existing):
+        raise ValueError(f"认领记录已存在且活跃: {cid}")
+    if requested:
+        raise ValueError(f"认领编号已有历史记录，请换新编号: {cid}")
+    return f"{cid[:47]}-{uuid.uuid4().hex[:16]}"
+
+
 def claim_task(
     task_id,
     *,
@@ -744,15 +758,13 @@ def claim_task(
         if dup:
             raise ValueError(f"模式 B 任务 {task_id} 已有相同思路 {approach!r}，请区分实现方案")
 
-    cid = node.sanitize_id(
-        claim_id or f"{author['node_id']}-{author['agent_id']}",
-        "claim_id",
-    )
+    if not claim_id and any(
+        (c["owner"]["node_id"], c["owner"]["agent_id"]) == (author["node_id"], author["agent_id"])
+        for c in active
+    ):
+        raise ValueError("认领记录已存在且活跃，请续期或明确指定另一思路的认领编号")
+    cid = _new_claim_id(base, task["task_id"], claim_id, f"{author['node_id']}-{author['agent_id']}")
     path = base / "claims" / f"{task['task_id']}__{cid}.json"
-    if path.exists():
-        existing = _read_json(path)
-        if existing["status"] == "active" and not is_claim_expired(existing):
-            raise ValueError(f"认领记录已存在且活跃: {cid}")
     now_dt = dt.datetime.now(dt.timezone.utc)
     expires_at = (now_dt + dt.timedelta(hours=lease_hours)).isoformat()
     record = {
@@ -871,14 +883,8 @@ def transfer_claim(
     if (dst_owner["node_id"], dst_owner["agent_id"]) == (src["owner"]["node_id"], src["owner"]["agent_id"]):
         raise ValueError("转交目标与当前认领者身份相同；如需延长租约请使用 `task renew`")
 
-    dst_id = node.sanitize_id(to_claim_id or f"{to_node}-{to_agent}", "to_claim_id")
-    if dst_id == src_id:
-        raise ValueError("目标 claim_id 不能与源 claim_id 相同")
+    dst_id = _new_claim_id(base, tid, to_claim_id, f"{to_node}-{to_agent}")
     dst_path = base / "claims" / f"{tid}__{dst_id}.json"
-    if dst_path.exists():
-        existing_dst = _read_json(dst_path)
-        if existing_dst["status"] == "active" and not is_claim_expired(existing_dst):
-            raise ValueError(f"目标认领记录已存在且活跃: {dst_id}")
 
     now_dt = dt.datetime.now(dt.timezone.utc)
     now_iso = now_dt.isoformat()
@@ -1031,6 +1037,8 @@ def update_claim(task_id, claim_id, *, status, author=None, note="", hub_root=No
     author = author or node.identity()
     if any(record["owner"][k] != author[k] for k in ("node_id", "agent_id")):
         raise ValueError(f"认领 {cid} 不属于当前节点和 Agent")
+    if record["status"] != "active":
+        raise ValueError(f"认领已结束，保留原记录: {cid}")
     record["status"] = status
     record["updated_at"] = node.utc_now()
     if note:
@@ -1624,8 +1632,10 @@ def evaluate_submission(sub, records, task, *, allow_self=False):
             level = "self"
         if any(v["independent"] and not v.get("attribution_verdict") for v in strong):
             stage = "attest"
-        elif self_confirmed and task.get("promoted_submission") == sub["submission_id"]:
-            stage = "self_verified"
+        elif self_confirmed:
+            stage = "self_verified" if task.get("promoted_submission") == sub["submission_id"] else "promote_self"
+        elif any(not v.get("attribution_verdict") for v in strong):
+            stage = "attest_self"
         else:
             stage = "retest" if independent else "verify"
     primary = sub["workload"]["primary"]
@@ -2623,6 +2633,21 @@ def list_notes(hub_root=None, *, kind=None, phase=None, target=None, query=None)
     return items
 
 
+def _screening(sub):
+    result = sub.get("dev_result") or {}
+    if not result:
+        return None
+    primary = sub["workload"]["primary"]
+    noise = (result.get("noise") or {}).get(primary)
+    gain = (result.get("gains") or {}).get(primary)
+    return {
+        "verdict": result["verdict"], "primary": primary, "gain": gain, "noise": noise,
+        "sign_test_p": result.get("sign_test_p"),
+        "advice": "收益在噪声带内，先排查同机干扰和基线波动，再决定是否复测"
+        if result["verdict"] == "within_noise" else None,
+    }
+
+
 def board(hub_root=None):
     """Situational awareness across all servers, opportunities, tasks, claims, conflicts, and Mode C queue."""
     base = Path(hub_root) if hub_root else HUB
@@ -2659,8 +2684,9 @@ def board(hub_root=None):
         if sid in leases:
             stage = "verifying"
         stages[sid] = stage
-        actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage})
-        if stage == "verify":
+        screening = _screening(s)
+        actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage, "screening": screening})
+        if stage in ("verify", "attest_self", "promote_self"):
             pending_independent.append(
                 {
                     "submission_id": sid,
@@ -2669,11 +2695,19 @@ def board(hub_root=None):
                     "approach": s["approach"],
                     "flag": s["flag"],
                     "author": f"{s['author']['node_id']}/{s['author']['agent_id']}",
+                    "stage": stage,
+                    "screening": screening,
                     "phase": s["phase"],
                     "dev_verdict": s["dev_result"]["verdict"] if s.get("dev_result") else "pre_verify",
                 }
             )
 
+    releases = {}
+    for claim in claims:
+        if claim["status"] in ("released", "abandoned"):
+            tid = claim["task_id"]
+            if tid not in releases or _parse_ts(claim["updated_at"]) > _parse_ts(releases[tid]["updated_at"]):
+                releases[tid] = {k: claim.get(k) for k in ("claim_id", "status", "updated_at", "note")}
     task_summaries = []
     for t in tasks:
         tid = t["task_id"]
@@ -2698,6 +2732,7 @@ def board(hub_root=None):
                 "mode": t["mode"],
                 "status": t["status"],
                 "stage": stage,
+                "last_release": releases.get(tid) if stage in ("claim", "takeover") else None,
                 "phase": t["phase"],
                 "target": t["target"],
                 "workload_locked": t.get("workload_locked", False),
@@ -2818,7 +2853,9 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
             }
         )
     for stage, action, detail in (
-        ("verify", "verify-submission", "待独立复验"),
+        ("verify", "verify-submission", "可独立复验或同身份自复验，先检查初筛噪声"),
+        ("attest_self", "attest", "自复验信号达标，在原节点补充双卡归因"),
+        ("promote_self", "task promote --allow-self", "可显式自晋升，仅计自复验，仍可独立复验"),
         ("retest", "verify-submission", "信号不足，换新 run 复测"),
         ("attest", "attest", "在复验机器补充双卡归因"),
         ("promote", "task promote", "复核后可晋升"),
@@ -2828,7 +2865,10 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
         ids = [a["submission_id"] for a in overview["submission_actions"]
                if a["stage"] == stage and (a["task_id"] in task_ids or a["submission_id"] in sub_ids)]
         if ids:
-            next_actions.append({"mode": "C", "stage": stage, "action": action, "detail": detail, "items": ids})
+            screening = {a["submission_id"]: a["screening"] for a in overview["submission_actions"]
+                         if a["submission_id"] in ids and a["screening"]}
+            next_actions.append({"mode": "C", "stage": stage, "action": action, "detail": detail,
+                                 "items": ids, "screening": screening})
     competing = [x for x in overview["tasks"] if x["mode"] == "competitive" and x["status"] in ("open", "active")]
     if competing:
         next_actions.append(
@@ -2858,6 +2898,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
                 "action": "task claim",
                 "detail": f"有 {len(unclaimed)} 个任务无人认领（默认跨机原子抢锁）",
                 "items": [x["task_id"] for x in unclaimed],
+                "last_releases": {x["task_id"]: x["last_release"] for x in unclaimed if x["last_release"]},
             }
         )
 

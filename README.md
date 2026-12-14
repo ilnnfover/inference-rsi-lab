@@ -328,3 +328,10 @@ python lab.py verify-submission sub-on-v2 --workspace review-v2 --devices 0,1
 ```
 
 请将 `base-v2` / `review-v2` 保持为**干净的只读基准工作区**（用于创建任务、`verify-submission`、`combine` 与 `advance-baseline --from-workspace`）；每个具体开发任务先用 `checkout-baseline v2 --workspace <ws-task>` 建出独立开发工作区，再执行 `task claim --workspace <ws-task>`、修改源码、`profile`、`check`、`verify` 与 `submit`，避免工作树变脏影响后续组合与基线升级。重建按父版本顺序应用补丁，核对源码树、引擎提交、宿主和开关，版本不符时停止。不同基线的未合入候选在 `inventory` 中会以 `implemented: "other_baseline"` 标出。要发布下一版，在 `advance-baseline` 中加 `--from-workspace base-v2 --workspace base-v3 --share v3`。回退时重新选择旧工作区或用新工作区重建旧版本；省略 `--workspace` 即可回到仓库原始研发基线。
+
+### 单 Agent 的下一步判断
+
+- 接手任务前查 `board` 的 `last_release` 或 `explore` 的 `last_releases`，确认上一次暂缓的原因是否仍成立。默认重新认领会分配新编号。续期、释放和转交请使用最新返回的 `claim_id`，显式指定已有编号会被拒绝。
+- 查看 `screening` 中同一主指标的 `gain` 和 `noise`，两者均以比例表示。若收益在噪声带内，先检查基线波动、卡组占用和同机干扰，再决定是否复验。初筛结果原样保留。
+- `next` 对组数不足或符号检验未达阈值的信号提示 `retest`。新建独立轮次，预先固定至少五组、每臂至少三轮，禁止按结果追加组数。强自复验信号在看板上标记为 `attest_self`，完成归因后可按 `promote_self` 的提示显式执行 `task promote <id> --allow-self`。独立复验入口和计分口径保持不变。
+- `attest` 与 `advance-baseline` 要求两个 rank 各自提供独立文件，路径相对于归因 JSON 所在目录，不允许目录外路径或重复引用同一文件。校验文件和摘要后仍须人工核对各卡的采集来源、调用次数与回退。

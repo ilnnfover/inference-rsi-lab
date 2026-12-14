@@ -841,6 +841,8 @@ def _preflight_verification(
             raise ValueError(
                 f"竞争任务 {task['task_id']} 已锁定 Workload，禁止覆盖 --rounds（锁定值 {wl['rounds']}）"
             )
+    # Validate actual overrides before creating a lease, run or workspace, even for solo tasks.
+    wl = hub.confirmation(wl, {"blocks": blocks, "rounds": rounds})
     verifier = node.identity(NODE_CFG, agent=agent)
     default = f"v-{verifier['node_id']}-{verifier['agent_id']}-{submission_id}"
     if len(default) > 64:
@@ -879,8 +881,8 @@ def verify_submission(
     workspace = Path(tempfile.mkdtemp(prefix=f"verify-{verify_id[:40]}-", dir=root))
     try:
         ws_engine = node.prepare_workspace(workspace.name, pin, cfg=NODE_CFG, seed_repo=ENGINE)
-        chosen_blocks = blocks if blocks is not None else wl["blocks"]
-        chosen_rounds = rounds if rounds is not None else wl["rounds"]
+        chosen_blocks = wl["blocks"]
+        chosen_rounds = wl["rounds"]
         chosen_devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
         plan = {
             "mode": "live",

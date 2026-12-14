@@ -61,13 +61,23 @@ class LocalProgress(unittest.TestCase):
         self.assertIn("profile d1-retry", interrupted["command"])
         self.assertIn("--input-len 32", interrupted["command"])
 
+    def test_screen_does_not_request_premature_attribution(self):
+        for blocks, p in ((2, 0.25), (5, 0.1875)):
+            hub._write_atomic(self.run / "plan.json", dict(self.plan, blocks=blocks))
+            hub._write_atomic(self.run / "result.json", {"verdict": "review_signal", "sign_test_p": p})
+            hub._write_atomic(self.run / "manifest.json", evidence_files(self.run))
+            row = self.status()
+            self.assertEqual(row["stage"], "retest")
+            self.assertIsNone(row["command"])
+            self.assertFalse(row["needs_npu"])
+
     def test_list_and_verification_record(self):
         other = self.runs / "d2"
         other.mkdir()
         save(other / "plan.json", self.plan)
         self.assertEqual([r["run"] for r in json.loads(self.cli("next"))], ["d1", "d2"])
-        hub._write_atomic(self.run / "plan.json", dict(self.plan, verification_of="s1"))
-        save(self.run / "result.json", {"verdict": "review_signal"})
+        hub._write_atomic(self.run / "plan.json", dict(self.plan, verification_of="s1", blocks=5))
+        save(self.run / "result.json", {"verdict": "review_signal", "sign_test_p": 0.03125})
         save(self.run / "manifest.json", evidence_files(self.run))
         self.assertEqual(self.status()["stage"], "attest")
         record = {"submission_id": "s1", "run_id": "d1", "manifest_sha256": digest(self.run / "manifest.json"),

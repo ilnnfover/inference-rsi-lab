@@ -335,16 +335,32 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
     if set(record["ranks"]) != {"0", "1"}:
         raise ValueError("需要两卡证据")
     hit = True
+    files = set()
     for r in record["ranks"].values():
+        if not isinstance(r.get("file"), str) or not r["file"]:
+            raise ValueError("无效逐卡文件名")
+        relative = Path(r["file"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("逐卡文件须位于归因目录内")
+        # Historical statistics may only have the saved paths. At intake also detect aliases.
+        identity = relative
+        if evidence_dir is not None:
+            base = Path(evidence_dir).resolve()
+            path = (base / relative).resolve(strict=True)
+            if not path.is_relative_to(base) or not path.is_file() or digest(path) != r["sha256"]:
+                raise ValueError("无效归因证据")
+            stat = path.stat()
+            identity = (stat.st_dev, stat.st_ino)
+        if identity in files:
+            raise ValueError("两卡必须使用独立的逐卡文件")
+        files.add(identity)
         if (
             not isinstance(r["shape"], list)
             or not r["shape"]
             or any(type(v) is not int or v < 1 for v in r["shape"])
             or any(type(r[k]) is not int or r[k] < 0 for k in ("expected", "B0", "B1", "fallback"))
             or r["expected"] == 0
-            or not r["file"]
             or not r["sha256"]
-            or (evidence_dir is not None and digest(evidence_dir / r["file"]) != r["sha256"])
         ):
             raise ValueError("无效归因证据")
         if r["B1"]:

@@ -435,6 +435,60 @@ class MultiAgentSystem(unittest.TestCase):
         hub._write_atomic(self.hub_root / "tasks/solo.json", dict(task, status="closed"))
         self.assertFalse(hub.explore()["suggested_next_actions"])
 
+    def test_reclaim_preserves_release_context_and_lock(self):
+        self._use_local_lab()
+        hub.create_task("solo", title="gdn", phase="decode")
+        first = hub.claim_task("solo")
+        cid = first["claim_id"]
+        hub.update_claim("solo", cid, status="released", note="prior result within noise")
+        row, = hub.board()["tasks"]
+        self.assertEqual(row["last_release"]["claim_id"], cid)
+        action, = hub.explore()["suggested_next_actions"]
+        self.assertEqual(action["last_releases"]["solo"]["note"], "prior result within noise")
+        self.assertFalse(hub.explore(phase="prefill")["suggested_next_actions"])
+        with self.assertRaisesRegex(ValueError, "历史"):
+            hub.claim_task("solo", claim_id=cid)
+        second = hub.claim_task("solo")
+        self.assertNotEqual(second["claim_id"], cid)
+        self.assertEqual(hub.get_task_lock("solo")["claim_id"], second["claim_id"])
+        self.assertFalse(hub.explore()["suggested_next_actions"])
+        with self.assertRaisesRegex(ValueError, "活跃"):
+            hub.claim_task("solo")
+        with self.assertRaisesRegex(ValueError, "已结束"):
+            hub.update_claim("solo", cid, status="abandoned")
+        self.assertEqual(len(hub.list_claims("solo")), 2)
+        hub.update_claim("solo", second["claim_id"], status="abandoned", note="new reason")
+        self.assertEqual(hub.board()["tasks"][0]["last_release"]["note"], "new reason")
+
+    def test_unlocked_confirmation_rejects_invalid_overrides_before_allocating(self):
+        self._use_local_lab()
+        self._candidate("gdn")
+        with patch.object(hub, "verification_lease") as lease, patch.object(node, "prepare_workspace") as prepare:
+            for option, value in (("--blocks", "2"), ("--rounds", "1")):
+                with self.assertRaises(ValueError):
+                    lab._dispatch_hub(["verify-submission", "gdn", "--run", "bad", option, value])
+            lease.assert_not_called()
+            prepare.assert_not_called()
+            self.assertFalse((self.runs / "bad").exists())
+        wl = lab._preflight_verification("gdn", blocks=6, rounds=9)[4]
+        self.assertEqual((wl["blocks"], wl["rounds"]), (6, 9))
+
+    def test_noisy_screen_is_visible_without_claiming_a_gain(self):
+        self._use_local_lab()
+        hub.create_task("noise", title="noise", phase="decode", target="ops/gdn.py")
+        hub.claim_task("noise", author=node.identity(self.node_cfg))
+        self._make_dev_run("noise", lab.ENGINE, "qwen35_noise", "ops/gdn.py", "fuse", "# noise",
+                           with_verified_result=True, tpot_b1=0.995)
+        lab.submit_run("noise", task_id="noise", submission_id="nz")
+        row, = hub.board()["mode_c_verification_queue"]
+        screen = row["screening"]
+        self.assertEqual(screen["verdict"], "within_noise")
+        self.assertLess(screen["gain"], screen["noise"])
+        self.assertIn("噪声", screen["advice"])
+        action, = hub.explore()["suggested_next_actions"]
+        self.assertEqual(action["screening"]["nz"], screen)
+        self.assertEqual(action["stage"], "verify")
+
     def test_combination_rejects_mismatched_workload(self):
         self._use_local_lab()
         for name, batch in (("moe", 1), ("gdn", 2)):
@@ -475,10 +529,12 @@ class MultiAgentSystem(unittest.TestCase):
         evidence = []
         for flag in flags:
             path = run / f"{flag}.json"
+            for rank in ("0", "1"):
+                (run / f"{flag}-{rank}.csv").write_text(f"synthetic {flag} rank {rank}")
             ranks = {
                 r: {
-                    "file": "R0.jsonl",
-                    "sha256": digest(run / "R0.jsonl"),
+                    "file": f"{flag}-{r}.csv",
+                    "sha256": digest(run / f"{flag}-{r}.csv"),
                     "shape": [1],
                     "expected": 1,
                     "B0": 0,
@@ -509,9 +565,14 @@ class MultiAgentSystem(unittest.TestCase):
         ):
             own = lab.verify_submission("gdn", run_name="own")
             self.assertFalse(own["independent"])
+            self.assertEqual(hub.board()["tasks"][0]["stage"], "attest_self")
             lab.attest(self.runs / "own", self._proofs(self.runs / "own", [sub["flag"]])[0])
             with self.assertRaisesRegex(ValueError, "独立"):
                 hub.promote_submission("gdn")
+            action, = hub.explore()["suggested_next_actions"]
+            self.assertEqual(action["stage"], "promote_self")
+            self.assertIn("--allow-self", action["action"])
+            self.assertEqual(len(hub.board()["mode_c_verification_queue"]), 1)
             registered = hub.promote_submission("gdn", allow_self=True)["promoted"]
             self.assertEqual(registered["verification_level"], "self")
             self.assertIsNone(registered["performance_verified"])
