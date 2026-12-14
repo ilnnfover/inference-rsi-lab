@@ -128,6 +128,60 @@ class Capture(unittest.TestCase):
                 lab.main()
             self.assertFalse((Path(root) / "long").exists())
 
+    def test_decode_releases_devices_before_analysis(self):
+        with tempfile.TemporaryDirectory() as root:
+            locks = Path(root) / "locks"
+            events = []
+
+            def capture(*args):
+                self.assertEqual(set(lab.node.inspect_locks(locks)), {"0", "1"})
+                events.append("capture")
+
+            def analyze(*args):
+                with lab.node.acquire_devices(["0", "1"], {"run": "other"}, locks):
+                    events.append("analysis")
+
+            with (
+                patch.object(lab, "RUNS", Path(root)),
+                patch.dict(lab.NODE_CFG, locks_dir=str(locks)),
+                patch.object(lab, "execute", capture),
+                patch.object(lab, "handoff", analyze),
+                patch.object(lab.analyst, "diagnose", analyze),
+                patch.object(lab.analyst, "discover", analyze),
+                patch.object(lab, "snapshot", return_value={}),
+                patch.object(lab.catalog, "audit", return_value=[]),
+                patch.object(lab, "git", return_value=b""),
+            ):
+                for name, lengths in [("single", ["32"]), ("multi", ["32", "128"])]:
+                    events.clear()
+                    argv = ["lab.py", "profile", name, "--phase", "decode", "--devices", "0,1",
+                            "--msagent", "--discover", "--kv-lens", *lengths]
+                    with patch("sys.argv", argv):
+                        lab.main()
+                    self.assertEqual(events, ["capture"] * len(lengths) + ["analysis"] * 3 * len(lengths))
+
+    def test_sweep_finishes_other_lengths_after_diagnosis_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            locks = Path(root) / "locks"
+            argv = ["lab.py", "profile", "d", "--phase", "decode", "--kv-lens", "16", "32", "--msagent"]
+            with (
+                patch.object(lab, "RUNS", Path(root)),
+                patch.dict(lab.NODE_CFG, locks_dir=str(locks)),
+                patch.object(lab, "execute"),
+                patch.object(lab, "handoff"),
+                patch.object(lab.analyst, "diagnose", side_effect=[ValueError("model"), None]) as diagnose,
+                patch.object(lab, "snapshot", return_value={}),
+                patch.object(lab.catalog, "audit", return_value=[]),
+                patch.object(lab, "git", return_value=b""),
+                patch("sys.argv", argv),
+                self.assertRaisesRegex(ValueError, "model"),
+            ):
+                lab.main()
+            self.assertEqual(diagnose.call_count, 2)
+            self.assertTrue((Path(root) / "d-kv16/failures.jsonl").exists())
+            self.assertTrue((Path(root) / "d-kv32/inputs.json").exists())
+            self.assertFalse(lab.node.inspect_locks(locks))
+
     def test_profiler_start_and_stop_are_inside_the_same_cohort(self):
         calls = []
 

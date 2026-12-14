@@ -500,6 +500,61 @@ class MultiAgentSystem(unittest.TestCase):
             evidence.append(path)
         return evidence
 
+    def test_single_self_promotion_upgrade_and_late_failure(self):
+        self._use_local_lab()
+        sub = self._candidate("gdn")
+        with (
+            patch.object(lab, "doctor", return_value={"extensions": {}}),
+            patch.object(lab, "execute", self._simulate),
+        ):
+            own = lab.verify_submission("gdn", run_name="own")
+            self.assertFalse(own["independent"])
+            lab.attest(self.runs / "own", self._proofs(self.runs / "own", [sub["flag"]])[0])
+            with self.assertRaisesRegex(ValueError, "独立"):
+                hub.promote_submission("gdn")
+            registered = hub.promote_submission("gdn", allow_self=True)["promoted"]
+            self.assertEqual(registered["verification_level"], "self")
+            self.assertIsNone(registered["performance_verified"])
+            row, = hub.compare_task("gdn")["leaderboard"]
+            self.assertEqual((row["stage"], row["gain_samples"]), ("self_verified", 0))
+            profile, = hub.agent_capability_profiles(agent=self.node_cfg["agent_id"])["profiles"]
+            self.assertEqual(profile["solution_design"]["verified_faster"], 0)
+            lab.combine(["gdn"], "single")
+            single = self.runs / "single"
+            proofs = self._proofs(single, [sub["flag"]])
+            with self.assertRaisesRegex(ValueError, "独立"):
+                lab.advance_baseline(single, "shared", proofs, confirm=True, share="v1")
+            with self.assertRaisesRegex(ValueError, "归因"):
+                lab.advance_baseline(single, "missing", [], confirm=True)
+            local = lab.advance_baseline(single, "solo-baseline", proofs, confirm=True)
+            self.assertEqual(local["enabled"], ["gdn"])
+            with self.assertRaises(FileExistsError):
+                lab.advance_baseline(single, "solo-baseline", proofs, confirm=True)
+            with patch.object(lab, "ENGINE"), patch.object(catalog, "REGISTRY", self.registry):
+                lab._select_workspace("solo-baseline")
+                self.assertEqual(catalog.switches(), lab.read(single / "arms.json")["B1"])
+            other = lab.verify_submission("gdn", agent="other", run_name="indep")
+            self.assertTrue(other["independent"])
+            lab.attest(self.runs / "indep", self._proofs(self.runs / "indep", [sub["flag"]])[0])
+            promoted = hub.promote_submission("gdn")["promoted"]
+            self.assertEqual(promoted["verification_level"], "independent")
+            self.assertEqual(promoted["verifications"], ["own", "indep"])
+            self.assertTrue(promoted["performance_verified"])
+            hub.promote_submission("gdn")
+            self.assertEqual(catalog.read("local"), [promoted])
+            lab._combination(["gdn"], self.hub_root)
+            lab.combine(["gdn"], "confirmed")
+            run = self.runs / "confirmed"
+            proof = self._proofs(run, [sub["flag"]])
+            shared = lab.advance_baseline(run, "shared", proof, confirm=True, share="v1")
+            self.assertEqual(lab.checkout_baseline("v1", "rebuilt")["development"], shared["development"])
+            self._verification(sub, "later", hit="correctness_failed")
+            with self.assertRaisesRegex(ValueError, "失败"):
+                hub.promote_submission("gdn", allow_self=True)
+            with self.assertRaisesRegex(ValueError, "失败"):
+                lab._combination(["gdn"], self.hub_root)
+            self.assertEqual(catalog.read("local"), [promoted])
+
     def test_combination_and_explicit_local_baseline(self):
         self._use_local_lab()
         # Give the two independent config edits disjoint Git context.

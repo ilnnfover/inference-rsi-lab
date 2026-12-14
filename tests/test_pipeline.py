@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import json
 import tempfile
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import analyst
 import catalog
 import lab
+import worker
 from alignment import align, scheduler_anchor
 from evidence import digest, save
 
@@ -195,6 +197,36 @@ class Pipeline(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.execute(self.root, "R0", dict(plan, devices="5,6"), source=self.root / "clean")
 
+    def test_worker_timing_separates_warmup_and_measured_rounds(self):
+        class FakeEngine:
+            async def generate(self, prompt, params, ident):
+                yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1])])
+
+            def shutdown(self, timeout):
+                pass
+
+        modules = {
+            "vllm": SimpleNamespace(SamplingParams=SimpleNamespace),
+            "vllm.engine.arg_utils": SimpleNamespace(AsyncEngineArgs=SimpleNamespace),
+            "vllm.sampling_params": SimpleNamespace(RequestOutputKind=SimpleNamespace(CUMULATIVE=1)),
+            "vllm.v1.engine.async_llm": SimpleNamespace(
+                AsyncLLM=SimpleNamespace(from_engine_args=lambda args: FakeEngine())
+            ),
+        }
+        save(self.root / "plan.json", {"batch": 1, "input_len": 1, "output_len": 1, "engine": {}, "rounds": 3})
+        save(self.root / "R0.settings.json", {"env": {}, "additional_config": {}})
+        paths = {"ASCEND_QWEN_SOURCE": str(self.root), "ASCEND_VLLM_HOST": str(self.root)}
+        with (
+            patch.dict("os.environ", paths, clear=True),
+            patch.dict("sys.modules", modules),
+            patch("worker.importlib.util.find_spec", return_value=SimpleNamespace(origin=self.root / "pkg")),
+            patch("worker.time.perf_counter", side_effect=range(100)),
+        ):
+            asyncio.run(worker.run(self.root, "R0"))
+        timing = lab.read(self.root / "R0.timing.json")
+        self.assertEqual(timing, {"engine_init_s": 1, "warmup_s": 6, "measurement_s": 12.0, "rounds": 3})
+        self.assertEqual(len((self.root / "R0.jsonl").read_text().splitlines()), 3)
+
     def test_real_runner_environment(self):
         arms = {
             name: catalog.switches("VLLM_HUST_GDN_DECODE_PREPROCESS", name == "B1") for name in ("B0", "B1")
@@ -211,6 +243,7 @@ class Pipeline(unittest.TestCase):
             run.return_value.returncode = 0
             for label in ("AA1", "00-1-B1"):
                 lab.execute(self.root, label, {"devices": "0,1"})
+                self.assertGreaterEqual(lab.read(self.root / f"{label}.command.json")["process_s"], 0)
                 env = run.call_args.kwargs["env"]
                 self.assertNotIn("VLLM_HUST_GMM_ROUTE_TRACE_DIR", env)
                 self.assertEqual(env["VLLM_HUST_GDN_DECODE_PREPROCESS"], "0" if label == "AA1" else "1")

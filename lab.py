@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -17,6 +18,7 @@ import analyst
 import catalog
 import hub
 import node
+import progress
 import report as report_mod
 from alignment import validate_capture
 from evidence import (
@@ -184,13 +186,7 @@ def _parse_tp2_devices(devices_str):
     return devices
 
 
-def execute(run, arm, plan, *, source=None, engine=None):
-    devices = _parse_tp2_devices(plan["devices"])
-    active_engine = Path(engine) if engine else ENGINE
-    is_ref = arm in ("R0", "R1")
-    if is_ref != (source is not None) or (is_ref and source.resolve() == active_engine.resolve()):
-        raise ValueError("无补丁对照必须独立加载")
-    source = source or active_engine
+def runtime_env(plan, source):
     env = dict(
         os.environ,
         ASCEND_QWEN_SOURCE=str(source),
@@ -202,6 +198,17 @@ def execute(run, arm, plan, *, source=None, engine=None):
     for key in list(env):
         if key.startswith("VLLM_HUST_"):
             del env[key]
+    return env
+
+
+def execute(run, arm, plan, *, source=None, engine=None):
+    devices = _parse_tp2_devices(plan["devices"])
+    active_engine = Path(engine) if engine else ENGINE
+    is_ref = arm in ("R0", "R1")
+    if is_ref != (source is not None) or (is_ref and source.resolve() == active_engine.resolve()):
+        raise ValueError("无补丁对照必须独立加载")
+    source = source or active_engine
+    env = runtime_env(plan, source)
     settings = (
         plan["baseline"]
         if arm == "profile" or is_ref
@@ -231,7 +238,9 @@ def execute(run, arm, plan, *, source=None, engine=None):
                 or (mapping and not set(devices) <= mapping.keys())
             ):
                 raise RuntimeError(f"NPU 不可用，请检查 {log.name}")
+            launched = time.perf_counter()
             proc = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
+            elapsed = time.perf_counter() - launched
         save(
             run / (arm + ".command.json"),
             {
@@ -239,6 +248,7 @@ def execute(run, arm, plan, *, source=None, engine=None):
                 "start": start,
                 "end": now(),
                 "exit_code": proc.returncode,
+                "process_s": elapsed,
                 "source": str(source),
                 "source_kind": "clean" if is_ref or arm == "profile" else "candidate",
                 "commit": plan.get("environment", {}).get("commit"),
@@ -251,7 +261,16 @@ def execute(run, arm, plan, *, source=None, engine=None):
 def handoff(run, raw, csv_only):
     if raw == run / "raw":
         anchors = {str(i): read(raw / f"anchors-{i}.json") for i in range(2)}
-        validate_capture(read(run / "plan.json"), anchors)
+        plan = read(run / "plan.json")
+        validate_capture(plan, anchors)
+        if len(list(raw.rglob("op_statistic.csv"))) < 2:
+            env = runtime_env(plan, ENGINE)
+            env.update(plan["baseline"]["env"])
+            with (run / "export.log").open("x") as log:
+                subprocess.run(
+                    ["bash", str(ROOT / "launch.sh"), str(run), "export"],
+                    env=env, stdout=log, stderr=subprocess.STDOUT, check=True,
+                )
         save(
             raw / "step_map.json",
             {
@@ -275,7 +294,7 @@ def engine_config():
     return cfg
 
 
-def start(run, args):
+def start(run, args, *, capture_only=False):
     replay = args.cmd == "demo"
     phase = "prefill" if replay else args.phase
     default_in = 1024 if phase == "prefill" else getattr(args, "kv_len", 1024)
@@ -361,14 +380,19 @@ def start(run, args):
             exp_owner["sweep"] = plan["sweep"]
         with node.acquire_devices(_parse_tp2_devices(plan["devices"]), exp_owner, NODE_CFG["locks_dir"]):
             execute(run, "profile", plan)
-        handoff(run, raw, args.csv)
-        inputs = evidence_files(run)
-        save(run / "inputs.json", {k: v for k, v in inputs.items() if k != "diagnosis.json"})
-        save(
-            run / "change.json",
-            dict.fromkeys(["flag", "action", "review", "change", "test"], "") | {"numerical_passed": None},
-        )
-        print("按 AGENTS.md 完成诊断、填写候选并运行 check，研发测试后运行 verify", run.name)
+        if not capture_only:
+            complete_profile(run, args.csv)
+
+
+def complete_profile(run, csv_only):
+    handoff(run, run / "raw", csv_only)
+    inputs = evidence_files(run)
+    save(run / "inputs.json", {k: v for k, v in inputs.items() if k != "diagnosis.json"})
+    save(
+        run / "change.json",
+        dict.fromkeys(["flag", "action", "review", "change", "test"], "") | {"numerical_passed": None},
+    )
+    print("按 AGENTS.md 完成诊断、填写候选并运行 check，研发测试后运行 verify", run.name)
 
 
 def proposal(run):
@@ -377,7 +401,7 @@ def proposal(run):
     validate_files(run, inputs)
     if any(p.is_file() and p.relative_to(run).as_posix() not in inputs for p in (run / "raw").rglob("*")):
         raise ValueError("原始采集目录出现新增证据")
-    if plan["mode"] != "live" or (run / "arms.json").exists():
+    if plan["mode"] != "live" or progress.measurement_started(run):
         raise ValueError("需要未执行的实机轮次")
     alignment = read(run / "alignment.json")
     if alignment["status"] != "anchored" or not any(
@@ -431,24 +455,11 @@ def verify(run):
     if bool(patch) == (change["action"] == "reuse"):
         raise ValueError("复用要求空补丁，新实现或增强需要实际补丁")
 
-    (run / "candidate.patch").write_bytes(patch)
-    arms = {
-        "reference": plan["baseline"],
-        "B0": catalog.switches(flag, False),
-        "B1": catalog.switches(flag, True),
-    }
-    save(run / "arms.json", arms)
+    if plan["order"] != schedule(plan["blocks"]):
+        raise ValueError("缺少未打补丁的基线测量，请重新采集")
     frozen = {
-        n: digest(run / n)
-        for n in [
-            "plan.json",
-            "diagnosis.json",
-            "change.json",
-            "review.json",
-            "arms.json",
-            "inputs.json",
-            "candidate.patch",
-        ]
+        name: digest(run / name)
+        for name in ("plan.json", "diagnosis.json", "change.json", "review.json", "inputs.json")
     }
 
     def check():
@@ -459,8 +470,6 @@ def verify(run):
         ):
             raise ValueError("环境或补丁发生变化，终止配对")
 
-    if plan["order"] != schedule(plan["blocks"]):
-        raise ValueError("缺少未打补丁的基线测量，请重新采集")
     exp_owner = {
         "node_id": plan.get("node", {}).get("node_id", NODE_CFG["node_id"]),
         "agent_id": plan.get("node", {}).get("agent_id", NODE_CFG["agent_id"]),
@@ -468,11 +477,22 @@ def verify(run):
         "scope": "experiment",
         "stage": "verify",
     }
-    check()
     with (
         node.acquire_devices(_parse_tp2_devices(plan["devices"]), exp_owner, NODE_CFG["locks_dir"]),
         reference_source(plan) as source,
     ):
+        if progress.measurement_started(run) or read(run / "plan.json") != plan:
+            raise ValueError("实验已开始或计划已变化")
+        check()
+        (run / "candidate.patch").write_bytes(patch)
+        arms = {
+            "reference": plan["baseline"],
+            "B0": catalog.switches(flag, False),
+            "B1": catalog.switches(flag, True),
+        }
+        save(run / "arms.json", arms)
+        frozen["arms.json"] = digest(run / "arms.json")
+        frozen["candidate.patch"] = digest(run / "candidate.patch")
         for label in plan["order"]:
             if label in ("R0", "R1"):
                 execute(run, label, plan, source=source)
@@ -545,23 +565,26 @@ def _measure_candidate(run, plan, ws_engine, patch):
     return validate_result(run)
 
 
-def _combination(ids, hub_root):
-    if len(set(ids)) != len(ids) or len(ids) < 2:
-        raise ValueError("需要至少两个不同的提交")
+def _combination(ids, hub_root, *, local_only=False):
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("需要至少一个提交，且不得重复")
     pin = catalog.read("baseline")
     local = {x["id"]: x for x in catalog.read("local")}
     parts, patches, used = [], [], set()
     workload = None
     for sid in ids:
-        sub, task, passed, path = hub.promotion_evidence(sid, hub_root)
         item = local.get(sid, {})
+        allow_self = local_only and len(ids) == 1
+        sub, task, passed, path = hub.promotion_evidence(sid, hub_root, allow_self=allow_self)
+        independent = [v for v in passed if v["independent"]]
+        passed = independent or [v for v in passed if v["verifier"]["node_id"] == NODE_CFG["node_id"]]
         flag = sub["flag"]
         if (task.get("promoted_submission") != sid or not item.get("patch_only")
                 or item.get("submission_id") != sid or item.get("workload_sha256") != sub["workload_sha256"]
                 or item.get("patch_sha256") != sub["patch_sha256"] or item["flags"] != [flag]
                 or sub["base_commit"] != pin["development"] or sub["host_commit"] != pin["host"]
                 or not any(v["verify_id"] in item["verifications"] for v in passed)):
-            raise ValueError(f"{sid} 未晋升或基线、独立复验负载不匹配")
+            raise ValueError(f"{sid} 未晋升或基线、复验证据不匹配")
         if workload is not None and hub.scenario(workload) != hub.scenario(sub["workload"]):
             raise ValueError("组合必须使用相同 Workload 场景")
         # Freeze a single conservative protocol for this new experiment.
@@ -596,7 +619,7 @@ def _apply_combination(engine, parts, patches):
 
 
 def combine(ids, run_name, devices=None, *, hub_root=None):
-    parts, patches, wl = _combination(ids, hub_root)
+    parts, patches, wl = _combination(ids, hub_root, local_only=True)
     run = RUNS / node.sanitize_id(run_name, "run")
     run.mkdir(parents=True, exist_ok=False)
     flags = [p["flag"] for p in parts]
@@ -626,7 +649,9 @@ def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub
         raise ValueError("需人工确认 --confirm")
     result = validate_result(run)
     plan = read(run / "plan.json")
-    parts, _, wl = _combination([p["id"] for p in plan.get("combination", [])], hub_root)
+    parts, _, wl = _combination(
+        [p["id"] for p in plan.get("combination", [])], hub_root, local_only=share is None
+    )
     flags = [p["flag"] for p in parts]
     arms = read(run / "arms.json")
     if (plan["combination"] != parts or hub.workload_sha256(plan) != hub.workload_sha256(wl)
@@ -688,7 +713,9 @@ def _install_layer(engine, entry, overlay, hub_root):
     if (entry["parent"] != pin.get("version") or entry["base_commit"] != pin["development"]
             or entry["host"] != pin["host"]):
         raise ValueError("共享基线父版本或宿主不匹配")
-    parts, patches, _ = _combination([p["id"] for p in entry["parts"]], hub_root)
+    parts, patches, _ = _combination(
+        [p["id"] for p in entry["parts"]], hub_root, local_only=entry["version"] is None
+    )
     if parts != entry["parts"]:
         raise ValueError("组合提交与共享基线不一致")
     patch = _apply_combination(engine, parts, patches)
@@ -774,11 +801,12 @@ def _select_workspace(workspace):
             raise ValueError("工作区版本与共享清单不匹配")
         # Include newer promotions made on this version without changing enabled switches.
         local = read(overlay / "local.json")
-        known = {item["id"] for item in local}
-        additions = [item for item in catalog.read("local") if item["id"] not in known
-                     and item.get("base_commit") == pin["development"] and item.get("patch_only")]
-        if additions:
-            hub._write_atomic(overlay / "local.json", local + additions)
+        merged = {item["id"]: item for item in local}
+        for item in catalog.read("local"):
+            if item.get("base_commit") == pin["development"] and item.get("patch_only"):
+                merged[item["id"]] = item
+        if list(merged.values()) != local:
+            hub._write_atomic(overlay / "local.json", list(merged.values()))
     catalog.REGISTRY = overlay
     if pin.get("version") and hub.canonical_sha256(catalog.switches()) != recipe["switches_sha256"]:
         raise ValueError("工作区开关与共享基线不一致")
@@ -1431,7 +1459,7 @@ def _dispatch_hub(argv):
     p_sub.add_argument("--takeaways", default="", help="给后续 Agent 的可迁移经验与延伸思路")
     p_sub.add_argument("--limitations", default="", help="已知局限与未覆盖工况")
 
-    combo = sub.add_parser("combine", help="隔离验证多个已晋升方案")
+    combo = sub.add_parser("combine", help="隔离验证一个或多个已晋升方案")
     combo.add_argument("ids", nargs="+")
     combo.add_argument("--run", required=True)
     combo.add_argument("--devices")
@@ -1952,6 +1980,7 @@ def main():
         "cmd",
         choices=[
             "demo",
+            "next",
             "analyze",
             "profile",
             "verify",
@@ -1969,6 +1998,7 @@ def main():
     parser.add_argument("--phase", choices=["prefill", "decode"], default="prefill")
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--draft", action="store_true", help="learn 仅生成本地复盘草稿")
     parser.add_argument("--rule", help="已复核的诊断建议")
     parser.add_argument("--profile-rounds", type=int, help="Prefill 采集请求批次，默认 5")
     parser.add_argument("--input-len", type=int, help="Prefill 输入长度（默认 1024）；Decode 可替代单档 --kv-lens")
@@ -1993,6 +2023,14 @@ def main():
     parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
     args = parser.parse_args()
+    if args.draft:
+        if args.cmd != "learn" or args.share_note or args.rule or not args.name:
+            parser.error("本机复盘草稿仅使用 learn <编号> --draft")
+        print(progress.draft_lesson(RUNS / node.sanitize_id(args.name, "run")))
+        return
+    if args.cmd == "next":
+        _print_json(progress.next_runs(RUNS, args.name, NODE_CFG["locks_dir"], hub.list_verifications()))
+        return
     if args.workspace:
         _select_workspace(args.workspace)
     if args.cmd in ("doctor", "inventory"):
@@ -2066,14 +2104,26 @@ def main():
                 "scope": "experiment_sweep",
                 "stage": "profile",
             }
+            captured = []
+            errors = []
             with node.acquire_devices(_parse_tp2_devices(sweep_devices), sweep_owner, NODE_CFG["locks_dir"]):
                 for name, n in runs:
-                    dispatch(
-                        parser,
-                        argparse.Namespace(
-                            **(vars(args) | {"kv_len": n, "input_len": n, "name": name, "sweep": args.name})
-                        ),
-                    )
+                    run = RUNS / name
+                    run.mkdir(parents=True, exist_ok=False)
+                    print(run, flush=True)
+                    single = argparse.Namespace(**(vars(args) | {"input_len": n, "name": name, "sweep": args.name}))
+                    with record_failure(run, "profile", errors):
+                        start(run, single, capture_only=True)
+                        captured.append(run)
+                    if errors:
+                        break
+            # Complete successful captures even if a later length or model call failed.
+            for run in captured:
+                with record_failure(run, "profile", errors):
+                    complete_profile(run, args.csv)
+                    run_analysis_agents(run, args)
+            if errors:
+                raise errors[0]
             return
         args.input_len = 1024 if args.input_len is None else args.input_len
         args.output_len = 1 if args.output_len is None else args.output_len
@@ -2111,7 +2161,7 @@ def dispatch(parser, args):
             parser.error("已有该编号，请使用新编号以保留原始记录")
         run.mkdir(parents=True, exist_ok=False)
     print(run, flush=True)
-    try:
+    with record_failure(run, args.cmd):
         if args.cmd == "diagnose":
             analyst.diagnose(run, ENGINE)
         elif args.cmd == "analyze":
@@ -2122,21 +2172,33 @@ def dispatch(parser, args):
             verify(run)
         else:
             start(run, args)
-        if args.msagent:
-            analyst.diagnose(run, ENGINE)
-        if getattr(args, "discover", False):
-            analyst.discover(run, ENGINE)
+        run_analysis_agents(run, args)
+
+
+def run_analysis_agents(run, args):
+    if args.msagent:
+        analyst.diagnose(run, ENGINE)
+    if args.discover:
+        analyst.discover(run, ENGINE)
+
+
+@contextmanager
+def record_failure(run, stage, errors=None):
+    try:
+        yield
     except Exception as e:
         log = "post-failures.jsonl" if (run / "manifest.json").exists() else "failures.jsonl"
         with (run / log).open("a") as out:
             print(
                 json.dumps(
-                    {"time": now(), "stage": args.cmd, "error": str(e), "status": "invalid_experiment"},
+                    {"time": now(), "stage": stage, "error": str(e), "status": "invalid_experiment"},
                     ensure_ascii=False,
                 ),
                 file=out,
             )
-        raise
+        if errors is None:
+            raise
+        errors.append(e)
 
 
 if __name__ == "__main__":
