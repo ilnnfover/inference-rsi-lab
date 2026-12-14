@@ -227,6 +227,75 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(timing, {"engine_init_s": 1, "warmup_s": 6, "measurement_s": 12.0, "rounds": 3})
         self.assertEqual(len((self.root / "R0.jsonl").read_text().splitlines()), 3)
 
+    def test_worker_batch_sync_enqueues_all_requests_while_paused(self):
+        events = []
+
+        class FakeCollector:
+            def __init__(self, ident):
+                self.ident = ident
+                self.items = [
+                    SimpleNamespace(outputs=[SimpleNamespace(token_ids=[11])], finished=False),
+                    SimpleNamespace(outputs=[SimpleNamespace(token_ids=[11, 22])], finished=True),
+                ]
+
+            def get_nowait(self):
+                return self.items.pop(0) if self.items else None
+
+            async def get(self):
+                return self.items.pop(0)
+
+        class FakeBatchEngine:
+            async def pause_generation(self, *, mode="abort", clear_cache=True):
+                events.append(("pause", mode, clear_cache))
+
+            async def add_request(self, ident, prompt, params):
+                events.append(("add", ident))
+                return FakeCollector(ident)
+
+            async def resume_generation(self):
+                events.append(("resume",))
+
+            def shutdown(self, timeout):
+                pass
+
+        modules = {
+            "vllm": SimpleNamespace(SamplingParams=SimpleNamespace),
+            "vllm.engine.arg_utils": SimpleNamespace(AsyncEngineArgs=SimpleNamespace),
+            "vllm.sampling_params": SimpleNamespace(RequestOutputKind=SimpleNamespace(CUMULATIVE=1)),
+            "vllm.v1.engine.async_llm": SimpleNamespace(
+                AsyncLLM=SimpleNamespace(from_engine_args=lambda args: FakeBatchEngine())
+            ),
+        }
+        save(self.root / "plan.json", {"batch": 3, "input_len": 2, "output_len": 2, "engine": {}, "rounds": 1})
+        save(self.root / "R0.settings.json", {"env": {}, "additional_config": {}})
+        paths = {"ASCEND_QWEN_SOURCE": str(self.root), "ASCEND_VLLM_HOST": str(self.root)}
+        with (
+            patch.dict("os.environ", paths, clear=True),
+            patch.dict("sys.modules", modules),
+            patch("worker.importlib.util.find_spec", return_value=SimpleNamespace(origin=self.root / "pkg")),
+            patch("worker.time.perf_counter", side_effect=range(100)),
+        ):
+            asyncio.run(worker.run(self.root, "R0"))
+        # Warmup (-1) and round 0 both pause -> enqueue all 3 in order -> resume.
+        self.assertEqual(
+            events,
+            [
+                ("pause", "keep", False),
+                ("add", "-1-0"),
+                ("add", "-1-1"),
+                ("add", "-1-2"),
+                ("resume",),
+                ("pause", "keep", False),
+                ("add", "0-0"),
+                ("add", "0-1"),
+                ("add", "0-2"),
+                ("resume",),
+            ],
+        )
+        rows = [json.loads(line) for line in (self.root / "R0.jsonl").read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([r["tokens"] for r in rows[0]["requests"]], [[11, 22]] * 3)
+
     def test_real_runner_environment(self):
         arms = {
             name: catalog.switches("VLLM_HUST_GDN_DECODE_PREPROCESS", name == "B1") for name in ("B0", "B1")

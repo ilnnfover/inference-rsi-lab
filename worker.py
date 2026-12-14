@@ -72,10 +72,48 @@ async def run(folder, arm):
             raise ValueError("返回长度异常")
         return {"tokens": list(tokens), "ttft_s": first, "e2e_s": time.perf_counter() - start}
 
+    async def consume(collector, start):
+        first = None
+        tokens = []
+        finished = False
+        while not finished:
+            output = collector.get_nowait() or await collector.get()
+            finished = bool(getattr(output, "finished", False))
+            outputs = getattr(output, "outputs", None)
+            if outputs:
+                tokens = outputs[0].token_ids
+                if tokens and first is None:
+                    first = time.perf_counter() - start
+        if first is None or len(tokens) != plan["output_len"]:
+            raise ValueError("返回长度异常")
+        return {"tokens": list(tokens), "ttft_s": first, "e2e_s": time.perf_counter() - start}
+
     async def measure(i):
         inputs = prompts(plan, i)
-        start = time.perf_counter()
-        rows = await asyncio.gather(*(request(p, f"{i}-{j}") for j, p in enumerate(inputs)))
+        if len(inputs) > 1 and all(
+            hasattr(engine, attr) for attr in ("pause_generation", "add_request", "resume_generation")
+        ):
+            # Pause scheduler before enqueueing a multi-request batch so every
+            # request lands in the waiting queue in exact order before step 0,
+            # eliminating chunked-prefill arrival races across runs/arms.
+            await engine.pause_generation(mode="keep", clear_cache=False)
+            resumed = False
+            try:
+                collectors = [
+                    await engine.add_request(f"{i}-{j}", {"prompt_token_ids": p}, params)
+                    for j, p in enumerate(inputs)
+                ]
+                start = time.perf_counter()
+                await engine.resume_generation()
+                resumed = True
+            except BaseException:
+                if not resumed:
+                    await engine.resume_generation()
+                raise
+            rows = await asyncio.gather(*(consume(q, start) for q in collectors))
+        else:
+            start = time.perf_counter()
+            rows = await asyncio.gather(*(request(p, f"{i}-{j}") for j, p in enumerate(inputs)))
         elapsed = time.perf_counter() - start
         if i >= 0:
             timing["measurement_s"] += elapsed

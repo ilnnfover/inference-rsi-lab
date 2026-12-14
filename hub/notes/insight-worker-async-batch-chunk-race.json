@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "note_id": "insight-worker-async-batch-chunk-race",
+  "kind": "insight",
+  "phase": "both",
+  "target": "worker.py",
+  "task_id": "",
+  "run_id": "",
+  "title": "worker.py 并发 add_request 到达竞态导致分块 Prefill 切分抖动与假性 patch_tokens（已改为 pause/enqueue/resume 同步入队）",
+  "body": "r-gdn-pre-02（零补丁空改动，R0 vs AA0 配置完全相同）在 AA0 第 0 轮报 patch_tokens（9/32 请求分歧）。核对 r-gdn-pre-02 R0 与 r-gdn-pre-01 R0 的 7 轮基线输出发现 100% 因果对应：凡两轮按 TTFT 分组的 prefill chunk 切分相同（[1,1,7,8,8,7] 或 [1,7,8,8,8]），7 轮中 5 轮 0/32 分歧（2048 token 完全一致）；凡切分因 asyncio.gather 到达微秒级竞态发生偏移（[1,1,7,8,8,7] vs [1,7,8,8,8]），即产生 9-12/32 分歧（BF16 GEMM 批次维度变化 1 ULP 在随机 token prompt 上翻转 greedy argmax）。已修复 worker.py：多请求轮次先 pause_generation(mode=keep, clear_cache=False) 顺序 add_request 全部请求后再 resume_generation()，消除到达竞态并确保每轮/每臂固定 [8,8,8,8] 切分。",
+  "tags": [
+    "chunked-prefill",
+    "determinism",
+    "rsi",
+    "token-mismatch",
+    "worker"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-14T07:22:22.218348+00:00"
+}
