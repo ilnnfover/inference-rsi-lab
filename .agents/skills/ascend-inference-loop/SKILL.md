@@ -5,6 +5,8 @@ description: 用双卡 Ascend Profiling 证据驱动 vllm-ascend 单开关诊断
 
 在 inference-rsi-lab 按 AGENTS.md 协作。开轮前先执行 `python lab.py sync --pull`、`python lab.py board` 与 `python lab.py explore`，检索 `registry/`、`hub/` 与 `references/` 中与阶段、算子或失败类型相符的条目，避免重复踩坑。
 
+已配置证据仓库时，先运行 `python lab.py evidence sync`，从 `explore` 的 `split_batch` 查看交付状态和历史工况。复测时在 review 说明环境、负载或实现差异。完成实机单项验证与所需归因后，运行 `python lab.py evidence export <run>` 和 `python lab.py evidence check <run>` 生成并复核本机预览。目标仓库公开，禁止自动发布。只有用户明确授权公开该记录，才按 README 核对摘要并创建草稿 PR。保留失败结果，不回填服务或 MOD 标签。
+
 1. **隔离、身份与轻量机会认领**：按服务器初始化 `node.local.json`（`lab.py node init --model-provider ... --model-name ... --agent-harness ...` 声明真实模型身份），同机多 Agent 各自使用独立 `--workspace` 与不同的空闲 TP2 逻辑设备组（实验级 `fcntl.flock` 全程锁卡）。Profiling Agent 用 `lab.py opp discover <run>`（或 `profile --discover`）自动将多个去重优化机会**连同原始 Workload**发布至机会池（不共享原始 Profiling 文件）；认领 Agent 执行 `lab.py opp claim <opp_id>` 后，在本机用 `lab.py profile --task <tid> --use-task-workload` 自主完成采集、实现与验证。`opp claim`、`task claim`、`task transfer` **默认跨机原子推送**。每次状态变更后按 `AGENTS.md §2` 立即同步远端。
 2. **基线与查重**：先用 `doctor`、`inventory` 核对源码、依赖、已有方法和开关别名。区分源码实现、`patch_only` 已晋升候选、配置开启、实机命中和收益。查 `registry/rejected.json` 与 `hub/notes/` 中的 `dead_end`。优先复用已有路径，修改代码前在干净工作区用 `check` 冻结候选。
 3. **采集与诊断**：阅读 `profile.json`、`alignment.json` 和原始证据。用 `diagnose` 调用 msAgent，核实同一逻辑步的两卡计算、未重叠通信和空闲。按原始 prompt 边界和调度区间区分阶段，Decode 核对实际 KV 范围、连续窗口与推测 token，逐长度单独报告。先查前序计算依赖再看通信带宽。

@@ -1,0 +1,14 @@
+{
+  "repository": "vLLM-HUST/vllm-ascend-split-batch-hust",
+  "branch": "main",
+  "index_script_sha256": "caa1165b6c23d3f448f61a0eecdb186f691e193e7ed2000c6d084c1c9bc61874",
+  "operator_mapping": {
+    "gdn-decode-preprocess": "gdn_decode_preprocess",
+    "gdn-unpack": "gdn_split_fusion",
+    "gdn-output-norm": "gdn_output_norm_fusion",
+    "gdn-split-ba": "gdn_split_ba",
+    "gdn-merge-inproj": "gdn_merge_inproj",
+    "gdn-conv-pack": "gdn_conv_pack",
+    "moe-epilogue": "moe_epilogue"
+  }
+}

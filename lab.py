@@ -20,6 +20,7 @@ import hub
 import node
 import progress
 import report as report_mod
+import split_batch
 from alignment import validate_capture
 from evidence import (
     analyze,
@@ -61,6 +62,7 @@ HUB_COMMANDS = {
     "note",
     "board",
     "explore",
+    "evidence",
     "sync",
 }
 
@@ -1233,6 +1235,7 @@ def _dispatch_hub(argv):
     p_ninit.add_argument("--model-path")
     p_ninit.add_argument("--mcp-python")
     p_ninit.add_argument("--runs-dir")
+    p_ninit.add_argument("--evidence-dir")
     p_ninit.add_argument("--workspaces-dir")
     p_ninit.add_argument("--locks-dir")
     p_ninit.add_argument("--vllm-plugins")
@@ -1518,6 +1521,7 @@ def _dispatch_hub(argv):
 
     sub.add_parser("board", help="多服务器/多 Agent 全局研发看板（含模式A/B/C待办队列）")
 
+    split_batch.add_parser(sub)
     p_exp = sub.add_parser("explore", help="统一探索共享优化空间（上游/本地/死胡同/提交/经验）")
     p_exp.add_argument("--phase", choices=["prefill", "decode"])
     p_exp.add_argument("--target")
@@ -1549,6 +1553,7 @@ def _dispatch_hub(argv):
                     "model_path",
                     "mcp_python",
                     "runs_dir",
+                    "evidence_dir",
                     "workspaces_dir",
                     "locks_dir",
                     "vllm_plugins",
@@ -1922,7 +1927,13 @@ def _dispatch_hub(argv):
     elif args.cmd == "board":
         _print_json(hub.board())
     elif args.cmd == "explore":
-        _print_json(hub.explore(skill_dir=SKILL, phase=args.phase, target=args.target, query=args.query))
+        filters = {"phase": args.phase, "target": args.target, "query": args.query}
+        data = hub.explore(skill_dir=SKILL, **filters)
+        if NODE_CFG.get("evidence_dir"):
+            data["split_batch"] = split_batch.lookup(*split_batch.checkout(NODE_CFG), **filters)
+        _print_json(data)
+    elif args.cmd == "evidence":
+        _print_json(split_batch.dispatch(args, NODE_CFG, RUNS, validate_result))
     elif args.cmd == "sync":
         if not args.no_fetch:
             subprocess.run(["git", "-C", ROOT, "fetch", "origin"], check=True)

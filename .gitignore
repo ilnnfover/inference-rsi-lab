@@ -11,3 +11,4 @@ __pycache__/
 /.msagent-venv/
 /.engine-*/
 /.msagent/
+/.evidence/

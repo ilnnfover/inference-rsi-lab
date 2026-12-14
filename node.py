@@ -27,6 +27,7 @@ DEFAULTS = {
     "model_path": "",
     "mcp_python": "/root/.venvs/msprof-mcp/bin/python",
     "runs_dir": str(ROOT / "runs"),
+    "evidence_dir": "",
     "workspaces_dir": str(ROOT / "workspaces"),
     "locks_dir": str(ROOT / ".locks"),
     "vllm_plugins": DEFAULT_PLUGINS,
@@ -46,6 +47,7 @@ ENV_MAP = {
     "model_path": "RSI_MODEL_PATH",
     "mcp_python": "MSPROF_PYTHON",
     "runs_dir": "RSI_RUNS_DIR",
+    "evidence_dir": "RSI_EVIDENCE_DIR",
     "workspaces_dir": "RSI_WORKSPACES_DIR",
     "locks_dir": "RSI_LOCKS_DIR",
     "vllm_plugins": "RSI_VLLM_PLUGINS",
@@ -168,8 +170,12 @@ def resolve_mcp_python(cfg=None, root=ROOT):
     if explicit:
         return Path(explicit)
     configured = Path(cfg["mcp_python"])
-    if configured.is_file():
-        return configured
+    try:
+        if configured.is_file():
+            return configured
+    except PermissionError:
+        # The default profiler environment may live under another user's home.
+        pass
     return Path(root) / ".msagent-venv/bin/python"
 
 

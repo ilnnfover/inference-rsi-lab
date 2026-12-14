@@ -1,0 +1,418 @@
+"""Read Split-Batch history and prepare public, in-process research records."""
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+import hub
+import node
+from evidence import assess_attribution, digest, save, schedule
+
+ROOT = Path(__file__).resolve().parent
+CONFIG = json.loads((ROOT / "registry/evidence.json").read_text())
+UPSTREAM = json.loads((ROOT / "registry/upstream.json").read_text())
+REPO = CONFIG["repository"]
+BRANCH = CONFIG["branch"]
+URL = f"https://github.com/{REPO}"
+HISTORY = "docs/optimization-history"
+CACHE = ROOT / ".evidence"
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+
+def checkout(config, *, sync=False):
+    if not config.get("evidence_dir"):
+        raise ValueError("请配置 RSI_EVIDENCE_DIR 或 node.local.json 的 evidence_dir")
+    root = Path(config["evidence_dir"]).expanduser().resolve()
+    if sync and not root.exists():
+        subprocess.run(
+            ["git", "clone", "--branch", BRANCH, "--single-branch", URL + ".git", root], check=True
+        )
+    if not (root / ".git").exists():
+        raise ValueError("缺少 Split-Batch 克隆，请先执行 evidence sync")
+    origin = git(root, "remote", "get-url", "origin").removesuffix(".git")
+    if origin not in (URL, f"git@github.com:{REPO}"):
+        raise ValueError("Split-Batch origin 不匹配")
+    if sync:
+        if git(root, "branch", "--show-current") != BRANCH or git(root, "status", "--porcelain"):
+            raise ValueError("同步需要干净的 Split-Batch main 工作区")
+        git(root, "fetch", "origin", f"refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}")
+        git(root, "merge", "--ff-only", f"origin/{BRANCH}")
+    # Never interpret edits in the user's working tree as published evidence.
+    return root, git(root, "rev-parse", "--verify", f"refs/remotes/origin/{BRANCH}")
+
+
+def lookup(root, commit, key=None, *, phase=None, target=None, query=None):
+    def read(path):
+        return json.loads(git(root, "show", f"{commit}:{path}"))
+
+    delivery = read("DELIVERY_INDEX.json")
+    ops = {op["id"]: op for op in delivery["operators"]}
+    items = []
+    for entry in UPSTREAM:
+        name = CONFIG["operator_mapping"].get(entry["id"])
+        if not name or (key and key not in (entry["id"], name, *entry["flags"])):
+            continue
+        op = ops.get(name)
+        path = f"ops/{name}/evidence.json"
+        if (
+            not op
+            or op["evidence"] != path
+            or not any(op["gate_env"] == f"{flag}=1" for flag in entry["flags"])
+        ):
+            raise ValueError(f"交付索引与算子门控不匹配 {name}")
+        if phase and entry["phase"] not in (phase, "both"):
+            continue
+        if target and target.casefold() not in entry["target"].casefold():
+            continue
+        evidence = read(path)
+        if evidence.get("operator_name", name) != name:
+            raise ValueError(f"交付证据算子不匹配 {name}")
+        env = evidence.get("environment", {})
+        item = {
+            "id": entry["id"],
+            "operator": name,
+            "flags": entry["flags"],
+            "target": entry["target"],
+            "serving_status": op["serving_status"],
+            "l3_numerical_guard": op.get("l3_numerical_guard"),
+            "environment": {
+                k: env.get(k) for k in ("device", "model", "dtype", "vllm_version", "vllm_ascend_version")
+            },
+            "shape_facts": evidence.get("shape_facts"),
+            "source": f"{URL}/blob/{commit}/{path}",
+        }
+        if not query or query.casefold() in json.dumps(item, ensure_ascii=False).casefold():
+            items.append(item)
+
+    history = []
+    for path in git(root, "ls-tree", "--name-only", commit, HISTORY + "/").splitlines():
+        if not path.endswith(".json"):
+            continue
+        row = read(path)
+        summary = {
+            k: row.get(k)
+            for k in (
+                "candidate",
+                "operator",
+                "scope",
+                "status",
+                "host_commits",
+                "workload",
+                "workload_sha256",
+                "decision",
+                "verdict",
+                "performance_verdict",
+                "manifest_sha256",
+                "measurement",
+            )
+            if k in row
+        }
+        if (
+            key
+            and key not in (Path(path).stem, row.get("candidate"), row.get("operator"))
+            and not any(item["operator"] == row.get("operator") for item in items)
+        ):
+            continue
+        if phase and (row.get("workload") or {}).get("phase") not in (None, phase):
+            continue
+        if target and not any(item["operator"] == row.get("operator") for item in items):
+            continue
+        summary["source"] = f"{URL}/blob/{commit}/{path}"
+        if (
+            not query
+            or query.casefold() in json.dumps(summary, ensure_ascii=False).casefold()
+            or any(item["operator"] == row.get("operator") for item in items)
+        ):
+            history.append(summary)
+    return {"repository": REPO, "commit": commit, "operators": items, "history": history}
+
+
+def attribution(run, result, flag, rank_dir):
+    path = run / "attribution.json"
+    if path.is_symlink():
+        raise ValueError("归因文件不接受符号链接")
+    if not path.exists():
+        return None
+    saved = json.loads(path.read_bytes())
+    record = saved["evidence"]
+    base = (rank_dir or run).resolve()
+    files = set()
+    for rank in record["ranks"].values():
+        file = (base / rank["file"]).resolve(strict=True)
+        if not file.is_relative_to(base) or not file.is_file():
+            raise ValueError("逐卡文件超出归因目录")
+        files.add((file.stat().st_dev, file.stat().st_ino))
+    if len(files) != 2:
+        raise ValueError("需要两个独立的逐卡文件")
+    verdict, hit = assess_attribution(result, record, digest(run / "manifest.json"), flag, evidence_dir=base)
+    if verdict != saved["verdict"]:
+        raise ValueError("归因复算不一致")
+    ranks = {}
+    for key, rank in record["ranks"].items():
+        ranks[key] = {k: rank[k] for k in ("shape", "expected", "B0", "B1", "fallback", "sha256")}
+        if rank["B1"]:
+            ranks[key]["duration_us"] = float(rank["duration_us"])
+    return {"verdict": verdict, "hit": hit, "ranks": ranks, "sha256": digest(path)}
+
+
+def verification_kind(plan, manifest_sha, proof):
+    sid = plan.get("verification_of")
+    if not sid:
+        return "local"
+    submission, _ = hub.load_submission(sid)
+    matches = [v for v in hub.list_verifications(sid) if v["manifest_sha256"] == manifest_sha]
+    if len(matches) != 1 or matches[0].get("schema_version", 0) < 3:
+        raise ValueError("缺少唯一的复验绑定记录")
+    record = matches[0]
+    hub.validate_verification_record(record, submission)
+    if record.get("attribution_sha256") != (proof and proof["sha256"]):
+        raise ValueError("复验归因摘要不匹配")
+    return "independent" if record["independent"] else "self"
+
+
+def research_record(run, validate_result, rank_dir=None):
+    """Allowlist derived values only. Never copy arbitrary notes, filenames, IDs or engine settings."""
+
+    def read(name):
+        return json.loads((run / name).read_bytes())
+
+    plan = read("plan.json")
+    if plan.get("mode") != "live" or plan.get("combination"):
+        raise ValueError("仅归档实机单项实验")
+    workload = hub.canonical_workload(plan)
+    order = schedule(workload["blocks"])
+    manifest = read("manifest.json")
+    required = {"plan.json", "result.json", "candidate.patch", "arms.json", "change.json", "review.json"}
+    if not required.issubset(manifest) or plan.get("order") != order:
+        raise ValueError("实验清单或测量顺序不完整")
+    result = validate_result(run)
+    last = order.index(result["stopped_at"]) + 1 if "stopped_at" in result else len(order)
+    if any(f"{arm}.jsonl" not in manifest for arm in order[:last]):
+        raise ValueError("逐臂测量缺少清单绑定")
+    change, arms = read("change.json"), read("arms.json")
+    flag = change["flag"]
+    if (
+        read("review.json")["flag"] != flag
+        or change["numerical_passed"] is not True
+        or bool((run / "candidate.patch").stat().st_size) == (change["action"] == "reuse")
+        or plan.get("submission_patch_sha256", manifest["candidate.patch"]) != manifest["candidate.patch"]
+    ):
+        raise ValueError("补丁、数值检查或开关不一致")
+    group, off, on = (
+        ("env", "0", "1") if flag.startswith("VLLM_HUST_") else ("additional_config", False, True)
+    )
+    expected = arms["B0"]
+    reference = arms["reference"]
+    if (
+        reference != plan["baseline"]
+        or reference[group].get(flag, off) != off
+        or expected != {**reference, group: {**reference[group], flag: off}}
+        or arms["B1"] != {**expected, group: {**expected[group], flag: on}}
+    ):
+        raise ValueError("测量未隔离单个开关")
+    env = plan["environment"]
+    hosts = {"vllm": env["host_commit"], "vllm-ascend": env["commit"]}
+    if not all(re.fullmatch("[0-9a-f]{40}", v) for v in hosts.values()):
+        raise ValueError("需要双宿主完整提交")
+    op = next((CONFIG["operator_mapping"].get(x["id"]) for x in UPSTREAM if flag in x["flags"]), None)
+    sha = digest(run / "manifest.json")
+    proof = attribution(run, result, flag, rank_dir)
+    engine = plan.get("engine", {})
+    hardware = plan.get("node", {}).get("hardware_tag", "")
+    # Split-Batch reserves top-level patch_sha256 for an actual checked-in patch.
+    return {
+        "schema": "rsi-research/v1",
+        "candidate": op or "experimental-" + hub.canonical_sha256(flag)[:16],
+        "operator": op,
+        "scope": "in_process_diagnostic",
+        "status": "measured",
+        "verdict": proof["verdict"] if proof else result["verdict"],
+        "acceptance_passed": None,
+        "host_commits": hosts,
+        "environment": {
+            "hardware": hardware if hardware in ("Ascend910B2", "910B2", "Ascend910B", "910B") else None,
+            "dtype": engine.get("dtype") if engine.get("dtype") in ("bfloat16", "float16") else None,
+            "tp": engine.get("tensor_parallel_size")
+            if type(engine.get("tensor_parallel_size")) is int
+            else None,
+            "engine_sha256": hub.canonical_sha256(engine),
+        },
+        "archive_uri": "urn:sha256:" + sha,
+        "manifest_sha256": sha,
+        "workload": workload,
+        "workload_sha256": hub.workload_sha256(workload),
+        "provenance": {
+            "agent_sha256": hub.canonical_sha256(plan.get("node", {})),
+            "environment_sha256": hub.canonical_sha256(env),
+            "patch_sha256": manifest["candidate.patch"],
+            "result_sha256": manifest["result.json"],
+            "arms_sha256": manifest["arms.json"],
+            "verification": verification_kind(plan, sha, proof),
+        },
+        "measurement": {
+            "verdict": result["verdict"],
+            "stopped_at": result.get("stopped_at"),
+            "requests": result["requests"],
+            "token_mismatches": len(result["mismatches"]),
+            "median_b1_over_b0": result.get("median") if "gains" in result else None,
+            "gains": result.get("gains"),
+            "noise": result.get("noise"),
+            "sign_test_p": result.get("sign_test_p"),
+        },
+        "attribution": proof,
+    }
+
+
+def render_index(root, commit, path, payload):
+    """Generate the exact target index without modifying a checkout or running unreviewed scripts."""
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        with tempfile.TemporaryFile() as out:
+            subprocess.run(["git", "-C", root, "archive", commit], stdout=out, check=True)
+            out.seek(0)
+            with tarfile.open(fileobj=out) as archive:
+                archive.extractall(stage, filter="data")
+        script = stage / "tools/operator_tools/experiment_index.py"
+        if digest(script) != CONFIG["index_script_sha256"]:
+            raise ValueError("目标索引工具发生变化，先复核版本")
+        dest = stage / path
+        if dest.exists() and dest.read_bytes() != payload:
+            raise ValueError("目标研发记录存在冲突")
+        dest.write_bytes(payload)
+        for args in (["--write"], []):
+            subprocess.run([sys.executable, "-I", "-B", script, *args], check=True, cwd=stage)
+        return (stage / "INDEX.md").read_text()
+
+
+def api(endpoint, **body):
+    cmd = ["gh", "api", "--hostname", "github.com", f"repos/{REPO}/{endpoint}"]
+    if body:
+        cmd.extend(["--method", "POST", "--input", "-"])
+    return json.loads(subprocess.check_output(cmd, input=hub.canonical_bytes(body) if body else None))
+
+
+def publish(commit, path, payload, index, sha):
+    """Create a new ref on the public base. Never push Lab objects or update an existing ref."""
+    branch = f"openbitfun/rsi-{sha[:24]}"
+    title = f"Archive in-process diagnostic {sha[:12]}"
+    base = api(f"commits/{BRANCH}")
+    if base["sha"] != commit:
+        raise ValueError("证据仓库已更新，请重新 sync、export 和 check")
+    files = {path: payload.decode(), "INDEX.md": index}
+    tree = api(
+        "git/trees",
+        base_tree=base["commit"]["tree"]["sha"],
+        tree=[
+            {"path": name, "mode": "100644", "type": "blob", "content": content}
+            for name, content in files.items()
+        ],
+    )["sha"]
+    refs = api(f"git/matching-refs/heads/{branch}")
+    ref = next((r for r in refs if r["ref"] == f"refs/heads/{branch}"), None)
+    if ref:
+        head = ref["object"]["sha"]
+        existing = api(f"git/commits/{head}")
+        if existing["tree"]["sha"] != tree or [p["sha"] for p in existing["parents"]] != [commit]:
+            raise ValueError("已有同名分支，内容或父提交冲突")
+    else:
+        head = api("git/commits", message=title, tree=tree, parents=[commit])["sha"]
+        api("git/refs", ref=f"refs/heads/{branch}", sha=head)
+    prs = api(f"pulls?state=all&base={BRANCH}&head={REPO.split('/')[0]}:{branch}")
+    pr = (
+        prs[0]
+        if prs
+        else api(
+            "pulls",
+            title=title,
+            head=branch,
+            base=BRANCH,
+            body="仅归档进程内单项研发结果。服务与 MOD 验收状态保持不变。",
+            draft=True,
+        )
+    )
+    if pr["head"]["sha"] != head or pr["base"]["ref"] != BRANCH:
+        raise ValueError("PR 回读不匹配")
+    return {"url": pr["html_url"], "number": pr["number"], "head": head, "state": pr["state"]}
+
+
+def archive(root, commit, run, validate_result, action, *, rank_dir=None, confirm=None):
+    if run.is_symlink() or (run / "manifest.json").is_symlink():
+        raise ValueError("实验目录不接受符号链接")
+    record = research_record(run, validate_result, rank_dir)
+    op = record["operator"]
+    if op:
+        lookup(root, commit, op)
+    payload = (json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+    sha = hashlib.sha256(payload).hexdigest()
+    path = f"{HISTORY}/rsi-{record['candidate']}-{sha[:24]}.json"
+    folder = CACHE / sha
+    preview = folder / Path(path).name
+    receipt = folder / "receipt.json"
+    info = {
+        "repository": REPO,
+        "base": commit,
+        "path": path,
+        "sha256": sha,
+        "run": run.name,
+        "manifest_sha256": record["manifest_sha256"],
+        "preview": str(preview),
+    }
+    if action == "export":
+        folder.mkdir(parents=True, exist_ok=True)
+        if not preview.exists():
+            with preview.open("xb") as stream:
+                stream.write(payload)
+    if preview.is_symlink() or not preview.is_file() or preview.read_bytes() != payload:
+        raise ValueError("预览缺失或已更改，请先导出并核对")
+    index = render_index(root, commit, path, payload)
+    if receipt.exists():
+        previous = json.loads(receipt.read_bytes())
+        if any(previous.get(k) != info[k] for k in ("repository", "path", "sha256", "manifest_sha256")):
+            raise ValueError("归档回执不匹配")
+        info["pr"] = previous["pr"]
+    if git(root, "ls-tree", "--name-only", commit, "--", path):
+        info["archived"] = f"{URL}/blob/{commit}/{path}"
+    elif action == "pr":
+        if confirm != sha:
+            raise ValueError("公开发布需要确认预览的 SHA256")
+        if "pr" not in info:
+            info["pr"] = publish(commit, path, payload, index, sha)
+            save(receipt, info)
+    return info
+
+
+def add_parser(sub):
+    commands = sub.add_parser("evidence", help="Split-Batch 研发证据").add_subparsers(
+        dest="action", required=True
+    )
+    commands.add_parser("sync", help="同步本机证据仓库")
+    commands.add_parser("lookup", help="查询算子或历史记录").add_argument("key", nargs="?")
+    for action in ("export", "check", "pr"):
+        parser = commands.add_parser(action)
+        parser.add_argument("run")
+        parser.add_argument("--rank-dir", type=Path, help="逐卡文件基目录，默认实验目录")
+        if action == "pr":
+            parser.add_argument("--confirm-public-sha256", required=True, help="确认向公开仓库发布预览文件")
+
+
+def dispatch(args, config, runs, validate_result):
+    root, commit = checkout(config, sync=args.action == "sync")
+    if args.action in ("sync", "lookup"):
+        return lookup(root, commit, getattr(args, "key", None))
+    return archive(
+        root,
+        commit,
+        runs / node.sanitize_id(args.run),
+        validate_result,
+        args.action,
+        rank_dir=args.rank_dir,
+        confirm=getattr(args, "confirm_public_sha256", None),
+    )
