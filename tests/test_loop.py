@@ -90,6 +90,16 @@ class Loop(unittest.TestCase):
                 "fallback": 0,
                 "duration_us": 12,
             }
+        (self.run / "alias").symlink_to("rank0.csv")
+        (self.run / "hardlink").hardlink_to(self.run / "rank0.csv")
+        for name in ("rank0.csv", "./rank0.csv", "alias", "hardlink", "../outside"):
+            evidence["ranks"]["1"]["file"] = name
+            bad = self.run / "invalid.json"
+            bad.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(ValueError, "逐卡文件"):
+                lab.attest(self.run, bad)
+            self.assertFalse((self.run / "attribution.json").exists())
+        evidence["ranks"]["1"]["file"] = "rank1.csv"
         save(self.run / "l4.json", evidence)
         lab.attest(self.run, self.run / "l4.json")
         attr = lab.read(self.run / "attribution.json")

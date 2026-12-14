@@ -135,6 +135,7 @@ def snapshot(plan, engine=None, host=None):
     if not weights:
         raise ValueError("缺少模型权重")
     return {
+        **({"local_parent": NODE_CFG["local_parent"]} if NODE_CFG.get("local_parent") else {}),
         "source": str(engine),
         "runtime": doctor(engine=engine, host=host),
         "registry": catalog.fingerprint(),
@@ -788,8 +789,38 @@ def _materialize(workspace, chain, hub_root, *, publish=None, evidence=None):
         catalog.REGISTRY = original
 
 
+@contextmanager
+def local_parent(workspace):
+    """Scope all task and submission state to a verified private parent, for one CLI invocation."""
+    global ENGINE, NODE_CFG
+    previous = ENGINE, NODE_CFG, catalog.REGISTRY, hub.HUB
+    try:
+        engine = node.workspace_engine(workspace, NODE_CFG)
+        overlay = engine / ".git/registry"
+        if not (overlay / "baseline.json").is_file() or not (engine.parent / "baseline-source.json").is_file():
+            raise ValueError("local 需要 advance-baseline 创建的本机父工作区")
+        pin = read(overlay / "baseline.json")
+        source = read(engine.parent / "baseline-source.json")["source"]
+        if (pin.get("version") is not None or source["version"] is not None
+                or pin["development"] != source["development"] or pin["host"] != source["host"]
+                or git(engine, "rev-parse", "HEAD").decode().strip() != pin["development"]
+                or git(HOST, "rev-parse", "HEAD").decode().strip() != pin["host"]):
+            raise ValueError("本机父工作区与来源提交或宿主不一致")
+        ENGINE = engine
+        catalog.REGISTRY = overlay
+        if hub.canonical_sha256(catalog.switches()) != source["switches_sha256"]:
+            raise ValueError("本机父工作区的开关与实测不一致")
+        NODE_CFG = dict(NODE_CFG, local_parent=workspace)
+        hub.HUB = RUNS / ".local-hubs" / workspace / pin["development"]
+        yield
+    finally:
+        ENGINE, NODE_CFG, catalog.REGISTRY, hub.HUB = previous
+
+
 def _select_workspace(workspace):
     global ENGINE
+    if NODE_CFG.get("local_parent") and workspace != NODE_CFG["local_parent"]:
+        raise ValueError("不能切换到其他父工作区")
     ENGINE = node.workspace_engine(workspace, NODE_CFG)
     overlay = ENGINE / ".git/registry"
     if not overlay.is_dir():
@@ -841,6 +872,8 @@ def _preflight_verification(
             raise ValueError(
                 f"竞争任务 {task['task_id']} 已锁定 Workload，禁止覆盖 --rounds（锁定值 {wl['rounds']}）"
             )
+    # Validate actual overrides before creating a lease, run or workspace, even for solo tasks.
+    wl = hub.confirmation(wl, {"blocks": blocks, "rounds": rounds})
     verifier = node.identity(NODE_CFG, agent=agent)
     default = f"v-{verifier['node_id']}-{verifier['agent_id']}-{submission_id}"
     if len(default) > 64:
@@ -879,8 +912,8 @@ def verify_submission(
     workspace = Path(tempfile.mkdtemp(prefix=f"verify-{verify_id[:40]}-", dir=root))
     try:
         ws_engine = node.prepare_workspace(workspace.name, pin, cfg=NODE_CFG, seed_repo=ENGINE)
-        chosen_blocks = blocks if blocks is not None else wl["blocks"]
-        chosen_rounds = rounds if rounds is not None else wl["rounds"]
+        chosen_blocks = wl["blocks"]
+        chosen_rounds = wl["rounds"]
         chosen_devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
         plan = {
             "mode": "live",
@@ -1026,7 +1059,13 @@ def learn(run, rule, *, share_note=False, note_kind="insight", task_id="", agent
     plan = read(run / "plan.json")
     if not rule or not rule.strip() or "\n" in rule:
         raise ValueError("需填写一条复核后的可迁移诊断建议")
-    dest = SKILL / "references" / (run.name + ".md")
+    parent = plan.get("environment", {}).get("local_parent")
+    if parent != NODE_CFG.get("local_parent"):
+        raise ValueError("复盘须在原实验的本机父工作区执行")
+    references = (hub.HUB if parent else SKILL) / "references"
+    if parent:
+        references.mkdir(parents=True, exist_ok=True)
+    dest = references / (run.name + ".md")
     with dest.open("x") as out:
         out.write(summarize(run, plan, result) + "\n复核建议（仅供诊断）\n\n" + rule.strip() + "\n")
     print(dest)
@@ -1057,6 +1096,11 @@ def _attribution_verdict(run, file, result, record, flag):
 
 def attest(run, file, *, hub_root=None):
     """Independent, post-measurement L4 attestation. Never change the original verdict."""
+    plan = read(run / "plan.json") if (run / "plan.json").exists() else {}
+    env = plan.get("environment", {})
+    parent = env.get("local_parent")
+    if parent != NODE_CFG.get("local_parent") or (parent and env["commit"] != catalog.read("baseline")["development"]):
+        raise ValueError("归因须在原实验的本机父工作区执行")
     result = validate_result(run)
     record = read(file)
     change = read(run / "change.json")
@@ -1064,16 +1108,14 @@ def attest(run, file, *, hub_root=None):
         raise ValueError("组合归因请使用 advance-baseline --evidence")
     verdict = _attribution_verdict(run, file, result, record, change["flag"])
     save(run / "attribution.json", {"verdict": verdict, "evidence": record, "acceptance_passed": None})
-    if (run / "plan.json").is_file():
-        plan = read(run / "plan.json")
-        if plan.get("verification_of"):
-            hub.attach_attribution(
-                plan["verification_of"],
-                run.name,
-                verdict,
-                digest(run / "attribution.json"),
-                hub_root=hub_root,
-            )
+    if plan.get("verification_of"):
+        hub.attach_attribution(
+            plan["verification_of"],
+            run.name,
+            verdict,
+            digest(run / "attribution.json"),
+            hub_root=hub_root,
+        )
     print(verdict)
 
 
@@ -1105,7 +1147,16 @@ def submit_run(
     if pin.get("version") and (git(active_engine, "rev-parse", "HEAD").decode().strip() != pin["development"]
                                or plan.get("environment", {}).get("commit") != pin["development"]):
         raise ValueError("工作区与实验的共享基线不一致")
-    if plan.get("combination") or ((active_engine / ".git/registry").is_dir() and not pin.get("version")):
+    private = NODE_CFG.get("local_parent")
+    if private:
+        env = plan["environment"]
+        if (active_engine != ENGINE or env.get("local_parent") != private or env["commit"] != pin["development"]
+                or env["host_commit"] != pin["host"] or plan.get("baseline") != catalog.switches()
+                or Path(hub_root or hub.HUB) != RUNS / ".local-hubs" / private / pin["development"]):
+            raise ValueError("本机实验与父工作区或隔离 Hub 不匹配")
+    private_run = plan.get("environment", {}).get("local_parent")
+    private_engine = (active_engine / ".git/registry").is_dir() and not pin.get("version")
+    if plan.get("combination") or (not private and (private_run or private_engine)):
         raise ValueError("组合和本机研发基线实验不能作为原始基线单项提交")
     change = read(run / "change.json")
     author = node.identity(
@@ -1528,6 +1579,17 @@ def _dispatch_hub(argv):
     p_sync.add_argument("--no-fetch", action="store_true")
 
     args = parser.parse_args(argv)
+    if NODE_CFG.get("local_parent"):
+        if args.cmd == "evidence" and args.action not in ("lookup", "export", "check"):
+            raise ValueError("本机父工作区仅支持离线证据操作")
+        if args.cmd == "task" and args.action not in (
+            "create", "claim", "list", "show", "renew", "release", "compare", "promote"
+        ):
+            raise ValueError("本机父工作区不支持该任务操作")
+        if args.cmd == "verify-submission" or (args.cmd == "task" and args.action == "claim"):
+            args.local_only = True
+        if getattr(args, "share", None) or getattr(args, "merged", False):
+            raise ValueError("本机私有基线不能发布共享版本或标记已合入")
     if args.cmd == "advance-baseline" and args.from_workspace:
         _select_workspace(args.from_workspace)
     elif args.cmd in ("task", "opp", "verify-submission", "submit", "combine") and getattr(args, "workspace", None):
@@ -1942,8 +2004,22 @@ def _dispatch_hub(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in HUB_COMMANDS:
-        _dispatch_hub(sys.argv[1:])
+    argv = sys.argv[1:]
+    if argv[:1] == ["local"]:
+        if len(argv) < 3 or argv[2] not in (
+            "task", "submit", "verify-submission", "combine", "advance-baseline", "board", "explore",
+            "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "capabilities", "report",
+            "next", "learn", "evidence",
+        ):
+            raise ValueError("用法：lab.py local <本机父工作区> <实验命令>，不支持远端操作")
+        with local_parent(argv[1]):
+            return _main(argv[2:])
+    return _main(argv)
+
+
+def _main(argv):
+    if argv and argv[0] in HUB_COMMANDS:
+        _dispatch_hub(argv)
         return
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1993,7 +2069,7 @@ def main():
     parser.add_argument("--use-task-workload", action="store_true", help="profile 时直接套用 --task 锁定的 Workload 参数")
     parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.draft:
         if args.cmd != "learn" or args.share_note or args.rule or not args.name:
             parser.error("本机复盘草稿仅使用 learn <编号> --draft")

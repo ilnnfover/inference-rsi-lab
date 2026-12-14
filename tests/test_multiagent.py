@@ -435,6 +435,60 @@ class MultiAgentSystem(unittest.TestCase):
         hub._write_atomic(self.hub_root / "tasks/solo.json", dict(task, status="closed"))
         self.assertFalse(hub.explore()["suggested_next_actions"])
 
+    def test_reclaim_preserves_release_context_and_lock(self):
+        self._use_local_lab()
+        hub.create_task("solo", title="gdn", phase="decode")
+        first = hub.claim_task("solo")
+        cid = first["claim_id"]
+        hub.update_claim("solo", cid, status="released", note="prior result within noise")
+        row, = hub.board()["tasks"]
+        self.assertEqual(row["last_release"]["claim_id"], cid)
+        action, = hub.explore()["suggested_next_actions"]
+        self.assertEqual(action["last_releases"]["solo"]["note"], "prior result within noise")
+        self.assertFalse(hub.explore(phase="prefill")["suggested_next_actions"])
+        with self.assertRaisesRegex(ValueError, "历史"):
+            hub.claim_task("solo", claim_id=cid)
+        second = hub.claim_task("solo")
+        self.assertNotEqual(second["claim_id"], cid)
+        self.assertEqual(hub.get_task_lock("solo")["claim_id"], second["claim_id"])
+        self.assertFalse(hub.explore()["suggested_next_actions"])
+        with self.assertRaisesRegex(ValueError, "活跃"):
+            hub.claim_task("solo")
+        with self.assertRaisesRegex(ValueError, "已结束"):
+            hub.update_claim("solo", cid, status="abandoned")
+        self.assertEqual(len(hub.list_claims("solo")), 2)
+        hub.update_claim("solo", second["claim_id"], status="abandoned", note="new reason")
+        self.assertEqual(hub.board()["tasks"][0]["last_release"]["note"], "new reason")
+
+    def test_unlocked_confirmation_rejects_invalid_overrides_before_allocating(self):
+        self._use_local_lab()
+        self._candidate("gdn")
+        with patch.object(hub, "verification_lease") as lease, patch.object(node, "prepare_workspace") as prepare:
+            for option, value in (("--blocks", "2"), ("--rounds", "1")):
+                with self.assertRaises(ValueError):
+                    lab._dispatch_hub(["verify-submission", "gdn", "--run", "bad", option, value])
+            lease.assert_not_called()
+            prepare.assert_not_called()
+            self.assertFalse((self.runs / "bad").exists())
+        wl = lab._preflight_verification("gdn", blocks=6, rounds=9)[4]
+        self.assertEqual((wl["blocks"], wl["rounds"]), (6, 9))
+
+    def test_noisy_screen_is_visible_without_claiming_a_gain(self):
+        self._use_local_lab()
+        hub.create_task("noise", title="noise", phase="decode", target="ops/gdn.py")
+        hub.claim_task("noise", author=node.identity(self.node_cfg))
+        self._make_dev_run("noise", lab.ENGINE, "qwen35_noise", "ops/gdn.py", "fuse", "# noise",
+                           with_verified_result=True, tpot_b1=0.995)
+        lab.submit_run("noise", task_id="noise", submission_id="nz")
+        row, = hub.board()["mode_c_verification_queue"]
+        screen = row["screening"]
+        self.assertEqual(screen["verdict"], "within_noise")
+        self.assertLess(screen["gain"], screen["noise"])
+        self.assertIn("噪声", screen["advice"])
+        action, = hub.explore()["suggested_next_actions"]
+        self.assertEqual(action["screening"]["nz"], screen)
+        self.assertEqual(action["stage"], "verify")
+
     def test_combination_rejects_mismatched_workload(self):
         self._use_local_lab()
         for name, batch in (("moe", 1), ("gdn", 2)):
@@ -475,10 +529,12 @@ class MultiAgentSystem(unittest.TestCase):
         evidence = []
         for flag in flags:
             path = run / f"{flag}.json"
+            for rank in ("0", "1"):
+                (run / f"{flag}-{rank}.csv").write_text(f"synthetic {flag} rank {rank}")
             ranks = {
                 r: {
-                    "file": "R0.jsonl",
-                    "sha256": digest(run / "R0.jsonl"),
+                    "file": f"{flag}-{r}.csv",
+                    "sha256": digest(run / f"{flag}-{r}.csv"),
                     "shape": [1],
                     "expected": 1,
                     "B0": 0,
@@ -508,10 +564,15 @@ class MultiAgentSystem(unittest.TestCase):
             patch.object(lab, "execute", self._simulate),
         ):
             own = lab.verify_submission("gdn", run_name="own")
+            self.assertEqual(hub.board()["tasks"][0]["stage"], "attest_self")
             self.assertFalse(own["independent"])
             lab.attest(self.runs / "own", self._proofs(self.runs / "own", [sub["flag"]])[0])
             with self.assertRaisesRegex(ValueError, "独立"):
                 hub.promote_submission("gdn")
+            action, = hub.explore()["suggested_next_actions"]
+            self.assertEqual(action["stage"], "promote_self")
+            self.assertIn("--allow-self", action["action"])
+            self.assertEqual(len(hub.board()["mode_c_verification_queue"]), 1)
             registered = hub.promote_submission("gdn", allow_self=True)["promoted"]
             self.assertEqual(registered["verification_level"], "self")
             self.assertIsNone(registered["performance_verified"])
@@ -554,6 +615,88 @@ class MultiAgentSystem(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "失败"):
                 lab._combination(["gdn"], self.hub_root)
             self.assertEqual(catalog.read("local"), [promoted])
+
+    def test_two_private_generations_use_separate_hubs(self):
+        self._use_local_lab()
+        first = self._candidate("gdn")
+        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
+        self.enterContext(patch.object(lab, "execute", self._simulate))
+        lab.verify_submission("gdn", run_name="first")
+        trial = self.runs / "first"
+        lab.attest(trial, self._proofs(trial, [first["flag"]])[0])
+        hub.promote_submission("gdn", allow_self=True)
+        lab.combine(["gdn"], "a")
+        a = self.runs / "a"
+        parent = lab.advance_baseline(a, "v1", self._proofs(a, [first["flag"]]), confirm=True)
+        self.base_commit = parent["development"]
+        before = {f: digest(f) for d in (self.registry, self.hub_root) for f in d.rglob("*") if f.is_file()}
+
+        def local(*args):
+            with patch.object(sys, "argv", ["lab.py", "local", "v1", *map(str, args)]):
+                lab.main()
+
+        with self.assertRaisesRegex(ValueError, "远端"):
+            local("sync")
+        with self.assertRaisesRegex(ValueError, "其他父"):
+            local("task", "create", "oops", "--title", "oops", "--phase", "decode", "--workspace", "another")
+        local("task", "create", "second", "--title", "second", "--phase", "decode",
+              "--input-len", "32", "--output-len", "2", "--decode-steps", "1", "--batch", "1", "--rounds", "3")
+        with patch.object(hub, "atomic_claim_git", side_effect=AssertionError):
+            local("task", "claim", "second")
+        with lab.local_parent("v1"):
+            self.assertEqual(catalog.switches(), lab.read(a / "arms.json")["B1"])
+            pkg = lab.ENGINE / "vllm_ascend"
+        dev = self.runs / "dev2"
+
+        def fake_handoff(run, *_):
+            save(run / "alignment.json", {"status": "anchored", "groups": [{"context": ["decode"]}]})
+            save(run / "diagnosis.json", {"author": "test", "observation": "slow", "hypothesis": "fuse",
+                 "target": "vllm_ascend/ops/moe.py", "falsifier": "no gain", "method": "moe"})
+
+        with patch.object(lab, "handoff", fake_handoff):
+            local("profile", "dev2", "--task", "second", "--use-task-workload", "--csv")
+        change = {"action": "new", "flag": "qwen35_moe", "review": "", "numerical_passed": False}
+        hub._write_atomic(dev / "change.json", change)
+        local("check", "dev2")
+        with (pkg / "ascend_config.py").open("a") as dst:
+            dst.write("    qwen35_moe: bool = False\n")
+        (pkg / "ops/moe.py").write_text("# qwen35_moe")
+        hub._write_atomic(dev / "change.json", dict(change, change="moe", numerical_passed=True, test="passed"))
+        local("verify", "dev2")
+        local("learn", "dev2", "--rule", "private rule")
+        with lab.local_parent("v1"):
+            self.assertEqual(hub.explore(query="private rule")["skill_references"][0]["source"], "local")
+        with self.assertRaisesRegex(ValueError, "复盘须"):
+            lab.learn(dev, "private rule")
+        with self.assertRaisesRegex(ValueError, "本机研发基线"):
+            lab.submit_run("dev2", task_id="second")
+        local("submit", "dev2", "--task", "second", "--id", "moe")
+        with patch.object(hub, "verification_lease", side_effect=AssertionError):
+            local("verify-submission", "moe", "--run", "second-check")
+        trial = self.runs / "second-check"
+        proof = self._proofs(trial, ["qwen35_moe"])[0]
+        with self.assertRaisesRegex(ValueError, "原实验"):
+            lab.attest(trial, proof)
+        local("attest", "second-check", "--evidence", proof)
+        local("task", "promote", "moe", "--allow-self")
+        local("combine", "moe", "--run", "b")
+        b = self.runs / "b"
+        proof = self._proofs(b, ["qwen35_moe"])[0]
+        args = ["advance-baseline", "b", "--workspace", "v2", "--evidence", proof, "--confirm"]
+        with self.assertRaisesRegex(ValueError, "私有"):
+            local(*args, "--share", "public")
+        local(*args)
+        with lab.local_parent("v2"):
+            self.assertEqual(catalog.read("baseline")["enabled"], ["gdn", "moe"])
+            self.assertEqual(catalog.switches(), lab.read(b / "arms.json")["B1"])
+            self.assertFalse(hub.list_submissions())
+            lab.git(lab.ENGINE, "merge-base", "--is-ancestor", self.base_commit, "HEAD")
+        with lab.local_parent("v1"):
+            self.assertEqual(catalog.read("baseline")["enabled"], ["gdn"])
+            self.assertEqual(hub.list_submissions()[0]["submission_id"], "moe")
+        self.assertEqual(catalog.REGISTRY, self.registry)
+        self.assertEqual(hub.HUB, self.hub_root)
+        self.assertEqual(before, {f: digest(f) for d in (self.registry, self.hub_root) for f in d.rglob("*") if f.is_file()})
 
     def test_combination_and_explicit_local_baseline(self):
         self._use_local_lab()

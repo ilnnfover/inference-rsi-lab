@@ -81,10 +81,13 @@ def _next(run, locks_dir, verifications):
     diagnosis = _read(run / "diagnosis.json")
     workspace = ["--workspace", plan["workspace"]] if plan.get("workspace") else []
 
+    parent = plan.get("environment", {}).get("local_parent")
+    prefix = ["local", node.sanitize_id(parent)] if parent else []
+
     def step(stage, reason, args=None, npu=False):
         return {
             "run": run.name, "stage": stage, "reason": reason, "needs_npu": npu,
-            "command": shlex.join(["python", "lab.py", *args]) if args else None,
+            "command": shlex.join(["python", "lab.py", *prefix, *args]) if args else None,
         }
 
     if plan.get("mode") == "replay":
@@ -96,8 +99,6 @@ def _next(run, locks_dir, verifications):
         verdict = result["verdict"]
         if verdict != "review_signal":
             return step("done", f"已判定 {verdict}，可生成本地复盘草稿", ["learn", run.name, "--draft"])
-        if plan.get("combination"):
-            return step("attest", "复核各开关的双卡证据后用 advance-baseline 确认新工作区")
         record = verifications.get((plan.get("verification_of"), run.name), {})
         if record and record["manifest_sha256"] != digest(run / "manifest.json"):
             return step("inspect", "复验记录与本地证据不一致")
@@ -108,6 +109,13 @@ def _next(run, locks_dir, verifications):
             decision = attribution.get("verdict") or record["attribution_verdict"]
             draft = ["learn", run.name, "--draft"] if decision in ("not_activated", "correctness_failed") else None
             return step("done", f"归因已完成 {decision}", draft)
+        p = result.get("sign_test_p")
+        if type(p) not in (int, float) or not 0 <= p <= 1:
+            return step("inspect", "缺少有效的符号检验结果")
+        if p > 0.05 or plan.get("blocks", 0) < 5:
+            return step("retest", "初筛信号未达确认门槛，归因不能确认提速。先检查噪声，再用新编号预设至少五组复验")
+        if plan.get("combination"):
+            return step("attest", "复核各开关的双卡证据后用 advance-baseline 确认新工作区")
         return step("attest", "准备双卡归因文件后执行，已有证据可直接使用",
                     ["attest", run.name, "--evidence", str(run / "l4.json")])
     holder = _device_owner(plan, locks_dir)
