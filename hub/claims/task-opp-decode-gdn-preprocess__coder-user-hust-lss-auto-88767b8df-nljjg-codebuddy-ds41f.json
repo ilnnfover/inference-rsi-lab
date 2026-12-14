@@ -16,12 +16,12 @@
   "approach": "pack-norm-gates",
   "workspace": "ws-gdn-pre",
   "devices": "0,1",
-  "status": "active",
+  "status": "released",
   "claimed_at": "2026-12-14T06:15:05.018994+00:00",
-  "updated_at": "2026-12-14T06:15:05.018994+00:00",
+  "updated_at": "2026-12-14T08:31:10.079806+00:00",
   "expires_at": "2026-12-15T06:15:05.018994+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "切换 NPU 机时优先攻克交付仓尚未实现的新高收益方向 opp-decode-bf16-weight-nz；本任务已在 split-batch-hust@a2e2b55 登记 L0/L3/L4/L1/L2，留待后续或其它节点补齐外环配对。"
 }

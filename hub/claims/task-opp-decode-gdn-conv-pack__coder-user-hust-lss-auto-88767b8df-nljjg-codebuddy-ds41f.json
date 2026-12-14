@@ -16,12 +16,12 @@
   "approach": "pack-conv-weights",
   "workspace": "ws-gdn-conv",
   "devices": "0,1",
-  "status": "active",
+  "status": "released",
   "claimed_at": "2026-12-14T06:15:18.485367+00:00",
-  "updated_at": "2026-12-14T06:15:18.485367+00:00",
+  "updated_at": "2026-12-14T08:31:10.256512+00:00",
   "expires_at": "2026-12-15T06:15:18.485367+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "split-batch-hust@a2e2b55 已登记完整 L0/L3/L4 与 serving_sync 证据（within_noise），优先把本机 NPU 投入尚未登记的新优化方向。"
 }
