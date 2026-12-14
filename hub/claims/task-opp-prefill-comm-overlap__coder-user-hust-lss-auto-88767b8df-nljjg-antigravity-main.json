@@ -16,12 +16,12 @@
   "approach": "mm-allreduce-fused",
   "workspace": "ws-prefill-comm",
   "devices": "0,1",
-  "status": "active",
+  "status": "submitted",
   "claimed_at": "2026-12-14T09:58:11.258556+00:00",
-  "updated_at": "2026-12-14T09:58:11.258556+00:00",
+  "updated_at": "2026-12-14T12:57:54.696428+00:00",
   "expires_at": "2026-12-15T09:58:11.258556+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "submission=coder-user-hust-lss-auto-88767b8df-nljjg-r-prefill-comm-01"
 }

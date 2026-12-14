@@ -1,0 +1,325 @@
+diff --git a/tests/ut/ops/test_qwen35_mm_allreduce_fused.py b/tests/ut/ops/test_qwen35_mm_allreduce_fused.py
+new file mode 100644
+index 0000000..5ba8c2f
+--- /dev/null
++++ b/tests/ut/ops/test_qwen35_mm_allreduce_fused.py
+@@ -0,0 +1,176 @@
++# SPDX-License-Identifier: Apache-2.0
++
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++import torch_npu
++
++from vllm_ascend.ops.linear import (
++    AscendRowParallelLinear,
++    AscendUnquantizedLinearMethod,
++    unquantized_mm_all_reduce_fake,
++)
++from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
++
++
++def _build_dummy_row_layer(*, hcomm: str | None, weight_nd: bool, bias=None, skip_bias_add=False, return_bias=True):
++    layer = AscendRowParallelLinear.__new__(AscendRowParallelLinear)
++    nn.Module.__init__(layer)
++    layer.custom_op = None
++    layer.tp_rank = 0
++    layer.tp_size = 2
++    layer.reduce_results = True
++    layer.input_is_parallel = True
++    layer.skip_bias_add = skip_bias_add
++    layer.return_bias = return_bias
++    layer.out_dtype = None
++    layer.bias = bias
++    layer.quant_method = AscendUnquantizedLinearMethod()
++    layer.weight = nn.Parameter(torch.randn(64, 32, dtype=torch.bfloat16, device="npu"), requires_grad=False)
++    layer._mm_ar_hcomm_name = hcomm
++    layer._mm_ar_weight_nd = weight_nd
++    return layer
++
++
++def test_mm_allreduce_fake_shape_and_dtype():
++    x2 = torch.empty((16, 32), dtype=torch.bfloat16, device="meta")
++    x3 = torch.empty((2, 8, 32), dtype=torch.bfloat16, device="meta")
++    w = torch.empty((64, 32), dtype=torch.bfloat16, device="meta")
++    assert unquantized_mm_all_reduce_fake(x2, w, "group_0").shape == (16, 64)
++    assert unquantized_mm_all_reduce_fake(x3, w, "group_0").shape == (2, 8, 64)
++    assert unquantized_mm_all_reduce_fake(x2, w, "group_0").dtype == torch.bfloat16
++
++
++def test_mm_allreduce_guards_and_fallback():
++    x_bf16 = torch.randn(8, 32, dtype=torch.bfloat16, device="npu")
++    x_fp32 = torch.randn(8, 32, dtype=torch.float32, device="npu")
++
++    # 1. OFF path (hcomm is None): must hit super().forward -> tensor_model_parallel_all_reduce
++    layer_off = _build_dummy_row_layer(hcomm=None, weight_nd=True)
++    with patch("vllm.model_executor.layers.linear.tensor_model_parallel_all_reduce", side_effect=lambda t: t) as mock_ar:
++        out, out_bias = layer_off(x_bf16)
++        assert mock_ar.call_count == 1
++        assert out_bias is None
++        torch.testing.assert_close(out, F.linear(x_bf16, layer_off.weight))
++
++    # 2. Non-ND weight guard (_mm_ar_weight_nd=False): must fall back to super().forward
++    layer_nz = _build_dummy_row_layer(hcomm="group_0", weight_nd=False)
++    with patch("vllm.model_executor.layers.linear.tensor_model_parallel_all_reduce", side_effect=lambda t: t) as mock_ar:
++        out, _ = layer_nz(x_bf16)
++        assert mock_ar.call_count == 1
++
++    # 3. FP32 activation guard: must fall back to super().forward
++    layer_on = _build_dummy_row_layer(hcomm="group_0", weight_nd=True)
++    layer_on.weight = nn.Parameter(torch.randn(64, 32, dtype=torch.float32, device="npu"), requires_grad=False)
++    with patch("vllm.model_executor.layers.linear.tensor_model_parallel_all_reduce", side_effect=lambda t: t) as mock_ar:
++        out, _ = layer_on(x_fp32)
++        assert mock_ar.call_count == 1
++
++    # 4. ON path with valid ND BF16 weight: must dispatch to torch.ops.vllm.unquantized_mm_all_reduce
++    layer_hit = _build_dummy_row_layer(hcomm="group_0", weight_nd=True, return_bias=False)
++    with patch.object(
++        torch.ops.vllm, "unquantized_mm_all_reduce", side_effect=lambda x, w, h: F.linear(x, w)
++    ) as mock_fused:
++        out = layer_hit(x_bf16)
++        assert mock_fused.call_count == 1
++        torch.testing.assert_close(out, F.linear(x_bf16, layer_hit.weight))
++
++    # 5. process_weights_after_loading sets _mm_ar_weight_nd correctly for ND vs FRACTAL_NZ
++    method = AscendUnquantizedLinearMethod()
++    layer_nd = SimpleNamespace(
++        prefix="layers.0.self_attn.o_proj",
++        weight=nn.Parameter(torch.randn(64, 32, dtype=torch.bfloat16, device="npu"), requires_grad=False),
++        _mm_ar_hcomm_name="group_0",
++        _mm_ar_weight_nd=False,
++    )
++    fake_cfg = SimpleNamespace(weight_nz_mode=1)
++    with (
++        patch("vllm_ascend.utils.get_ascend_config", return_value=fake_cfg),
++        patch("vllm_ascend.ops.linear._should_keep_nd_for_compatibility_weight", return_value=False),
++    ):
++        method.process_weights_after_loading(layer_nd)
++        assert layer_nd._mm_ar_weight_nd is True
++
++    layer_nz2 = SimpleNamespace(
++        prefix="layers.0.self_attn.o_proj",
++        weight=nn.Parameter(
++            torch_npu.npu_format_cast(torch.randn(64, 32, dtype=torch.bfloat16, device="npu"), ACL_FORMAT_FRACTAL_NZ),
++            requires_grad=False,
++        ),
++        _mm_ar_hcomm_name="group_0",
++        _mm_ar_weight_nd=True,
++    )
++    with (
++        patch("vllm_ascend.utils.get_ascend_config", return_value=fake_cfg),
++        patch("vllm_ascend.ops.linear._should_keep_nd_for_compatibility_weight", return_value=False),
++    ):
++        method.process_weights_after_loading(layer_nz2)
++        assert layer_nz2._mm_ar_weight_nd is False
++
++
++def _run_tp2_live_parity():
++    import torch.distributed as dist
++
++    dist.init_process_group(backend="hccl")
++    rank = dist.get_rank()
++    torch.npu.set_device(rank)
++    hcomm = dist.group.WORLD._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
++    torch.manual_seed(42 + rank)
++
++    for shape_x, n_out in [
++        ((8192, 2048), 2048),
++        ((8192, 1024), 2048),
++        ((4, 256, 2048), 2048),
++        ((32, 2048), 2048),
++    ]:
++        x = (torch.randn(shape_x, dtype=torch.float32, device="npu") * 0.5).to(torch.bfloat16)
++        w = (torch.randn((n_out, shape_x[-1]), dtype=torch.float32, device="npu") * 0.02).to(torch.bfloat16)
++
++        def ref_2d():
++            y = F.linear(x.reshape(-1, shape_x[-1]), w).reshape(*shape_x[:-1], n_out)
++            dist.all_reduce(y)
++            return y
++
++        expected = ref_2d()
++        # Eager custom op: verify BF16 1-ULP numerical parity and no NaN/Inf
++        actual = torch.ops.vllm.unquantized_mm_all_reduce(x, w, hcomm)
++        assert not torch.isnan(actual).any() and not torch.isinf(actual).any()
++        max_diff = (actual.float() - expected.float()).abs().max().item()
++        torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1.6e-2)
++
++        # torch.compile tracing check (no graph break) — must match eager bit-for-bit
++        compiled = torch.compile(
++            lambda t: torch.ops.vllm.unquantized_mm_all_reduce(t, w, hcomm),
++            backend="eager",
++            fullgraph=True,
++        )
++        actual_compiled = compiled(x)
++        torch.testing.assert_close(actual_compiled, actual, atol=0.0, rtol=0.0)
++
++        # NPUGraph capture + replay — must match eager bit-for-bit
++        graph = torch.npu.NPUGraph()
++        with torch.npu.graph(graph):
++            actual_g = torch.ops.vllm.unquantized_mm_all_reduce(x, w, hcomm)
++        graph.replay()
++        torch.npu.synchronize()
++        torch.testing.assert_close(actual_g, actual, atol=0.0, rtol=0.0)
++
++        x.mul_(0.5)
++        expected2 = ref_2d()
++        graph.replay()
++        torch.npu.synchronize()
++        assert not torch.isnan(actual_g).any() and not torch.isinf(actual_g).any()
++        torch.testing.assert_close(actual_g, expected2, atol=1e-2, rtol=1.6e-2)
++        if rank == 0:
++            print(f"shape={shape_x} n={n_out}: max_diff={max_diff:.6f} PASS")
++
++    if rank == 0:
++        print("TP2_MM_ALLREDUCE_PARITY_PASSED")
++    dist.destroy_process_group()
++
++
++if __name__ == "__main__":
++    _run_tp2_live_parity()
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 31b032c..d53b82c 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -389,6 +389,7 @@ class AscendConfig:
+     enable_prefill_mc2: bool = False
+     multistream_overlap_shared_expert: bool = False
+     qwen35_gdn_decode_preprocess: bool = False
++    qwen35_mm_allreduce_fused: bool = False
+     enable_kv_nz: bool = False
+     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
+     enable_reduce_sample: bool = False
+diff --git a/vllm_ascend/ops/linear.py b/vllm_ascend/ops/linear.py
+index 95aedff..5b7969c 100644
+--- a/vllm_ascend/ops/linear.py
++++ b/vllm_ascend/ops/linear.py
+@@ -22,9 +22,11 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
+ 
+ import torch
+ import torch.nn as nn
++import torch_npu
+ from torch.nn.parameter import Parameter
+ from vllm.config import get_current_vllm_config
+-from vllm.distributed import divide
++from vllm.distributed import divide, split_tensor_along_last_dim
++from vllm.distributed.parallel_state import get_tp_group
+ from vllm.model_executor.layers.linear import (  # noqa
+     WEIGHT_LOADER_V2_SUPPORTED,
+     ColumnParallelLinear,
+@@ -40,6 +42,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
+ from vllm.model_executor.utils import set_weight_attrs
+ from vllm.utils.torch_utils import direct_register_custom_op
+ 
++from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
+ from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
+ from vllm_ascend.utils import (
+@@ -73,6 +76,44 @@ direct_register_custom_op(
+ )
+ 
+ 
++def unquantized_mm_all_reduce(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    hcomm: str,
++) -> torch.Tensor:
++    x_2d = x.reshape(-1, x.shape[-1]).contiguous()
++    out = torch_npu.npu_mm_all_reduce_base(x_2d, weight.t(), hcomm, reduce_op="sum")
++    return out.reshape(*x.shape[:-1], weight.shape[0])
++
++
++def unquantized_mm_all_reduce_fake(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    hcomm: str,
++) -> torch.Tensor:
++    return x.new_empty((*x.shape[:-1], weight.shape[0]))
++
++
++direct_register_custom_op(
++    op_name="unquantized_mm_all_reduce",
++    op_func=unquantized_mm_all_reduce,
++    fake_impl=unquantized_mm_all_reduce_fake,
++    mutates_args=[],
++    dispatch_key="PrivateUse1",
++)
++
++
++def _resolve_tp_hccl_comm_name() -> str | None:
++    try:
++        device_group = get_tp_group().device_group
++        local_rank = torch.distributed.get_rank(group=device_group)
++        backend = device_group._get_backend(torch.device("npu"))
++        name = backend.get_hccl_comm_name(local_rank)
++        return name if isinstance(name, str) and name else None
++    except Exception:
++        return None
++
++
+ def _should_keep_nd_for_compatibility_weight(weight: torch.Tensor) -> bool:
+     return (
+         get_current_hardware_profile().weight_layout_policy is WeightLayoutPolicy.FORCE_NZ
+@@ -104,6 +145,10 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
+             # shared_expert_gate in ND format, leaving non-310P policy intact.
+             if not keep_nd_weight:
+                 layer.weight.data = maybe_trans_nz(layer.weight.data)
++        if getattr(layer, "_mm_ar_hcomm_name", None) is not None:
++            layer._mm_ar_weight_nd = (
++                not layer.weight.data.is_meta and int(torch_npu.get_npu_format(layer.weight.data)) == 2
++            )
+ 
+     def apply(
+         self,
+@@ -355,6 +400,19 @@ class AscendRowParallelLinear(RowParallelLinear):
+         if self.custom_op is not None:
+             self.custom_op.update_attrs()
+ 
++        self._mm_ar_hcomm_name: str | None = None
++        self._mm_ar_weight_nd: bool = False
++        if (
++            self.custom_op is None
++            and self.reduce_results
++            and self.tp_size > 1
++            and isinstance(self.quant_method, AscendUnquantizedLinearMethod)
++            and (self.bias is None or self.skip_bias_add)
++            and self.out_dtype is None
++            and get_ascend_config().qwen35_mm_allreduce_fused
++        ):
++            self._mm_ar_hcomm_name = _resolve_tp_hccl_comm_name()
++
+     def forward(
+         self,
+         input_,
+@@ -363,6 +421,29 @@ class AscendRowParallelLinear(RowParallelLinear):
+         if self.custom_op is not None:
+             return self.custom_op.apply(input_)
+ 
++        if (
++            self._mm_ar_hcomm_name is not None
++            and self._mm_ar_weight_nd
++            and self.weight.ndim == 2
++            and self.weight.shape[0] > 1
++            and self.weight.shape[1] > 1
++            and input_.ndim >= 2
++            and input_.dtype in (torch.bfloat16, torch.float16)
++            and self.weight.dtype == input_.dtype
++        ):
++            if self.input_is_parallel:
++                input_parallel = input_
++            else:
++                split_input = split_tensor_along_last_dim(input_, num_partitions=self.tp_size)
++                input_parallel = split_input[self.tp_rank].contiguous()
++            output = torch.ops.vllm.unquantized_mm_all_reduce(
++                input_parallel, self.weight, self._mm_ar_hcomm_name
++            )
++            if not self.return_bias:
++                return output
++            output_bias = self.bias if self.skip_bias_add else None
++            return output, output_bias
++
+         return super().forward(input_)
+ 
+ 
