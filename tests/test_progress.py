@@ -39,6 +39,10 @@ class LocalProgress(unittest.TestCase):
         self.assertEqual(before, evidence_files(self.runs))
         return row
 
+    def test_local_parent_survives_resume(self):
+        hub._write_atomic(self.run / "plan.json", dict(self.plan, environment={"local_parent": "w1"}))
+        self.assertEqual(self.status()["command"], "python lab.py local w1 diagnose d1 --workspace w1")
+
     def test_resume_and_interrupt(self):
         self.assertEqual(self.status()["stage"], "diagnose")
         self.assertFalse(self.locks.exists())

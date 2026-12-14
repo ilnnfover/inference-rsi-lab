@@ -81,10 +81,13 @@ def _next(run, locks_dir, verifications):
     diagnosis = _read(run / "diagnosis.json")
     workspace = ["--workspace", plan["workspace"]] if plan.get("workspace") else []
 
+    parent = plan.get("environment", {}).get("local_parent")
+    prefix = ["local", node.sanitize_id(parent)] if parent else []
+
     def step(stage, reason, args=None, npu=False):
         return {
             "run": run.name, "stage": stage, "reason": reason, "needs_npu": npu,
-            "command": shlex.join(["python", "lab.py", *args]) if args else None,
+            "command": shlex.join(["python", "lab.py", *prefix, *args]) if args else None,
         }
 
     if plan.get("mode") == "replay":

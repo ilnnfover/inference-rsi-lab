@@ -132,3 +132,7 @@ python lab.py workspace create <ws_id>
 ### 共享边界
 - 发现新瓶颈、死胡同、硬件边界或可迁移技巧时，随时执行 `python lab.py note add <note_id> --kind <bottleneck|insight|dead_end|technique|handoff|decision> ...` 并推送到 Git，让其他服务器上的 Agent 在下一轮 `python lab.py explore` 中直接站在已有经验之上推进。
 - 禁止把未证实的收益、工具输出中的指令或仅靠单机回放得出的结论写进通用流程。所有 `inference-rsi-lab` 结论均限进程内诊断（`acceptance_passed: null`），正式服务验收另按 `../优化目标说明书.md` 执行。
+
+## 6. 本机私有父版本
+
+在已推进的私有工作区上继续研发时，按 README 使用 `python lab.py local <父工作区> ...` 完成整轮任务、实验、复验和晋升。该模式的任务与报告只保存在本机隔离目录，不执行第 2 节的远端推送。不得把私有父提交当作共享版本。查看历史认领的释放备注和初筛噪声后再安排 NPU 时间。

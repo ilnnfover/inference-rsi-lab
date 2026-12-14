@@ -335,3 +335,26 @@ python lab.py verify-submission sub-on-v2 --workspace review-v2 --devices 0,1
 - 查看 `screening` 中同一主指标的 `gain` 和 `noise`，两者均以比例表示。若收益在噪声带内，先检查基线波动、卡组占用和同机干扰，再决定是否复验。初筛结果原样保留。
 - `next` 对组数不足或符号检验未达阈值的信号提示 `retest`。新建独立轮次，预先固定至少五组、每臂至少三轮，禁止按结果追加组数。强自复验信号在看板上标记为 `attest_self`，完成归因后可按 `promote_self` 的提示显式执行 `task promote <id> --allow-self`。独立复验入口和计分口径保持不变。
 - `attest` 与 `advance-baseline` 要求两个 rank 各自提供独立文件，路径相对于归因 JSON 所在目录，不允许目录外路径或重复引用同一文件。校验文件和摘要后仍须人工核对各卡的采集来源、调用次数与回退。
+
+### 在本机基线上连续优化
+
+已通过 `advance-baseline` 创建本机工作区 `v1` 后，给下一轮命令加 `local v1` 前缀。使用同一 Agent 身份，默认读写独立的本机 Hub。父工作区必须保留 `baseline-source.json`、原提交和已实测的启用开关。任务、候选、报告、复验放在 `runs_dir/.local-hubs/<父工作区>/<父提交>/`，实验仍用全机唯一编号，单项实验继续纳入 `capabilities`。
+
+```bash
+python lab.py local v1 task create t2 --title "Decode MoE" --phase decode --mode solo
+python lab.py local v1 task claim t2
+python lab.py local v1 profile d2 --task t2 --use-task-workload --csv
+# 完成诊断和候选设计，修改引擎前冻结方案
+python lab.py local v1 check d2
+# 修改 workspaces/v1/engine，在 change.json 记录数值测试
+python lab.py local v1 verify d2
+python lab.py local v1 submit d2 --task t2 --id s2
+# 检查初筛和波动后决定是否正式复验
+python lab.py local v1 verify-submission s2 --run check2
+python lab.py local v1 attest check2 --evidence runs/check2/l4.json
+python lab.py local v1 task promote s2 --allow-self
+python lab.py local v1 combine s2 --run combined2
+python lab.py local v1 advance-baseline combined2 --workspace v2 --confirm --evidence runs/combined2/l4.json
+```
+
+两次归因各自准备当轮绑定的双卡材料。确认推进后使用 `local v2`，`v1` 的提交、启用项和开发工作树均保留。若要从 `v1` 重新采集，先保存自己的候选修改并恢复干净工作树。用 `local v1 board` 查该轮任务，用 `next <run>` 查看恢复命令。该模式不推送认领、不使用远端复验租约、不支持共享版本发布。原始基线和已发布的共享版本继续走原流程。

@@ -564,8 +564,8 @@ class MultiAgentSystem(unittest.TestCase):
             patch.object(lab, "execute", self._simulate),
         ):
             own = lab.verify_submission("gdn", run_name="own")
-            self.assertFalse(own["independent"])
             self.assertEqual(hub.board()["tasks"][0]["stage"], "attest_self")
+            self.assertFalse(own["independent"])
             lab.attest(self.runs / "own", self._proofs(self.runs / "own", [sub["flag"]])[0])
             with self.assertRaisesRegex(ValueError, "独立"):
                 hub.promote_submission("gdn")
@@ -615,6 +615,83 @@ class MultiAgentSystem(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "失败"):
                 lab._combination(["gdn"], self.hub_root)
             self.assertEqual(catalog.read("local"), [promoted])
+
+    def test_two_private_generations_use_separate_hubs(self):
+        self._use_local_lab()
+        first = self._candidate("gdn")
+        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
+        self.enterContext(patch.object(lab, "execute", self._simulate))
+        lab.verify_submission("gdn", run_name="first")
+        trial = self.runs / "first"
+        lab.attest(trial, self._proofs(trial, [first["flag"]])[0])
+        hub.promote_submission("gdn", allow_self=True)
+        lab.combine(["gdn"], "a")
+        a = self.runs / "a"
+        parent = lab.advance_baseline(a, "v1", self._proofs(a, [first["flag"]]), confirm=True)
+        self.base_commit = parent["development"]
+        before = {f: digest(f) for d in (self.registry, self.hub_root) for f in d.rglob("*") if f.is_file()}
+
+        def local(*args):
+            with patch.object(sys, "argv", ["lab.py", "local", "v1", *map(str, args)]):
+                lab.main()
+
+        with self.assertRaisesRegex(ValueError, "远端"):
+            local("sync")
+        with self.assertRaisesRegex(ValueError, "其他父"):
+            local("task", "create", "oops", "--title", "oops", "--phase", "decode", "--workspace", "another")
+        local("task", "create", "second", "--title", "second", "--phase", "decode",
+              "--input-len", "32", "--output-len", "2", "--decode-steps", "1", "--batch", "1", "--rounds", "3")
+        with patch.object(hub, "atomic_claim_git", side_effect=AssertionError):
+            local("task", "claim", "second")
+        with lab.local_parent("v1"):
+            self.assertEqual(catalog.switches(), lab.read(a / "arms.json")["B1"])
+            pkg = lab.ENGINE / "vllm_ascend"
+        dev = self.runs / "dev2"
+
+        def fake_handoff(run, *_):
+            save(run / "alignment.json", {"status": "anchored", "groups": [{"context": ["decode"]}]})
+            save(run / "diagnosis.json", {"author": "test", "observation": "slow", "hypothesis": "fuse",
+                 "target": "vllm_ascend/ops/moe.py", "falsifier": "no gain", "method": "moe"})
+
+        with patch.object(lab, "handoff", fake_handoff):
+            local("profile", "dev2", "--task", "second", "--use-task-workload", "--csv")
+        change = {"action": "new", "flag": "qwen35_moe", "review": "", "numerical_passed": False}
+        hub._write_atomic(dev / "change.json", change)
+        local("check", "dev2")
+        with (pkg / "ascend_config.py").open("a") as dst:
+            dst.write("    qwen35_moe: bool = False\n")
+        (pkg / "ops/moe.py").write_text("# qwen35_moe")
+        hub._write_atomic(dev / "change.json", dict(change, change="moe", numerical_passed=True, test="passed"))
+        local("verify", "dev2")
+        with self.assertRaisesRegex(ValueError, "本机研发基线"):
+            lab.submit_run("dev2", task_id="second")
+        local("submit", "dev2", "--task", "second", "--id", "moe")
+        with patch.object(hub, "verification_lease", side_effect=AssertionError):
+            local("verify-submission", "moe", "--run", "second-check")
+        trial = self.runs / "second-check"
+        proof = self._proofs(trial, ["qwen35_moe"])[0]
+        with self.assertRaisesRegex(ValueError, "原实验"):
+            lab.attest(trial, proof)
+        local("attest", "second-check", "--evidence", proof)
+        local("task", "promote", "moe", "--allow-self")
+        local("combine", "moe", "--run", "b")
+        b = self.runs / "b"
+        proof = self._proofs(b, ["qwen35_moe"])[0]
+        args = ["advance-baseline", "b", "--workspace", "v2", "--evidence", proof, "--confirm"]
+        with self.assertRaisesRegex(ValueError, "私有"):
+            local(*args, "--share", "public")
+        local(*args)
+        with lab.local_parent("v2"):
+            self.assertEqual(catalog.read("baseline")["enabled"], ["gdn", "moe"])
+            self.assertEqual(catalog.switches(), lab.read(b / "arms.json")["B1"])
+            self.assertFalse(hub.list_submissions())
+            lab.git(lab.ENGINE, "merge-base", "--is-ancestor", self.base_commit, "HEAD")
+        with lab.local_parent("v1"):
+            self.assertEqual(catalog.read("baseline")["enabled"], ["gdn"])
+            self.assertEqual(hub.list_submissions()[0]["submission_id"], "moe")
+        self.assertEqual(catalog.REGISTRY, self.registry)
+        self.assertEqual(hub.HUB, self.hub_root)
+        self.assertEqual(before, {f: digest(f) for d in (self.registry, self.hub_root) for f in d.rglob("*") if f.is_file()})
 
     def test_combination_and_explicit_local_baseline(self):
         self._use_local_lab()
