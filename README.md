@@ -2,6 +2,8 @@
 
 一个编号跟踪一个阶段、一个负载和一个可证伪假设。msprof-mcp 提取数据，msAgent 解释证据，Coding Agent 查重、写代码和测试，实验脚本判定候选，人工复核后把可迁移经验写入 [Skill](.agents/skills/ascend-inference-loop/SKILL.md)。正式服务验收另见 [优化目标说明书](../优化目标说明书.md)。
 
+[项目路线图](ROADMAP.md) 列出下一轮双卡复验的优先级、学校交付标准和 Agent 工具改进实验。
+
 ## 离线回放
 
 在本目录使用 Python 3.12，每次选一个新编号。以下命令只需标准库。
