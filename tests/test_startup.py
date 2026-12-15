@@ -12,6 +12,7 @@ from tools.storage_probe import (
     pcie_nvme,
     preflight,
     probe,
+    residency,
     stage_stats,
     task_plan,
     track_cost,
@@ -323,6 +324,19 @@ class Startup(unittest.TestCase):
         self.assertIsNone(costs(rows([105, 90], [80, 80]), None)["estimated_break_even_starts"])
 
     @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs for a second filesystem")
+    def test_residency_is_byte_weighted_and_clamps_partial_pages(self):
+        (self.root / "a.safetensors").write_bytes(b"0" * 1025)
+        (self.root / "b.safetensors").write_bytes(b"0" * 8192)
+        with patch("tools.storage_probe.subprocess.run") as run:
+            run.return_value.stdout = "4096 1025\n0 8192\n"
+            row = residency(self.root)
+            self.assertEqual(row, {"bytes": 9217, "resident_bytes": 1025, "fraction": 1025 / 9217})
+            for output in ("0 1025\n", "unexpected\n", "0 1025\n0 8191\n", "-1 1025\n0 8192\n"):
+                run.return_value.stdout = output
+                self.assertIsNone(residency(self.root)["fraction"])
+            run.side_effect = FileNotFoundError("private path")
+            self.assertEqual(residency(self.root), {"fraction": None, "error": "FileNotFoundError"})
+
     def test_probe(self):
         with tempfile.TemporaryDirectory(dir="/dev/shm") as tmp:
             local = Path(tmp)
@@ -364,13 +378,25 @@ class Startup(unittest.TestCase):
                 patch.dict(lab.NODE_CFG, locks_dir=self.root / "locks"),
             ):
                 probe(run, local, 10, 3)
-                with patch("tools.storage_probe.task_plan", return_value=lab.read(run / "plan.json")):
-                    probe(None, local, None, 3, task="task-name", devices="0,1")
+                def sample(folder):
+                    self.assertFalse(lab.node._HELD_LOCKS)
+                    return {"fraction": 0.8 if folder == self.root else 0.4}
+
+                with (
+                    patch("tools.storage_probe.task_plan", return_value=lab.read(run / "plan.json")),
+                    patch("tools.storage_probe.residency", side_effect=sample),
+                ):
+                    probe(None, local, None, 3, task="task-name", devices="0,1", page_cache=True)
             existing = lab.read(next(self.root.glob(".storage/task-name-*/storage.json")))
+            self.assertEqual(set(existing["page_cache"]), {"before_hash", "after_hash", "after_runs"})
+            for row in existing["page_cache"].values():
+                self.assertEqual(row["source"]["fraction"], 0.8)
+                self.assertEqual(row["local"]["fraction"], 0.4)
             self.assertIsNone(existing["copy_s"])
             self.assertIsNone(existing["estimated_break_even_starts"])
             self.assertEqual(len(existing["rows"]), 6)
             result = lab.read(next(self.root.glob(".storage/original-*/storage.json")))
+            self.assertNotIn("page_cache", result)
             self.assertTrue(result["storage_check"]["hashes_checked"])
             self.assertIsNone(result["copy_card_minutes"])
             self.assertGreater(result["locked_card_minutes"], 0)

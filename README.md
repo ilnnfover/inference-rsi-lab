@@ -207,6 +207,8 @@ python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/
 
 `--compare` 只接受两个完整的、未共享基线的双臂批次。它从原始记录重新验证两轮的环境、提交、负载、请求和 token，按 R0 对 R0、候选对候选核对各自的主指标，任何输入或输出分歧都会终止比较。预筛不产生正式验收结论。
 
+已有可信的本机 `tp2-native` 校准时，上述同补丁双负载还可显式加 `--tp2-reference <校准目录>`。只对完成布局审查的补丁版本复用一次只读 CPU 权重分片，最后一个进程两卡加载结束后立即回收。需要额外主机内存。详见 [TP2 权重复用条件与回退](tools/startup_handoff.md#同一补丁的两次-quick-启动)。
+
 ### 核算 Quick 的成本和漏检风险
 
 在完成预筛的机器上，可用 `tools.quick_value` 只读复算一批或多批结果。参数是 `tools.quick_submissions` 生成的批次目录。对单负载 `lab.py verify --quick` 的结果，用 `--pair 目录 后续提交编号` 绑定同一补丁、开关和负载。命令只读取本地文件和仓库证据。
@@ -665,7 +667,7 @@ python lab.py local v1 advance-baseline combined2 --workspace v2 --confirm --evi
 
 ## 启动耗时和权重位置对照
 
-双卡实验的设备检查、标准负载、退出诊断、子图编译记录和 TP2 分片读取顺序对照见 [TP2 启动实验交接](tools/startup_handoff.md)。
+双卡实验的设备检查、标准负载、退出诊断、子图编译记录和 TP2 分片读取顺序对照见 [TP2 启动实验交接](tools/startup_handoff.md)。在同一干净引擎上比较 CPU 分片准备与启动重叠，见[逐张量校验和串并行对照](tools/startup_handoff.md#直接从原始权重生成-cpu-分片)。
 
 在仓库根目录用 `python -m tools.startup runs/d01 runs/d02` 只读分析已有对照日志。
 不启动引擎，不需要 NPU。按计划顺序逐臂列出数据，排除 profile、export。双 rank 的相同
@@ -760,12 +762,12 @@ python -m tools.storage_probe runs/d01 /mnt/nvme/qwen-copy --copy-s 80 --copy-oc
 ```bash
 storage_args=(--task task-opp-prefill-comm-overlap --devices 0,1 /mnt/nvme/qwen-copy)
 python -m tools.storage_probe --preflight "${storage_args[@]}"
-python -m tools.storage_probe --existing-copy --pairs 3 "${storage_args[@]}"
+python -m tools.storage_probe --existing-copy --pairs 3 --page-cache "${storage_args[@]}"
 ```
 
 先在锁卡前核对配置、索引、分片大小和 SHA256，再用同一份干净代码交替次序跑三对 R0
 （默认共六次启动），逐请求比对 token。日志和结果在 `runs/.storage/<编号>-*/`。
-校验会预热页缓存，首次仅指校验后第一次启动。记录当时的缓存和负载状态，不清整机缓存。
+校验会预热页缓存，首次仅指校验后第一次启动。可选的 `--page-cache` 在校验前后和六次启动结束后用 `fincore` 估计两地权重页的驻留比例，记录在 `storage.json` 的 `page_cache`。采样在设备锁外，耗时单列为 `sample_s`。缺少工具、计数异常或测量失败时 `fraction` 为 `null`。不要清空整机缓存。
 `storage.json` 单列首次差值，后续按两组进程耗时的中位数之差估算摊平复制和校验所需启动次数。
 null 表示按该估算无法回本。`storage_check` 记录挂载信息，`stage_stats` 分别统计权重读取、模型加载、进程墙钟和进程卡分钟的样本数、中位数及范围。模型加载包含权重读取。手动复制时若占用双卡，用 `--copy-occupied yes`，未占用传 `no`，省略时复制卡时留空。`cost.json` 单列复制成本和整轮持锁卡分钟，后者包含进程间检查及持锁期间的失败开销。
 只有重复对照稳定节省时，才考虑在**新的**采集前设置 `RSI_MODEL_PATH` 指向副本。

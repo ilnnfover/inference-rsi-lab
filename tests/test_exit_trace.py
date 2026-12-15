@@ -107,6 +107,34 @@ time.sleep(0.45)
             shutdown()
         self.assertEqual(seen, ["clean", "clean", "clean", "freeze"])
 
+    def test_runtime_worker_is_a_single_unmodified_gc_run(self):
+        arm, = startup_probe.variants({}, 0, diagnostic="shutdown-runtime")
+        self.assertEqual(arm[:2], ("runtime", "aot"))
+        self.assertEqual(arm[2]["worker_cls"], "tools.exit_worker.RuntimeExitWorker")
+
+    def test_runtime_exit_requires_ordered_events_on_both_ranks(self):
+        path = self.root / "rank-1.jsonl"
+        cleanup = ("queue", "npu_worker", "model_parallel", "distributed", "worker")
+
+        def measure(phases, exited=22):
+            rows = [{"pid": 17, "phase": phase, "thread": "MainThread", "edge": edge, "time": 2 * i + dt}
+                    for i, phase in enumerate(cleanup + phases) for dt, edge in enumerate(("begin", "end"))]
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            return trace.timeline(path, exited)
+
+        runtime = trace.RUNTIME_PHASES
+        complete = measure(runtime)
+        self.assertEqual(complete["exit_after_cleanup_s"], 13)
+        self.assertEqual(complete["runtime_start_after_cleanup_s"], 1)
+        self.assertEqual(complete["exit_after_npu_shutdown_s"], 7)
+        report = {"shutdown_s": 25, "ranks": {"0": complete, "1": complete}, "signals": {}}
+        trace.validate_exit(report, freeze=False, runtime=True)
+        for bad in [measure(()), measure(runtime[1:]), measure(runtime[::-1]),
+                    measure(runtime * 2, 25), measure(runtime, 14)]:
+            report["ranks"]["1"] = bad
+            with self.assertRaisesRegex(ValueError, "torch_npu"):
+                trace.validate_exit(report, freeze=False, runtime=True)
+
     def test_exit_validation(self):
         stages = ["queue", "npu_worker", "model_parallel", "distributed", "worker"]
         row = {"unfinished": [], "exit_after_cleanup_s": 2,

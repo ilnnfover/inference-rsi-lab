@@ -48,9 +48,63 @@ def reference_drift(control, workloads):
     return checks
 
 
+def cpu_report(summary, workloads):
+    """The first use includes construction. Charge release even in a one-start estimate."""
+    rows = summary["arms"]
+    if [r["variant"] for r in rows] != ["start", "serial", "parallel", "again", "end"]:
+        raise ValueError("CPU 分片实验缺少对照或顺序错误")
+    for row in rows:
+        wall = row["arm_wall_s"]
+        if row["status"] != "complete" or not math.isfinite(wall) or not wall >= row["process_s"] > 0:
+            raise ValueError("分片实验计时不完整")
+    start, serial, parallel, again, end = rows
+    setup = summary["cpu_runtime"]["setup_s"]
+    if not math.isfinite(setup) or setup < 0:
+        raise ValueError("锁外 CPU 初始化计时无效")
+    for row in (serial, parallel, again):
+        measured = row["cpu_shards"]
+        if measured.get("fallback") or set(map(str, measured["wait_s"])) != {"0", "1"}:
+            raise ValueError("双卡分片未全部就绪")
+        if row is not again:
+            checks = measured["checks"]
+            if len(checks) != 2 or any(c["differences"] or c["checked"] != c["native"]
+                                       or c["checked"] <= 0 for c in checks):
+                raise ValueError("双卡分片校验失败")
+    drift = reference_drift(end, workloads)
+    candidates = {r["variant"]: reference_drift(r, workloads) for r in (serial, parallel, again)}
+    release = again["cpu_shards"]["release_s"]
+    if not math.isfinite(release) or not 0 <= release <= again["arm_wall_s"]:
+        raise ValueError("分片回收计时无效")
+    baseline = start["arm_wall_s"] + end["arm_wall_s"]
+    spread = abs(start["arm_wall_s"] - end["arm_wall_s"])
+    first = parallel["arm_wall_s"] + release
+    double = parallel["arm_wall_s"] + again["arm_wall_s"]
+    reasons = [] if all(c["stable"] for c in drift) else ["reference_drift"]
+    result = {"scope": "clean_cpu_shards", "acceptance_passed": None,
+              "reference_drift": drift, "candidate_drift": candidates, "control_spread_s": spread,
+              "cpu_setup_s": setup, "serial_s": serial["arm_wall_s"] + setup,
+              "observed_card_minutes": summary["card_minutes"]}
+    for n, old, held in ((1, baseline / 2, first), (2, baseline, double)):
+        new = held + setup
+        blockers = list(reasons)
+        for name in ("parallel", "again")[:n]:
+            if not all(c["stable"] for c in candidates[name]):
+                blockers.append(name + "_drift")
+        if old - new <= n * spread:
+            blockers.append("saving_within_control_spread_or_negative")
+        result[str(n)] = {
+            "control_s": old, "parallel_s": new, "incomparable": blockers,
+            "saved_s": None if blockers else old - new,
+            "saved_card_minutes": None if blockers else (old - held) / 30,
+        }
+    return result
+
+
 def report(summary, workloads):
     rows = summary["arms"]
     variants = [r["variant"] for r in rows]
+    if "parallel" in variants:
+        return cpu_report(summary, workloads)
     old = ["start", "fill", "reuse-1", "reuse-2", "end"]
     paired = ["start", "fill", "reuse-key-1", "reuse-offset-1", "reuse-offset-2", "reuse-key-2", "end"]
     if variants not in (old, paired) or any(r["status"] != "complete" for r in rows):

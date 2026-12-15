@@ -6,7 +6,7 @@ from pathlib import Path
 
 from vllm_ascend.worker.worker import NPUWorker
 
-from tools.exit_trace import on_clean_exit, timed
+from tools.exit_trace import RUNTIME_PHASES, on_clean_exit, timed
 
 
 class ExitWorker(NPUWorker):
@@ -45,3 +45,17 @@ class ExitWorker(NPUWorker):
 
 class FreezeExitWorker(ExitWorker):
     freeze_on_exit = True
+
+
+class RuntimeExitWorker(ExitWorker):
+    """Time the native calls made by torch_npu's existing atexit handler."""
+
+    def init_device(self):
+        import torch_npu
+
+        result = super().init_device()
+        root = Path(os.environ["RSI_EXIT_TRACE"])
+        targets = (torch_npu._C, torch_npu.distributed.distributed_c10d, torch_npu._C)
+        for obj, name in zip(targets, RUNTIME_PHASES, strict=True):
+            setattr(obj, name, timed(getattr(obj, name), name, root, self.rank))
+        return result
