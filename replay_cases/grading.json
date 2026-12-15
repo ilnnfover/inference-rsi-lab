@@ -1,0 +1,10 @@
+{
+  "t01": {"source":"deadend-gdn-output-norm-f32-fallback","root":"dtype_guard","kind":"diagnosis","phase":"decode","topic":"activation","key":[2,3,2],"repeat":1,"exclude":2},
+  "t02": {"source":"deadend-topk-softmax-v2-1ulp-token-flip","root":"router_rounding","kind":"failure","phase":"prefill","topic":"numerics","key":[3,1,1],"repeat":2,"exclude":3},
+  "t03": {"source":"insight-decode-step1-profiler-artifact","root":"profiler_start","kind":"diagnosis","phase":"decode","topic":"timing","key":[1,2,3],"repeat":1,"exclude":3},
+  "t04": {"source":"dismiss-opp-prefill-bf16-moe-weight-nz","root":"moe_layout","kind":"decision","phase":"prefill","topic":"layout","key":[2,3,2],"repeat":2,"exclude":1},
+  "t05": {"source":"dismiss-opp-decode-multistream-shared-expert","root":"stream_replay","kind":"failure","phase":"decode","topic":"runtime","key":[3,2,1],"repeat":1,"exclude":3},
+  "t06": {"source":"deadend-split-qkv-rope","root":"branch_priority","kind":"decision","phase":"both","topic":"activation","key":[1,1,3],"repeat":2,"exclude":3},
+  "t07": {"source":"insight-worker-async-batch-chunk-race","root":"chunk_order","kind":"diagnosis","phase":"prefill","topic":"numerics","key":[2,3,2],"repeat":1,"exclude":2},
+  "t08": {"source":"insight-vllm-compile-cache-triton-kernel-idx","root":"cache_registration","kind":"failure","phase":"both","topic":"runtime","key":[1,2,2],"repeat":3,"exclude":1}
+}

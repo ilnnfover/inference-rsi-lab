@@ -223,6 +223,16 @@ class ReviewTests(unittest.TestCase):
             raise RuntimeError("private failure")
         check("failures.jsonl")
 
+    def test_review_owner_survives_optional_metadata_change(self):
+        self.improvement()
+        first = self.cli("--save-review")
+        before = lab.read(first)["author"]
+        with patch.dict(lab.NODE_CFG, reasoning_effort="max"):
+            self.assertEqual(self.cli("--save-review"), first)
+            self.assertEqual(lab.read(first)["author"], before)
+        with patch.dict(lab.NODE_CFG, agent_id="someone-else"), self.assertRaises(ValueError):
+            self.cli("--save-review")
+
     def test_review_rejects_change_that_differs_from_manifest(self):
         (self.run / "manifest.json").unlink()
         save(self.run / "change.json", {"numerical_passed": True, "test": "ok"})

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import catalog
+import execution
 import node
 from evidence import (
     MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, assess_attribution, confirmation_signal, digest, positive, save, validate_files,
@@ -2583,7 +2584,8 @@ def _count_review(note, stats):
                                       change_ref=item.get("change_ref"), followups=checks))
 
 
-def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir=None):
+def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir=None,
+                              group_by="model_harness", replays=None):
     """Group local experiments and shared contributions by their recorded identities."""
     base = Path(hub_root) if hub_root else HUB
     profiles = {}
@@ -2591,10 +2593,14 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
     def bucket(raw_ident):
         ident = _normalize_identity(raw_ident)
         # Keep every contributor separate until selection, even for a shared model.
-        key = (ident["identity_key"], ident["agent_id"] if agent else None)
+        group = execution.group(ident, group_by)
+        key = (group, ident["agent_id"] if agent else None)
         if key not in profiles:
             profiles[key] = {
-                "identity_key": ident["identity_key"],
+                "identity_key": group,
+                "observed_harnesses": set(),
+                "execution_snapshots": {},
+                "offline_replays": [],
                 "model_declared": ident["model_declared"],
                 "model_provider": ident["model_provider"],
                 "model_name": ident["model_name"],
@@ -2649,6 +2655,10 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
                 },
             }
         entry = profiles[key]
+        entry["observed_harnesses"].add(ident.get("agent_harness") or "unknown")
+        snapshot = ident.get("execution")
+        if snapshot:
+            entry["execution_snapshots"][canonical_sha256(snapshot)] = snapshot
         entry["observed_agents"].add(ident["agent_id"])
         entry["observed_nodes"].add(ident["node_id"])
         return entry
@@ -2756,12 +2766,22 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
         if v.get("attribution_verdict") is not None:
             cp["l4_attestations_completed"] += 1
 
+    # Offline observations are never live experiments, improvements or promotion evidence.
+    if replays:
+        import replay
+        for name in dict.fromkeys(replays):
+            report = replay.score(Path(runs_dir), name)
+            bucket(report["identity"])["offline_replays"].append(report)
+
     # Finalize derived rates and apply optional filters
     results = []
     m_filter = model.casefold() if model else None
     for (_, agent_id), entry in profiles.items():
         if agent and agent_id != agent:
             continue
+        entry["observed_harnesses"] = sorted(entry["observed_harnesses"])
+        if group_by == "model":
+            entry["agent_harness"] = None
         entry["observed_agents"] = sorted(entry["observed_agents"])
         entry["observed_nodes"] = sorted(entry["observed_nodes"])
         _finish_local_stats(entry)
@@ -2780,7 +2800,9 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
         )
         results.append(entry)
     results.sort(key=lambda r: (not r["model_declared"], r["identity_key"]))
-    return {"profiles_count": len(results), "profiles": results}
+    return {"profiles_count": len(results), "profiles": results, "group_by": group_by,
+            "comparison": "descriptive_only",
+            "limitations": "画像按声明身份统计。非同任务、同 Harness 和预算的交叉对照，无法归因于模型。"}
 
 
 def add_note(

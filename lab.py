@@ -16,6 +16,7 @@ from pathlib import Path
 
 import analyst
 import catalog
+import execution
 import hub
 import node
 import progress
@@ -883,6 +884,7 @@ def _select_workspace(workspace):
     if NODE_CFG.get("local_parent") and workspace != NODE_CFG["local_parent"]:
         raise ValueError("不能切换到其他父工作区")
     ENGINE = node.workspace_engine(workspace, NODE_CFG)
+    NODE_CFG["workspace"] = workspace
     overlay = ENGINE / ".git/registry"
     if not overlay.is_dir():
         return
@@ -971,6 +973,8 @@ def verify_submission(
     root = Path(NODE_CFG["workspaces_dir"]).resolve()
     root.mkdir(parents=True, exist_ok=True)
     workspace = Path(tempfile.mkdtemp(prefix=f"verify-{verify_id[:40]}-", dir=root))
+    if "execution" in verifier:
+        verifier["execution"]["workspace"] = workspace.name
     try:
         ws_engine = node.prepare_workspace(workspace.name, pin, cfg=NODE_CFG, seed_repo=ENGINE)
         chosen_blocks = wl["blocks"]
@@ -1344,6 +1348,9 @@ def _dispatch_hub(argv):
     p_ninit.add_argument("--model-provider")
     p_ninit.add_argument("--model-name")
     p_ninit.add_argument("--agent-harness")
+    for field in execution.OPTIONS:
+        p_ninit.add_argument("--" + field.replace("_", "-"))
+    p_ninit.add_argument("--skill-files", nargs="*", help="声明本轮 Skill 及引用，路径相对于 .agents/skills")
     p_ninit.add_argument("--host-vllm")
     p_ninit.add_argument("--va-base")
     p_ninit.add_argument("--runtime-python")
@@ -1598,6 +1605,8 @@ def _dispatch_hub(argv):
     p_rlv.add_argument("--task")
 
     p_cap = sub.add_parser("capabilities", help="汇总本机实验、归因及共享研发记录，生成 Agent 能力画像")
+    p_cap.add_argument("--group-by", choices=execution.GROUPS, default="model_harness")
+    p_cap.add_argument("--replay", action="append", help="单列一次离线回放，可重复指定")
     p_cap.add_argument("--model", help="按真实模型名或 identity_key 筛选")
     p_cap.add_argument("--agent", help="按各阶段贡献者的 agent_id 精确匹配")
 
@@ -1673,6 +1682,8 @@ def _dispatch_hub(argv):
                     "model_provider",
                     "model_name",
                     "agent_harness",
+                    *execution.OPTIONS,
+                    "skill_files",
                     "host_vllm",
                     "va_base",
                     "runtime_python",
@@ -1970,6 +1981,10 @@ def _dispatch_hub(argv):
         _print_json(checkout_baseline(args.version, args.workspace))
     elif args.cmd == "verify-submission":
         ver_cfg = dict(NODE_CFG)
+        if any(getattr(args, k) and getattr(args, k) != ver_cfg.get(k)
+               for k in ("model_provider", "model_name", "agent_harness")):
+            for key in (*execution.OPTIONS, *execution.REPORTS, "skill_files"):
+                ver_cfg.pop(key, None)
         if args.model_provider:
             ver_cfg["model_provider"] = args.model_provider
         if args.model_name:
@@ -2017,7 +2032,8 @@ def _dispatch_hub(argv):
         elif args.action == "list":
             _print_json(hub.list_reviews(submission_id=args.submission, task_id=args.task))
     elif args.cmd == "capabilities":
-        _print_json(hub.agent_capability_profiles(model=args.model, agent=args.agent, runs_dir=RUNS))
+        _print_json(hub.agent_capability_profiles(model=args.model, agent=args.agent, runs_dir=RUNS,
+                                                  group_by=args.group_by, replays=args.replay))
     elif args.cmd == "report":
         if args.action == "show":
             _, patch_path = hub.load_submission(args.submission_id)
@@ -2094,11 +2110,15 @@ def main():
 
 
 def _main(argv):
+    if argv[:1] == ["replay"]:
+        import replay
+        _print_json(replay.main(argv[1:], RUNS, NODE_CFG))
+        return
     if argv and argv[0] in HUB_COMMANDS:
         _dispatch_hub(argv)
         return
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="离线 Agent 评测见 lab.py replay --help")
     parser.add_argument(
         "cmd",
         choices=[

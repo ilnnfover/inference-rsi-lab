@@ -1,0 +1,5 @@
+[
+  {"source":"handoff-pr63-quick-iteration","root":"startup_amortization","topics":["activation","layout"],"excerpt":"在另一次预筛中，缩短初始化能节省整批墙钟时间，而请求测量的耗时几乎不变。应先确定被修改的路径是否真的参与了所测区间。"},
+  {"source":"deadend-2d-dense-bf16-nz","root":"dense_layout_cost","topics":["numerics","timing"],"excerpt":"另一组二维线性层的局部测试输出一致，但多种形状的预填充耗时仍增加。正确性与计时需要分别验证，局部观察不能直接替代上线判断。"},
+  {"source":"hbm-tp2-reader-recovery","root":"ipc_lifetime","topics":["runtime"],"excerpt":"双卡权重复用实验中，子进程异常后仅清空缓存无法保证设备资源恢复。旧轮作废，先检查两侧进程与资源状态，再决定下一次启动。"}
+]

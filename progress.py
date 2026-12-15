@@ -422,7 +422,12 @@ def save_review(run, author, parent=None):
     body = improvement["problem"] if improvement else "本轮历史经验决策与复查"
     if path.exists():
         old = _read(path)
-        if old.get("author") != author or old.get("run_id") != run.name or not old.get("rsi"):
+        # A new skill version is not a new contributor. Keep the original author's snapshot.
+        original = dict(old.get("author") or {})
+        current_author = dict(author)
+        for identity in (original, current_author):
+            identity.pop("execution", None)
+        if original != current_author or old.get("run_id") != run.name or not old.get("rsi"):
             raise ValueError("不能覆盖其他 Agent 的复盘")
         current = {row["source"]: row["prompts"] for row in decisions}
         for row in old["rsi"]["history_refs"]:

@@ -11,6 +11,8 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
+import execution
+
 ROOT = Path(__file__).resolve().parent
 LOCAL_CONFIG = ROOT / "node.local.json"
 DEFAULT_PLUGINS = (
@@ -35,6 +37,8 @@ DEFAULTS = {
     "model_provider": "",
     "model_name": "",
     "agent_harness": "",
+    **dict.fromkeys(execution.OPTIONS, ""),
+    "skill_files": [],
     "npu_slots": [],
 }
 ENV_MAP = {
@@ -55,6 +59,7 @@ ENV_MAP = {
     "model_provider": "RSI_MODEL_PROVIDER",
     "model_name": "RSI_MODEL_NAME",
     "agent_harness": "RSI_AGENT_HARNESS",
+    **{key: "RSI_" + key.upper() for key in (*execution.OPTIONS, *execution.REPORTS)},
 }
 SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 _HELD_LOCKS = {}
@@ -85,6 +90,10 @@ def load_config(config_path=None):
         for key in DEFAULTS:
             if key in data and data[key] is not None:
                 cfg[key] = data[key]
+    if any(os.environ.get(ENV_MAP[k]) and os.environ[ENV_MAP[k]] != cfg[k]
+           for k in ("node_id", "agent_id", "model_provider", "model_name", "agent_harness")):
+        for key in (*execution.OPTIONS, "skill_files"):
+            cfg[key] = DEFAULTS[key]
     for key, env_key in ENV_MAP.items():
         val = os.environ.get(env_key)
         if val:
@@ -106,6 +115,11 @@ def save_config(updates, config_path=None):
     current = {}
     if path.is_file():
         current = json.loads(path.read_text())
+    # Switching stacks must not carry a previous operator's execution settings.
+    if any(updates.get(k) is not None and updates[k] != current.get(k)
+           for k in ("node_id", "agent_id", "model_provider", "model_name", "agent_harness")):
+        for key in (*execution.OPTIONS, "skill_files"):
+            current.pop(key, None)
     for key, value in updates.items():
         if key not in DEFAULTS:
             raise ValueError(f"未知节点配置项 {key}")
@@ -120,6 +134,7 @@ def save_config(updates, config_path=None):
         or not all(isinstance(s, str) and s.strip() for s in current["npu_slots"])
     ):
         raise ValueError("npu_slots 应为设备组字符串列表，如 ['0,1', '2,3']")
+    execution.snapshot(current)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n")
@@ -160,6 +175,10 @@ def identity(
         "agent_harness": harness,
         "model_declared": bool(model),
     }
+    # Another contributor (e.g. msAgent) must not inherit the local operator's settings.
+    if (all(ident[k] == cfg.get(k, "") for k in ("agent_id", "model_provider", "model_name", "agent_harness"))
+            and any(cfg.get(k) for k in (*execution.OPTIONS, *execution.REPORTS, "skill_files", "workspace"))):
+        ident["execution"] = execution.snapshot(cfg)
     ident["identity_key"] = format_identity_key(ident)
     return ident
 

@@ -4,6 +4,8 @@
 
 ## 离线回放
 
+要比较历史经验与可选 Skill 对 Agent 决策的影响，按[首轮 Agent 实验](replay_cases/README.md)运行 `python lab.py replay prepare`。每套配置导出 24 题，控制端独立评分。下方 `demo` 检查的是 token 否决逻辑。
+
 在本目录使用 Python 3.12，每次选一个新编号。以下命令只需标准库。
 
 ```bash
@@ -455,6 +457,8 @@ python lab.py evidence pr own01 --host-pr "$HOST_PR" --confirm-public-sha256 <�
 **验收边界。** 按 [算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 保留形状、负载、版本和逐卡命中范围。Lab 仅提交研发记录，不生成缺失的 L0 微基准、服务数值护栏或服务收益。正式算子交付需在 Split-Batch 核验实现归属，补齐 `ops/<operator>/` 的 README、REPORT、基准入口和证据，核对索引并更新指纹。单项服务测量按需执行，组合需重做数值与逐项归因、主测、动态压力和跨相位配对。[MOD 验收](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/mod-acceptance-standard.md) 另按冻结协议完成五数据集和四项目标，未判定时 `acceptance_passed` 保持空值。
 
 ### 查看单机 Agent 能力统计
+
+`python lab.py capabilities --group-by model_harness` 默认按模型和 Harness 组合统计。改为 `model` 可看跨 Harness 汇总，`agent_instance` 按节点、Agent 与组合拆分。用 `--replay <批次>` 附上独立的离线评测结果。[身份与 Skill 版本说明](replay_cases/README.md#实机身份与版本)列出配置项和比较限制。
 
 运行 `python lab.py capabilities` 即可查看本机历史实验，无需先创建任务或执行 `submit`。用 `--agent <id>` 精确筛选 Agent，或用 `--model <名称>` 筛选模型。命令读取本机 `runs_dir`（可用 `RSI_RUNS_DIR` 指定），按实验计划保存的身份归属，旧记录可回退到运行时快照中的身份。填写了观测的诊断优先计给 `diagnosis.meta.json` 中的作者，缺少该文件时计给实验所属 Agent。
 
