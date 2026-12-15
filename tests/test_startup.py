@@ -30,6 +30,7 @@ class Startup(unittest.TestCase):
             (root / f"{arm}.log").write_text(
                 "Loading weights took 68.12 seconds\nLoading weights took 72.82 seconds\n"
                 "Model loading took 32 GiB memory and 77.14 seconds\n"
+                "Model runner load_model total time: 78.12 seconds\n"
                 "torch.compile takes 55.0 s in total\n"
                 "No available shared memory broadcast block found in 60 seconds\n"
                 "Graph capturing finished in 16 secs, took 1.09 GiB\n"
@@ -43,7 +44,7 @@ class Startup(unittest.TestCase):
         self.assertEqual(lab.evidence_files(root), before)
         a, b, c, d = output["arms"]
         self.assertEqual([a["weights_s"], a["load_model_s"], a["compile_s"], a["capture_s"],
-                          a["init_engine_log_s"]], [72.82, 77.14, 55, 16, 60.2])
+                          a["init_engine_log_s"]], [72.82, 78.12, 55, 16, 60.2])
         self.assertTrue(a["broadcast_warning"])
         self.assertEqual(a["outside_worker_timers_s"], 45)
         self.assertEqual(b["gap_s"], 3)
@@ -53,6 +54,21 @@ class Startup(unittest.TestCase):
         self.assertEqual(output["observed_process_card_min"], 22)
         self.assertIsNone(d["weights_s"])
 
+    def test_resident_screen_estimate_requires_complete_pair(self):
+        order = ["R0", "00-0-B1"]
+        workloads = [{"phase": "prefill"}, {"phase": "decode"}]
+        lab.save(self.root / "plan.json", {
+            "quick": True, "screen_workloads": workloads, "order": order, "rounds": 14,
+        })
+        for arm in order:
+            lab.save(self.root / f"{arm}.command.json", {"process_s": 300, "exit_code": 0})
+            lab.save(self.root / f"{arm}.timing.json", {
+                "rounds": 14, "engine_init_s": 240, "warmup_s": 5, "measurement_s": 30,
+            })
+            result = report(self.root)
+            self.assertEqual(result["workload"], workloads)
+            self.assertEqual(result["resident_screen"]["estimated_avoided_init_s"], None if arm == "R0" else 480)
+
     def test_copy(self):
         a, b = self.root / "a", self.root / "b"
         for folder in (a, b):
@@ -60,6 +76,8 @@ class Startup(unittest.TestCase):
             for name in ("config.json", "tokenizer.json", "chat_template.jinja", "a.safetensors"):
                 (folder / name).write_bytes(b"ok")
         self.assertEqual(check_copy(a, b), 8)
+        with patch("tools.storage_probe.mount_id", side_effect=[1, 2]), self.assertRaisesRegex(ValueError, "落盘"):
+            check_copy(a, b)
         shard = b / "a.safetensors"
         shard.write_bytes(b"no")
         with self.assertRaisesRegex(ValueError, "校验"):

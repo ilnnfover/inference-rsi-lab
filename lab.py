@@ -492,7 +492,7 @@ def verify(run, *, screen=None):
     exp_owner = {
         "node_id": plan.get("node", {}).get("node_id", NODE_CFG["node_id"]),
         "agent_id": plan.get("node", {}).get("agent_id", NODE_CFG["agent_id"]),
-        "run": run.name,
+        "run": screen.name if screen else run.name,
         "scope": "experiment",
         "stage": "quick" if screen else "verify",
     }
