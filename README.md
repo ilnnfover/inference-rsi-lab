@@ -186,28 +186,6 @@ python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info \
 - 候选的环境开关必须与基线完全一致，变更范围限于 `tests/`、`vllm_ascend/ascend_config.py` 和 `vllm_ascend/ops/` 下除 `__init__.py` 外的 Python 文件。超出范围的候选保留冷启动。缺少目标记录时按原流程检查模型类。vLLM 自行校验源码哈希和结构，过期时重新检查。请只对确认不改变模型类属性的补丁使用此选项。
 - `quick.json` 中的 `model_info_eligible` 只列出允许复用的组。运行 `python -m tools.startup <目录>` 查看每个进程的 `model_info_hit` 与 `registry_inspect_s`。命中以宿主日志为准，缺日志为 `null`。该耗时已计入引擎初始化。若共享模式的 R0 未命中、R1 命中，按每组单独运行时各付一次冷启动估算，`estimated_avoided_init_s` 为 (G−1) × R0 初始化时间 − R1 初始化时间。负值表示多启动一次末尾基线的额外成本。正式复验保持原有隔离方式。
 
-### 权重已驻留系统页缓存时按需读取
-
-在同机重复运行 Safetensors 模型时，可给 `tools.quick_submissions` 添加 `--lazy-weights`。该选项为本次预筛的所有进程设置 `safetensors_load_strategy="lazy"`，保留内存映射读取，跳过 NFS 上可能触发的自动预取。默认、首尾基线和候选对照的读取方式一致。不会修改模型文件或正式复验设置。
-
-适用条件是当前加载器使用默认策略，且权重页已驻留。可用 `fincore` 查看各分片的驻留情况。首次加载、页缓存不足或挂载不同的机器建议先运行下文的 `tools.startup_probe` 做对照。不要为测试清空整机页缓存。
-
-### 跳过 Quick 的编译缓存读写
-
-每次预筛进程退出后都会清理独立的 vLLM 缓存目录。在这个场景下，可用 `--no-compile-cache` 跳过 vLLM 的编译缓存读写和 AOT 产物保存。仍然执行 AOT 编译和图捕获。权重加载、预热和测量轮次保持原样。
-
-新环境可先用 `--check-compile-cache` 检查影响。下面的命令先运行一次启用编译缓存的干净对照，再启动关闭缓存的干净 R0。两次都从空的 vLLM 缓存目录开始，清理时也互相独立。逐请求核对输入和输出，出现 token 分歧即停止。对照通过后，候选与可选的共享尾基线 R1 均关闭编译缓存。
-
-```bash
-prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
-python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info --check-compile-cache \
-  "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
-```
-
-- 后续预筛将 `--check-compile-cache` 换成 `--no-compile-cache` 可省去额外的对照。两项均可与 `--shared-baseline`、`--reuse-model-info` 组合。模型描述只取自本次预筛 R0。一次只检查一个变量，`--check-compile-cache` 可搭配 `--text-only`，不能搭配 `--check-text-only`。
-- 固定宿主在关闭编译缓存时默认也关闭 AOT。工具在上述选项下显式设置 `VLLM_USE_AOT_COMPILE=1`，通过 `VLLM_DISABLE_COMPILE_CACHE` 控制读写。进程发现 AOT 被显式关闭或强制从磁盘加载时停止。选项仅作用于本次 Quick 工作进程，不能用于正式复验或服务验收。
-- 查看 `compile_cache_check.json` 中 `default` 和 `no_compile_cache` 的耗时及两次对照的 token 检查结果。用 `python -m tools.startup <目录>` 核对 `compile_cache_enabled`、`aot_save_failures` 和 `compile_s`。缓存状态取自宿主后端日志，无法确认时为 `null`。失败数按日志行统计，两张卡可能各报一次。没有失败日志不能证明写入成功。单组和共享批次都在 `arms` 中按启动顺序列出各进程，额外对照标为 `folder=default`，只计入一次。总卡时以 `quick.json` 的 `total_card_minutes` 为准。固定顺序对照可能受文件缓存和系统负载影响。
-
 ### 在本机恢复实验和复盘
 
 ```bash
@@ -606,6 +584,28 @@ python lab.py local v1 advance-baseline combined2 --workspace v2 --confirm --evi
 - `outside_worker_timers_s` 是进程总时长扣除引擎创建、预热请求和测量后的余量，
   包含导入、清理等。新版另列 worker 进入 run 到创建引擎的时间和 shutdown 调用耗时，
   两者也在余量内。新旧 worker 指纹不同，请先完成手头的验证再更新。
+
+### 权重已驻留系统页缓存时按需读取
+
+在同机重复运行 Safetensors 模型时，可给 `tools.quick_submissions` 添加 `--lazy-weights`。该选项为本次预筛的所有进程设置 `safetensors_load_strategy="lazy"`，保留内存映射读取，跳过 NFS 上可能触发的自动预取。默认、首尾基线和候选对照的读取方式一致。不会修改模型文件或正式复验设置。
+
+适用条件是当前加载器使用默认策略，且权重页已驻留。可用 `fincore` 查看各分片的驻留情况。首次加载、页缓存不足或挂载不同的机器建议先运行下文的 `tools.startup_probe` 做对照。不要为测试清空整机页缓存。
+
+### 跳过 Quick 的编译缓存读写
+
+每次预筛进程退出后都会清理独立的 vLLM 缓存目录。在这个场景下，可用 `--no-compile-cache` 跳过 vLLM 的编译缓存读写和 AOT 产物保存。仍然执行 AOT 编译和图捕获。权重加载、预热和测量轮次保持原样。
+
+新环境可先用 `--check-compile-cache` 检查影响。下面的命令先运行一次启用编译缓存的干净对照，再启动关闭缓存的干净 R0。两次都从空的 vLLM 缓存目录开始，清理时也互相独立。逐请求核对输入和输出，出现 token 分歧即停止。对照通过后，候选与可选的共享尾基线 R1 均关闭编译缓存。
+
+```bash
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info --check-compile-cache \
+  "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
+```
+
+- 后续预筛将 `--check-compile-cache` 换成 `--no-compile-cache` 可省去额外的对照。两项均可与 `--shared-baseline`、`--reuse-model-info` 组合。模型描述只取自本次预筛 R0。一次只检查一个变量，`--check-compile-cache` 可搭配 `--text-only`，不能搭配 `--check-text-only`。
+- 固定宿主在关闭编译缓存时默认也关闭 AOT。工具在上述选项下显式设置 `VLLM_USE_AOT_COMPILE=1`，通过 `VLLM_DISABLE_COMPILE_CACHE` 控制读写。进程发现 AOT 被显式关闭或强制从磁盘加载时停止。选项仅作用于本次 Quick 工作进程，不能用于正式复验或服务验收。
+- 查看 `compile_cache_check.json` 中 `default` 和 `no_compile_cache` 的耗时及两次对照的 token 检查结果。用 `python -m tools.startup <目录>` 核对 `compile_cache_enabled`、`aot_save_failures` 和 `compile_s`。缓存状态取自宿主后端日志，无法确认时为 `null`。失败数按日志行统计，两张卡可能各报一次。没有失败日志不能证明写入成功。单组和共享批次都在 `arms` 中按启动顺序列出各进程，额外对照标为 `folder=default`，只计入一次。总卡时以 `quick.json` 的 `total_card_minutes` 为准。固定顺序对照可能受文件缓存和系统负载影响。
 
 ### 在干净的双卡进程中比较编译和权重读取
 
