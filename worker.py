@@ -168,6 +168,15 @@ async def run(folder, arm):
             engine = None
     with (folder / f"{arm}.timing.json").open("x") as out:
         json.dump(timing, out, allow_nan=False)
+    if plan.get("startup_inventory"):
+        check_quick_arm(plan, arm)
+        if arm != "R0" or not plan.get("shared_reference") or plan.get("quick_compile_cache") is not True:
+            raise ValueError("编译文件诊断仅适用于隔离的干净 Quick 进程")
+        from tools import cache_audit
+
+        files = cache_audit.inventory(Path(os.environ["VLLM_CACHE_ROOT"]))
+        with (folder / f"{arm}.inventory.json").open("x") as out:
+            json.dump(cache_audit.summarize(files), out, allow_nan=False)
 
 
 async def run_workload(engine, folder, arm, plan, timing, prefix=""):

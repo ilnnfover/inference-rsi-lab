@@ -19,6 +19,53 @@ PHASES = {
 }
 
 
+def fingerprints(graph, inputs, options):
+    """Evidence for choosing a region to investigate. Never used as a cache key."""
+    import torch
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    def dim(value):
+        # Casting symbolic sizes to int can introduce guards in the observed run.
+        return value if type(value) is int else str(value)
+
+    storage = {}
+    inputs_meta = []
+    for x in inputs:
+        if isinstance(x, torch.Tensor) and x.layout == torch.strided:
+            address = x.untyped_storage()._cdata
+            inputs_meta.append([str(x.dtype), str(x.device), list(map(dim, x.shape)), list(map(dim, x.stride())),
+                                dim(x.storage_offset()), storage.setdefault(address, len(storage))])
+        else:
+            inputs_meta.append([type(x).__name__, dim(x) if isinstance(x, (int, torch.SymInt)) else None])
+    indices = {node: i for i, node in enumerate(graph.graph.nodes)}
+
+    def argument(value):
+        if isinstance(value, torch.fx.Node):
+            return ["node", indices[value]]
+        if isinstance(value, (tuple, list)):
+            return [argument(x) for x in value]
+        if isinstance(value, dict):
+            return {str(k): argument(v) for k, v in value.items()}
+        if isinstance(value, (str, int, float, bool, type(None))):
+            return value
+        return type(value).__qualname__
+
+    ops = []
+    args = []
+    triton = []
+    for node in indices:
+        target = node.target
+        label = getattr(target, "__qualname__", str(target))
+        ops.append([node.op, label if node.op != "placeholder" else None])
+        args.append(argument((node.args, node.kwargs)))
+        if "triton_kernel_wrapper" in label or "kernel_idx" in node.kwargs:
+            triton.append(argument([node.kwargs.get("kernel_idx"), node.kwargs.get("constant_args_idx")]))
+    return {"operations": digest(ops), "arguments": digest(args), "input_layout": digest(inputs_meta),
+            "options": digest(argument(options)), "triton_calls": len(triton), "triton_indices": digest(triton)}
+
+
 def trace(original, autograd_cache, stop_compiling, rank, emit):
     """Observe the real key function before vLLM temporarily wraps it.
 
@@ -42,6 +89,8 @@ def trace(original, autograd_cache, stop_compiling, rank, emit):
         }
         original_key = autograd_cache.autograd_cache_key
         backend = manager.compiler.compile
+        if hasattr(graph, "graph"):
+            event["diagnostic"] = fingerprints(graph, example_inputs, additional_inductor_config)
 
         def observe_key(*args, **kwargs):
             result = original_key(*args, **kwargs)
@@ -88,6 +137,7 @@ def summarize(events, ranks):
             if len(seen) != count or min(seen) != 0 or max(seen) != count - 1 or len(set(seen.values())) != 1:
                 raise ValueError("子图编号不完整")
         outcomes = Counter(r["outcome"] for r in rows)
+        diagnostics = [r["diagnostic"] for r in rows if "diagnostic" in r]
         results.append({
             "rank": rank,
             "range": list(bounds),
@@ -100,6 +150,9 @@ def summarize(events, ranks):
             "manager_loads": outcomes["manager_load"],
             "backend_compiles": outcomes["compiled"],
             "backend_s": sum(r["backend_s"] for r in rows if r["outcome"] == "compiled"),
+            "operation_patterns": len({d["operations"] for d in diagnostics}) if diagnostics else None,
+            "metadata_patterns": len({tuple(sorted(d.items())) for d in diagnostics}) if diagnostics else None,
+            "graphs_with_triton": sum(d["triton_calls"] > 0 for d in diagnostics) if diagnostics else None,
         })
     return results
 

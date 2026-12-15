@@ -20,6 +20,19 @@ def region(x):
 
 
 class RuntimeSubgraphs(unittest.TestCase):
+    def test_diagnostic_fingerprints(self):
+        x = torch.randn(4, 4)
+        gm = torch.fx.symbolic_trace(lambda a: a + 1)
+        first = subgraphs.fingerprints(gm, [x, x], {"fusion": True})
+        for other in ([x, x.T], [x, x.clone()]):
+            changed = subgraphs.fingerprints(gm, other, {"fusion": True})
+            self.assertNotEqual(first["input_layout"], changed["input_layout"])
+        gm2 = torch.fx.symbolic_trace(lambda a: a + 2)
+        second = subgraphs.fingerprints(gm2, [x, x], {"fusion": False})
+        self.assertEqual(first["operations"], second["operations"])
+        self.assertNotEqual(first["arguments"], second["arguments"])
+        self.assertNotEqual(first["options"], second["options"])
+
     @torch.inference_mode()
     def test_repeated_region_and_stride_guard(self):
         root = Path(__file__).resolve().parents[1]

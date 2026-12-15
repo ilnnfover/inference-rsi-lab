@@ -1,5 +1,6 @@
 """Imported only by the clean reference workers of the TP2 export arm."""
 
+import json
 import os
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ from vllm.model_executor.model_loader import (
 )
 from vllm_ascend.worker.worker import NPUWorker
 
+from tools import tp2_slices
 from tools.tp2_cache import GIB, PART, write_safetensors
 
 
@@ -56,7 +58,10 @@ class ExportLoader(DefaultModelLoader):
         start = time.monotonic()
         root = Path(os.environ["RSI_TP2_EXPORT_DIR"])
         rank = get_tensor_model_parallel_rank()
-        state = ShardedStateLoader._filter_subtensors(model.state_dict())
+        raw = model.state_dict()
+        state = ShardedStateLoader._filter_subtensors(raw)
+        shared = tp2_slices.aliases(raw)
+        samples = {}
         part = size = 0
         tensors = {}
         for name, tensor in state.items():
@@ -66,8 +71,11 @@ class ExportLoader(DefaultModelLoader):
                 part += 1
                 size = 0
             tensors[name] = tensor.detach().cpu().contiguous()
+            if name in tp2_slices.NAMES:
+                samples[name] = {**tp2_slices.describe(tensors[name]), "aliases": shared[name]}
             size += tensor.nbytes
         write_part(root, rank, part, tensors)
+        print(tp2_slices.MARKER + json.dumps({"rank": rank, "samples": samples}), flush=True)
         print(f"TP2 export rank={rank} parts={part + 1} export_s={time.monotonic() - start:.3f}", flush=True)
 
 

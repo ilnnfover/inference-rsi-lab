@@ -21,7 +21,9 @@ def variants(engine, threads, shards=None, diagnostic=None):
         raise ValueError("权重读取线程数须为 0 到 8")
     base = dict(engine, language_model_only=True)
     lazy = dict(base, safetensors_load_strategy="lazy")
-    if diagnostic:
+    if diagnostic == "tp2-order" and shards is None:
+        raise ValueError("读取顺序对照需要封存分片")
+    if diagnostic and diagnostic != "tp2-order":
         if threads or shards is not None or engine.get("worker_cls"):
             raise ValueError("单项启动诊断不能组合加载器或自定义 worker")
         if diagnostic == "shutdown":
@@ -39,8 +41,16 @@ def variants(engine, threads, shards=None, diagnostic=None):
         reuse = dict(base, model_weights=str(shards.root), load_format="sharded_state")
         yield "start", "aot", lazy
         yield "fill", "aot", dict(lazy, worker_cls="tools.tp2_export.ExportWorker")
-        yield "reuse-1", "aot", reuse
-        yield "reuse-2", "aot", reuse
+        if diagnostic == "tp2-order":
+            native = dict(reuse, worker_cls="tools.tp2_order.OrderWorker")
+            offset = dict(reuse, worker_cls="tools.tp2_order.OffsetWorker")
+            yield "reuse-key-1", "aot", native
+            yield "reuse-offset-1", "aot", offset
+            yield "reuse-offset-2", "aot", offset
+            yield "reuse-key-2", "aot", native
+        else:
+            yield "reuse-1", "aot", reuse
+            yield "reuse-2", "aot", reuse
         yield "end", "aot", lazy
         return
     yield "start", "aot", base
@@ -55,10 +65,11 @@ def variants(engine, threads, shards=None, diagnostic=None):
 
 def metrics(trial, first):
     arm, = startup.single_report(trial.folder)["arms"]
-    if arm["status"] != "complete" or arm["compile_cache_enabled"] is not False or not arm["capture_s"]:
-        raise ValueError("缺少完整轮次、关闭编译缓存或图捕获的证据")
+    if (arm["status"] != "complete" or arm["compile_cache_enabled"] is not trial.plan["quick_compile_cache"]
+            or not arm["capture_s"]):
+        raise ValueError("缺少完整轮次、指定编译缓存策略或图捕获的证据")
     # The pinned host includes the initial profiling pass in the JIT timer only.
-    if trial.plan["startup_compiler"] == "aot":
+    if trial.plan.get("startup_compiler", "aot") == "aot":
         if arm["compile_s"] is None or arm["initial_run_s"] is None:
             raise ValueError("缺少 AOT 编译或首次运行计时")
         combined = arm["compile_s"] + arm["initial_run_s"]
@@ -104,7 +115,7 @@ def probe(source, devices, threads=0, *, tp2_shards=False, tasks=None, diagnosti
     ids = lab._parse_tp2_devices(devices)
     workloads = load_workloads(source, tasks)
     engine = lab.engine_config()
-    if tp2_shards:
+    if tp2_shards or diagnostic == "tp2-order":
         from tools.tp2_cache import temporary_shards
 
         with temporary_shards(engine) as shards:
@@ -135,11 +146,17 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None):
 
         scripts.extend([Path(exit_trace.__file__), Path(__file__).with_name("exit_worker.py")])
     if diagnostic == "subgraphs":
-        from tools import subgraphs
+        from tools import cache_audit, subgraphs
 
-        scripts.extend([Path(subgraphs.__file__), Path(__file__).with_name("subgraph_worker.py")])
+        common.update(quick_compile_cache=True, startup_inventory=True)
+        scripts.extend([Path(subgraphs.__file__), Path(__file__).with_name("subgraph_worker.py"),
+                        Path(cache_audit.__file__)])
     if shards is not None:
-        scripts.extend(Path(__file__).with_name(name) for name in ("tp2_cache.py", "tp2_export.py"))
+        scripts.extend(Path(__file__).with_name(name) for name in ("tp2_cache.py", "tp2_export.py", "tp2_slices.py"))
+    if diagnostic == "tp2-order":
+        from tools import tp2_cost
+
+        scripts.extend([Path(tp2_cost.__file__), Path(__file__).with_name("tp2_order.py")])
     hashes = {p.name: lab.digest(p) for p in scripts}
     lab.save(folder / "probe.json", {"order": [name for name, _, _ in conditions],
                                      "scripts": hashes, "workloads": workloads})
@@ -147,7 +164,8 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None):
     owner = dict(common["node"], run=folder.name, sweep=folder.name, stage="startup-probe", scope="experiment")
     with lab.record_failure(folder, "startup-probe"), lab.reference_source({"environment": env}) as clean:
         trials = [
-            quick.reference(folder / name, dict(common, engine=config, startup_compiler=mode),
+            quick.reference(folder / name, dict(common, engine=config) if diagnostic == "subgraphs"
+                            else dict(common, engine=config, startup_compiler=mode),
                             clean, workloads, ["R0"])
             for name, mode, config in conditions
         ]
@@ -186,6 +204,11 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None):
                 row = metrics(trial, trials[0])
                 if diagnostic == "shutdown":
                     row["exit"] = lab.read(trial.folder / "shutdown.json")
+                if diagnostic == "tp2-order" and reuse:
+                    row["tensors"] = tp2_cost.order(log, "offset" in trial.folder.name)
+                if diagnostic == "subgraphs":
+                    row["inventory"] = lab.read(trial.folder / "R0.inventory.json")
+                    row["cache_events"] = cache_audit.inspect_log(log)["events"]
                 if diagnostic == "subgraphs" and trial.folder.name == "trace":
                     report = subgraphs.report(log, ranks=(0, 1))
                     lab.save(trial.folder / "subgraphs.json", report)
@@ -210,7 +233,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--threads", type=int, default=0, help="also test a threaded safetensors loader per rank")
     group.add_argument("--tp2-shards", action="store_true", help="probe sealed, temporary TP2 checkpoints")
-    group.add_argument("--diagnostic", choices=("shutdown", "subgraphs"))
+    group.add_argument("--diagnostic", choices=("shutdown", "subgraphs", "tp2-order"))
     args = parser.parse_args()
     probe(args.source, args.devices, args.threads, tp2_shards=args.tp2_shards, tasks=args.tasks,
           diagnostic=args.diagnostic)
