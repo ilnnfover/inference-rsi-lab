@@ -1514,25 +1514,33 @@ def record_verification(
     return record
 
 
-def attach_attribution(submission_id, run_id, attribution_verdict, attribution_sha256, hub_root=None):
-    """Attach cryptographically bound L4 attribution verdict to the matching verification record."""
-    if not attribution_sha256:
-        raise ValueError("回写 L4 归因缺少 attribution_sha256")
+def attach_attribution(submission_id, run_id, attribution_verdict, attribution_sha256, hub_root=None, *, expected):
+    """Bind one L4 decision to the measured run, even when two machines reuse a run name."""
     base = Path(hub_root) if hub_root else HUB
-    updated = []
-    for data, path in _iter_json(base / "verifications"):
-        if data["submission_id"] == submission_id and data["run_id"] == run_id:
-            data["attribution_verdict"] = attribution_verdict
-            data["attribution_sha256"] = attribution_sha256
-            data["attribution_binding_sha256"] = attribution_binding_sha256(data)
-            data["attribution_updated_at"] = node.utc_now()
-            _write_atomic(path, data)
-            updated.append(data)
-    if updated and (base / "submissions" / submission_id / "report.json").is_file():
+    sub, _ = load_submission(submission_id, base)
+    matches = [(v, path) for v, path in _iter_json(base / "verifications")
+               if v["submission_id"] == submission_id and v["run_id"] == run_id]
+    if len(matches) != 1:
+        raise ValueError("缺少唯一的复验记录，请同步后重试归因")
+    data, path = matches[0]
+    validate_verification_record(data, sub)
+    keys = ("patch_sha256", "manifest_sha256", "result_sha256", "verifier")
+    if not attribution_sha256 or any(not expected.get(k) or expected[k] != data[k] for k in keys):
+        raise ValueError("本机归因与复验记录的补丁、清单、结果或验证者不一致")
+    if data.get("attribution_verdict") is not None:
+        if (data["attribution_verdict"], data["attribution_sha256"]) != (attribution_verdict, attribution_sha256):
+            raise ValueError("已绑定不同归因，拒绝覆盖")
+    else:
+        data.update(attribution_verdict=attribution_verdict, attribution_sha256=attribution_sha256,
+                    attribution_updated_at=node.utc_now())
+        data["attribution_binding_sha256"] = attribution_binding_sha256(data)
+        _write_atomic(path, data)
+    # Repeating the same operation can repair a report refresh interrupted after the write.
+    if (base / "submissions" / submission_id / "report.json").is_file():
         import report as report_mod
 
         report_mod.refresh_report(submission_id, hub_root=base)
-    return updated
+    return [data]
 
 
 def compare_task(task_id, hub_root=None):
@@ -1602,7 +1610,8 @@ def compare_task(task_id, hub_root=None):
         )
 
     def sort_key(r):
-        rank = {"promote": 5, "self_verified": 4, "attest": 3, "retest": 2, "verify": 1, "revise": 0}
+        rank = {"promote": 8, "attest": 7, "self_verified": 6, "promote_self": 5, "attest_self": 4,
+                "retest": 3, "verify": 2, "paused": 1, "inspect": 0, "revise": 0}
         gain = r["median_independent_gain"]
         return rank[r["stage"]], gain if gain is not None else float("-inf"), r["gain_samples"]
 
@@ -1635,6 +1644,32 @@ def _failed(v):
             or v.get("attribution_verdict") in ("correctness_failed", "not_activated"))
 
 
+def _measured(record, primary):
+    """Include neutral, mixed and negative measurements, but never count a partial run."""
+    blocks = record["workload"]["blocks"]
+    gain = (record.get("gains") or {}).get(primary)
+    return (
+        record["verdict"] in ("review_signal", "within_noise", "needs_retest", "regression")
+        and blocks >= MIN_CONFIRM_BLOCKS and len(record.get("block_gains") or []) == blocks
+        and type(gain) in (int, float) and math.isfinite(gain)
+        and not record.get("mismatches_count")
+        and record.get("baseline_check_verdict") in (None, "within_noise")
+        and record.get("attribution_verdict") not in ("not_activated", "correctness_failed")
+    )
+
+
+def _repeated_noise(samples):
+    if len(samples) < 2:
+        return False
+    # A workspace path changes each run, so environment_sha256 is not a stable machine key.
+    a, b = sorted(samples, key=lambda v: (v["verified_at"], v["verify_id"]))[-2:]
+    return (a["verdict"] == b["verdict"] == "within_noise"
+            and a["verifier"]["node_id"] == b["verifier"]["node_id"]
+            and all(a.get(k) == b.get(k) for k in (
+                "workload_sha256", "hardware_tag", "devices", "runtime_versions"
+            )))
+
+
 def evaluate_submission(sub, records, task, *, allow_self=False):
     """One evidence gate for ranking, promotion, planning and attribution of credit."""
     assert_workload_matches(task, sub["workload"], context="提交")
@@ -1643,54 +1678,51 @@ def evaluate_submission(sub, records, task, *, allow_self=False):
     failures = []
     if _failed(sub.get("dev_result") or {}):
         failures.append("dev_result")
-    independent = []
-    signals = []
+    primary = sub["workload"]["primary"]
+    samples = []
     for v in records:
         validate_verification_record(v, sub)
         if scenario(v["workload"]) != scenario(sub["workload"]):
             raise ValueError("复验场景与提交不一致")
-        # A historical screen may match the development plan but not the locked confirmation.
-        screen_only = (
-            task.get("workload_locked")
-            and v["workload_sha256"] == task["workload_sha256"]
-            and v["workload"] != confirmation(task["workload"], task.get("confirmation"))
-        )
-        if not screen_only:
-            assert_workload_matches(task, v["workload"], context="独立验证", formal=True)
-            if confirmation_signal(v, v["workload"]["blocks"]):
-                signals.append(v)
         if _failed(v):
             failures.append(v["verify_id"])
-        if v["independent"]:
-            independent.append(v)
+        # A historical screen still vetoes on failure, but cannot vote for promotion.
+        if (task.get("workload_locked") and v["workload_sha256"] == task["workload_sha256"]
+                and v["workload"] != confirmation(task["workload"], task.get("confirmation"))):
+            continue
+        assert_workload_matches(task, v["workload"], context="独立验证", formal=True)
+        if _measured(v, primary):
+            samples.append(v)
+
+    # Keep self runs out of both the independent median and the majority vote.
+    independent = [v for v in samples if v["independent"]]
+    gains = [v["gains"][primary] for v in independent]
+    voting = independent or samples
+    signals = [v for v in voting if confirmation_signal(v, v["workload"]["blocks"])]
     hits = [v for v in signals if v.get("attribution_verdict") == "verified_faster"]
-    confirmed = [v for v in hits if v["independent"]]
-    self_confirmed = [v for v in hits if not v["independent"]]
     level = None
     if failures:
-        stage, confirmed, self_confirmed = "revise", [], []
-    elif confirmed:
+        stage = "revise"
+    elif hits and len(signals) * 2 <= len(voting):
+        stage = "inspect"
+    elif hits and independent:
         stage, level = "promote", "independent"
+    elif hits:
+        level = "self"
+        stage = "self_verified" if task.get("promoted_submission") == sub["submission_id"] else "promote_self"
+    elif any(not v.get("attribution_verdict") for v in signals):
+        stage = "attest" if independent else "attest_self"
+    elif _repeated_noise(samples):
+        stage = "paused"
     else:
-        if self_confirmed:
-            level = "self"
-        if any(v["independent"] and not v.get("attribution_verdict") for v in signals):
-            stage = "attest"
-        elif self_confirmed:
-            stage = "self_verified" if task.get("promoted_submission") == sub["submission_id"] else "promote_self"
-        elif any(not v.get("attribution_verdict") for v in signals):
-            stage = "attest_self"
-        else:
-            stage = "retest" if independent else "verify"
-    primary = sub["workload"]["primary"]
-    gains = [(v.get("gains") or {}).get(primary) for v in confirmed]
+        stage = "retest" if any(v["independent"] for v in records) else "verify"
     return {
         "stage": stage,
         "failures": failures,
         "signals": [v for v in signals if v["independent"] or allow_self],
         "verification_level": level,
-        "confirmed": confirmed + self_confirmed if allow_self else confirmed,
-        "gains": [g for g in gains if isinstance(g, (int, float))],
+        "confirmed": hits if independent or allow_self else [],
+        "gains": gains,
     }
 
 
@@ -1701,12 +1733,56 @@ def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True
     result = evaluate_submission(sub, records, task, allow_self=allow_self)
     if result["failures"]:
         raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {result['failures']}，禁止晋升，请复核")
+    if result["stage"] in ("inspect", "paused"):
+        raise ValueError(f"提交 {submission_id} 未满足晋升门槛，请复核全部复验结果及归因")
     passing = result["confirmed" if require_l4 else "signals"]
     if not passing:
         requirement = "verified_faster（含 L4 归因）" if require_l4 else "review_signal"
         raise ValueError(f"提交 {submission_id} 未满足晋升门槛：需要独立的 {requirement}")
 
     return sub, task, passing, patch
+
+
+def _register_phase(items, entry, base):
+    """Keep a single switch owner. Split out phase evidence only on a second promotion."""
+    flag, phase = entry["flags"][0], entry["phase"]
+    owner = next((x for x in items if flag in x.get("flags", [])), None)
+    if owner is None:
+        if any(x["id"] == entry["id"] for x in items):
+            raise ValueError("已有登记与当前提交的开关不一致")
+        items.append(entry)
+        return entry
+
+    if "host_commit" not in owner:
+        old, _ = load_submission(owner["submission_id"], base)
+        owner["host_commit"] = old["host_commit"]
+    common = ("base_commit", "host_commit", "patch_sha256", "flags", "target", "patch_only")
+    if any(owner.get(k) != entry[k] for k in common):
+        raise ValueError(f"registry/local.json 已存在开关 {flag}，补丁或基线不一致")
+
+    if owner["phase"] != phase and "by_phase" not in owner:
+        if {owner["phase"], phase} != {"prefill", "decode"}:
+            raise ValueError("已有登记与当前阶段冲突")
+        fields = ("submission_id", "task_id", "workload_sha256", "verifications",
+                  "verification_level", "runtime_verified", "performance_verified")
+        old = {k: owner.pop(k, None) for k in fields}
+        owner["by_phase"] = {owner["phase"]: dict(old, method=owner["method"], guard=owner["guard"])}
+        owner["phase"] = "both"
+
+    slot = owner
+    if "by_phase" in owner:
+        slot = owner["by_phase"].setdefault(phase, {
+            k: v for k, v in entry.items() if k not in (*common, "phase", "id")
+        })
+    for key in ("submission_id", "task_id", "workload_sha256"):
+        if slot.get(key) != entry[key]:
+            raise ValueError(f"已有登记与当前提交的 {key} 不一致")
+    if slot.get("verification_level") == "independent" and entry["verification_level"] != "independent":
+        raise ValueError("原独立复验证据缺失，拒绝降级")
+    slot["verifications"] = list(dict.fromkeys(slot["verifications"] + entry["verifications"]))
+    for key in ("verification_level", "performance_verified", "runtime_verified"):
+        slot[key] = entry[key]
+    return owner if slot is owner else dict(owner, **slot, phase=phase)
 
 
 def promote_submission(
@@ -1731,14 +1807,12 @@ def promote_submission(
     local_path = reg / "local.json"
     local_items = _read_json(local_path) if local_path.is_file() else []
     item_id = sub["submission_id"]
-    previous = next((x for x in local_items if x["id"] == item_id), None)
-    if any(x["id"] != item_id and sub["flag"] in x.get("flags", []) for x in local_items):
-        raise ValueError(f"registry/local.json 已存在开关 {sub['flag']}")
     if task.get("promoted_submission") not in (None, item_id):
         raise ValueError("该任务已晋升其他提交")
     entry = {
         "id": item_id,
         "base_commit": sub["base_commit"],
+        "host_commit": sub["host_commit"],
         "phase": sub["phase"],
         "target": sub["target"],
         "method": sub["method"],
@@ -1754,19 +1828,7 @@ def promote_submission(
         "performance_verified": True if independent else None,
         "verification_level": level,
     }
-    if previous is not None:
-        for key in ("submission_id", "task_id", "base_commit", "patch_sha256", "workload_sha256", "flags"):
-            if previous.get(key) != entry[key]:
-                raise ValueError(f"已有登记与当前提交的 {key} 不一致")
-        if previous.get("verification_level") == "independent" and not independent:
-            raise ValueError("原独立复验证据缺失，拒绝降级")
-        entry["verifications"] = list(dict.fromkeys(previous["verifications"] + entry["verifications"]))
-        previous.update({key: entry[key] for key in (
-            "verifications", "verification_level", "performance_verified", "runtime_verified"
-        )})
-        entry = previous
-    else:
-        local_items.append(entry)
+    entry = _register_phase(local_items, entry, base)
     _write_atomic(local_path, local_items)
 
     task["status"] = "promoted"
@@ -2837,7 +2899,11 @@ def board(hub_root=None):
             stage = "verifying"
         stages[sid] = stage
         screening = _screening(s)
-        actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage, "screening": screening})
+        priority = "medium" if not screening else "high" if screening["verdict"] == "review_signal" else "low"
+        if stage in ("retest", "paused"):
+            priority = "low"
+        actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage,
+                        "screening": screening, "priority": priority})
         if stage in ("verify", "attest_self", "promote_self"):
             pending_independent.append(
                 {
@@ -2848,11 +2914,15 @@ def board(hub_root=None):
                     "flag": s["flag"],
                     "author": f"{s['author']['node_id']}/{s['author']['agent_id']}",
                     "stage": stage,
+                    "priority": priority,
                     "screening": screening,
                     "phase": s["phase"],
                     "dev_verdict": s["dev_result"]["verdict"] if s.get("dev_result") else "pre_verify",
                 }
             )
+
+    for rows in (actions, pending_independent):
+        rows.sort(key=lambda row: OPP_PRIORITIES.index(row["priority"]))
 
     releases = {}
     for claim in claims:
@@ -3015,7 +3085,8 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
         ("attest", "attest", "在复验机器补充双卡归因"),
         ("promote", "task promote", "复核后可晋升"),
         ("revise", "revise", "存在失败记录，检查后提交修订版"),
-        ("inspect", "inspect", "复验证据不一致，检查记录"),
+        ("inspect", "inspect", "复验证据或收益结论不一致，检查全部记录"),
+        ("paused", "inspect", "相同条件连续两次收益落在噪声内，暂停推荐复验。条件变化后可手动复测"),
     ):
         ids = [a["submission_id"] for a in overview["submission_actions"]
                if a["stage"] == stage and (a["task_id"] in task_ids or a["submission_id"] in sub_ids)]

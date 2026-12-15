@@ -65,6 +65,16 @@ class LocalProgress(unittest.TestCase):
         self.assertIn("profile d1-retry", interrupted["command"])
         self.assertIn("--input-len 32", interrupted["command"])
 
+    def test_retry_preserves_devices_and_verification_protocol(self):
+        save(self.run / "arms.json", {})
+        plan = dict(self.plan, verification_of="sub", blocks=6, rounds=9, node={"agent_id": "v"})
+        hub._write_atomic(self.run / "plan.json", plan)
+        self.assertEqual(self.status()["command"], "python lab.py verify-submission sub --run d1-retry "
+                         "--devices 2,3 --blocks 6 --rounds 9 --agent v")
+        (self.runs / "d1-retry").mkdir()
+        hub._write_atomic(self.run / "plan.json", dict(self.plan, combination=[{"id": "a"}, {"id": "b"}]))
+        self.assertEqual(self.status()["command"], "python lab.py combine a b --run d1-retry2 --devices 2,3")
+
     def test_screen_does_not_request_premature_attribution(self):
         hub._write_atomic(self.run / "plan.json", dict(self.plan, blocks=1))
         result = {"verdict": "review_signal", "sign_test_p": 0.5, "block_gains": [0.04]}

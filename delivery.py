@@ -126,7 +126,7 @@ def prepare(engine, run, record):
         raise ValueError("宿主交付需要共享基线上的正式复验与逐卡归因")
     sub, task, passing, path = hub.promotion_evidence(sid, hub.HUB, allow_self=True)
     pin = catalog.read("baseline")
-    item = next((row for row in catalog.read("local") if row["id"] == sid), {})
+    item = catalog.promotions().get(sid, {})
     flag = sub["flag"]
     level = record["provenance"]["verification"]
     if (
