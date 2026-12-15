@@ -490,6 +490,39 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(node.inspect_locks(self.locks), {})
         self.assertFalse(any(w.exists() for w in engines.values()))
 
+    def test_quick_model_info_uses_only_screen_r0_and_detects_changes(self):
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        self._candidate("gdn")
+        self._candidate("moe")
+        calls = []
+
+        def execute(run, arm, plan, **kwargs):
+            seed = run / "R0.modelinfo.json"
+            calls.append((run.name, arm))
+            self.assertEqual(plan["reuse_model_info"], run.name != "default")
+            if arm == "R0":
+                self.assertFalse(seed.exists())
+                seed.write_text(run.name)
+            else:
+                self.assertEqual(seed.read_text(), "baseline")
+                if run.name == "candidate-01":
+                    seed.write_text("replaced")
+            _write_arm(run / "0" / f"{arm}.jsonl")
+            save(run / f"{arm}.command.json", {"process_s": 200})
+            save(run / f"{arm}.timing.json", {"engine_init_s": 150})
+
+        with (
+            patch.object(lab, "doctor", return_value={"extensions": {}}),
+            patch.object(lab, "execute", execute),
+            self.assertRaisesRegex(ValueError, "证据已变化.*R0.modelinfo.json"),
+        ):
+            quick_submissions.screen(["gdn", "moe"], "0,1", shared=True, check_text=True, reuse_model_info=True)
+        self.assertEqual(calls, [
+            ("default", "R0"), ("baseline", "R0"), ("candidate-00", "00-0-B1"), ("candidate-01", "00-0-B1"),
+        ])
+        self.assertEqual(node.inspect_locks(self.locks), {})
+
     def test_text_only_mismatch_stops_before_patch(self):
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()

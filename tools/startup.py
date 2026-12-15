@@ -13,6 +13,7 @@ SECONDS = r"(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b"
 PATTERNS = {
     name: re.compile(prefix + SECONDS, re.IGNORECASE)
     for name, prefix in {
+        "registry_inspect_s": r"Registry inspect model class: Elapsed time\s+",
         "mm_warmup_s": r"(?<!readonly )multi-modal warmup completed in\s+",
         "readonly_mm_warmup_s": r"readonly multi-modal warmup completed in\s+",
         "weights_s": r"loading weights took\s+",
@@ -25,6 +26,10 @@ PATTERNS = {
 }
 TIMINGS = ("engine_init_s", "warmup_s", "measurement_s")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+MODEL_INFO_RESULT = re.compile(
+    r"Loaded model info for class vllm\.model_executor\.models\.qwen3_5\."
+    r"Qwen3_5MoeForConditionalGeneration( from cache)?$"
+)
 
 
 def read(path):
@@ -53,6 +58,7 @@ def timestamp(value):
 def parse_log(path):
     values = dict.fromkeys(PATTERNS)
     values["broadcast_warning"] = None
+    values["model_info_hit"] = None
     if not path.is_file():
         return values
     values["broadcast_warning"] = False
@@ -61,6 +67,8 @@ def parse_log(path):
             line = ANSI.sub("", line)
             if "No available shared memory broadcast block" in line:
                 values["broadcast_warning"] = True
+            if hit := MODEL_INFO_RESULT.search(line):
+                values["model_info_hit"] = bool(hit[1])
             for key, regex in PATTERNS.items():
                 match = regex.search(line)
                 if match and (value := seconds(float(match[1]))) is not None:
@@ -172,7 +180,11 @@ def report(folder):
     complete = not missing and all(r["status"] == "complete" for r in rows)
     avoided = None
     if complete:
-        avoided = (len(groups) - 2) * statistics.mean(r["engine_init_s"] for r in refs)
+        if refs[1]["model_info_hit"] and refs[0]["model_info_hit"] is False:
+            # Separate screens pay for a cold R0 each. Shared adds one warm R1.
+            avoided = (len(groups) - 1) * refs[0]["engine_init_s"] - refs[1]["engine_init_s"]
+        else:
+            avoided = (len(groups) - 2) * statistics.mean(r["engine_init_s"] for r in refs)
     return {
         "run": folder.name, "workload": reports["baseline"]["workload"],
         "arms": rows, "unobserved": missing,

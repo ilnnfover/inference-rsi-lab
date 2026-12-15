@@ -71,6 +71,18 @@ class ArmSet:
             raise ValueError("环境或补丁发生变化，停止预筛")
 
 
+def can_reuse_model_info(engine, baseline, candidate):
+    """Limit reuse to operator/config patches with identical process switches."""
+    if candidate["env"] != baseline["env"]:
+        return False
+    paths = lab.git(engine, "diff", "--name-only", "--no-renames", "-z", "HEAD").split(b"\0")
+    return all(
+        p.startswith(b"tests/") or p == b"vllm_ascend/ascend_config.py"
+        or (p.startswith(b"vllm_ascend/ops/") and p.endswith(b".py") and not p.endswith(b"/__init__.py"))
+        for p in paths if p
+    )
+
+
 def prepare(folder, common, engine, subs, path, shared):
     workloads = []
     flag = subs[0]["flag"]
@@ -95,9 +107,12 @@ def prepare(folder, common, engine, subs, path, shared):
         config = (engine / "vllm_ascend/ascend_config.py").read_text()
         if not re.search(rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE):
             raise ValueError("补丁未定义默认关闭的开关")
+    switches = lab.catalog.switches(flag, True)
+    if plan.get("reuse_model_info"):
+        plan["reuse_model_info"] = can_reuse_model_info(engine, plan["baseline"], switches)
     (folder / "candidate.patch").write_bytes(patch)
     lab.save(folder / "plan.json", plan)
-    lab.save(folder / "arms.json", {"reference": plan["baseline"], "B1": lab.catalog.switches(flag, True)})
+    lab.save(folder / "arms.json", {"reference": plan["baseline"], "B1": switches})
     return ArmSet(folder, engine, plan, patch)
 
 
@@ -162,6 +177,10 @@ def measure(folder, groups, baseline, control, clean, shared):
         is_ref = arm in ("R0", "R1")
         lab.validate_files(folder, frozen)
         trial.check()
+        if trial.plan.get("reuse_model_info") and arm != "R0":
+            seed = trial.folder / "R0.modelinfo.json"
+            if seed.exists() and seed.relative_to(folder).as_posix() not in frozen:
+                raise ValueError("模型描述并非来自本轮干净基线")
         print(f"{lab.now()} {trial.folder.name} {arm}", flush=True)
         lab.execute(trial.folder, arm, trial.plan, source=clean if is_ref else None,
                     engine=groups[0].engine if is_ref else trial.engine)
@@ -177,6 +196,12 @@ def measure(folder, groups, baseline, control, clean, shared):
         launch(control, "R0")
     started = time.monotonic()
     launch(baseline, "R0")
+    seed = baseline.folder / "R0.modelinfo.json"
+    seed_sha = None
+    if baseline.plan.get("reuse_model_info") and seed.is_file():
+        seed_sha = lab.digest(seed)
+        frozen[seed.relative_to(folder).as_posix()] = seed_sha
+        lab.validate_files(folder, frozen)
     if control:
         comparison = text_check(control, baseline)
         lab.save(folder / "text_check.json", comparison)
@@ -187,6 +212,11 @@ def measure(folder, groups, baseline, control, clean, shared):
         refs = {lab.hub.workload_sha256(w): baseline.folder / str(i) for i, w in enumerate(baseline.workloads)}
     for group in groups:
         if shared:
+            if group.plan.get("reuse_model_info") and seed_sha:
+                dst = group.folder / seed.name
+                with dst.open("xb") as out:
+                    out.write(seed.read_bytes())
+                frozen[dst.relative_to(folder).as_posix()] = seed_sha
             for index, wl in enumerate(group.workloads):
                 src = refs[lab.hub.workload_sha256(wl)] / "R0.jsonl"
                 dst = group.folder / str(index) / "R0.jsonl"
@@ -200,7 +230,7 @@ def measure(folder, groups, baseline, control, clean, shared):
     return rows, wall
 
 
-def screen(ids, devices, *, shared=False, text_only=False, check_text=False):
+def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reuse_model_info=False):
     device_ids = lab._parse_tp2_devices(devices)
     batches, pin = load_groups(ids, shared)
     cfg = lab.NODE_CFG
@@ -220,6 +250,8 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False):
         "screen_script_sha256": lab.digest(Path(__file__)),
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
     }
+    if reuse_model_info:
+        common["reuse_model_info"] = True
     with lab.record_failure(folder, "quick-submissions"), ExitStack() as stack:
         groups = []
         for index, (subs, path) in enumerate(batches):
@@ -242,7 +274,7 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False):
             })
         control = None
         if check_text:
-            control = reference(folder / "default", dict(common, engine=default_engine),
+            control = reference(folder / "default", dict(common, engine=default_engine, reuse_model_info=False),
                                 clean, baseline.workloads, ["R0"])
         for group in groups:
             expected = dict(baseline.plan["environment"], source=str(group.engine))
@@ -261,6 +293,8 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False):
         "pair_wall_s": wall, "pair_card_minutes": wall / 30, "total_wall_s": occupied,
         "total_card_minutes": occupied / 30,
     }
+    if reuse_model_info:
+        summary["model_info_eligible"] = [g.folder.name for g in groups if g.plan["reuse_model_info"]]
     lab.save(folder / "quick.json", summary)
     print(json.dumps(summary, indent=2))
     return folder
@@ -272,16 +306,18 @@ if __name__ == "__main__":
     parser.add_argument("--devices", help="two logical NPU IDs, e.g. 0,1")
     parser.add_argument("--list", action="store_true", help="list pending groups without using NPUs")
     parser.add_argument("--shared-baseline", action="store_true", help="share clean R0/R1 across patch groups")
+    parser.add_argument("--reuse-model-info", action="store_true", help="seed eligible engines with clean R0 model info")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--text-only", action="store_true", help="disable multimodal inputs in all Quick engines")
     mode.add_argument("--check-text-only", action="store_true", help="compare default and text-only R0 before screening")
     args = parser.parse_args()
     if args.list:
-        if args.submissions or args.devices or args.text_only or args.check_text_only or args.shared_baseline:
+        if (args.submissions or args.devices or args.text_only or args.check_text_only
+                or args.shared_baseline or args.reuse_model_info):
             parser.error("--list 仅列出待预筛分组")
         print(json.dumps(pending_groups(), indent=2))
     elif not args.submissions or not args.devices:
         parser.error("预筛需要提交编号和 --devices")
     else:
         screen(args.submissions, args.devices, shared=args.shared_baseline,
-               text_only=args.text_only, check_text=args.check_text_only)
+               text_only=args.text_only, check_text=args.check_text_only, reuse_model_info=args.reuse_model_info)
