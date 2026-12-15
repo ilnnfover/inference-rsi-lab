@@ -955,7 +955,10 @@ def verify_submission(
         if already_promoted:
             review = dict(sub["review"], reverify_promoted=True)
         else:
-            review = catalog.review(ws_engine, sub["diagnosis"], sub["change"], plan["phase"])
+            review = catalog.review(
+                ws_engine, sub["diagnosis"], sub["change"], plan["phase"],
+                verification_patch_sha256=sub["patch_sha256"] if sub.get("patch_bytes") else None,
+            )
         save(run / "review.json", review)
 
         patch = _apply_patch(ws_engine, patch_path, sub["patch_sha256"])

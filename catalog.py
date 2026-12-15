@@ -79,7 +79,7 @@ def validate_diagnosis(diagnosis, engine):
     return target.relative_to(engine / "vllm_ascend").as_posix()
 
 
-def review(engine, diagnosis, change, phase):
+def review(engine, diagnosis, change, phase, *, verification_patch_sha256=None):
     """Demand an explicit explanation for overlapping paths, aliases and rejected work."""
     target = validate_diagnosis(diagnosis, engine)
     method = diagnosis["method"].strip().casefold()
@@ -99,6 +99,16 @@ def review(engine, diagnosis, change, phase):
             continue
         same_method = item["method"].casefold() == method
         same_target = item["target"] == target
+        # A sibling phase may have promoted this exact patch after both submissions were frozen.
+        # Skip only that registration, keeping all other conflict and source checks in force.
+        if (
+            verification_patch_sha256 and action == "new" and same_target
+            and item["source"] == "local" and item.get("patch_only") is True
+            and item["flags"] == [flag] and {item["phase"], phase} == {"prefill", "decode"}
+            and item.get("base_commit") == pin["development"]
+            and item.get("patch_sha256") == verification_patch_sha256
+        ):
+            continue
         if same_flag or same_method or same_target:
             matches.append(item)
         if same_flag:

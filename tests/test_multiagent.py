@@ -372,6 +372,36 @@ class MultiAgentSystem(unittest.TestCase):
             lab.git(a, "remote", "set-url", "origin", str(self.root / "missing-remote.git"))
             raise RuntimeError("original-npu-crash")
 
+    def test_other_phase_promotion_does_not_block_same_patch_verification(self):
+        self._use_local_lab()
+        decode = self._candidate("gdn")
+        hub.create_task("prefill", title="prefill", phase="prefill")
+        hub.claim_task("prefill", author=node.identity(self.node_cfg))
+        flag = decode["flag"]
+        self._make_dev_run("prefill", self.seed_engine, flag, "ops/gdn.py", "prefill-fuse", f"# {flag}\n",
+                           workload={"phase": "prefill", "primary": "ttft_s", "decode_steps": None})
+        prefill = lab.submit_run("prefill", task_id="prefill", submission_id="prefill", pre_verify=True)
+        self.assertEqual(prefill["patch_sha256"], decode["patch_sha256"])
+
+        def measure(run, arm, plan, **kwargs):
+            _write_arm(run / f"{arm}.jsonl", ttft=0.9 if candidate(arm) else 1.0, n=plan["rounds"])
+
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", measure):
+            lab.verify_submission("prefill", agent="other", run_name="p")
+            trial = self.runs / "p"
+            lab.attest(trial, self._proofs(trial, [flag])[0])
+            hub.promote_submission("prefill")
+            with self.assertRaisesRegex(ValueError, "不适用于本轮"):
+                catalog.review(self.seed_engine, decode["diagnosis"], decode["change"], "decode")
+            with self.assertRaisesRegex(ValueError, "不适用于本轮"):
+                catalog.review(self.seed_engine, decode["diagnosis"], decode["change"], "decode",
+                               verification_patch_sha256="0" * 64)
+            result = lab.verify_submission("gdn", agent="other", run_name="d")
+            self.assertEqual(result["primary"], "tpot_s")
+            self.assertEqual(result["verdict"], "within_noise")
+            self.assertIsNone(result["attribution_verdict"])
+            self.assertEqual(catalog.read("local")[0]["submission_id"], "prefill")
+
     def test_versioned_baseline_catalog_isolation(self):
         self._use_local_lab()
         other_entry = {
