@@ -1,10 +1,13 @@
-"""Screen compatible submitted workloads with one clean and one patched engine."""
+"""Quick-only screening. Share clean references across isolated patches on one TP2 pair."""
 
 import argparse
 import json
 import re
+import shutil
 import tempfile
 import time
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 import lab
@@ -27,10 +30,10 @@ def pending_groups():
     ]
 
 
-def compatible(ids):
+def load_groups(ids, shared):
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("请提供不重复的提交编号")
-    submissions = []
+    groups = {}
     pin = lab.catalog.read("baseline")
     for sid in ids:
         sub, path = lab.hub.load_submission(sid)
@@ -41,110 +44,225 @@ def compatible(ids):
         if sub["change"].get("numerical_passed") is not True or sub["change"]["flag"] != sub["flag"]:
             raise ValueError("缺少数值测试或开关不一致")
         lab.hub.assert_workload_matches(task, sub["workload"], context="预筛")
-        if submissions:
-            if group_key(sub) != group_key(submissions[0]):
-                raise ValueError("只能在相同基线、补丁和开关下复用引擎")
-        else:
-            patch = path
-        submissions.append(sub)
-    return submissions, patch, pin
+        groups.setdefault(group_key(sub), ([], path))[0].append(sub)
+    if not shared and len(groups) > 1:
+        raise ValueError("只能在相同基线、补丁和开关下复用引擎")
+    return list(groups.values()), pin
 
 
-def results(folder, plan):
+@dataclass
+class ArmSet:
+    folder: Path
+    engine: Path
+    plan: dict
+    patch: bytes
+
+    @property
+    def workloads(self):
+        return self.plan["screen_workloads"]
+
+    def check(self):
+        if (
+            lab.snapshot(self.plan, engine=self.engine) != self.plan["environment"]
+            or lab.digest(Path(__file__)) != self.plan["screen_script_sha256"]
+            or lab.digest(Path(lab.NODE_CFG["runtime_env"])) != self.plan["runtime_env_sha256"]
+            or lab.git(self.engine, "diff", "--binary", "HEAD") != self.patch
+        ):
+            raise ValueError("环境或补丁发生变化，停止预筛")
+
+
+def prepare(folder, common, engine, subs, path, shared):
+    workloads = []
+    flag = subs[0]["flag"]
+    for index, sub in enumerate(subs):
+        wl = lab.hub.canonical_workload(sub["workload"])
+        review = lab.catalog.review(
+            engine, sub["diagnosis"], sub["change"], wl["phase"],
+            verification_patch_sha256=sub["patch_sha256"] if sub.get("patch_bytes") else None,
+        )
+        dest = folder / str(index)
+        dest.mkdir(parents=True)
+        lab.save(dest / "review.json", review)
+        workloads.append(dict(wl, submission_id=sub["submission_id"]))
+    plan = dict(
+        common, screen_workloads=workloads, rounds=sum(w["rounds"] for w in workloads),
+        order=["00-0-B1"] if shared else ["R0", "00-0-B1"], flag=flag,
+        patch_sha256=subs[0]["patch_sha256"],
+    )
+    plan["environment"] = lab.snapshot(plan, engine=engine)
+    patch = lab._apply_patch(engine, path, plan["patch_sha256"])
+    if flag.startswith("qwen35_"):
+        config = (engine / "vllm_ascend/ascend_config.py").read_text()
+        if not re.search(rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE):
+            raise ValueError("补丁未定义默认关闭的开关")
+    (folder / "candidate.patch").write_bytes(patch)
+    lab.save(folder / "plan.json", plan)
+    lab.save(folder / "arms.json", {"reference": plan["baseline"], "B1": lab.catalog.switches(flag, True)})
+    return ArmSet(folder, engine, plan, patch)
+
+
+def reference(folder, common, clean, workloads, order):
+    for index in range(len(workloads)):
+        (folder / str(index)).mkdir(parents=True)
+    plan = dict(common, shared_reference=True, screen_workloads=workloads,
+                rounds=sum(w["rounds"] for w in workloads), order=order)
+    plan["environment"] = lab.snapshot(plan, engine=clean)
+    lab.save(folder / "plan.json", plan)
+    return ArmSet(folder, clean, plan, b"")
+
+
+def compare_files(a, b, wl):
+    return lab.compare(a, b, dict(wl, mode="live"))
+
+
+def results(folder, plan, references=None):
     rows = []
     for index, wl in enumerate(plan["screen_workloads"]):
         base = folder / str(index)
-        pair = lab.compare(base / "R0.jsonl", base / "00-0-B1.jsonl", dict(wl, mode="live"))
+        pair = compare_files(base / "R0.jsonl", base / "00-0-B1.jsonl", wl)
         key = wl["primary"]
-        rows.append({
+        row = {
             "submission_id": wl["submission_id"], "phase": wl["phase"], "primary": key,
             "requests": pair["requests"], "planned": pair["planned"], "mismatches": pair["mismatches"],
             "gain_vs_R0": None if pair["mismatches"] else lab.gain(key, pair["median"][key]),
             "next": "inspect_tokens" if pair["mismatches"] else "needs_full_verify",
-        })
+        }
+        if references is not None:
+            ref = references[lab.hub.workload_sha256(wl)]
+            drift = compare_files(ref / "R0.jsonl", ref / "R1.jsonl", wl)
+            delta = None if drift["mismatches"] else drift["median"][key] - 1
+            stable = delta is not None and abs(delta) <= wl["noise_floor"] + 1e-12
+            row.update(reference_index=int(ref.name), reference_drift=delta, drift_limit=wl["noise_floor"],
+                       reference_mismatches=drift["mismatches"], reference_stable=stable)
+            if not stable:
+                row.update(gain_vs_R0=None, next="unstable_reference")
+        rows.append(row)
     return rows
 
 
-def screen(ids, devices):
+def text_check(control, baseline):
+    rows = []
+    for i, wl in enumerate(baseline.workloads):
+        pair = compare_files(control.folder / str(i) / "R0.jsonl", baseline.folder / str(i) / "R0.jsonl", wl)
+        rows.append({"phase": wl["phase"], "requests": pair["requests"], "mismatches": pair["mismatches"]})
+    costs = {}
+    for name, trial in (("default", control), ("text_only", baseline)):
+        costs[name] = {
+            "process_s": lab.read(trial.folder / "R0.command.json")["process_s"],
+            "engine_init_s": lab.read(trial.folder / "R0.timing.json")["engine_init_s"],
+        }
+    return {"workloads": rows, "costs": costs, "tokens_match": all(not r["mismatches"] for r in rows)}
+
+
+def measure(folder, groups, baseline, control, clean, shared):
+    """All plans are frozen before locking. Bind each new result before the next launch."""
+    frozen = lab.evidence_files(folder)
+
+    def launch(trial, arm):
+        is_ref = arm in ("R0", "R1")
+        lab.validate_files(folder, frozen)
+        trial.check()
+        print(f"{lab.now()} {trial.folder.name} {arm}", flush=True)
+        lab.execute(trial.folder, arm, trial.plan, source=clean if is_ref else None,
+                    engine=groups[0].engine if is_ref else trial.engine)
+        trial.check()
+        lab.validate_files(folder, frozen)
+        for index, wl in enumerate(trial.workloads):
+            out = trial.folder / str(index) / f"{arm}.jsonl"
+            if arm == "R0":
+                compare_files(out, out, wl)
+            frozen[out.relative_to(folder).as_posix()] = lab.digest(out)
+
+    if control:
+        launch(control, "R0")
+    started = time.monotonic()
+    launch(baseline, "R0")
+    if control:
+        comparison = text_check(control, baseline)
+        lab.save(folder / "text_check.json", comparison)
+        if not comparison["tokens_match"]:
+            raise ValueError("纯文本基线与默认输出不一致，停止预筛")
+    refs = None
+    if shared:
+        refs = {lab.hub.workload_sha256(w): baseline.folder / str(i) for i, w in enumerate(baseline.workloads)}
+    for group in groups:
+        if shared:
+            for index, wl in enumerate(group.workloads):
+                src = refs[lab.hub.workload_sha256(wl)] / "R0.jsonl"
+                dst = group.folder / str(index) / "R0.jsonl"
+                shutil.copyfile(src, dst)
+                frozen[dst.relative_to(folder).as_posix()] = frozen[src.relative_to(folder).as_posix()]
+        launch(group, "00-0-B1")
+    if shared:
+        launch(baseline, "R1")
+    wall = time.monotonic() - started
+    rows = [row for group in groups for row in results(group.folder, group.plan, refs)]
+    return rows, wall
+
+
+def screen(ids, devices, *, shared=False, text_only=False, check_text=False):
     device_ids = lab._parse_tp2_devices(devices)
-    subs, path, pin = compatible(ids)
+    batches, pin = load_groups(ids, shared)
     cfg = lab.NODE_CFG
-    root = lab.RUNS / ".quick" / "submissions"
+    root = lab.RUNS / ".quick" / ("shared" if shared else "submissions")
     root.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="trial-", dir=root))
     print(folder, flush=True)
     workspaces = Path(cfg["workspaces_dir"])
     workspaces.mkdir(parents=True, exist_ok=True)
-    with (
-        lab.record_failure(folder, "quick-submissions"),
-        tempfile.TemporaryDirectory(prefix="screen-", dir=workspaces) as workspace,
-    ):
-        engine = lab.node.prepare_workspace(Path(workspace).name, pin, cfg=cfg, seed_repo=lab.ENGINE)
-        flag = subs[0]["flag"]
-        workloads = []
-        for index, sub in enumerate(subs):
-            wl = lab.hub.canonical_workload(sub["workload"])
-            review = lab.catalog.review(
-                engine, sub["diagnosis"], sub["change"], wl["phase"],
-                verification_patch_sha256=sub["patch_sha256"] if sub.get("patch_bytes") else None,
-            )
-            dest = folder / str(index)
-            dest.mkdir()
-            lab.save(dest / "review.json", review)
-            workloads.append(dict(wl, submission_id=sub["submission_id"]))
-        plan = {
-            "mode": "live", "quick": True, "screen_workloads": workloads,
-            "rounds": sum(w["rounds"] for w in workloads), "order": ["R0", "00-0-B1"],
-            "node": lab.node.identity(cfg), "engine": lab.engine_config(), "devices": devices,
-            "baseline": lab.catalog.switches(), "flag": flag, "patch_sha256": subs[0]["patch_sha256"],
-        }
-        if plan["engine"]["enable_prefix_caching"]:
-            raise ValueError("复用引擎预筛需要禁用前缀缓存")
-        plan["environment"] = lab.snapshot(plan, engine=engine)
-        plan["screen_script_sha256"] = lab.digest(Path(__file__))
-        runtime = Path(cfg["runtime_env"])
-        plan["runtime_env_sha256"] = lab.digest(runtime)
-        patch = lab._apply_patch(engine, path, plan["patch_sha256"])
-        if flag.startswith("qwen35_"):
-            config = (engine / "vllm_ascend/ascend_config.py").read_text()
-            if not re.search(rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE):
-                raise ValueError("补丁未定义默认关闭的开关")
-        (folder / "candidate.patch").write_bytes(patch)
-        lab.save(folder / "plan.json", plan)
-        lab.save(folder / "arms.json", {"reference": plan["baseline"], "B1": lab.catalog.switches(flag, True)})
-        frozen = lab.evidence_files(folder)
-
-        def check():
-            lab.validate_files(folder, frozen)
-            if (
-                lab.snapshot(plan, engine=engine) != plan["environment"]
-                or lab.digest(Path(__file__)) != plan["screen_script_sha256"]
-                or lab.digest(runtime) != plan["runtime_env_sha256"]
-                or lab.git(engine, "diff", "--binary", "HEAD") != patch
-            ):
-                raise ValueError("环境或补丁发生变化，停止预筛")
-
-        owner = dict(plan["node"], run=folder.name, stage="quick-submissions", scope="experiment")
-        with lab.reference_source(plan, engine=engine) as clean:
-            check()
-            with lab.node.acquire_devices(device_ids, owner, cfg["locks_dir"]):
-                start = time.monotonic()
-                lab.execute(folder, "R0", plan, source=clean, engine=engine)
-                check()
-                for i, wl in enumerate(workloads):
-                    ref = folder / str(i) / "R0.jsonl"
-                    lab.compare(ref, ref, dict(wl, mode="live"))
-                    frozen[f"{i}/R0.jsonl"] = lab.digest(ref)
-                lab.execute(folder, "00-0-B1", plan, engine=engine)
-                check()
-                wall = time.monotonic() - start
-        summary = {
-            "scope": "quick_screen", "acceptance_passed": None, "workloads": results(folder, plan),
-            "engine_starts": 2, "separate_quick_starts": 2 * len(subs),
-            "pair_wall_s": wall, "pair_card_minutes": wall / 30,
-        }
-        lab.save(folder / "quick.json", summary)
-        print(json.dumps(summary, indent=2))
+    default_engine = lab.engine_config()
+    if default_engine["enable_prefix_caching"]:
+        raise ValueError("复用引擎预筛需要禁用前缀缓存")
+    common = {
+        "mode": "live", "quick": True, "node": lab.node.identity(cfg), "devices": devices,
+        "engine": dict(default_engine, language_model_only=True) if text_only or check_text else default_engine,
+        "baseline": lab.catalog.switches(), "sweep": folder.name,
+        "screen_script_sha256": lab.digest(Path(__file__)),
+        "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
+    }
+    with lab.record_failure(folder, "quick-submissions"), ExitStack() as stack:
+        groups = []
+        for index, (subs, path) in enumerate(batches):
+            workspace = stack.enter_context(tempfile.TemporaryDirectory(prefix="screen-", dir=workspaces))
+            engine = lab.node.prepare_workspace(Path(workspace).name, pin, cfg=cfg, seed_repo=lab.ENGINE)
+            dest = folder / f"candidate-{index:02d}" if shared else folder
+            groups.append(prepare(dest, common, engine, subs, path, shared))
+        first = groups[0]
+        clean = stack.enter_context(lab.reference_source(first.plan, engine=first.engine))
+        baseline = first
+        if shared:
+            unique = {}
+            for group in groups:
+                for wl in group.workloads:
+                    unique[lab.hub.workload_sha256(wl)] = lab.hub.canonical_workload(wl)
+            baseline = reference(folder / "baseline", common, clean, list(unique.values()), ["R0", "R1"])
+            lab.save(folder / "batch.json", {
+                "groups": [g.folder.name for g in groups], "reference": "baseline", "text_check": check_text,
+                "order": ["R0", *(g.folder.name for g in groups), "R1"],
+            })
+        control = None
+        if check_text:
+            control = reference(folder / "default", dict(common, engine=default_engine),
+                                clean, baseline.workloads, ["R0"])
+        for group in groups:
+            expected = dict(baseline.plan["environment"], source=str(group.engine))
+            if group.plan["environment"] != expected:
+                raise ValueError("候选环境不同，无法共享基线")
+        owner = dict(common["node"], run=folder.name, sweep=folder.name, stage="quick-submissions", scope="experiment")
+        with lab.node.acquire_devices(device_ids, owner, cfg["locks_dir"]):
+            start = time.monotonic()
+            rows, wall = measure(folder, groups, baseline, control, clean, shared)
+            occupied = time.monotonic() - start
+    summary = {
+        "scope": "quick_screen", "acceptance_passed": None, "workloads": rows,
+        "engine_starts": len(groups) + 1 + int(shared) + int(check_text),
+        "separate_quick_starts": 2 * len(ids), "grouped_starts": 2 * len(groups),
+        "text_only": text_only or check_text, "shared_baseline": shared,
+        "pair_wall_s": wall, "pair_card_minutes": wall / 30, "total_wall_s": occupied,
+        "total_card_minutes": occupied / 30,
+    }
+    lab.save(folder / "quick.json", summary)
+    print(json.dumps(summary, indent=2))
     return folder
 
 
@@ -153,12 +271,17 @@ if __name__ == "__main__":
     parser.add_argument("submissions", nargs="*")
     parser.add_argument("--devices", help="two logical NPU IDs, e.g. 0,1")
     parser.add_argument("--list", action="store_true", help="list pending groups without using NPUs")
+    parser.add_argument("--shared-baseline", action="store_true", help="share clean R0/R1 across patch groups")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--text-only", action="store_true", help="disable multimodal inputs in all Quick engines")
+    mode.add_argument("--check-text-only", action="store_true", help="compare default and text-only R0 before screening")
     args = parser.parse_args()
     if args.list:
-        if args.submissions or args.devices:
-            parser.error("--list 不接受提交编号或设备")
+        if args.submissions or args.devices or args.text_only or args.check_text_only or args.shared_baseline:
+            parser.error("--list 仅列出待预筛分组")
         print(json.dumps(pending_groups(), indent=2))
     elif not args.submissions or not args.devices:
         parser.error("预筛需要提交编号和 --devices")
     else:
-        screen(args.submissions, args.devices)
+        screen(args.submissions, args.devices, shared=args.shared_baseline,
+               text_only=args.text_only, check_text=args.check_text_only)

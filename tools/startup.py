@@ -13,6 +13,8 @@ SECONDS = r"(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b"
 PATTERNS = {
     name: re.compile(prefix + SECONDS, re.IGNORECASE)
     for name, prefix in {
+        "mm_warmup_s": r"(?<!readonly )multi-modal warmup completed in\s+",
+        "readonly_mm_warmup_s": r"readonly multi-modal warmup completed in\s+",
         "weights_s": r"loading weights took\s+",
         "load_model_s": r"(?:model loading took\s+(?:.*?and\s+)?|model runner load_model total time:\s+)",
         "compile_s": r"torch\.compile (?:takes|took)\s+",
@@ -67,7 +69,7 @@ def parse_log(path):
     return values
 
 
-def report(folder):
+def single_report(folder):
     plan = read(folder / "plan.json")
     present = {m[1] for path in folder.iterdir() if (m := ARM.fullmatch(path.name))}
     order = plan.get("order", [])
@@ -122,6 +124,8 @@ def report(folder):
     if plan.get("quick") and plan.get("screen_workloads"):
         workloads = plan["screen_workloads"]
         summary["workload"] = workloads
+        if order != ["R0", "00-0-B1"]:
+            return summary
         complete = (
             [r["arm"] for r in rows] == ["R0", "00-0-B1"]
             and all(r["status"] == "complete" for r in rows)
@@ -136,6 +140,53 @@ def report(folder):
             ),
         }
     return summary
+
+
+def report(folder):
+    """Report a shared Quick batch in launch order, with the optional control charged once."""
+    if not (folder / "batch.json").is_file():
+        return single_report(folder)
+    batch = read(folder / "batch.json")
+    groups = batch.get("groups")
+    if not groups or groups != [f"candidate-{i:02d}" for i in range(len(groups))]:
+        raise ValueError("预筛分组清单无效")
+    order = [("baseline", "R0"), *((name, "00-0-B1") for name in groups), ("baseline", "R1")]
+    if batch["text_check"]:
+        order.insert(0, ("default", "R0"))
+    reports = {name: single_report(folder / name) for name in dict.fromkeys(name for name, _ in order)}
+    rows, missing = [], []
+    previous_end = None
+    for name, label in order:
+        row = next((r for r in reports[name]["arms"] if r["arm"] == label), None)
+        if row is None:
+            missing.append(f"{name}/{label}")
+            previous_end = None
+            continue
+        cmd = read(folder / name / f"{label}.command.json")
+        start = timestamp(cmd.get("start"))
+        gap = seconds(start - previous_end) if start is not None and previous_end is not None else None
+        rows.append(dict(row, folder=name, gap_s=gap))
+        previous_end = timestamp(cmd.get("end"))
+    quick = read(folder / "quick.json")
+    refs = [r for r in rows if r["folder"] == "baseline"]
+    complete = not missing and all(r["status"] == "complete" for r in rows)
+    avoided = None
+    if complete:
+        avoided = (len(groups) - 2) * statistics.mean(r["engine_init_s"] for r in refs)
+    return {
+        "run": folder.name, "workload": reports["baseline"]["workload"],
+        "arms": rows, "unobserved": missing,
+        "observed_process_card_min": sum(r["process_card_min"] or 0 for r in rows),
+        "missing_process_count": sum(r["process_s"] is None for r in rows),
+        "shared_screen": {
+            "groups": len(groups), "grouped_starts": 2 * len(groups),
+            "shared_starts": len(groups) + 2, "extra_control_starts": int(batch["text_check"]),
+            "estimated_avoided_init_s": avoided,
+            "screen_wall_s": quick.get("pair_wall_s"), "total_wall_s": quick.get("total_wall_s"),
+            "total_card_minutes": quick.get("total_card_minutes"),
+        },
+        "text_check": read(folder / "text_check.json") or None,
+    }
 
 
 if __name__ == "__main__":

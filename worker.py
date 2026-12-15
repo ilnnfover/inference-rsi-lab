@@ -60,7 +60,8 @@ async def run(folder, arm):
         if workloads is None:
             await run_workload(engine, folder, arm, plan, timing)
         else:
-            if not plan.get("quick") or arm not in ("R0", "00-0-B1") or not workloads:
+            allowed = ("R0", "R1") if plan.get("shared_reference") else ("R0", "00-0-B1")
+            if not plan.get("quick") or arm not in allowed or not workloads:
                 raise ValueError("多负载仅用于 Quick 预筛")
             timing.update(warmup_s=0.0, workloads=[])
             for index, workload in enumerate(workloads):

@@ -69,6 +69,38 @@ class Startup(unittest.TestCase):
             self.assertEqual(result["workload"], workloads)
             self.assertEqual(result["resident_screen"]["estimated_avoided_init_s"], None if arm == "R0" else 480)
 
+    def test_shared_report_separates_control_and_baseline(self):
+        groups = [f"candidate-{i:02d}" for i in range(4)]
+        lab.save(self.root / "batch.json", {"groups": groups, "text_check": True})
+        for name in ["default", "baseline", *groups]:
+            folder = self.root / name
+            folder.mkdir()
+            arms = ["00-0-B1"] if name in groups else ["R0"]
+            if name == "baseline":
+                arms.append("R1")
+            lab.save(folder / "plan.json", {
+                "quick": True, "order": arms, "rounds": 3, "screen_workloads": [{"phase": "prefill"}],
+            })
+            for label in arms:
+                lab.save(folder / f"{label}.command.json", {"exit_code": 0, "process_s": 300})
+                lab.save(folder / f"{label}.timing.json", {
+                    "rounds": 3, "engine_init_s": 250 if name == "default" else 210,
+                    "warmup_s": 5, "measurement_s": 20,
+                })
+        (self.root / "default/R0.log").write_text(
+            "Multi-modal warmup completed in 38.5s\nReadonly multi-modal warmup completed in 3.3s\n"
+        )
+        summary = report(self.root)
+        self.assertEqual([r["folder"] for r in summary["arms"]], ["default", "baseline", *groups, "baseline"])
+        self.assertEqual(summary["arms"][0]["mm_warmup_s"], 38.5)
+        self.assertEqual(summary["arms"][0]["readonly_mm_warmup_s"], 3.3)
+        self.assertIsNone(summary["arms"][1]["mm_warmup_s"])
+        self.assertEqual(summary["observed_process_card_min"], 70)
+        self.assertEqual(summary["shared_screen"]["shared_starts"], 6)
+        self.assertEqual(summary["shared_screen"]["estimated_avoided_init_s"], 420)
+        (self.root / "baseline/R1.timing.json").unlink()
+        self.assertIsNone(report(self.root)["shared_screen"]["estimated_avoided_init_s"])
+
     def test_copy(self):
         a, b = self.root / "a", self.root / "b"
         for folder in (a, b):
