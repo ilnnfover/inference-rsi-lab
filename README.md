@@ -133,10 +133,10 @@ python -m tools.quick_submissions --devices 0,1 \
   coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-dec-02
 ```
 
-- 工具复核提交绑定、基线、开关、补丁 SHA256 和数值测试声明。只接受同一基线、相同开关和完全相同的补丁。使用隔离工作区，全程持有本机 TP2 锁。不会认领共享复验任务或写入 Hub。
+- 工具复核提交绑定、基线、开关、补丁 SHA256 和数值测试声明。新提交同时绑定内嵌的诊断、变更和评审内容。旧提交按仓库原有 JSON 写入格式核对文件摘要，缺少绑定或无法核对时拒绝预筛。只接受同一基线、相同开关和完全相同的补丁。使用隔离工作区，全程持有本机 TP2 锁。不会认领共享复验任务或写入 Hub。
 - 干净 R0 和开启补丁的 B1 各自只创建一次引擎，两者的进程和编译缓存独立。进程内复用权重、编译结果和图，不在运行中切换开关。每个负载保留原批量、长度和轮次，单独预热、记录请求和计时。关闭前缀缓存，转换负载前要求 KV 块可释放，失败即停止。
 - 输出目录为 `runs/.quick/submissions/trial-*/`。按参数顺序从 `0/` 开始分存逐轮 JSONL，`quick.json` 按负载分别报告主指标和逐请求 token 分歧。有分歧的负载提前结束且增益为空。重复使用引擎可能引入顺序效应，单对结果仅供排错与排序。正式独立复验仍需对每份提交分别执行完整 `verify-submission`。
-- 对输出目录运行 `python -m tools.startup <目录>`。完整两臂的 `estimated_avoided_init_s` 按两次实测引擎初始化耗时之和乘以负载数减一估算，假定分开启动的初始化成本相同。该估算不含导入和退出开销，实际双卡占用参考 `quick.json` 中的 `pair_card_minutes`。中断或轮次不全时不估算。
+- 对输出目录运行 `python -m tools.startup <目录>`。完整两臂的 `estimated_avoided_init_s` 按两次实测引擎初始化耗时之和乘以负载数减一估算，假定分开启动的初始化成本相同。该估算不含导入、退出和额外的默认配置对照。使用 `--check-text-only` 时，启动报告会将默认对照计入进程数和进程卡分钟一次。含对照和臂间检查的实际双卡占用见 `quick.json` 的 `total_card_minutes`。任一进程中断、计划或实测轮数缺失、轮数不符时均不估算。
 
 ### 多补丁共享首尾基线与纯文本预筛
 
@@ -155,6 +155,7 @@ python -m tools.quick_submissions --devices 0,1 --shared-baseline --check-text-o
 - 默认保持原引擎配置。`--text-only` 仅对 Quick 的 token ID 输入启用 `language_model_only=True`，两侧使用相同设置。禁用多模态输入会改变引擎配置和内存布局，结果仅适用于本次文本预筛。不要用于含图片或视频的请求。
 - 新环境或新模型可先用 `--check-text-only`。它先额外启动一次默认配置的干净引擎，再启动纯文本 R0。两者使用相同负载和提示，逐请求比对 token，发现分歧即停止，不启动候选。结果见 `text_check.json`。这是一次按固定顺序执行的启动对照，可能受文件缓存和系统负载影响。后续同环境可单用 `--text-only` 省去这次对照。
 - 共享批次写到 `runs/.quick/shared/trial-*/`。在 `batch.json` 查看组顺序，在 `candidate-*/plan.json` 查看提交和负载。每组按 SHA256 取得对应的 R0 副本。首尾基线的输入必须一致。逐请求 token 不同，或主指标的逐轮 R1/R0 比值中位数与 1 的差值绝对值超过该负载的 `noise_floor` 时，该负载标为 `unstable_reference`，增益留空。候选的 token 分歧也单独保留。其余结果仍只作初筛，正式复验必须重新独立运行。
+- 比较耗时要求当前负载和所有前置负载顺序一致，且前置负载均跑满计划轮数。否则 `order_matched=false`，保留 token 比对并将增益留空。如果没有基线漂移或 token 分歧，`next` 标为 `incomparable_order`。例如上例的 BF16 NZ 只测 Decode，而基线先测 Prefill 再测 Decode。要查看该项增益，可将它与其他只测 Decode 的补丁分批运行，或单独预筛。
 - 把批次目录传给 `python -m tools.startup <目录>` 可按启动顺序查看成本。共享模式下 `quick.json` 的 `pair_wall_s` 覆盖首个预筛基线 R0 到末尾 R1 的测量与校验，`total_wall_s` 和 `total_card_minutes` 还计入可选的默认配置对照。启动数 `engine_starts` 包含额外对照。默认情况下，`estimated_avoided_init_s` 用两次干净基线的平均初始化耗时乘以 G−2，仅在全部进程完整时估算。它不包含纯文本设置带来的变化，也不代表实测墙钟差。
 
 ### 在同一批 Quick 预筛中复用模型描述
