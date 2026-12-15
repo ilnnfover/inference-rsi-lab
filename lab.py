@@ -2060,6 +2060,7 @@ def _main(argv):
     parser.add_argument("--phase", choices=["prefill", "decode"], default="prefill")
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--save-review", action="store_true", help="learn 将已复核的草稿保存到当前 Hub 的 notes")
     parser.add_argument("--draft", action="store_true", help="learn 仅生成本地复盘草稿")
     parser.add_argument("--rule", help="已复核的诊断建议")
     parser.add_argument("--profile-rounds", type=int, help="Prefill 采集请求批次，默认 5")
@@ -2085,6 +2086,12 @@ def _main(argv):
     parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
     args = parser.parse_args(argv)
+    if args.save_review:
+        if args.cmd != "learn" or args.draft or args.share_note or args.rule or not args.name:
+            parser.error("保存复盘请单独使用 learn <编号> --save-review")
+        run = RUNS / node.sanitize_id(args.name, "run")
+        print(progress.save_review(run, node.identity(NODE_CFG, agent=args.agent), NODE_CFG.get("local_parent")))
+        return
     if args.draft:
         if args.cmd != "learn" or args.share_note or args.rule or not args.name:
             parser.error("本机复盘草稿仅使用 learn <编号> --draft")
