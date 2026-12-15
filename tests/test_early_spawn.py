@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tools import early_spawn as early
@@ -120,6 +121,40 @@ class EarlySpawnTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_record_and_replay_the_actual_core_entrypoint(self):
+        cores = [
+            ("vllm.v1.engine.core", "EngineCoreProc.run_engine_core"),
+            ("vllm_ascend.patch.platform.patch_dyntra_lb_core", "_dyntra_lb_run_engine_core"),
+        ]
+        worker = ("vllm.v1.executor.multiproc_executor", "WorkerProc.worker_main")
+        for core in cores:
+            with self.subTest(core=core), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                with patch.object(mp.context.SpawnProcess, "_Popen") as launch, entry.record(folder):
+                    for name, (module, target) in {entry.CORE: core, **dict.fromkeys(entry.RANKS, worker)}.items():
+                        fn = SimpleNamespace(__module__=module, __qualname__=target)
+                        mp.context.SpawnProcess._Popen(SimpleNamespace(name=name, _target=fn))
+                    self.assertEqual(launch.call_count, 3)
+                spec = entry.specs(folder)[entry.CORE]
+                self.assertEqual((spec["module"], spec["target"]), core)
+                for rank in entry.RANKS:
+                    child = spec["children"][rank]
+                    self.assertEqual((child["module"], child["target"]), worker)
+                    self.assertTrue(child["check_runtime"])
+                self.assertTrue(spec["check_runtime"])
+
+    def test_reject_unknown_target_during_record_and_preload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with patch.object(mp.context.SpawnProcess, "_Popen") as launch, entry.record(folder):
+                with self.assertRaisesRegex(ValueError, "unexpected spawn target"):
+                    mp.context.SpawnProcess._Popen(SimpleNamespace(name=entry.CORE, _target=start_workers))
+                launch.assert_not_called()
+            settings = {"module": "other", "target": "_dyntra_lb_run_engine_core", "env": {}}
+            (folder / "EngineCore.env.json").write_text(json.dumps(settings))
+            with self.assertRaisesRegex(ValueError, "unexpected recorded spawn target"):
+                entry.specs(folder)
+
     def test_hub_workloads_without_local_captures(self):
         tasks = ["task-opp-prefill-comm-overlap", "task-decode-mm-allreduce-fused"]
         workloads = probe.load_workloads({}, [], tasks)
@@ -167,8 +202,10 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             entry.changes({}, {"ASCEND_RT_VISIBLE_DEVICES": "1,0"})
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "EngineCore.env.json").write_text('{"PYTHONPATH": "other"}')
-            with self.assertRaises(ValueError):
+            settings = {"module": "vllm.v1.engine.core", "target": "EngineCoreProc.run_engine_core",
+                        "env": {"PYTHONPATH": "other"}}
+            (Path(tmp) / "EngineCore.env.json").write_text(json.dumps(settings))
+            with self.assertRaisesRegex(ValueError, "invalid launch settings"):
                 entry.specs(Path(tmp))
 
     def test_cache_pairing_fallback_and_reference_drift(self):
