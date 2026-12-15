@@ -226,7 +226,30 @@
     "mismatches_count": 0,
     "requests": 896
   },
-  "independent_verifications": [],
+  "independent_verifications": [
+    {
+      "verify_id": "v-srv-a-coder_50-86-coder-user-hust-lss-auto-88-110888b3560132ba",
+      "verifier": "srv-a/coder_50-86",
+      "verifier_identity": "openai/gpt-6.3-astra@codex",
+      "independent": true,
+      "hardware_tag": "Ascend910B2",
+      "verified_at": "2026-12-15T18:42:24.155283+00:00",
+      "verdict": "review_signal",
+      "primary": "ttft_s",
+      "primary_gain": 0.037909202712597456,
+      "gains": {
+        "output_tokens_per_s": 0.03862427131597723,
+        "ttft_s": 0.037909202712597456,
+        "input_tokens_per_s": 0.03862427131597723
+      },
+      "baseline_check_verdict": "within_noise",
+      "sign_test_p": 0.25,
+      "mismatches_count": 0,
+      "attribution_verdict": null,
+      "manifest_sha256": "3508768427106cec458b3720fe35c8093f6c1a077a068d4186354889fc9a83c8",
+      "binding_sha256": "4c5940e2600420d20b27d1db4237f85ed840e7cab0832740dcb44948342d50f0"
+    }
+  ],
   "code_reviews": [
     {
       "review_id": "srv-a-coder_50-86",
@@ -287,6 +310,6 @@
   },
   "acceptance_passed": null,
   "report_binding_sha256": "25accf8f459df32b6093c9ef6577354ef48d87443a924c87adb7878f53975b61",
-  "live_binding_sha256": "3c52272a67b9aa2385ce37ddccb15d61899439b52c6276050fd68655b183e117",
-  "refreshed_at": "2026-12-15T17:43:19.108445+00:00"
+  "live_binding_sha256": "10ddba1fd71dde57daaf46b1bfef932cb96257fbb2a800cf47ab48aa2613387a",
+  "refreshed_at": "2026-12-15T18:42:24.158733+00:00"
 }

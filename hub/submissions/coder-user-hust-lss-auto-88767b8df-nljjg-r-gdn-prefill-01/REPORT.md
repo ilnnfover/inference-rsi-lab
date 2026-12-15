@@ -12,7 +12,7 @@
 | Workload | batch=32, in=1024, out=1, decode_steps=None, rounds=7, blocks=2 |
 | Baseline / Host | `432430529560` / `f18cf803c5f6` |
 | Dev Verdict | `review_signal` |
-| Independent Verifications | 0 条独立复验（共 0 条） |
+| Independent Verifications | 1 条独立复验（共 1 条） |
 | Code Reviews | 1 条代码审查 |
 
 ## 0. 分阶段贡献者（真实模型身份）
@@ -67,7 +67,9 @@
 
 ### 4.2 独立验证记录（Mode C / 跨机复验）
 
-- 暂无独立验证记录。其他服务器可执行下方命令直接复验。
+| Verify ID | 验证者身份 | 独立 | 硬件 | Verdict | 主指标增益 | p 值 | L4 归因 |
+|---|---|---|---|---|---|---|---|
+| `v-srv-a-coder_50-86-coder-user-hust-lss-auto-88-110888b3560132ba` | `openai/gpt-6.3-astra@codex` | `True` | `Ascend910B2` | `review_signal` | `+3.79%` | `0.25` | `unverified` |
 
 ### 4.3 代码审查记录（Code Reviews）
 
@@ -92,6 +94,6 @@ python lab.py report verify coder-user-hust-lss-auto-88767b8df-nljjg-r-gdn-prefi
 - `workload_sha256`: `88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343`
 - `submission_binding_sha256`: `792a98b78392f004b84354844d6a3dae66e5152e898882874b77b1bb962e691e`
 - `report_binding_sha256`: `25accf8f459df32b6093c9ef6577354ef48d87443a924c87adb7878f53975b61`
-- `live_binding_sha256`: `3c52272a67b9aa2385ce37ddccb15d61899439b52c6276050fd68655b183e117`
+- `live_binding_sha256`: `10ddba1fd71dde57daaf46b1bfef932cb96257fbb2a800cf47ab48aa2613387a`
 
 > **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。
