@@ -30,16 +30,22 @@ def check_quick_arm(plan, arm):
 
 def configure_compile_cache(plan, arm):
     """Set policy in this arm's process before vLLM or its plugins inspect the environment."""
+    if "startup_compiler" in plan:
+        check_quick_arm(plan, arm)
+        if (plan["startup_compiler"] not in ("aot", "jit") or not plan.get("shared_reference")
+                or plan["order"] != ["R0"] or plan.get("quick_compile_cache") is not False):
+            raise ValueError("编译路径探测只允许独立干净的 R0，且须关闭编译缓存")
     if "quick_compile_cache" not in plan:
         return
     check_quick_arm(plan, arm)
     enabled = plan["quick_compile_cache"]
     if type(enabled) is not bool or plan["engine"].get("enforce_eager"):
         raise ValueError("编译缓存对照需要启用图编译")
-    if os.getenv("VLLM_USE_AOT_COMPILE", "1") != "1" or os.getenv("VLLM_FORCE_AOT_LOAD", "0") != "0":
+    aot = "0" if plan.get("startup_compiler") == "jit" else "1"
+    if os.getenv("VLLM_USE_AOT_COMPILE", aot) != aot or os.getenv("VLLM_FORCE_AOT_LOAD", "0") != "0":
         raise ValueError("当前 AOT 环境与 Quick 编译缓存选项冲突")
     # The host otherwise defaults AOT to off along with the disk cache.
-    os.environ.update(VLLM_USE_AOT_COMPILE="1", VLLM_DISABLE_COMPILE_CACHE="0" if enabled else "1")
+    os.environ.update(VLLM_USE_AOT_COMPILE=aot, VLLM_DISABLE_COMPILE_CACHE="0" if enabled else "1")
 
 
 def read_model_info(path):
@@ -109,9 +115,10 @@ async def run(folder, arm):
     if "quick_compile_cache" in plan:
         from vllm import envs
 
-        if not envs.VLLM_USE_AOT_COMPILE or envs.VLLM_DISABLE_COMPILE_CACHE == plan["quick_compile_cache"]:
+        aot = plan.get("startup_compiler") != "jit"
+        if envs.VLLM_USE_AOT_COMPILE != aot or envs.VLLM_DISABLE_COMPILE_CACHE == plan["quick_compile_cache"]:
             raise RuntimeError("vLLM 编译配置与 Quick 计划不符")
-        print("Quick AOT compile enabled, compile cache enabled", plan["quick_compile_cache"])
+        print("Quick AOT compile" if aot else "Quick JIT compile", "enabled, compile cache enabled", plan["quick_compile_cache"])
     settings = json.loads((folder / f"{arm}.settings.json").read_text())
     if {k: v for k, v in os.environ.items() if k.startswith("VLLM_HUST_")} != settings["env"]:
         raise RuntimeError("进程环境开关漂移")

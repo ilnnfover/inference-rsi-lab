@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import lab
 import worker
-from tools import quick_submissions, startup
+from tools import quick_submissions, startup, startup_probe
 
 
 class QuickCompileCache(unittest.TestCase):
@@ -23,6 +23,32 @@ class QuickCompileCache(unittest.TestCase):
                     worker.configure_compile_cache(dict(self.plan, quick_compile_cache=enabled), arm)
                     self.assertEqual(os.environ["VLLM_USE_AOT_COMPILE"], "1")
                     self.assertEqual(os.environ["VLLM_DISABLE_COMPILE_CACHE"], "0" if enabled else "1")
+
+    def test_startup_probe_compiler_scope(self):
+        plan = dict(self.plan, shared_reference=True, order=["R0"], startup_compiler="jit")
+        with patch.dict(os.environ, {}, clear=True):
+            worker.configure_compile_cache(plan, "R0")
+            self.assertEqual(os.environ["VLLM_USE_AOT_COMPILE"], "0")
+            self.assertEqual(os.environ["VLLM_DISABLE_COMPILE_CACHE"], "1")
+        for change in ({"shared_reference": False}, {"order": ["R0", "R1"]}, {"startup_compiler": "unknown"},
+                       {"quick_compile_cache": True}, {"quick": False}):
+            with self.assertRaises(ValueError):
+                worker.configure_compile_cache(plan | change, "R0")
+        with self.assertRaises(ValueError):
+            worker.configure_compile_cache(plan, "00-0-B1")
+
+    def test_startup_probe_variants(self):
+        config = {"enforce_eager": False, "enable_prefix_caching": False}
+        runs = list(startup_probe.variants(config, 4))
+        self.assertEqual(runs[0][1:], runs[-1][1:])
+        self.assertEqual(runs[1][2], runs[3][2])
+        self.assertEqual(runs[4][2], runs[0][2])
+        self.assertEqual(runs[2][2]["model_loader_extra_config"]["num_threads"], 4)
+        self.assertEqual(len(list(startup_probe.variants(config, 0))), 5)
+        self.assertNotIn("language_model_only", config)
+        for bad in ({"enforce_eager": True}, {"enable_prefix_caching": True}, {"safetensors_load_strategy": "eager"}):
+            with self.assertRaises(ValueError):
+                list(startup_probe.variants(bad, 0))
 
     def test_default_untouched_and_non_screen_rejected(self):
         with patch.dict(os.environ, {"VLLM_USE_AOT_COMPILE": "0"}, clear=True):

@@ -15,7 +15,7 @@ import lab
 import node
 import split_batch
 from evidence import candidate, digest, save, schedule
-from tools import quick_submissions, startup
+from tools import quick_submissions, startup, startup_probe
 
 
 def _init_git_repo(path, files):
@@ -575,6 +575,47 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(calls, [
             ("default", "R0"), ("baseline", "R0"), ("candidate-00", "00-0-B1"), ("candidate-01", "00-0-B1"),
         ])
+        self.assertEqual(node.inspect_locks(self.locks), {})
+
+    def test_startup_probe_only_loads_workloads_and_checks_tokens(self):
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        workload = {"batch": 1, "input_len": 32, "output_len": 2, "phase": "decode", "primary": "tpot_s",
+                    "rounds": 3, "noise_floor": 0.01, "blocks": 2, "decode_steps": 1}
+        save(self.runs / "plan.json", {"quick": True, "screen_workloads": [workload], "engine": {"model": "foreign"}})
+        calls = []
+
+        def execute(run, arm, plan, *, source):
+            self.assertEqual(arm, "R0")
+            self.assertNotEqual(source, self.seed_engine)
+            self.assertEqual(len(node._HELD_LOCKS), 2)
+            self.assertEqual(plan["engine"]["model"], str(self.model_dir))
+            calls.append(run.name)
+            _write_arm(run / "0/R0.jsonl", tokens=(1, 3) if mismatch and run.name == "lazy" else (1, 2))
+            save(run / "R0.command.json", {"exit_code": 0, "process_s": 200})
+            save(run / "R0.timing.json", {"rounds": 3, "measurement_s": 1, "warmup_s": 1, "engine_init_s": 180})
+            compile_log = (
+                "torch.compile took 50 s in total\nInitial profiling/warmup run took 1.5 s\n"
+                if plan["startup_compiler"] == "aot" else
+                "torch.compile and initial profiling/warmup run together took 47.3 s in total\n"
+            )
+            (run / "R0.log").write_text(
+                "vLLM's torch.compile cache is disabled.\nGraph capturing finished in 16 secs\n"
+                "Loading weights took 28 seconds\nModel runner load_model total time: 33 seconds\n" + compile_log
+            )
+
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", execute):
+            mismatch = False
+            folder = startup_probe.probe(self.runs, "0,1")
+            summary = lab.read(folder / "summary.json")
+            self.assertEqual(calls, ["start", "lazy", "jit-lazy", "jit", "end"])
+            self.assertEqual([r["compile_and_first_run_s"] for r in summary["arms"]], [51.5, 51.5, 47.3, 47.3, 51.5])
+            self.assertIsNone(summary["acceptance_passed"])
+            calls.clear()
+            mismatch = True
+            with self.assertRaisesRegex(ValueError, "分歧"):
+                startup_probe.probe(self.runs, "0,1")
+            self.assertEqual(calls, ["start", "lazy"])
         self.assertEqual(node.inspect_locks(self.locks), {})
 
     def test_quick_compile_cache_control_and_mismatch(self):

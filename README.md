@@ -587,6 +587,31 @@ python lab.py local v1 advance-baseline combined2 --workspace v2 --confirm --evi
   包含导入、清理等。新版另列 worker 进入 run 到创建引擎的时间和 shutdown 调用耗时，
   两者也在余量内。新旧 worker 指纹不同，请先完成手头的验证再更新。
 
+### 在干净的双卡进程中比较编译和权重读取
+
+选取已有 Quick 目录中含 `screen_workloads` 的计划。共享批次传入其 `baseline/` 子目录。工具只读取规范化后的负载参数，使用本机固定基线、当前模型和新的干净源码。以下示例的路径需替换为实际目录。
+
+```bash
+python -m tools.startup_probe runs/.quick/shared/trial-XXXX/baseline --devices 0,1 --threads 4
+```
+
+每次启动都使用纯文本、关闭前缀缓存和 vLLM 编译缓存，保留图编译和图捕获，不复用模型描述或已编译的图。全程持有 TP2 锁。每个进程照原计划重新预热和测量。
+
+| 顺序 | 编译路径 | Safetensors 读取 |
+|---|---|---|
+| `start` | AOT | 默认，是否自动预取取决于挂载和可用内存 |
+| `lazy` | AOT | 内存映射，关闭自动预取 |
+| `threaded`（可选） | AOT | 每个 rank 使用 `--threads` 指定的线程数读取分片，省略时跳过该进程 |
+| `jit-lazy` | 首次执行时编译 | 内存映射，关闭自动预取 |
+| `jit` | 首次执行时编译 | 默认 |
+| `end` | AOT | 默认，复查首尾波动 |
+
+在 `runs/.startup-probes/trial-*/summary.json` 按顺序查看各进程。每份输出与首进程逐请求比较，输入、token 或轮数不一致时停止。缺少编译缓存关闭、图捕获或关键阶段计时的日志时也停止，保留已完成的 `metrics.json` 和失败记录。
+
+- 比较 `compile_and_first_run_s`。当前宿主的 AOT 路径分别记录编译和首次 profiling 运行，JIT 路径合并计时。单独的 `graph_compile_s` 仅覆盖部分图编译。
+- `weights_s` 已包含在 `load_model_s` 内。后台 `prefetch_s` 可与加载重叠，两卡同阶段日志取最大值。不要把所有阶段耗时相加。端到端成本用 `process_s`，整轮占卡用 `card_minutes`。
+- 结合首尾基线判断波动，按每个阶段的 `ratio` 检查主指标相对首进程的变化。保留系统页缓存，关注冷、热缓存的区别。单次探测仅用于筛选启动配置，不能替代独立复验或服务验收。常规 Quick 的编译路径不变。
+
 **可选的 NFS4 与本地 NVMe 对照**。先用 `findmnt -T` 核对两端挂载与可用空间。手动把同一版本
 模型复制到新的本地目录，展开软链接，记录耗时。保持源目录只读。用当前版本采集的 TP2
 实机计划运行下例，替换路径和复制秒数。需要工作区时加 `--workspace`。
