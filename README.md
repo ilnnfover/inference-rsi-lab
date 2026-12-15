@@ -187,6 +187,14 @@ python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info \
 - 候选的环境开关必须与基线完全一致，变更范围限于 `tests/`、`vllm_ascend/ascend_config.py` 和 `vllm_ascend/ops/` 下除 `__init__.py` 外的 Python 文件。超出范围的候选保留冷启动。缺少目标记录时按原流程检查模型类。vLLM 自行校验源码哈希和结构，过期时重新检查。请只对确认不改变模型类属性的补丁使用此选项。
 - `quick.json` 中的 `model_info_eligible` 只列出允许复用的组。运行 `python -m tools.startup <目录>` 查看每个进程的 `model_info_hit` 与 `registry_inspect_s`。命中以宿主日志为准，缺日志为 `null`。该耗时已计入引擎初始化。若共享模式的 R0 未命中、R1 命中，按每组单独运行时各付一次冷启动估算，`estimated_avoided_init_s` 为 (G−1) × R0 初始化时间 − R1 初始化时间。负值表示多启动一次末尾基线的额外成本。正式复验保持原有隔离方式。
 
+### 单独测量跨进程导入的并行空间
+
+运行 `python -m tools.import_probe --devices 0,1`。工具在双卡锁内使用固定的无补丁源码，每臂使用独立的 vLLM 缓存和 4 个全新 spawn 进程。顺序为串行、并行、并行、串行。串行模式按 Frontend、EngineCore、两个 TP Worker 的依赖逐级启动，两个 Worker 同时运行。并行模式同时启动 4 个进程，提前导入各自入口模块。Ascend 平台插件可能随模块导入激活。两种模式都等待上一层就绪后才显式注册通用插件，TP 进程再导入 Ascend Worker。每个进程就绪时检查源码路径、NPU 和分布式初始化状态。
+
+结果写到 `runs/.import-probe/trial-*/`。逐臂 JSON 的时间戳相对本臂起点，`imported` 表示完成入口导入，`released` 表示父级已就绪且本进程收到放行消息，`plugins` 表示显式插件调用结束。`summary.json` 的 `ready_s` 从开始创建进程计到全部就绪，`wall_s` 还包括读取内存和等待退出。CPU 秒为四个子进程到就绪时的合计，PSS 为全部就绪时读取的内存占用。`cost.json` 单列整轮占锁成本，包括失败耗时。
+
+这里用消息模拟父子依赖，不传递真实引擎配置，不加载权重或运行请求。导入阶段的差值不能直接推算整机加速。该工具独立于 Quick 和正式验证。
+
 ### 在本机恢复实验和复盘
 
 ```bash
