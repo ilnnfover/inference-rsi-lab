@@ -76,7 +76,7 @@ def probe(run, local, copy_s, pairs):
     output = Path(tempfile.mkdtemp(prefix=run.name + "-", dir=root))
     print(output, flush=True)
     rows = []
-    owner = {"run": run.name, "stage": "storage", "scope": "experiment"}
+    owner = {"run": run.name, "stage": "storage", "scope": "experiment", "sweep": output.name}
     with (
         lab.record_failure(output, "storage"),
         lab.node.acquire_devices(lab._parse_tp2_devices(plan["devices"]), owner, lab.NODE_CFG["locks_dir"]),
@@ -84,7 +84,7 @@ def probe(run, local, copy_s, pairs):
     ):
         for i in range(pairs):
             for kind in (("local", "source") if i % 2 else ("source", "local")):
-                variant = plans[kind]
+                variant = dict(plans[kind], sweep=output.name)
                 folder = output / f"{len(rows):03d}-{kind}"
                 folder.mkdir()
                 lab.save(folder / "plan.json", variant)

@@ -93,6 +93,9 @@ class Startup(unittest.TestCase):
 
             def execute(folder, arm, plan, *, source):
                 self.assertEqual(arm, "R0")
+                owner = {"run": folder.name, "sweep": plan.get("sweep")}
+                with lab.node.acquire_devices(["0", "1"], owner, lab.NODE_CFG["locks_dir"]):
+                    self.assertEqual(len(lab.node._HELD_LOCKS), 2)
                 lab.save(folder / "R0.command.json", dict(process_s=7, exit_code=0))
                 lab.save(folder / "R0.timing.json", dict(engine_init_s=4, warmup_s=1, measurement_s=1, rounds=3))
                 with (folder / "R0.jsonl").open("w") as out:
