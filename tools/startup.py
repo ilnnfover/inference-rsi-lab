@@ -1,0 +1,128 @@
+"""Read-only startup report for explicit verify or probe directories."""
+
+import argparse
+import datetime as dt
+import json
+import math
+import re
+import statistics
+from pathlib import Path
+
+ARM = re.compile(r"^(R[01]|AA[01]|\d+-[01]-B[01]|B[01])\.(?:command\.json|timing\.json|log)$")
+SECONDS = r"(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b"
+PATTERNS = {
+    name: re.compile(prefix + SECONDS, re.I)
+    for name, prefix in {
+        "weights_s": r"loading weights took\s+",
+        "load_model_s": r"model loading took\s+(?:.*?and\s+)?",
+        "compile_s": r"torch\.compile (?:takes|took)\s+",
+        "init_engine_log_s": r"init engine.*?took\s+",
+        "capture_s": r"graph captur(?:e|ing) finished in\s+",
+        "warmup_log_s": r"warmup (?:model )?took\s+",
+    }.items()
+}
+TIMINGS = ("engine_init_s", "warmup_s", "measurement_s")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def read(path):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def seconds(value):
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return value
+
+
+def timestamp(value):
+    if isinstance(value, str):
+        try:
+            stamp = dt.datetime.fromisoformat(value)
+            if stamp.tzinfo:
+                return stamp.timestamp()
+        except ValueError:
+            pass
+
+
+def parse_log(path):
+    values = dict.fromkeys(PATTERNS)
+    values["broadcast_warning"] = None
+    if not path.is_file():
+        return values
+    values["broadcast_warning"] = False
+    with path.open(errors="replace") as lines:
+        for line in lines:
+            line = ANSI.sub("", line)
+            if "No available shared memory broadcast block" in line:
+                values["broadcast_warning"] = True
+            for key, regex in PATTERNS.items():
+                match = regex.search(line)
+                if match and (value := seconds(float(match[1]))) is not None:
+                    # Both ranks can report the same phase. Never sum these.
+                    values[key] = max(value, values[key] or 0)
+    return values
+
+
+def report(folder):
+    plan = read(folder / "plan.json")
+    present = {m[1] for path in folder.iterdir() if (m := ARM.fullmatch(path.name))}
+    order = plan.get("order", [])
+    labels = [arm for arm in order if arm in present] + sorted(present.difference(order))
+    if not order:
+        labels.sort(key=lambda a: timestamp(read(folder / f"{a}.command.json").get("start")) or math.inf)
+    rows = []
+    previous_end = None
+    for label in labels:
+        cmd = read(folder / f"{label}.command.json")
+        timing = read(folder / f"{label}.timing.json")
+        start = timestamp(cmd.get("start"))
+        end = timestamp(cmd.get("end"))
+        elapsed = seconds(cmd.get("process_s"))
+        status = "incomplete"
+        if cmd.get("exit_code") == 0:
+            if timing.get("rounds") is not None and timing["rounds"] != plan.get("rounds"):
+                status = "early_stop"
+            elif elapsed is not None and all(seconds(timing.get(k)) is not None for k in TIMINGS):
+                status = "complete"
+        elif type(cmd.get("exit_code")) is int:
+            status = "failed"
+        gap = seconds(start - previous_end) if start is not None and previous_end is not None else None
+        previous_end = end
+        row = {
+            "arm": label, "status": status, "process_s": elapsed, "gap_s": gap,
+            "process_card_min": elapsed / 30 if elapsed is not None else None,
+            **{key: seconds(timing.get(key)) for key in (*TIMINGS, "before_engine_s", "shutdown_s")},
+            **parse_log(folder / f"{label}.log"),
+        }
+        row["outside_worker_timers_s"] = None
+        if elapsed is not None and all(row[k] is not None for k in TIMINGS):
+            row["outside_worker_timers_s"] = seconds(elapsed - sum(row[k] for k in TIMINGS))
+        rows.append(row)
+
+    metrics = {}
+    for key in rows[0] if rows else ():
+        if not key.endswith(("_s", "_min")):
+            continue
+        values = [r[key] for r in rows if r["status"] == "complete" and r[key] is not None]
+        metrics[key] = {"n": len(values)}
+        if values:
+            metrics[key].update(min=min(values), median=statistics.median(values), max=max(values))
+    return {
+        "run": folder.name,
+        "workload": {k: plan.get(k) for k in ("phase", "batch", "input_len", "output_len", "rounds")},
+        "arms": rows, "unobserved": [arm for arm in order if arm not in present],
+        "complete_arm_stats": metrics,
+        "observed_process_card_min": sum(r["process_card_min"] or 0 for r in rows),
+        "missing_process_count": sum(r["process_s"] is None for r in rows),
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runs", nargs="+", type=Path)
+    args = parser.parse_args()
+    print(json.dumps([report(p) for p in args.runs], indent=2, allow_nan=False))

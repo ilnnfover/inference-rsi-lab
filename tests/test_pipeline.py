@@ -224,7 +224,10 @@ class Pipeline(unittest.TestCase):
         ):
             asyncio.run(worker.run(self.root, "R0"))
         timing = lab.read(self.root / "R0.timing.json")
-        self.assertEqual(timing, {"engine_init_s": 1, "warmup_s": 6, "measurement_s": 12.0, "rounds": 3})
+        self.assertEqual(timing, {
+            "before_engine_s": 1, "engine_init_s": 1, "warmup_s": 6, "measurement_s": 12.0,
+            "rounds": 3, "shutdown_s": 1,
+        })
         self.assertEqual(len((self.root / "R0.jsonl").read_text().splitlines()), 3)
 
     def test_worker_batch_sync_enqueues_all_requests_while_paused(self):
