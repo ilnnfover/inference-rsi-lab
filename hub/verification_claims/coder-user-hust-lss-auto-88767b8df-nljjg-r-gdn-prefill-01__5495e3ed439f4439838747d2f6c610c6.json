@@ -1,0 +1,14 @@
+{
+  "submission_id": "coder-user-hust-lss-auto-88767b8df-nljjg-r-gdn-prefill-01",
+  "owner": {
+    "node_id": "srv-a",
+    "agent_id": "codebuddy-hy",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "tencent",
+    "model_name": "hunyuan-hy",
+    "agent_harness": "codebuddy",
+    "model_declared": true,
+    "identity_key": "tencent/hunyuan-hy@codebuddy"
+  },
+  "expires_at": "2026-12-15T08:04:12.533893+00:00"
+}
