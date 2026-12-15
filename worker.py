@@ -4,16 +4,71 @@ import asyncio
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import random
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
 def prompts(plan, index):
     rng = random.Random(42 + plan["batch"] * 100 + index)
     return [[rng.randrange(1000, 32000) for _ in range(plan["input_len"])] for _ in range(plan["batch"])]
+
+
+MODEL_CLASS = "Qwen3_5MoeForConditionalGeneration"
+MODEL_INFO = f"vllm-model_executor-models-qwen3_5-{MODEL_CLASS}.json"
+
+
+def read_model_info(path):
+    """Accept only the pinned host registry's small, JSON-only architecture record."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
+        raise ValueError("模型描述文件无效")
+    data = path.read_bytes()
+    obj = json.loads(data)
+    if (not isinstance(obj, dict) or set(obj) != {"hash", "modelinfo"}
+            or not isinstance(obj["hash"], str) or not obj["hash"]
+            or not isinstance(obj["modelinfo"], dict) or obj["modelinfo"].get("architecture") != MODEL_CLASS):
+        raise ValueError("模型描述与当前架构不匹配")
+    return data
+
+
+@contextmanager
+def model_info_cache(folder, arm, plan):
+    """Seed only a fresh Quick cache. vLLM still checks its own module hash and schema."""
+    if not plan.get("reuse_model_info"):
+        yield
+        return
+    if (not plan.get("quick") or not plan.get("screen_workloads") or plan.get("cache_probe")
+            or arm not in ("R0", "R1", "00-0-B1") or arm not in plan["order"]):
+        raise ValueError("模型描述复用仅限 Quick 预筛")
+    cache = Path(os.environ["VLLM_CACHE_ROOT"]) / "modelinfos" / MODEL_INFO
+    seed = folder / "R0.modelinfo.json"
+    if arm != "R0" and seed.exists():
+        data = read_model_info(seed)
+        cache.parent.mkdir()
+        with cache.open("xb") as out:
+            out.write(data)
+        print("Quick model info seeded", hashlib.sha256(data).hexdigest())
+
+    # The pinned registry logs both the actual lookup outcome and its elapsed time.
+    logger = logging.getLogger("vllm.model_executor.models.registry")
+    level = logger.level
+    handler = logging.StreamHandler()
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+    if arm == "R0" and cache.exists():
+        data = read_model_info(cache)
+        with seed.open("xb") as out:
+            out.write(data)
+        print("Quick model info captured", hashlib.sha256(data).hexdigest())
 
 
 async def run(folder, arm):
@@ -49,13 +104,13 @@ async def run(folder, arm):
         }
     print("additional_config", config)
     args = AsyncEngineArgs(**plan["engine"], additional_config=config, **extra)
-    init_start = time.perf_counter()
-    engine = AsyncLLM.from_engine_args(args)
-    timing = {"engine_init_s": time.perf_counter() - init_start, "measurement_s": 0.0, "rounds": 0}
-
-    timing["before_engine_s"] = init_start - run_start
-
+    engine = None
     try:
+        with model_info_cache(folder, arm, plan):
+            init_start = time.perf_counter()
+            engine = AsyncLLM.from_engine_args(args)
+            timing = {"engine_init_s": time.perf_counter() - init_start, "measurement_s": 0.0, "rounds": 0}
+            timing["before_engine_s"] = init_start - run_start
         workloads = plan.get("screen_workloads")
         if workloads is None:
             await run_workload(engine, folder, arm, plan, timing)
@@ -73,11 +128,12 @@ async def run(folder, arm):
                 for key in ("warmup_s", "measurement_s", "rounds"):
                     timing[key] += stats[key]
     finally:
-        shutdown_start = time.perf_counter()
-        engine.shutdown(timeout=60)
-        timing["shutdown_s"] = time.perf_counter() - shutdown_start
-        # Release the reference captured by request() before interpreter teardown.
-        engine = None
+        if engine is not None:
+            shutdown_start = time.perf_counter()
+            engine.shutdown(timeout=60)
+            timing["shutdown_s"] = time.perf_counter() - shutdown_start
+            # Release the reference captured by request() before interpreter teardown.
+            engine = None
     with (folder / f"{arm}.timing.json").open("x") as out:
         json.dump(timing, out, allow_nan=False)
 

@@ -98,6 +98,21 @@ class Startup(unittest.TestCase):
         self.assertEqual(summary["observed_process_card_min"], 70)
         self.assertEqual(summary["shared_screen"]["shared_starts"], 6)
         self.assertEqual(summary["shared_screen"]["estimated_avoided_init_s"], 420)
+        cls = "vllm.model_executor.models.qwen3_5.Qwen3_5MoeForConditionalGeneration"
+        (self.root / "baseline/R0.log").write_text(
+            f"Loaded model info for class {cls}\nRegistry inspect model class: Elapsed time 23.45 secs\n"
+        )
+        (self.root / "baseline/R1.log").write_text(
+            f"Loaded model info for class {cls} from cache\nRegistry inspect model class: Elapsed time 0.00012 secs\n"
+        )
+        (self.root / "candidate-00/00-0-B1.log").write_text("Quick model info seeded abc\n")
+        warm = self.root / "baseline/R1.timing.json"
+        warm.write_text(json.dumps(dict(lab.read(warm), engine_init_s=187)))
+        summary = report(self.root)
+        rows = summary["arms"]
+        self.assertEqual([r["model_info_hit"] for r in rows], [None, False, None, None, None, None, True])
+        self.assertEqual([rows[1]["registry_inspect_s"], rows[-1]["registry_inspect_s"]], [23.45, 0.00012])
+        self.assertEqual(summary["shared_screen"]["estimated_avoided_init_s"], 3 * 210 - 187)
         (self.root / "baseline/R1.timing.json").unlink()
         self.assertIsNone(report(self.root)["shared_screen"]["estimated_avoided_init_s"])
 
