@@ -51,7 +51,13 @@ def checkpoint_files(source):
 
 def copy_layout(source, local):
     files = checkpoint_files(source)
-    if files != model_files(local):
+    local_files = model_files(local)
+    # Some staged copies include a transfer receipt. It is not a model input.
+    # Keep every source file in the hash check and reject other extra files.
+    receipt = local / ".checkpoint-receipt.json"
+    if receipt.name not in files and receipt.is_file() and not receipt.is_symlink():
+        local_files.discard(receipt.name)
+    if files != local_files:
         raise ValueError("配置或分片清单不一致")
     local_mount = mount_id(local)
     for name in sorted(files):
@@ -128,6 +134,8 @@ def preflight(source, local):
     issues = []
     if src["backing"] != "nfs":
         issues.append("source_not_nfs")
+    elif src["filesystem"] != "nfs4":
+        issues.append("source_not_nfs4")
     source_mount = mount_id(source)
     if any(mount_id(p.resolve()) != source_mount for p in shards):
         issues.append("source_shards_on_other_mount")
@@ -152,8 +160,10 @@ def costs(rows, setup_s):
              for kind in ("source", "local")}
     delta = statistics.median(times["source"][1:]) - statistics.median(times["local"][1:])
     first_delta = times["source"][0] - times["local"][0]
-    remaining = setup_s - first_delta
-    recover = 1 if remaining <= 0 else (1 + math.ceil(remaining / delta) if delta > 0 else None)
+    recover = None
+    if setup_s is not None:
+        remaining = setup_s - first_delta
+        recover = 1 if remaining <= 0 else (1 + math.ceil(remaining / delta) if delta > 0 else None)
     return {"first_saved_s": first_delta, "repeat_median_saved_s": delta,
             "estimated_break_even_starts": recover}
 
@@ -174,8 +184,9 @@ def stage_stats(rows):
 @contextmanager
 def track_cost(output, copy_s, verify_s, copy_occupied):
     start = time.monotonic()
+    minutes = copy_s / 30 if copy_s is not None else None
     cost = {"copy_s": copy_s, "verify_s": verify_s,
-            "copy_card_minutes": {"yes": copy_s / 30, "no": 0, "unknown": None}[copy_occupied]}
+            "copy_card_minutes": {"yes": minutes, "no": 0, "unknown": None}[copy_occupied]}
     try:
         yield cost
     finally:
@@ -185,7 +196,7 @@ def track_cost(output, copy_s, verify_s, copy_occupied):
 
 
 def probe(run, local, copy_s, pairs, copy_occupied="unknown"):
-    if pairs < 3 or copy_s < 0 or not math.isfinite(copy_s):
+    if pairs < 3 or (copy_s is not None and (copy_s < 0 or not math.isfinite(copy_s))):
         raise ValueError("至少三对启动，复制秒数应为非负有限数")
     plan = lab.read(run / "plan.json")
     if plan["mode"] != "live" or plan["engine"]["tensor_parallel_size"] != 2:
@@ -195,6 +206,8 @@ def probe(run, local, copy_s, pairs, copy_occupied="unknown"):
     if source.stat().st_dev == local.stat().st_dev:
         raise ValueError("需要两个不同文件系统上的模型目录")
     layout = preflight(source, local)
+    if layout["issues"]:
+        raise ValueError(f"NFS4 与 NVMe 对照条件不满足 {layout['issues']}")
     start = time.monotonic()
     size = check_copy(source, local)
     verify_s = time.monotonic() - start
@@ -242,7 +255,7 @@ def probe(run, local, copy_s, pairs, copy_occupied="unknown"):
                 rows.append(dict(row, storage=kind, pair=i))
     result = {**cost, "bytes": size, "rows": rows, "stage_stats": stage_stats(rows),
               "storage_check": dict(layout, hashes_checked=True),
-              **costs(rows, copy_s + verify_s)}
+              **costs(rows, None if copy_s is None else copy_s + verify_s)}
     lab.save(output / "storage.json", result)
     print(json.dumps(result, indent=2))
 
@@ -252,7 +265,9 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path, nargs="?", help="live profile directory, optional for --preflight")
     parser.add_argument("local", type=Path)
     parser.add_argument("--preflight", action="store_true", help="read-only check of destination before staging")
-    parser.add_argument("--copy-s", type=float)
+    copy = parser.add_mutually_exclusive_group()
+    copy.add_argument("--copy-s", type=float)
+    copy.add_argument("--existing-copy", action="store_true", help="use an existing copy of unknown staging duration")
     parser.add_argument("--copy-occupied", choices=("yes", "no", "unknown"), default="unknown",
                         help="whether the manual copy held both devices")
     parser.add_argument("--pairs", type=int, default=3)
@@ -267,6 +282,6 @@ if __name__ == "__main__":
         if result["issues"]:
             raise SystemExit(1)
     else:
-        if args.run is None or args.copy_s is None:
-            parser.error("实机对照需指定采集目录和 --copy-s")
+        if args.run is None or (args.copy_s is None and not args.existing_copy):
+            parser.error("实机对照需指定采集目录和 --copy-s 或 --existing-copy")
         probe(args.run.resolve(strict=True), args.local, args.copy_s, args.pairs, args.copy_occupied)

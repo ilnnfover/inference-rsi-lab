@@ -675,11 +675,13 @@ python -m tools.storage_probe --preflight /mnt/nvme/qwen-copy
 
 检查项包括分片索引、所需字节、实际挂载点、写权限和可用空间。已有副本还检查清单、文件大小和分片是否跨挂载，但完整 SHA256 校验留到实机对照。遇到问题时输出 `issues` 并返回非零状态。`pcie_nvme` 需要从 Linux 设备信息确认所有底层盘都是 PCIe NVMe。若容器隐藏了设备拓扑，请在宿主机核对。目录名或父目录挂载点不能证明实际存储类型。
 
-手动把同一版本模型复制到新的本地目录，展开软链接，记录耗时。保持源目录只读。用当前版本采集的 TP2 实机计划运行下例，替换路径和复制秒数。需要工作区时加 `--workspace`。
+已有只读副本也可参与测试。源目录必须是 NFS4，目标必须能确认所有底层设备都是 PCIe NVMe。仅允许副本额外包含普通文件 `.checkpoint-receipt.json` 作为暂存回执，不能用它代替分片校验。若需要新副本，手动复制同一版本模型到新目录，展开软链接，记录耗时。保持源目录只读。用当前版本采集的 TP2 实机计划运行下例，替换路径和复制秒数。需要工作区时加 `--workspace`。
 
 ```bash
 python -m tools.storage_probe runs/d01 /mnt/nvme/qwen-copy --copy-s 80 --copy-occupied no --pairs 3
 ```
+
+已有副本且复制耗时未知时，用 `--existing-copy` 替换 `--copy-s 80 --copy-occupied no`。此时复制耗时、复制卡分钟和回本次数均为 `null`，仍记录校验和实测成本。
 
 先在锁卡前核对配置、索引、分片大小和 SHA256，再用同一份干净代码交替次序跑三对 R0
 （默认共六次启动），逐请求比对 token。日志和结果在 `runs/.storage/<编号>-*/`。

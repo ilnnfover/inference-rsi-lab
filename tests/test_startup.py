@@ -197,6 +197,18 @@ class Startup(unittest.TestCase):
             for name in ("config.json", "tokenizer.json", "chat_template.jinja", "a.safetensors"):
                 (folder / name).write_bytes(b"ok")
         self.assertEqual(check_copy(a, b), 8)
+        receipt = b / ".checkpoint-receipt.json"
+        receipt.write_text("{}")
+        self.assertEqual(check_copy(a, b), 8)
+        receipt.unlink()
+        receipt.symlink_to(a / "config.json")
+        with self.assertRaisesRegex(ValueError, "清单"):
+            check_copy(a, b)
+        receipt.unlink()
+        (b / "extra.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "清单"):
+            check_copy(a, b)
+        (b / "extra.json").unlink()
         with patch("tools.storage_probe.mount_id", side_effect=[1, 2]), self.assertRaisesRegex(ValueError, "落盘"):
             check_copy(a, b)
         shard = b / "a.safetensors"
@@ -215,7 +227,7 @@ class Startup(unittest.TestCase):
             (source / name).write_bytes(b"ok")
         alias = self.root / "nested"
         alias.symlink_to(source)
-        nfs = {"backing": "nfs", "read_only": True, "available_bytes": 100}
+        nfs = {"backing": "nfs", "filesystem": "nfs4", "read_only": True, "available_bytes": 100}
         disk = {"backing": "pcie_nvme", "read_only": True, "available_bytes": 7}
         dest = self.root / "not-yet-copied"
         with (
@@ -234,6 +246,8 @@ class Startup(unittest.TestCase):
             self.assertEqual(staged["shards"], 1)
             self.assertFalse(staged["hashes_checked"])
             self.assertFalse(dest.exists())
+            storage.side_effect = [dict(nfs, filesystem="nfs"), disk]
+            self.assertIn("source_not_nfs4", preflight(source, dest)["issues"])
             lock.assert_not_called()
 
     def test_nvme_checks_all_underlying_devices_and_transport(self):
@@ -282,6 +296,7 @@ class Startup(unittest.TestCase):
             return [{"storage": k, "process_s": v} for k, times in (("source", a), ("local", b)) for v in times]
         self.assertEqual(costs(rows([105, 90, 90], [80, 80, 80]), 50)["estimated_break_even_starts"], 4)
         self.assertIsNone(costs(rows([105, 80], [80, 81]), 50)["estimated_break_even_starts"])
+        self.assertIsNone(costs(rows([105, 90], [80, 80]), None)["estimated_break_even_starts"])
 
     @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs for a second filesystem")
     def test_probe(self):
@@ -311,7 +326,13 @@ class Startup(unittest.TestCase):
                         print(json.dumps(dict(round=i, prompt_sha256="x", batch=1, output_tokens_per_s=1,
                                               requests=[dict(tokens=[1], ttft_s=1)])), file=out)
 
+            with self.assertRaisesRegex(ValueError, "对照条件"):
+                probe(run, local, 10, 3)
             with (
+                patch("tools.storage_probe.storage", side_effect=[
+                    {"filesystem": "nfs4", "backing": "nfs"},
+                    {"filesystem": "xfs", "backing": "pcie_nvme"},
+                ]),
                 patch.object(lab, "snapshot", return_value={"weights_stat": {}}),
                 patch.object(lab, "reference_source"),
                 patch.object(lab, "execute", execute),
