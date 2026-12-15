@@ -158,6 +158,20 @@ python -m tools.quick_submissions --devices 0,1 --shared-baseline --check-text-o
 - 比较耗时要求当前负载和所有前置负载顺序一致，且前置负载均跑满计划轮数。否则 `order_matched=false`，保留 token 比对并将增益留空。如果没有基线漂移或 token 分歧，`next` 标为 `incomparable_order`。例如上例的 BF16 NZ 只测 Decode，而基线先测 Prefill 再测 Decode。要查看该项增益，可将它与其他只测 Decode 的补丁分批运行，或单独预筛。
 - 把批次目录传给 `python -m tools.startup <目录>` 可按启动顺序查看成本。共享模式下 `quick.json` 的 `pair_wall_s` 覆盖首个预筛基线 R0 到末尾 R1 的测量与校验，`total_wall_s` 和 `total_card_minutes` 还计入可选的默认配置对照。启动数 `engine_starts` 包含额外对照。默认情况下，`estimated_avoided_init_s` 用两次干净基线的平均初始化耗时乘以 G−2，仅在全部进程完整时估算。它不包含纯文本设置带来的变化，也不代表实测墙钟差。
 
+### 核算 Quick 的成本和漏检风险
+
+在完成预筛的机器上，可用 `tools.quick_value` 只读复算一批或多批结果。参数是 `tools.quick_submissions` 生成的批次目录。对单负载 `lab.py verify --quick` 的结果，用 `--pair 目录 后续提交编号` 绑定同一补丁、开关和负载。命令只读取本地文件和仓库证据。
+
+```bash
+python -m tools.quick_value runs/.quick/shared/trial-o5r9u6j7
+python -m tools.quick_value runs/.quick/shared/trial-o5r9u6j7 --audit-count 1
+```
+
+- `screen_card_minutes` 按整个批次持锁时间计费，包含额外配置对照。多批重复实测分别收费，同一份提交最多计一次潜在节省。旧版双臂记录只有 `pair_card_minutes` 时使用该值。不要重复传入同一份记录的副本。只统计提供的完整批次，失败重跑、额外采集等开销需另计。
+- 从原始 JSONL 重算顺序、首尾漂移和逐请求 token。只有每次观测都满足条件的提交才计入假设暂缓名单。分别模拟收益不高于负噪声阈值和不高于正噪声阈值，保留不可比、基线不稳和 token 分歧的候选。工具不改变实际复验安排。
+- `--audit-count N` 表示暂缓名单中仍做完整复验的数量。每个情景的 `break_even_card_minutes_per_avoided` 是回本所需的每次复验平均成本。可用 `--verify-minutes` 输入一次复验的假设卡分钟估算净收益。没有直接对照时，实测净节省留空。
+- 仅将与正式负载一致、通过仓库独立复验和归因判定的 `verified_faster` 作为已知有效样本。`miss_rate_before_audit` 表示其中会在抽查前被暂缓的比例。无有效样本时留空，不能据此判定漏检率为零。
+
 ### 在同一批 Quick 预筛中复用模型描述
 
 给 `tools.quick_submissions` 添加 `--reuse-model-info`，可以省去后续进程为检查模型类而启动的 Python 子进程。可单独使用，也可与 `--shared-baseline`、`--text-only` 或 `--check-text-only` 组合。下面两份提交共用同一补丁。
