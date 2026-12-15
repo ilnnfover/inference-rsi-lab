@@ -1,0 +1,94 @@
+{
+  "schema_version": 2,
+  "opportunity_id": "opp-decode-multistream-shared-expert",
+  "title": "Decode/Prefill 开启 multistream_overlap_shared_expert 双流并行 Shared Expert 与 Routed MoE",
+  "status": "open",
+  "priority": "high",
+  "phase": "decode",
+  "target": "vllm_ascend/ops/fused_moe/shared_experts.py",
+  "method": "multistream-overlap-shared-expert",
+  "ops": [
+    "Add",
+    "MatMulV2",
+    "Mul",
+    "SwiGlu"
+  ],
+  "evidence": {
+    "run_id": "r-decode-mmar-01",
+    "plan_sha256": "6079b0f8bf3144970fee0ed1f51595a5495ec1fd48fc9e7eab76e1fb904fbccd",
+    "profile_sha256": "95ecc04ec532526cd2a2edc1688a1ab86bf41bf0d1a3af5cd8a30326b9964176",
+    "top_ops": {
+      "0": [
+        "GroupedMatmul",
+        "MatMulV2",
+        "RecurrentGatedDeltaRule",
+        "MoeInitRoutingV3",
+        "FusedInferAttentionScore"
+      ],
+      "1": [
+        "GroupedMatmul",
+        "MatMulV2",
+        "RecurrentGatedDeltaRule",
+        "MoeInitRoutingV3",
+        "FusedInferAttentionScore"
+      ]
+    },
+    "alignment_sha256": "4d7742bc7190cfb365ae195c7722aa0638c8ac5ff56905afae69155b2f549563",
+    "alignment_status": "anchored",
+    "step_summary": {
+      "samples": 32,
+      "kv_range": [
+        1024,
+        1059
+      ],
+      "p50_us": 27526.375,
+      "p95_us": 61103.69999999999,
+      "worst_us": 75453.5
+    },
+    "manifest_sha256": "666933275ecc7ec3fbb5f644e6e3b42ea41b4f90b7163803e495aa7661adee6b",
+    "observation": "r-decode-mmar-01 中 40 层 Shared Expert 全链路 (gate_up 305us + SwiGlu 145us + down_proj 252us + expert_gate 255us + Sigmoid 100us + Mul 317us) 合计 ~1.37ms/步 (5.3% 纯 NPU)；Prefill r-hccl-aiv-pre-01 中合计 ~10.0ms/chunk (2.2%)。shared_experts.py:290 已实现 multistream_overlap_shared_expert 双流事件并行（默认 False），Lab 与 Split-Batch 均未实测。"
+  },
+  "hypothesis": "启用 multistream_overlap_shared_expert 将 Shared Expert 的 AIV/Cube 计算与 Routed MoE 的 MoeInitRoutingV3/GMM1/GMM2/MoeTokenUnpermute 双流硬件并行，可在不改数学精度的前提下隐藏部分 Shared Expert 延迟（预期 Decode -2%~-4% / Prefill -1.5%~-2%）。",
+  "falsifier": "FULL_AND_PIECEWISE ACLGraph 捕获多流事件报错、出现 token 分歧、或因流同步/核争抢导致收益在噪声带内或退化。",
+  "expected_impact": "Decode TPOT -2% ~ -4%（覆盖 1.37ms/步），Prefill TTFT -1.5% ~ -2.2%（覆盖 10ms/chunk）",
+  "recommended_mode": "solo",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+  "tags": [
+    "decode",
+    "moe",
+    "multistream",
+    "overlap",
+    "prefill",
+    "shared-expert",
+    "wave4"
+  ],
+  "baseline_version": null,
+  "baseline_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-15T01:41:57.092228+00:00",
+  "updated_at": "2026-12-15T01:41:57.092228+00:00",
+  "linked_task_id": null,
+  "claimed_by": null,
+  "dismiss_reason": ""
+}
