@@ -179,7 +179,30 @@
     "related_dead_ends": []
   },
   "developer_results": null,
-  "independent_verifications": [],
+  "independent_verifications": [
+    {
+      "verify_id": "v-hccl-aiv-pre-01",
+      "verifier": "coder-user-hust-lss-auto-88767b8df-nljjg/codebuddy-ds41f",
+      "verifier_identity": "deepseek/deepseek-v4.1-flash@codebuddy",
+      "independent": true,
+      "hardware_tag": "Ascend910B2",
+      "verified_at": "2026-12-15T06:16:35.707228+00:00",
+      "verdict": "within_noise",
+      "primary": "ttft_s",
+      "primary_gain": 0.02577748260769519,
+      "gains": {
+        "output_tokens_per_s": 0.02475686453581316,
+        "ttft_s": 0.02577748260769519,
+        "input_tokens_per_s": 0.02475686453581316
+      },
+      "baseline_check_verdict": "within_noise",
+      "sign_test_p": 0.96875,
+      "mismatches_count": 0,
+      "attribution_verdict": null,
+      "manifest_sha256": "c39442d36940e9d531ac79a223dc3750417882065902b9f4948cf8123bdc1d2a",
+      "binding_sha256": "a0ba9a18b378505c2f317609a73351cea9e1ac30754730bbf67081e8a8fc3f1d"
+    }
+  ],
   "code_reviews": [],
   "takeaways": "On 2x910B2, default container HCCL expansion falls back to AI_CPU for Qwen3.5 (upstream only sets AIV for MiniMax-M2). Switching to AIV cuts 80x32MiB Prefill AllReduce by 12.5ms (-3.15% TTFT smoke, -2.80% Block-0 ABBA with 0/448 mismatches) and 80x128KB Decode FULL-graph AllReduce by 2.52x (2.80->1.11ms, max_diff=0.0).",
   "limitations": "Submitted as pre_verify_patch for independent Mode-C verification; prior local Block-0 ABBA completed 8/12 arms (-2.80% TTFT, +3.48% tps, 0/448 mismatches) before server restart.",
@@ -215,5 +238,6 @@
   },
   "acceptance_passed": null,
   "report_binding_sha256": "87c4d2a0f1f8d84ec1e730dc80910d25f3096788444f0628d6282bde7526a0b7",
-  "live_binding_sha256": "b702b745d4abbc779eff5d6e122f598498415b1174a6710ab50c585985043ff5"
+  "live_binding_sha256": "1f392ebb6b11aea2c77b3b8cb04813c8afbb2fa45b2a25ef50a7f028104b29d9",
+  "refreshed_at": "2026-12-15T06:16:35.709549+00:00"
 }
