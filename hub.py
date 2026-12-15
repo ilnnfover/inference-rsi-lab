@@ -2375,6 +2375,107 @@ def _finish_local_stats(entry):
         stats["median_primary_gain"] = round(statistics.median(gains), 6) if gains else None
 
 
+def _improvement_stats():
+    return {
+        "improvements_proposed": 0, "improvements_implemented": 0, "improvements_tested": 0,
+        "improvements_effective": 0, "improvements_regressed": 0, "improvements_neutral": 0,
+        "improvements_failed": 0, "improvements_withdrawn": 0, "improvements_mixed": 0,
+        "pending_validation": 0, "followup_counts": Counter(), "improvements": [],
+        "history_decisions": 0, "history_by_source": {},
+    }
+
+
+def _review_evidence(refs, run, name="manifest.json"):
+    prefix = f"runs/{run}/{name}#"
+    return any(isinstance(ref, str) and ref.startswith(prefix) and len(ref) == len(prefix) + 64
+               and all(c in "0123456789abcdef" for c in ref[len(prefix):]) for ref in refs)
+
+
+def _followup_status(check, item, review, origin, refs):
+    run = check.get("run")
+    if (not run or run == origin or not check.get("observation") or not check.get("context")
+            or not review.get("context") or check.get("evidence") not in refs
+            or not _review_evidence([check.get("evidence")], run)):
+        return "unknown"
+    if (check.get("comparable") is not True or check["context"] != review["context"]
+            or not item.get("condition") or check.get("condition") != item["condition"]):
+        return "incomparable"
+    outcome = check.get("outcome")
+    return outcome if outcome in ("effective", "regressed", "neutral") else "unknown"
+
+
+def _count_review(note, stats):
+    """Summarize reviewed notes once, keeping experimental outcomes separate from test results."""
+    review = note["rsi"]
+    origin = note.get("run_id")
+    refs = note.get("evidence_refs")
+    if not isinstance(refs, list):
+        refs = []
+    link = {"note_id": note["note_id"], "run_id": origin, "evidence_refs": refs}
+    has_result = _review_evidence(refs, origin)
+    history = review.get("history_refs")
+    for row in history if isinstance(history, list) else []:
+        if not isinstance(row, dict) or not isinstance(row.get("source"), str) or not row.get("source") or not row.get("reason"):
+            continue
+        action = row.get("action")
+        if action not in ("adopted", "modified", "ignored", "retried"):
+            continue
+        outcome = row.get("outcome")
+        if outcome == "":
+            outcome = "pending"
+        elif not has_result or outcome not in ("supported", "neutral", "misleading", "inconclusive"):
+            outcome = "inconclusive"
+        source = stats["history_by_source"].setdefault(
+            row["source"], {"samples": 0, "actions": Counter(), "outcomes": Counter(), "records": []}
+        )
+        stats["history_decisions"] += 1
+        source["samples"] += 1
+        source["actions"][action] += 1
+        source["outcomes"][outcome] += 1
+        source["records"].append(dict(link, action=action, outcome=outcome))
+
+    item = review.get("improvement")
+    if not isinstance(item, dict) or item.get("type") not in ("tool", "workflow", "rule"):
+        return
+    stage = item.get("stage")
+    implemented = bool(item.get("change_ref") and stage in (
+        "implemented", "tested", "pending_validation", "failed", "withdrawn"
+    ))
+    tested = bool(implemented and item.get("test") and stage in ("tested", "pending_validation"))
+    stats["improvements_proposed"] += 1
+    stats["improvements_implemented"] += int(implemented)
+    stats["improvements_tested"] += int(tested)
+    checks = []
+    outcomes = set()
+    failure = review.get("failure_evidence")
+    has_basis = has_result or (failure in refs and any(
+        _review_evidence([failure], origin, name) for name in ("failures.jsonl", "change.json")
+    ))
+    followups = item.get("followups")
+    for check in followups if isinstance(followups, list) else []:
+        if not isinstance(check, dict):
+            continue
+        status = _followup_status(check, item, review, origin, refs) if has_basis and tested else "unknown"
+        stats["followup_counts"][status] += 1
+        checks.append({"run": check.get("run"), "status": status, "evidence": check.get("evidence")})
+        if status in ("effective", "neutral", "regressed"):
+            outcomes.add(status)
+
+    if stage in ("withdrawn", "failed"):
+        status = stage
+    elif outcomes:
+        status = next(iter(outcomes)) if len(outcomes) == 1 else "mixed"
+    elif tested:
+        status = "pending_validation"
+        stats["pending_validation"] += 1
+    else:
+        status = "implemented" if implemented else "proposed"
+    if status in ("effective", "neutral", "regressed", "mixed", "withdrawn", "failed"):
+        stats["improvements_" + status] += 1
+    stats["improvements"].append(dict(link, type=item["type"], stage=stage, status=status,
+                                      change_ref=item.get("change_ref"), followups=checks))
+
+
 def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir=None):
     """Group local experiments and shared contributions by their recorded identities."""
     base = Path(hub_root) if hub_root else HUB
@@ -2393,6 +2494,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
                 "agent_harness": ident["agent_harness"],
                 "observed_agents": set(),
                 "observed_nodes": set(),
+                "self_improvement": _improvement_stats(),
                 "local_experiments": {
                     "runs": 0,
                     "runs_with_errors": 0,
@@ -2462,8 +2564,10 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
         if ev.get("step_summary") or ev.get("profile_sha256"):
             d["with_profiling_summary"] += 1
 
-    # Notes (dead_ends shared)
+    # Optional reviewed decisions never contribute to promotion or performance metrics.
     for note in list_notes(base):
+        if note["kind"] == "decision" and isinstance(note.get("rsi"), dict) and note.get("author"):
+            _count_review(note, bucket(note["author"])["self_improvement"])
         if note["kind"] == "dead_end":
             p = bucket(note.get("author"))
             p["solution_design"]["dead_ends_shared"] += 1
