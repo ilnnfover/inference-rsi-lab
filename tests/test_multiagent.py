@@ -454,6 +454,32 @@ class MultiAgentSystem(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "绑定"):
             quick_submissions.load_groups(["gdn"], False)
 
+    def test_legacy_submission_accepts_compact_json_only_with_original_hash(self):
+        self._use_local_lab()
+        self._candidate("gdn")
+        path = self.hub_root / "submissions/gdn/submission.json"
+        legacy = lab.read(path)
+        del legacy["evidence_digests"]["inline_sha256"]
+        legacy["change"]["test"] = "数值测试通过"
+        for raw in (
+            json.dumps(legacy["change"], ensure_ascii=False, separators=(",", ":")) + "\n",
+            json.dumps(legacy["change"]),
+            json.dumps(legacy["change"], indent=4) + "\n",
+        ):
+            with self.subTest(raw=raw):
+                change = self.runs / "gdn/change.json"
+                change.write_text(raw)
+                legacy["change_sha256"] = digest(change)
+                legacy["evidence_digests"]["files"]["change.json"] = digest(change)
+                legacy["binding_sha256"] = hub.submission_binding_sha256(legacy)
+                path.write_text(json.dumps(legacy))
+                quick_submissions.load_groups(["gdn"], False)
+                lab._preflight_verification("gdn")
+                altered = dict(legacy, change=dict(legacy["change"], test="替换测试说明"))
+                path.write_text(json.dumps(altered))
+                with self.assertRaisesRegex(ValueError, "change 内容校验失败"):
+                    hub.load_submission("gdn")
+
     def test_shared_quick_references_and_text_control(self):
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()

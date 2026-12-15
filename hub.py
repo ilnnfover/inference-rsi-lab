@@ -227,17 +227,26 @@ def _inline_sha256(meta):
     return canonical_sha256({name: meta[name] for name in SUBMISSION_DOCUMENTS})
 
 
+def _matches_legacy_document(document, expected):
+    # Old submissions bind file bytes. Try common writer formats, but require
+    # an exact digest match even when the original file was edited by hand.
+    for options in ({"indent": 2}, {"separators": (",", ":")}, {}, {"indent": 4}):
+        for ascii_only in (False, True):
+            raw = json.dumps(document, ensure_ascii=ascii_only, allow_nan=False, **options).encode()
+            for suffix in (b"\n", b"", b"\r\n"):
+                if hashlib.sha256(raw + suffix).hexdigest() == expected:
+                    return True
+    return False
+
+
 def _validate_submission_documents(meta):
     evidence = meta["evidence_digests"]
     for name in SUBMISSION_DOCUMENTS:
         expected = meta[f"{name}_sha256"]
         if not isinstance(meta.get(name), dict) or evidence["files"].get(f"{name}.json") != expected:
             raise ValueError(f"提交 {name} 证据校验失败")
-        if "inline_sha256" not in evidence:
-            # Older bundles only bind the original files written by evidence.save.
-            raw = json.dumps(meta[name], ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-            if hashlib.sha256(raw.encode()).hexdigest() != expected:
-                raise ValueError(f"提交 {name} 内容校验失败")
+        if "inline_sha256" not in evidence and not _matches_legacy_document(meta[name], expected):
+            raise ValueError(f"提交 {name} 内容校验失败，无法还原旧版文件摘要，请用原始实验文件重新提交")
     if "inline_sha256" in evidence and _inline_sha256(meta) != evidence["inline_sha256"]:
         raise ValueError("提交内嵌证据校验失败")
 
