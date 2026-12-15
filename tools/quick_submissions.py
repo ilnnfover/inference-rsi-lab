@@ -37,12 +37,15 @@ def load_groups(ids, shared):
     pin = lab.catalog.read("baseline")
     for sid in ids:
         sub, path = lab.hub.load_submission(sid)
+        if sub.get("schema_version", 1) < 3:
+            raise ValueError("预筛需要包含证据绑定的提交")
         task = lab.hub.get_task(sub["task_id"])
         lab.hub.check_baseline(task)
         if sub["base_commit"] != pin["development"] or sub["host_commit"] != pin["host"]:
             raise ValueError("预筛提交与当前引擎或宿主基线不一致")
-        if sub["change"].get("numerical_passed") is not True or sub["change"]["flag"] != sub["flag"]:
-            raise ValueError("缺少数值测试或开关不一致")
+        lab.hub.validate_submission_change(sub["change"])
+        if sub["change"].get("flag") != sub["flag"]:
+            raise ValueError("预筛开关与提交不一致")
         lab.hub.assert_workload_matches(task, sub["workload"], context="预筛")
         groups.setdefault(group_key(sub), ([], path))[0].append(sub)
     if not shared and len(groups) > 1:
@@ -132,6 +135,7 @@ def compare_files(a, b, wl):
 
 def results(folder, plan, references=None):
     rows = []
+    prefix_matched = True
     for index, wl in enumerate(plan["screen_workloads"]):
         base = folder / str(index)
         pair = compare_files(base / "R0.jsonl", base / "00-0-B1.jsonl", wl)
@@ -139,18 +143,34 @@ def results(folder, plan, references=None):
         row = {
             "submission_id": wl["submission_id"], "phase": wl["phase"], "primary": key,
             "requests": pair["requests"], "planned": pair["planned"], "mismatches": pair["mismatches"],
-            "gain_vs_R0": None if pair["mismatches"] else lab.gain(key, pair["median"][key]),
-            "next": "inspect_tokens" if pair["mismatches"] else "needs_full_verify",
+            "gain_vs_R0": None,
         }
+        # Each reference path is keyed by the full workload digest. Matching
+        # its position at every step also checks the entire preceding order.
+        matched = prefix_matched
+        completed = pair["requests"] == pair["planned"]
+        stable = True
         if references is not None:
             ref = references[lab.hub.workload_sha256(wl)]
+            reference_index = int(ref.name)
+            matched = matched and index == reference_index
             drift = compare_files(ref / "R0.jsonl", ref / "R1.jsonl", wl)
+            completed = completed and drift["requests"] == drift["planned"]
             delta = None if drift["mismatches"] else drift["median"][key] - 1
             stable = delta is not None and abs(delta) <= wl["noise_floor"] + 1e-12
-            row.update(reference_index=int(ref.name), reference_drift=delta, drift_limit=wl["noise_floor"],
+            row.update(candidate_index=index, reference_index=reference_index,
+                       reference_drift=delta, drift_limit=wl["noise_floor"],
                        reference_mismatches=drift["mismatches"], reference_stable=stable)
-            if not stable:
-                row.update(gain_vs_R0=None, next="unstable_reference")
+        row["order_matched"] = matched
+        if not stable:
+            row["next"] = "unstable_reference"
+        elif pair["mismatches"]:
+            row["next"] = "inspect_tokens"
+        elif not matched:
+            row["next"] = "incomparable_order"
+        else:
+            row.update(gain_vs_R0=lab.gain(key, pair["median"][key]), next="needs_full_verify")
+        prefix_matched = matched and completed
         rows.append(row)
     return rows
 

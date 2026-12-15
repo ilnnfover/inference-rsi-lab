@@ -25,6 +25,7 @@ NOTE_KINDS = ("bottleneck", "insight", "dead_end", "technique", "handoff", "deci
 OPP_PRIORITIES = ("high", "medium", "low")
 OPP_STATUSES = ("open", "claimed", "dismissed", "completed")
 REVIEW_VERDICTS = ("approve", "request_changes", "comment")
+SUBMISSION_DOCUMENTS = ("diagnosis", "change", "review")
 SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "reviews", "notes")
 WORKLOAD_KEYS = (
     "phase",
@@ -220,6 +221,34 @@ def submission_binding_sha256(meta):
         "dev_result": meta["dev_result"],
     }
     return canonical_sha256(payload)
+
+
+def _inline_sha256(meta):
+    return canonical_sha256({name: meta[name] for name in SUBMISSION_DOCUMENTS})
+
+
+def _matches_legacy_document(document, expected):
+    # Old submissions bind file bytes. Try common writer formats, but require
+    # an exact digest match even when the original file was edited by hand.
+    for options in ({"indent": 2}, {"separators": (",", ":")}, {}, {"indent": 4}):
+        for ascii_only in (False, True):
+            raw = json.dumps(document, ensure_ascii=ascii_only, allow_nan=False, **options).encode()
+            for suffix in (b"\n", b"", b"\r\n"):
+                if hashlib.sha256(raw + suffix).hexdigest() == expected:
+                    return True
+    return False
+
+
+def _validate_submission_documents(meta):
+    evidence = meta["evidence_digests"]
+    for name in SUBMISSION_DOCUMENTS:
+        expected = meta[f"{name}_sha256"]
+        if not isinstance(meta.get(name), dict) or evidence["files"].get(f"{name}.json") != expected:
+            raise ValueError(f"提交 {name} 证据校验失败")
+        if "inline_sha256" not in evidence and not _matches_legacy_document(meta[name], expected):
+            raise ValueError(f"提交 {name} 内容校验失败，无法还原旧版文件摘要，请用原始实验文件重新提交")
+    if "inline_sha256" in evidence and _inline_sha256(meta) != evidence["inline_sha256"]:
+        raise ValueError("提交内嵌证据校验失败")
 
 
 def review_binding_sha256(record):
@@ -1066,6 +1095,13 @@ def _normalize_identity(ident):
     return out
 
 
+def validate_submission_change(change):
+    if change.get("numerical_passed") is not True:
+        raise ValueError("数值测试未通过（numerical_passed != true），禁止提交")
+    if not all(isinstance(change.get(k), str) and change[k].strip() for k in ("change", "test")):
+        raise ValueError("提交前需完整记录 change 和 test")
+
+
 def publish_submission(
     run_dir,
     *,
@@ -1102,10 +1138,7 @@ def publish_submission(
     diagnosis = _read_json(run / "diagnosis.json")
     change = _read_json(run / "change.json")
     review = _read_json(run / "review.json")
-    if change.get("numerical_passed") is not True:
-        raise ValueError("数值测试未通过（numerical_passed != true），禁止提交")
-    if not all(isinstance(change.get(k), str) and change[k].strip() for k in ("change", "test")):
-        raise ValueError("提交前需完整记录 change 和 test")
+    validate_submission_change(change)
     if bool(patch_bytes) == (change.get("action") == "reuse"):
         raise ValueError("reuse 必须为空补丁，new/extend 必须包含非空补丁")
 
@@ -1260,6 +1293,8 @@ def publish_submission(
         "dev_result": dev_result,
         "status": "submitted",
     }
+    # Bind the parsed documents as well as the original file bytes, regardless of JSON formatting.
+    ev_digests["inline_sha256"] = _inline_sha256(record)
     record["binding_sha256"] = submission_binding_sha256(record)
     save(sub_dir / "submission.json", record)
     return record
@@ -1274,6 +1309,8 @@ def load_submission(submission_id, hub_root=None):
     if not meta_path.is_file() or not patch_path.is_file():
         raise ValueError(f"未找到完整提交包: {sid}")
     meta = _read_json(meta_path)
+    if meta.get("submission_id") != sid or ("binding_sha256" in meta and meta.get("schema_version", 1) < 3):
+        raise ValueError(f"提交编号或绑定版本校验失败: {sid}")
     actual_sha = digest(patch_path)
     if actual_sha != meta["patch_sha256"] or patch_path.stat().st_size != meta.get("patch_bytes", patch_path.stat().st_size):
         raise ValueError(f"提交补丁 SHA256/长度校验失败: {sid}（预期 {meta['patch_sha256']}，实际 {actual_sha}）")
@@ -1300,6 +1337,7 @@ def load_submission(submission_id, hub_root=None):
             expected_binding = submission_binding_sha256(meta)
             if meta.get("binding_sha256") != expected_binding:
                 raise ValueError(f"提交绑定签名校验失败（疑似元信息、证据摘要或结果被篡改）: {sid}")
+            _validate_submission_documents(meta)
     return meta, patch_path
 
 
