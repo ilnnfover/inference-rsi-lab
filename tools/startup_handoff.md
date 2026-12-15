@@ -24,6 +24,14 @@ python -m tools.startup_probe "${workloads[@]}" --diagnostic shutdown
 
 两次均关闭编译缓存并按需加载。对比每次的 `shutdown.json` 和 `exit/rank-*.jsonl`。外层 SIGTERM 正常通知 EngineCore，宽限期后的 Worker SIGTERM 单独计数。探针记录队列关闭、NPUWorker 清理、通信组销毁时间以及 pidfd 观察到的实际退出。不同 rank 的时间不可相加。设备锁一直覆盖退出后 npu-smi 采样，整批耗时中含采样开销。显存记录为可见物理卡的单次采样，新增共享内存条目数覆盖整个容器。两项都需要结合下一轮启动检查。探针不会缩短宽限期或额外发送信号。
 
+### 对照 Worker 退出前的循环垃圾回收
+
+```bash
+python -m tools.startup_probe "${workloads[@]}" --diagnostic shutdown-gc
+```
+
+按原始、冻结、冻结、原始的顺序启动四次。仅对即将退出的一次性 Worker 启用实验。收到关闭队列通知、父进程仍在、没有正在处理的异常且 Worker 清理成功时，调用一次 `gc.freeze()`，让后续循环垃圾回收跳过存活对象。此时设备和通信清理已经完成。若没有观测到两卡按计划执行、清理不完整或发生 SIGKILL，则停止该批。检查清理结束到实际退出的时间、整体 `shutdown_s`、总进程时间、显存变化和下一次启动，并检查首尾波动。该开关不改变 Quick 或正式运行。
+
 ## 编译缓存和子图
 
 ```bash

@@ -66,7 +66,7 @@ python -m tools.cache_probe runs/d01 --workspace ws1 --subgraphs B1
   repo_dir="$PWD"
   source /root/.venvs/vllm-ascend-npu.env
   cd "$repo_dir" || exit 1
-  export PYTHONPATH="$PWD/engine:/root/npu-stack/git/vllm-partial:$PWD"
+  export PYTHONPATH="$PWD/engine:/root/npu-stack/git/vllm-partial:$PWD:${PYTHONPATH:-}"
   export VLLM_PLUGINS=ascend,aot-cache-guard
   export VLLM_CACHE_ROOT="$(mktemp -d)"
   python -B tests/check_subgraphs_runtime.py

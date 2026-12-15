@@ -26,9 +26,13 @@ def variants(engine, threads, shards=None, diagnostic=None):
     if diagnostic and diagnostic != "tp2-order":
         if threads or shards is not None or engine.get("worker_cls"):
             raise ValueError("单项启动诊断不能组合加载器或自定义 worker")
-        if diagnostic == "shutdown":
-            for name in ("start", "end"):
-                yield name, "aot", dict(lazy, worker_cls="tools.exit_worker.ExitWorker")
+        if diagnostic in ("shutdown", "shutdown-gc"):
+            original = dict(lazy, worker_cls="tools.exit_worker.ExitWorker")
+            yield "start", "aot", original
+            if diagnostic == "shutdown-gc":
+                for name in ("freeze-1", "freeze-2"):
+                    yield name, "aot", dict(lazy, worker_cls="tools.exit_worker.FreezeExitWorker")
+            yield "end", "aot", original
         elif diagnostic == "subgraphs":
             yield "start", "aot", lazy
             yield "trace", "aot", dict(lazy, worker_cls="tools.subgraph_worker.SubgraphWorker")
@@ -141,7 +145,7 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None):
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
     }
     scripts = [Path(__file__), Path(startup.__file__)]
-    if diagnostic == "shutdown":
+    if diagnostic in ("shutdown", "shutdown-gc"):
         from tools import exit_trace
 
         scripts.extend([Path(exit_trace.__file__), Path(__file__).with_name("exit_worker.py")])
@@ -189,7 +193,7 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None):
                 if reuse:
                     shards.check()
                 context = shards.exporting() if fill else nullcontext()
-                if diagnostic == "shutdown":
+                if diagnostic in ("shutdown", "shutdown-gc"):
                     context = exit_trace.watch(trial.folder)
                 with context:
                     lab.execute(trial.folder, "R0", trial.plan, source=clean)
@@ -202,8 +206,9 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None):
                         raise ValueError("缺少 sharded_state 分片加载证据")
                 check(trial)
                 row = metrics(trial, trials[0])
-                if diagnostic == "shutdown":
+                if diagnostic in ("shutdown", "shutdown-gc"):
                     row["exit"] = lab.read(trial.folder / "shutdown.json")
+                    exit_trace.validate_exit(row["exit"], freeze=trial.folder.name.startswith("freeze-"))
                 if diagnostic == "tp2-order" and reuse:
                     row["tensors"] = tp2_cost.order(log, "offset" in trial.folder.name)
                 if diagnostic == "subgraphs":
@@ -233,7 +238,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--threads", type=int, default=0, help="also test a threaded safetensors loader per rank")
     group.add_argument("--tp2-shards", action="store_true", help="probe sealed, temporary TP2 checkpoints")
-    group.add_argument("--diagnostic", choices=("shutdown", "subgraphs", "tp2-order"))
+    group.add_argument("--diagnostic", choices=("shutdown", "shutdown-gc", "subgraphs", "tp2-order"))
     args = parser.parse_args()
     probe(args.source, args.devices, args.threads, tp2_shards=args.tp2_shards, tasks=args.tasks,
           diagnostic=args.diagnostic)

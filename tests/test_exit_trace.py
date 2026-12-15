@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -76,8 +77,46 @@ time.sleep(0.45)
         variants = list(startup_probe.variants({}, 0, diagnostic="shutdown"))
         self.assertEqual([name for name, _, _ in variants], ["start", "end"])
         self.assertTrue(all(cfg["worker_cls"].endswith("ExitWorker") for _, _, cfg in variants))
+        abba = list(startup_probe.variants({}, 0, diagnostic="shutdown-gc"))
+        self.assertEqual([name for name, _, _ in abba], ["start", "freeze-1", "freeze-2", "end"])
+        self.assertEqual(
+            [cfg["worker_cls"].split(".")[-1] for _, _, cfg in abba],
+            ["ExitWorker", "FreezeExitWorker", "FreezeExitWorker", "ExitWorker"],
+        )
+        self.assertTrue(all(mode == "aot" for _, mode, _ in abba))
         reference, traced = startup_probe.variants({}, 0, diagnostic="subgraphs")
         self.assertNotIn("worker_cls", reference[2])
         self.assertTrue(traced[2]["worker_cls"].endswith("SubgraphWorker"))
         with self.assertRaises(ValueError):
             list(startup_probe.variants({}, 2, diagnostic="shutdown"))
+
+    def test_freeze_requires_successful_teardown_and_live_parent(self):
+        notified = threading.Event()
+        seen = []
+        shutdown = trace.on_clean_exit(lambda: seen.append("clean"), notified, os.getppid(), self.root, 0)
+        with patch.object(trace.gc, "freeze", side_effect=lambda: seen.append("freeze")):
+            shutdown()
+            notified.set()
+            trace.on_clean_exit(lambda: None, notified, -1, self.root, 0)()
+            try:
+                raise KeyboardInterrupt
+            except KeyboardInterrupt:
+                shutdown()
+            with self.assertRaises(ZeroDivisionError):
+                trace.on_clean_exit(lambda: 1 / 0, notified, os.getppid(), self.root, 0)()
+            shutdown()
+        self.assertEqual(seen, ["clean", "clean", "clean", "freeze"])
+
+    def test_exit_validation(self):
+        stages = ["queue", "npu_worker", "model_parallel", "distributed", "worker"]
+        row = {"unfinished": [], "exit_after_cleanup_s": 2,
+               "spans": [{"phase": s, "edge": "end"} for s in stages]}
+        report = {"shutdown_s": 7, "ranks": {"0": row, "1": row}, "signals": {}}
+        trace.validate_exit(report, freeze=False)
+        with self.assertRaisesRegex(ValueError, "GC"):
+            trace.validate_exit(report, freeze=True)
+        row["spans"].append({"phase": "freeze_gc", "edge": "end"})
+        trace.validate_exit(report, freeze=True)
+        row["spans"][1]["edge"] = "error"
+        with self.assertRaisesRegex(ValueError, "不完整"):
+            trace.validate_exit(report, freeze=True)

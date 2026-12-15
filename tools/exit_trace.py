@@ -1,11 +1,13 @@
 """Separate parent, executor and worker shutdown events. No signal or timeout changes."""
 
 import argparse
+import gc
 import json
 import os
 import re
 import select
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -78,6 +80,18 @@ def timed(fn, phase, root, rank):
     return measure
 
 
+def on_clean_exit(shutdown, notified, parent, root, rank):
+    """Only for disposable workers. All native teardown must complete first."""
+    @wraps(shutdown)
+    def finish(*args, **kwargs):
+        result = shutdown(*args, **kwargs)
+        if notified.is_set() and os.getppid() == parent and sys.exc_info()[0] is None:
+            timed(gc.freeze, "freeze_gc", root, rank)()
+        return result
+
+    return finish
+
+
 def timeline(path, exited):
     events = [json.loads(line) for line in path.read_text().splitlines()]
     if len({row["pid"] for row in events}) != 1:
@@ -94,6 +108,23 @@ def timeline(path, exited):
     end = next((r["time"] for r in events if r["phase"] == "worker" and r["edge"] == "end"), None)
     return {"pid": events[0]["pid"], "spans": spans, "unfinished": list(start),
             "exit_after_cleanup_s": exited - end if end is not None and exited is not None else None}
+
+
+def validate_exit(report, *, freeze):
+    if (set(report["ranks"]) != {"0", "1"} or "worker_kill" in report["signals"]
+            or report["shutdown_s"] is None):
+        raise ValueError("缺少完整退出证据或 Worker 被强制结束")
+    for row in report["ranks"].values():
+        stages = [s["phase"] for s in row["spans"] if s["edge"] == "end"]
+        required = {"queue", "npu_worker", "model_parallel", "distributed", "worker"}
+        if (row["unfinished"] or not required.issubset(stages)
+                or any(s["edge"] != "end" for s in row["spans"])
+                or row["exit_after_cleanup_s"] is None or row["exit_after_cleanup_s"] < 0):
+            raise ValueError("Worker 清理不完整")
+        if stages.count("freeze_gc") != int(freeze) or (
+            freeze and stages.index("freeze_gc") < stages.index("worker")
+        ):
+            raise ValueError("未按计划在清理结束后冻结 GC")
 
 
 def _watch(root, stop, result):
