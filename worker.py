@@ -22,6 +22,26 @@ MODEL_CLASS = "Qwen3_5MoeForConditionalGeneration"
 MODEL_INFO = f"vllm-model_executor-models-qwen3_5-{MODEL_CLASS}.json"
 
 
+def check_quick_arm(plan, arm):
+    if (not plan.get("quick") or not plan.get("screen_workloads") or plan.get("cache_probe")
+            or arm not in ("R0", "R1", "00-0-B1") or arm not in plan.get("order", ())):
+        raise ValueError("启动优化仅限 Quick 预筛")
+
+
+def configure_compile_cache(plan, arm):
+    """Set policy in this arm's process before vLLM or its plugins inspect the environment."""
+    if "quick_compile_cache" not in plan:
+        return
+    check_quick_arm(plan, arm)
+    enabled = plan["quick_compile_cache"]
+    if type(enabled) is not bool or plan["engine"].get("enforce_eager"):
+        raise ValueError("编译缓存对照需要启用图编译")
+    if os.getenv("VLLM_USE_AOT_COMPILE", "1") != "1" or os.getenv("VLLM_FORCE_AOT_LOAD", "0") != "0":
+        raise ValueError("当前 AOT 环境与 Quick 编译缓存选项冲突")
+    # The host otherwise defaults AOT to off along with the disk cache.
+    os.environ.update(VLLM_USE_AOT_COMPILE="1", VLLM_DISABLE_COMPILE_CACHE="0" if enabled else "1")
+
+
 def read_model_info(path):
     """Accept only the pinned host registry's small, JSON-only architecture record."""
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
@@ -41,9 +61,7 @@ def model_info_cache(folder, arm, plan):
     if not plan.get("reuse_model_info"):
         yield
         return
-    if (not plan.get("quick") or not plan.get("screen_workloads") or plan.get("cache_probe")
-            or arm not in ("R0", "R1", "00-0-B1") or arm not in plan["order"]):
-        raise ValueError("模型描述复用仅限 Quick 预筛")
+    check_quick_arm(plan, arm)
     cache = Path(os.environ["VLLM_CACHE_ROOT"]) / "modelinfos" / MODEL_INFO
     seed = folder / "R0.modelinfo.json"
     if arm != "R0" and seed.exists():
@@ -73,6 +91,8 @@ def model_info_cache(folder, arm, plan):
 
 async def run(folder, arm):
     run_start = time.perf_counter()
+    plan = json.loads((folder / "plan.json").read_text())
+    configure_compile_cache(plan, arm)
     vllm_host = os.environ.get("ASCEND_VLLM_HOST", "/root/npu-stack/git/vllm-partial")
     for name, path in [
         ("vllm_ascend", os.environ["ASCEND_QWEN_SOURCE"]),
@@ -86,7 +106,12 @@ async def run(folder, arm):
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.v1.engine.async_llm import AsyncLLM
 
-    plan = json.loads((folder / "plan.json").read_text())
+    if "quick_compile_cache" in plan:
+        from vllm import envs
+
+        if not envs.VLLM_USE_AOT_COMPILE or envs.VLLM_DISABLE_COMPILE_CACHE == plan["quick_compile_cache"]:
+            raise RuntimeError("vLLM 编译配置与 Quick 计划不符")
+        print("Quick AOT compile enabled, compile cache enabled", plan["quick_compile_cache"])
     settings = json.loads((folder / f"{arm}.settings.json").read_text())
     if {k: v for k, v in os.environ.items() if k.startswith("VLLM_HUST_")} != settings["env"]:
         raise RuntimeError("进程环境开关漂移")

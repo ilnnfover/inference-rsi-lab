@@ -59,9 +59,12 @@ def parse_log(path):
     values = dict.fromkeys(PATTERNS)
     values["broadcast_warning"] = None
     values["model_info_hit"] = None
+    values["compile_cache_enabled"] = None
+    values["aot_save_failures"] = None
     if not path.is_file():
         return values
     values["broadcast_warning"] = False
+    values["aot_save_failures"] = 0
     with path.open(errors="replace") as lines:
         for line in lines:
             line = ANSI.sub("", line)
@@ -69,6 +72,12 @@ def parse_log(path):
                 values["broadcast_warning"] = True
             if hit := MODEL_INFO_RESULT.search(line):
                 values["model_info_hit"] = bool(hit[1])
+            if "vLLM's torch.compile cache is disabled" in line:
+                values["compile_cache_enabled"] = False
+            elif "Using cache directory:" in line and "for vLLM's torch.compile" in line:
+                values["compile_cache_enabled"] = True
+            if "unable to save AOT compiled function" in line:
+                values["aot_save_failures"] += 1
             for key, regex in PATTERNS.items():
                 match = regex.search(line)
                 if match and (value := seconds(float(match[1]))) is not None:
@@ -153,13 +162,19 @@ def single_report(folder):
 def report(folder):
     """Report a shared Quick batch in launch order, with the optional control charged once."""
     if not (folder / "batch.json").is_file():
-        return single_report(folder)
+        summary = single_report(folder)
+        if read(folder / "default/plan.json").get("quick_compile_cache") is True:
+            summary["compile_cache_check"] = read(folder / "compile_cache_check.json") or None
+            summary["control"] = single_report(folder / "default")
+            summary["total_card_minutes"] = read(folder / "quick.json").get("total_card_minutes")
+        return summary
     batch = read(folder / "batch.json")
     groups = batch.get("groups")
     if not groups or groups != [f"candidate-{i:02d}" for i in range(len(groups))]:
         raise ValueError("预筛分组清单无效")
     order = [("baseline", "R0"), *((name, "00-0-B1") for name in groups), ("baseline", "R1")]
-    if batch["text_check"]:
+    has_control = batch["text_check"] or batch.get("compile_cache_check", False)
+    if has_control:
         order.insert(0, ("default", "R0"))
     reports = {name: single_report(folder / name) for name in dict.fromkeys(name for name, _ in order)}
     rows, missing = [], []
@@ -192,12 +207,13 @@ def report(folder):
         "missing_process_count": sum(r["process_s"] is None for r in rows),
         "shared_screen": {
             "groups": len(groups), "grouped_starts": 2 * len(groups),
-            "shared_starts": len(groups) + 2, "extra_control_starts": int(batch["text_check"]),
+            "shared_starts": len(groups) + 2, "extra_control_starts": int(has_control),
             "estimated_avoided_init_s": avoided,
             "screen_wall_s": quick.get("pair_wall_s"), "total_wall_s": quick.get("total_wall_s"),
             "total_card_minutes": quick.get("total_card_minutes"),
         },
         "text_check": read(folder / "text_check.json") or None,
+        "compile_cache_check": read(folder / "compile_cache_check.json") or None,
     }
 
 

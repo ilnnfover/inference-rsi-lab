@@ -15,7 +15,7 @@ import lab
 import node
 import split_batch
 from evidence import candidate, digest, save, schedule
-from tools import quick_submissions
+from tools import quick_submissions, startup
 
 
 def _init_git_repo(path, files):
@@ -522,6 +522,49 @@ class MultiAgentSystem(unittest.TestCase):
             ("default", "R0"), ("baseline", "R0"), ("candidate-00", "00-0-B1"), ("candidate-01", "00-0-B1"),
         ])
         self.assertEqual(node.inspect_locks(self.locks), {})
+
+    def test_quick_compile_cache_control_and_mismatch(self):
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        self._candidate("gdn")
+        calls = []
+
+        def execute(run, arm, plan, **kwargs):
+            self.assertTrue(plan["engine"]["language_model_only"])
+            calls.append((run.name, arm, plan["quick_compile_cache"]))
+            _write_arm(run / "0" / f"{arm}.jsonl", tokens=(2, 1) if mismatch and run.name == "default" else (1, 2))
+            save(run / f"{arm}.command.json", {"exit_code": 0, "process_s": 210})
+            save(run / f"{arm}.timing.json", {
+                "engine_init_s": 160 if plan["quick_compile_cache"] else 150,
+                "measurement_s": 25, "warmup_s": 4, "rounds": plan["rounds"],
+            })
+
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", execute):
+            mismatch = True
+            with self.assertRaisesRegex(ValueError, "关闭编译缓存后的基线"):
+                quick_submissions.screen(["gdn"], "0,1", text_only=True, compile_cache="check")
+            self.assertEqual([arm for _, arm, _ in calls], ["R0", "R0"])
+            failed = next((self.runs / ".quick/submissions").iterdir())
+            self.assertFalse(lab.read(failed / "compile_cache_check.json")["tokens_match"])
+            self.assertFalse((failed / "quick.json").exists())
+            self.assertEqual(node.inspect_locks(self.locks), {})
+            calls.clear()
+            mismatch = False
+            folder = quick_submissions.screen(["gdn"], "0,1", shared=True, text_only=True, compile_cache="check")
+            self.assertEqual(calls, [
+                ("default", "R0", True), ("baseline", "R0", False),
+                ("candidate-00", "00-0-B1", False), ("baseline", "R1", False),
+            ])
+            self.assertEqual(lab.read(folder / "quick.json")["engine_starts"], 4)
+            summary = startup.report(folder)
+            self.assertEqual(summary["shared_screen"]["extra_control_starts"], 1)
+            self.assertEqual(summary["observed_process_card_min"], 28)
+            self.assertIsNone(summary["text_check"])
+            self.assertTrue(summary["compile_cache_check"]["tokens_match"])
+            self.assertEqual(summary["compile_cache_check"]["costs"]["no_compile_cache"]["engine_init_s"], 150)
+            calls.clear()
+            quick_submissions.screen(["gdn"], "0,1", text_only=True, compile_cache="off")
+            self.assertEqual([(arm, enabled) for _, arm, enabled in calls], [("R0", False), ("00-0-B1", False)])
 
     def test_text_only_mismatch_stops_before_patch(self):
         self._use_local_lab()
