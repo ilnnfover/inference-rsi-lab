@@ -13,6 +13,7 @@ from tools.storage_probe import (
     preflight,
     probe,
     stage_stats,
+    task_plan,
     track_cost,
 )
 
@@ -291,6 +292,29 @@ class Startup(unittest.TestCase):
         self.assertEqual(results["local"]["weights_s"]["n"], 1)
         self.assertEqual(results["local"]["load_model_s"], {"n": 2, "min": 5, "max": 7, "median": 6})
 
+    def test_storage_task_binds_current_engine_and_validates_workload(self):
+        tid = "task-opp-prefill-comm-overlap"
+        task = lab.hub.get_task(tid)
+        pin = lab.catalog.read("baseline")
+        env = {"commit": pin["development"], "host_commit": pin["host"]}
+        with (
+            patch.object(lab, "snapshot", return_value=env),
+            patch.object(lab, "engine_config", return_value={"model": "current"}),
+            patch.object(lab.hub, "get_task", return_value=task),
+        ):
+            plan = task_plan(tid, "0,1")
+            self.assertEqual(plan["engine"]["model"], "current")
+            self.assertEqual(plan["order"], ["R0"])
+            self.assertEqual(plan["workload_sha256"], lab.hub.workload_sha256(plan))
+            with self.assertRaisesRegex(ValueError, "TP2"):
+                task_plan(tid, "0,0")
+            env["host_commit"] = "other"
+            with self.assertRaisesRegex(ValueError, "固定基线"):
+                task_plan(tid, "0,1")
+            task["workload_sha256"] = "invalid"
+            with self.assertRaisesRegex(ValueError, "负载"):
+                task_plan(tid, "0,1")
+
     def test_storage_cost(self):
         def rows(a, b):
             return [{"storage": k, "process_s": v} for k, times in (("source", a), ("local", b)) for v in times]
@@ -329,17 +353,24 @@ class Startup(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "对照条件"):
                 probe(run, local, 10, 3)
             with (
+                patch.object(lab, "RUNS", self.root),
                 patch("tools.storage_probe.storage", side_effect=[
                     {"filesystem": "nfs4", "backing": "nfs"},
                     {"filesystem": "xfs", "backing": "pcie_nvme"},
-                ]),
+                ] * 2),
                 patch.object(lab, "snapshot", return_value={"weights_stat": {}}),
                 patch.object(lab, "reference_source"),
                 patch.object(lab, "execute", execute),
                 patch.dict(lab.NODE_CFG, locks_dir=self.root / "locks"),
             ):
                 probe(run, local, 10, 3)
-            result = lab.read(next(self.root.glob(".storage/*/storage.json")))
+                with patch("tools.storage_probe.task_plan", return_value=lab.read(run / "plan.json")):
+                    probe(None, local, None, 3, task="task-name", devices="0,1")
+            existing = lab.read(next(self.root.glob(".storage/task-name-*/storage.json")))
+            self.assertIsNone(existing["copy_s"])
+            self.assertIsNone(existing["estimated_break_even_starts"])
+            self.assertEqual(len(existing["rows"]), 6)
+            result = lab.read(next(self.root.glob(".storage/original-*/storage.json")))
             self.assertTrue(result["storage_check"]["hashes_checked"])
             self.assertIsNone(result["copy_card_minutes"])
             self.assertGreater(result["locked_card_minutes"], 0)

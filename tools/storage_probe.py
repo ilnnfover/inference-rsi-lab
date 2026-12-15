@@ -195,10 +195,30 @@ def track_cost(output, copy_s, verify_s, copy_occupied):
         lab.save(output / "cost.json", cost)
 
 
-def probe(run, local, copy_s, pairs, copy_occupied="unknown"):
+def task_plan(task_id, devices):
+    """Bind the canonical workload to this node, never inherit a foreign profile."""
+    lab._parse_tp2_devices(devices)
+    task = lab.hub.get_task(task_id)
+    lab.hub.check_baseline(task)
+    workload = lab.hub.canonical_workload(task["workload"])
+    if lab.hub.workload_sha256(workload) != task["workload_sha256"]:
+        raise ValueError("任务负载摘要不匹配")
+    plan = dict(workload, mode="live", engine=lab.engine_config(), devices=devices,
+                node=lab.node.identity(lab.NODE_CFG), baseline=lab.catalog.switches(),
+                source_task=task_id, workload_sha256=task["workload_sha256"], order=["R0"])
+    env = lab.snapshot(plan)
+    pin = lab.catalog.read("baseline")
+    if env["commit"] != pin["development"] or env["host_commit"] != pin["host"]:
+        raise ValueError("未使用当前固定基线")
+    return dict(plan, environment=env)
+
+
+def probe(run, local, copy_s, pairs, copy_occupied="unknown", *, task=None, devices=None):
     if pairs < 3 or (copy_s is not None and (copy_s < 0 or not math.isfinite(copy_s))):
         raise ValueError("至少三对启动，复制秒数应为非负有限数")
-    plan = lab.read(run / "plan.json")
+    if (run is None) == (task is None) or bool(task) != bool(devices):
+        raise ValueError("指定采集目录，或同时指定 --task 和 --devices")
+    plan = task_plan(task, devices) if task else lab.read(run / "plan.json")
     if plan["mode"] != "live" or plan["engine"]["tensor_parallel_size"] != 2:
         raise ValueError("需要实机 TP2 计划")
     source = Path(plan["engine"]["model"]).resolve(strict=True)
@@ -221,12 +241,13 @@ def probe(run, local, copy_s, pairs, copy_occupied="unknown"):
             raise ValueError("实机环境与计划不一致")
         plans[kind] = dict(variant, environment=env, order=["R0"])
 
-    root = run.parent / ".storage"
+    root = (lab.RUNS if task else run.parent) / ".storage"
     root.mkdir(exist_ok=True)
-    output = Path(tempfile.mkdtemp(prefix=run.name + "-", dir=root))
+    name = task or run.name
+    output = Path(tempfile.mkdtemp(prefix=name + "-", dir=root))
     print(output, flush=True)
     rows = []
-    owner = {"run": run.name, "stage": "storage", "scope": "experiment", "sweep": output.name}
+    owner = {"run": name, "stage": "storage", "scope": "experiment", "sweep": output.name}
     with (
         lab.record_failure(output, "storage"),
         lab.node.acquire_devices(lab._parse_tp2_devices(plan["devices"]), owner, lab.NODE_CFG["locks_dir"]),
@@ -264,6 +285,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, nargs="?", help="live profile directory, optional for --preflight")
     parser.add_argument("local", type=Path)
+    parser.add_argument("--task", help="registered workload instead of a live profile directory")
+    parser.add_argument("--devices", help="two logical NPU IDs for --task, e.g. 0,1")
     parser.add_argument("--preflight", action="store_true", help="read-only check of destination before staging")
     copy = parser.add_mutually_exclusive_group()
     copy.add_argument("--copy-s", type=float)
@@ -273,15 +296,21 @@ if __name__ == "__main__":
     parser.add_argument("--pairs", type=int, default=3)
     parser.add_argument("--workspace")
     args = parser.parse_args()
+    if bool(args.task) != bool(args.devices) or (args.task and args.run):
+        parser.error("指定采集目录，或同时指定 --task 和 --devices")
     if args.workspace:
         lab._select_workspace(args.workspace)
     if args.preflight:
-        engine = lab.read(args.run / "plan.json")["engine"] if args.run else lab.engine_config()
+        if args.task:
+            engine = task_plan(args.task, args.devices)["engine"]
+        else:
+            engine = lab.read(args.run / "plan.json")["engine"] if args.run else lab.engine_config()
         result = preflight(Path(engine["model"]), args.local)
         print(json.dumps(result, indent=2))
         if result["issues"]:
             raise SystemExit(1)
     else:
-        if args.run is None or (args.copy_s is None and not args.existing_copy):
-            parser.error("实机对照需指定采集目录和 --copy-s 或 --existing-copy")
-        probe(args.run.resolve(strict=True), args.local, args.copy_s, args.pairs, args.copy_occupied)
+        if not (args.run or args.task) or (args.copy_s is None and not args.existing_copy):
+            parser.error("实机对照需指定负载来源和 --copy-s 或 --existing-copy")
+        probe(args.run.resolve(strict=True) if args.run else None, args.local, args.copy_s, args.pairs,
+              args.copy_occupied, task=args.task, devices=args.devices)

@@ -683,6 +683,14 @@ python -m tools.storage_probe runs/d01 /mnt/nvme/qwen-copy --copy-s 80 --copy-oc
 
 已有副本且复制耗时未知时，用 `--existing-copy` 替换 `--copy-s 80 --copy-occupied no`。此时复制耗时、复制卡分钟和回本次数均为 `null`，仍记录校验和实测成本。
 
+跨节点时可直接使用 Hub 上已登记的负载。下面的命令使用本机身份、模型、设备和当前基线创建独立计划，只继承任务中经摘要校验的负载。第一条命令只预检，第二条命令占卡执行三对启动。
+
+```bash
+storage_args=(--task task-opp-prefill-comm-overlap --devices 0,1 /mnt/nvme/qwen-copy)
+python -m tools.storage_probe --preflight "${storage_args[@]}"
+python -m tools.storage_probe --existing-copy --pairs 3 "${storage_args[@]}"
+```
+
 先在锁卡前核对配置、索引、分片大小和 SHA256，再用同一份干净代码交替次序跑三对 R0
 （默认共六次启动），逐请求比对 token。日志和结果在 `runs/.storage/<编号>-*/`。
 校验会预热页缓存，首次仅指校验后第一次启动。记录当时的缓存和负载状态，不清整机缓存。
