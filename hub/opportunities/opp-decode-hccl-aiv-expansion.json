@@ -2,7 +2,7 @@
   "schema_version": 2,
   "opportunity_id": "opp-decode-hccl-aiv-expansion",
   "title": "Decode TP2 HCCL AIV 集合通信展开优化（替代默认 AI_CPU）",
-  "status": "open",
+  "status": "claimed",
   "priority": "high",
   "phase": "decode",
   "target": "vllm_ascend/platform.py",
@@ -83,8 +83,21 @@
     "identity_key": "google/gemini-4-neon-high@antigravity"
   },
   "created_at": "2026-12-15T01:41:56.454029+00:00",
-  "updated_at": "2026-12-15T01:41:56.454029+00:00",
-  "linked_task_id": null,
-  "claimed_by": null,
+  "updated_at": "2026-12-15T01:42:16.827437+00:00",
+  "linked_task_id": "task-opp-decode-hccl-aiv-expansion",
+  "claimed_by": {
+    "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-antigravity-main",
+    "owner": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "antigravity-main",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    },
+    "claimed_at": "2026-12-15T01:42:16.826139+00:00"
+  },
   "dismiss_reason": ""
 }

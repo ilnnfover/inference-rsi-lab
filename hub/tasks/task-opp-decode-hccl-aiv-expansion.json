@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "task_id": "task-opp-decode-hccl-aiv-expansion",
+  "title": "Decode TP2 HCCL AIV 集合通信展开优化（替代默认 AI_CPU）",
+  "mode": "solo",
+  "status": "active",
+  "phase": "decode",
+  "target": "vllm_ascend/platform.py",
+  "method": "hccl-op-expansion-aiv",
+  "hypothesis": "通过默认关闭开关 qwen35_hccl_aiv_expansion 在 platform.py (worker spawn 前) 和 worker.py (HCCL 初始化前) 设置 HCCL_OP_EXPANSION_MODE=AIV，将 Decode FULL NPUGraph 内 80 次/步 AllReduce 切换为 AIV 核展开，可在 0 token 分歧前提下将 Decode TPOT 降低 4%-6%、输出吞吐提升 4%-5%。",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+  "workload_locked": false,
+  "confirmation": null,
+  "acceptance": "12-arm Decode ABBA 出现任意 token 分歧 (>0/896)，或 TPOT 改善落入噪声带/出现指标退化，或关闭路径偏离基线。",
+  "tags": [
+    "aiv",
+    "comm",
+    "decode",
+    "hccl",
+    "qwen35",
+    "wave4"
+  ],
+  "baseline_version": null,
+  "baseline_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "created_by": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-15T01:42:16.824102+00:00",
+  "opportunity_id": "opp-decode-hccl-aiv-expansion",
+  "promoted_submission": null
+}
