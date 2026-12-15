@@ -113,12 +113,17 @@ def prepare(dest, arm, baseline, common):
     return plan
 
 
-def run(devices, profiles):
-    if sys.platform != "linux" or sys.version_info[:2] != (3, 12):
-        raise RuntimeError("该独立实验仅支持 Linux CPython 3.12")
-    ids = lab._parse_tp2_devices(devices)
-    engine = lab.engine_config()
+def load_workloads(engine, profiles, tasks):
+    if bool(profiles) == bool(tasks):
+        raise ValueError("请提供两个采集目录或用 --tasks 指定两个任务")
     workloads = []
+    for tid in tasks:
+        task = lab.hub.get_task(tid)
+        lab.hub.check_baseline(task)
+        wl = lab.hub.canonical_workload(task["workload"])
+        if lab.hub.workload_sha256(wl) != task["workload_sha256"]:
+            raise ValueError(f"任务负载哈希不符 {tid}")
+        workloads.append(wl)
     for folder in profiles:
         lab.validate_files(folder, {"plan.json": lab.read(folder / "inputs.json")["plan.json"]})
         profile = lab.read(folder / "plan.json")
@@ -126,12 +131,21 @@ def run(devices, profiles):
             raise ValueError("需要固定配置的 live 采集")
         workloads.append(lab.hub.canonical_workload(profile))
     if [w["phase"] for w in workloads] != ["prefill", "decode"]:
-        raise ValueError("需要依次提供 Prefill、Decode 采集目录")
+        raise ValueError("需要依次提供 Prefill、Decode 负载")
+    return workloads
+
+
+def run(devices, profiles, tasks=()):
+    if sys.platform != "linux" or sys.version_info[:2] != (3, 12):
+        raise RuntimeError("该独立实验仅支持 Linux CPython 3.12")
+    ids = lab._parse_tp2_devices(devices)
+    engine = lab.engine_config()
+    workloads = load_workloads(engine, profiles, tasks)
     cfg = lab.NODE_CFG
     plan = {"mode": "spawn_probe", "devices": devices, "engine": dict(engine, language_model_only=True),
             "quick": True, "reuse_model_info": True, "shared_reference": True,
             "baseline": lab.catalog.switches(), "rounds": sum(w["rounds"] for w in workloads),
-            "screen_workloads": workloads}
+            "screen_workloads": workloads, "source_tasks": list(tasks)}
     plan["environment"] = lab.snapshot(plan)
     mapping = plan["environment"]["runtime"]["logical_to_physical"]
     if not all(i in mapping and Path("/dev/davinci" + mapping[i]).exists() for i in ids):
@@ -179,6 +193,8 @@ def run(devices, profiles):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--devices", required=True)
-    parser.add_argument("profiles", type=Path, nargs=2, help="live Prefill and Decode directories")
+    parser.add_argument("profiles", type=Path, nargs="*", help="live Prefill and Decode directories")
+    parser.add_argument("--tasks", nargs=2, metavar=("PREFILL", "DECODE"), default=(),
+                        help="read the two workloads from the hub without local captures")
     args = parser.parse_args()
-    run(args.devices, args.profiles)
+    run(args.devices, args.profiles, args.tasks)

@@ -197,7 +197,14 @@ python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info \
 
 ### 在真实 TP2 引擎中验证提前导入
 
-在 Linux CPython 3.12、同一组空闲双卡上运行以下独立实验。参数依次为本机的 Prefill、Decode 采集目录。工具核对两份 live 计划，继承负载，用同一份干净基线按纯文本 Quick 配置启动四次完整引擎。
+在 Linux CPython 3.12、同一组空闲双卡上运行以下独立实验。换机时可直接使用仓库中已登记的 Prefill 和 Decode 任务。工具校验任务基线和负载哈希，只读取负载，不认领任务或加载候选补丁。
+
+```bash
+python -m tools.spawn_probe --devices 0,1 \
+  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
+```
+
+也可以用本机两份 live 采集计划提供负载，顺序为 Prefill、Decode。两种方式都用同一份干净基线按纯文本 Quick 配置启动四次完整引擎。选择一种方式运行即可。
 
 ```bash
 python -m tools.spawn_probe --devices 0,1 runs/p02 runs/s01-kv1024
