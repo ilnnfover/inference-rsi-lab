@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -6,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-from tools import cache_audit
+from tools import cache_audit, subgraphs
 from tools.cache_probe import cache_key, check_log, probe
 
 
@@ -19,7 +20,7 @@ class CacheProbe(unittest.TestCase):
         self.run.mkdir()
         self.env = self.root / "env"
         self.env.write_text("python() { echo \"$VLLM_CACHE_ROOT\"; }\n")
-        lab.save(self.run / "plan.json", {"mode": "live", "devices": "0,1", "environment": {}, "blocks": 1})
+        lab.save(self.run / "plan.json", {"mode": "live", "devices": "0,1", "environment": {}, "blocks": 1, "engine": {}})
         lab.save(self.run / "arms.json", {"B0": {"switch": False}, "B1": {"switch": True}})
         (self.run / "candidate.patch").write_bytes(b"patch")
         for arm in lab.schedule(1):
@@ -39,12 +40,19 @@ class CacheProbe(unittest.TestCase):
         self.assertEqual(launch("00-0-B1", "--cache-probe", self.root), self.root)
         self.assertTrue(self.root.exists())
 
-    def trial(self, calls, failure=None, *, reverse=False):
+    def trial(self, calls, failure=None, *, reverse=False, trace_arm=None):
         def execute(folder, arm, plan, *, probe_cache):
             calls.append((arm, probe_cache))
             with lab.node.acquire_devices(["0", "1"], {"run": folder.name}, lab.NODE_CFG["locks_dir"]):
                 reuse = arm.startswith("02")
                 lines = [f"torch.compile took {10 if reuse else 35} s in total"]
+                if plan.get("subgraph_probe"):
+                    self.assertNotIn("cache_probe", plan)
+                    self.assertEqual(plan["engine"]["worker_cls"], "tools.subgraph_worker.SubgraphWorker")
+                    for rank in range(2):
+                        event = {"rank": rank, "range": [1, 8192], "encoder": False, "index": 0, "count": 1,
+                                 "outcome": "compiled", "key": None, "key_calls": 0, "backend_s": 5 + rank}
+                        lines.append(f"(Worker_TP{rank} pid=123) " + subgraphs.MARKER + json.dumps(event))
                 if probe_cache is not None:
                     self.assertTrue(probe_cache.is_dir())
                     lines.append(f"probe VLLM_CACHE_ROOT={probe_cache}")
@@ -80,7 +88,20 @@ class CacheProbe(unittest.TestCase):
             patch.object(lab, "execute", execute),
             patch.object(lab, "compare", compare),
         ):
-            return probe(self.run, reverse=reverse)
+            return probe(self.run, reverse=reverse, trace_arm=trace_arm)
+
+    def test_trace_uses_one_isolated_arm(self):
+        calls = []
+        output = self.trial(calls, trace_arm="B1")
+        self.assertEqual(calls, [("00-0-B1", None)])
+        report = lab.read(output / "subgraphs.json")
+        self.assertEqual([g["backend_s"] for g in report["groups"]], [5, 6])
+        self.assertEqual(report["phases"]["compile_s"], 35)
+        self.assertIsNone(report["phases"]["profile_s"])
+        self.assertFalse((output / "summary.json").exists())
+        self.assertNotIn("worker_cls", lab.read(self.run / "plan.json")["engine"])
+        with self.assertRaisesRegex(ValueError, "隔离"):
+            self.trial(calls, trace_arm="B0", reverse=True)
 
     def test_reuse_same_arm_only(self):
         calls = []

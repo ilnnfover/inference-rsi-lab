@@ -13,7 +13,7 @@ from pathlib import Path
 
 import hub
 import lab
-from tools import cache_audit
+from tools import cache_audit, subgraphs
 
 
 def stack(runtime):
@@ -94,7 +94,9 @@ def savings(rows):
     return result
 
 
-def probe(run, *, reverse=False):
+def probe(run, *, reverse=False, trace_arm=None):
+    if trace_arm is not None and (reverse or trace_arm not in ("B0", "B1")):
+        raise ValueError("子图诊断限单个隔离臂")
     plan = lab.read(run / "plan.json")
     if plan["mode"] != "live" or lab.validate_result(run)["mismatches"]:
         raise ValueError("需要 token 一致的完整实机对照")
@@ -117,7 +119,12 @@ def probe(run, *, reverse=False):
     print(output, flush=True)
     kinds = ("B1", "B0") if reverse else ("B0", "B1")
     order = [f"{i:02}-0-{kind}" for i, pair in enumerate((kinds, kinds[::-1], kinds)) for kind in pair]
-    trial = dict(plan, cache_probe=True, order=order)
+    if trace_arm:
+        order = ["00-0-" + trace_arm]
+        engine = dict(plan["engine"], worker_cls="tools.subgraph_worker.SubgraphWorker")
+        trial = dict(plan, engine=engine, order=order, subgraph_probe=True)
+    else:
+        trial = dict(plan, cache_probe=True, order=order)
     lab.save(output / "plan.json", trial)
     lab.save(output / "arms.json", arms)
     lab.save(output / "stack.json", versions)
@@ -132,7 +139,7 @@ def probe(run, *, reverse=False):
         lab.validate_files(output, frozen)
         kind = arm[-2:]
         log = output / f"{arm}.log"
-        key = cache_key(plan, kind, arms[kind], patch, versions)
+        key = cache_key(trial, kind, arms[kind], patch, versions)
         artifacts = []
         if mode == "reuse":
             fill = fills[kind]
@@ -181,6 +188,13 @@ def probe(run, *, reverse=False):
         lab.node.acquire_devices(lab._parse_tp2_devices(plan["devices"]), owner, lab.NODE_CFG["locks_dir"]),
         tempfile.TemporaryDirectory(prefix="lab-cache-") as temp,
     ):
+        if trace_arm:
+            arm = order[0]
+            record(launch(arm, None, "isolated"))
+            report = subgraphs.report(output / f"{arm}.log", ranks=(0, 1))
+            lab.save(output / "subgraphs.json", report)
+            print(json.dumps(report["groups"]), flush=True)
+            return output
         for i, arm in enumerate(order):
             kind = arm[-2:]
             mode = ("isolated", "fill", "reuse")[i // 2]
@@ -206,8 +220,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--workspace")
-    parser.add_argument("--reverse", action="store_true", help="start with B1 instead of B0")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reverse", action="store_true", help="start with B1 instead of B0")
+    mode.add_argument("--subgraphs", choices=("B0", "B1"), help="trace a single isolated arm instead of reuse")
     args = parser.parse_args()
     if args.workspace:
         lab._select_workspace(args.workspace)
-    probe(args.run.resolve(strict=True), reverse=args.reverse)
+    probe(args.run.resolve(strict=True), reverse=args.reverse, trace_arm=args.subgraphs)
