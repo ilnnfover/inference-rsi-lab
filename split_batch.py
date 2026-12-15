@@ -12,6 +12,7 @@ from pathlib import Path
 import delivery
 import hub
 import node
+import split_checks
 from evidence import assess_attribution, digest, save, schedule
 
 ROOT = Path(__file__).resolve().parent
@@ -284,7 +285,7 @@ def research_record(run, validate_result, rank_dir=None):
     }
 
 
-def render_index(root, commit, path, payload):
+def render_index(root, commit, path, payload, *, check=None):
     """Generate the exact target index without modifying a checkout or running unreviewed scripts."""
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
@@ -302,7 +303,12 @@ def render_index(root, commit, path, payload):
         dest.write_bytes(payload)
         for args in (["--write"], []):
             subprocess.run([sys.executable, "-I", "-B", script, *args], check=True, cwd=stage)
-        return (stage / "INDEX.md").read_text()
+        index = (stage / "INDEX.md").read_text()
+        if check:
+            check(stage)
+            if dest.read_bytes() != payload or (stage / "INDEX.md").read_text() != index:
+                raise ValueError("验收期间证据或索引发生变化")
+        return index
 
 
 def api(endpoint, **body):
@@ -323,7 +329,18 @@ def publish(commit, path, payload, index, sha):
 
 
 def archive(
-    root, commit, run, validate_result, action, *, rank_dir=None, confirm=None, host_pr=None, engine=None
+    root,
+    commit,
+    run,
+    validate_result,
+    action,
+    *,
+    rank_dir=None,
+    confirm=None,
+    host_pr=None,
+    engine=None,
+    venv=None,
+    serving_run=None,
 ):
     record = research_record(run, validate_result, rank_dir)
     if host_pr is not None:
@@ -349,18 +366,38 @@ def archive(
         "manifest_sha256": record["manifest_sha256"],
         "preview": str(preview),
     }
-    if action == "export":
+    if action in ("export", "accept"):
         folder.mkdir(parents=True, exist_ok=True)
         if not preview.exists():
             with preview.open("xb") as stream:
                 stream.write(payload)
     if preview.is_symlink() or not preview.is_file() or preview.read_bytes() != payload:
         raise ValueError("预览缺失或已更改，请先导出并核对")
-    index = render_index(root, commit, path, payload)
+    checks = folder / "checks.json"
+
+    def accept(stage):
+        if split_checks.suite_hash(root, commit) != CONFIG["acceptance_suite_sha256"]:
+            raise ValueError("Split-Batch 检查代码或规范已变化，请复核后更新登记指纹")
+        info["checks"] = split_checks.validate(stage, venv, record, serving_run)
+
+    if action == "accept":
+        hub._write_atomic(checks, {"status": "pending"})
+    index = render_index(root, commit, path, payload, check=accept if action == "accept" else None)
     # Mirror the target's pinned organization policy for new JSON and generated index lines.
     measured = re.compile(r"(?:ttft|tpot|throughput|latency|tokens/s|实测|吞吐|延迟).{0,60}\d", re.I)
     if measured.search(payload.decode()) or measured.search(index):
         raise ValueError("公开摘要违反 Split-Batch 基准数据政策")
+    binding = {
+        "base": commit,
+        "path": path,
+        "sha256": sha,
+        "suite": CONFIG["acceptance_suite_sha256"],
+        "index_sha256": hashlib.sha256(index.encode()).hexdigest(),
+    }
+    if action == "accept":
+        verified = {"binding": binding, "checks": info["checks"]}
+        hub._write_atomic(checks, dict(verified, sha256=hub.canonical_sha256(verified)))
+        info["checks_path"] = str(checks)
     if receipt.exists():
         previous = json.loads(receipt.read_bytes())
         if any(previous.get(k) != info[k] for k in ("repository", "path", "sha256", "manifest_sha256")):
@@ -372,6 +409,15 @@ def archive(
         if confirm != sha:
             raise ValueError("公开发布需要确认预览的 SHA256")
         if "pr" not in info:
+            result = json.loads(checks.read_bytes()) if checks.is_file() and not checks.is_symlink() else {}
+            expected = result.pop("sha256", None)
+            required = {" ".join(command) for command in split_checks.CHECKS}
+            if (
+                expected != hub.canonical_sha256(result)
+                or result.get("binding") != binding
+                or set(result.get("checks", {}).get("repository_checks", {})) != required
+            ):
+                raise ValueError("需要先对当前预览和目标版本运行 evidence accept")
             info["pr"] = publish(commit, path, payload, index, sha)
             save(receipt, info)
     return info
@@ -387,12 +433,16 @@ def add_parser(sub):
         dest="action", required=True
     )
     for group in (commands, host):
-        for action in ("export", "check", "pr"):
+        actions = ("export", "check", "accept", "pr") if group is commands else ("export", "check", "pr")
+        for action in actions:
             parser = group.add_parser(action)
             parser.add_argument("run", help="本机实验编号，宿主交付使用已晋升的正式复验")
             parser.add_argument("--rank-dir", type=Path, help="逐卡文件基目录，默认实验目录")
             if group is commands:
                 parser.add_argument("--host-pr", type=int, help="联网核对并关联宿主 PR 编号")
+            if action == "accept":
+                parser.add_argument("--venv", type=Path, required=True, help="Split-Batch 独立测试虚拟环境")
+                parser.add_argument("--serving-run", type=Path, help="可选，复核已有的正式服务采集目录")
             if action == "pr":
                 parser.add_argument("--confirm-public-sha256", required=True, help="确认向公开仓库发布预览")
 
@@ -417,5 +467,7 @@ def dispatch(args, config, runs, validate_result, engine):
         rank_dir=args.rank_dir,
         confirm=confirm,
         host_pr=args.host_pr,
+        venv=getattr(args, "venv", None),
+        serving_run=getattr(args, "serving_run", None),
         engine=engine,
     )

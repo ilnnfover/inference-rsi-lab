@@ -2,6 +2,7 @@
   "repository": "vLLM-HUST/vllm-ascend-split-batch-hust",
   "branch": "main",
   "index_script_sha256": "caa1165b6c23d3f448f61a0eecdb186f691e193e7ed2000c6d084c1c9bc61874",
+  "acceptance_suite_sha256": "9ba74349c7c586ba2600b3b1106f934ff01b41c6871c4448071e766781bf6568",
   "operator_mapping": {
     "gdn-decode-preprocess": "gdn_decode_preprocess",
     "gdn-unpack": "gdn_split_fusion",

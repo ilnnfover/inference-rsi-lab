@@ -185,6 +185,25 @@ python lab.py evidence check d01
 
 两条命令均在本地复核清单、补丁、单开关配置、逐臂测量和已有归因。在临时目录用已核对 SHA256 的目标索引脚本重建并检查 `INDEX.md`。脚本升级须先审查再更新登记指纹。预览保存在 Lab 忽略的 `.evidence/<sha256>/`，查看输出的 `preview` 文件。导出不改原实验、目标工作树或远端。
 
+### 在 Lab 内完成 Split-Batch 归档检查
+
+只准备本机预览时仍可用 `export` 和 `check`。要新建证据 PR，可直接用 `accept` 完成导出、复核和目标仓库检查。首次按 [Split-Batch CI](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/4b2e34decf11a04806389eb2099a455af0b49aa2/.github/workflows/ci.yml) 准备独立测试环境，可复用已有的同版本环境。
+
+```bash
+export RSI_EVIDENCE_DIR="$HOME/vllm-ascend-split-batch-hust"
+SB_VENV="$HOME/.venvs/split-batch"
+python lab.py evidence sync
+python -m venv "$SB_VENV"
+env -u PYTHONPATH "$SB_VENV/bin/pip" install 'vllm-hust-ext @ git+https://github.com/vLLM-HUST/extension-manager.git@6a26ae88acc14591817df9069b7c884dd1a4f86d'
+env -u PYTHONPATH "$SB_VENV/bin/pip" install -e "$RSI_EVIDENCE_DIR[test]" build
+python lab.py evidence accept d01 --venv "$SB_VENV"
+```
+
+- Lab 在临时 Git 仓库中加入待发布 JSON 与生成的索引，清空外部 Python 路径，运行目标的 Ruff 检查、格式检查、`pytest @tests/offline-checks.args` 和 `pytest -q -m "not host_tree"`。不会启动服务或推送文件。
+- 成功后在预览旁生成本机 `checks.json`。新建证据 PR 时复用与提交、索引、预览和检查套件匹配的回执。更新目标版本或改变证据后重新执行 `accept`。失败的重跑会使旧回执失效。除根目录索引与研发历史 JSON 外，目标文件变化时先审查差异，再用 `split_checks.suite_hash` 核对并更新 [登记指纹](registry/evidence.json)。
+- 已有正式单算子采集时，可在 `accept` 后附加 `--serving-run <包含 completion.json 的采集目录>`。仅对已登记服务路由的映射算子，核对双宿主提交、阶段及 TP 卡数。非空补丁还需 `--host-pr`，服务端须使用对应 PR 头提交。调用目标的 `serving_sync` 只读复核数值对拍、逐卡归因和三类负载，保留各自结论。原始采集与复核报告只留本机。
+- `repository_checks` 通过表示研发记录可以提交审阅。服务结果中的 `archive_validated` 只说明采集可复核，仍须检查各负载是否退化。未测项标为 `not_checked`。报告从目标规范读取 MOD 数据集与目标，不替代实际测量。仅提交研发记录时不要求另跑服务或 MOD。
+
 **公开发布前必须审阅预览。** 仅在获准对外发布这份记录后，用 GitHub CLI 和目标仓库写权限创建草稿 PR，手动填入核对过的完整摘要。不要把这一步串入自动实验循环。
 
 ```bash
@@ -218,8 +237,7 @@ python lab.py host pr own01 --confirm-public-sha256 <宿主预览的sha256>
 
 ```bash
 python lab.py evidence sync
-python lab.py evidence export own01 --host-pr "$HOST_PR"
-python lab.py evidence check own01 --host-pr "$HOST_PR"
+python lab.py evidence accept own01 --host-pr "$HOST_PR" --venv "$SB_VENV"
 # 审阅 JSON 并获准公开证据后执行
 python lab.py evidence pr own01 --host-pr "$HOST_PR" --confirm-public-sha256 <证据预览的sha256>
 ```
