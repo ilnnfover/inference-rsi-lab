@@ -208,7 +208,10 @@ class Loop(unittest.TestCase):
             self.assertEqual(source is not None, arm in ("R0", "R1"))
             if arm == "profile":
                 return
-            self.arm(run / (arm + ".jsonl"), tokens=[1])
+            with lab.node.acquire_devices(
+                plan["devices"].split(","), {"run": run.name}, lab.NODE_CFG["locks_dir"]
+            ):
+                self.arm(run / (arm + ".jsonl"), tokens=[1])
 
         def fake_handoff(run, raw, csv_only):
             raw.mkdir()

@@ -15,6 +15,7 @@ import lab
 import node
 import split_batch
 from evidence import candidate, digest, save, schedule
+from tools import quick_submissions
 
 
 def _init_git_repo(path, files):
@@ -372,6 +373,63 @@ class MultiAgentSystem(unittest.TestCase):
         ):
             lab.git(a, "remote", "set-url", "origin", str(self.root / "missing-remote.git"))
             raise RuntimeError("original-npu-crash")
+
+    def test_screen_submissions_isolated_and_bound(self):
+        self._use_local_lab()
+        decode = self._candidate("gdn")
+        self._candidate("moe")
+        with self.assertRaisesRegex(ValueError, "相同基线"):
+            quick_submissions.screen(["gdn", "moe"], "0,1")
+        with self.assertRaisesRegex(ValueError, "不重复"):
+            quick_submissions.screen(["gdn", "gdn"], "0,1")
+        hub.create_task("prefill", title="prefill", phase="prefill")
+        hub.claim_task("prefill", author=node.identity(self.node_cfg))
+        flag = decode["flag"]
+        self._make_dev_run("prefill", self.seed_engine, flag, "ops/gdn.py", "prefill-fuse", f"# {flag}\n",
+                           workload={"phase": "prefill", "primary": "ttft_s", "output_len": 1, "decode_steps": None})
+        lab.submit_run("prefill", task_id="prefill", submission_id="prefill", pre_verify=True)
+        Path(self.node_cfg["runtime_env"]).touch()
+        groups = quick_submissions.pending_groups()
+        self.assertEqual(sorted(len(g["submissions"]) for g in groups), [1, 2])
+        before = lab.evidence_files(self.hub_root)
+        calls = []
+
+        def execute(run, arm, plan, *, engine, source=None):
+            calls.append(arm)
+            self.assertEqual(source is not None, arm == "R0")
+            with node.acquire_devices(["0", "1"], {"run": run.name}, self.locks):
+                self.assertEqual(len(node._HELD_LOCKS), 2)
+                _write_arm(run / "0" / f"{arm}.jsonl", tokens=(1,), ttft=0.9 if candidate(arm) else 1.0)
+                _write_arm(run / "1" / f"{arm}.jsonl", tokens=(1, 3) if candidate(arm) else (1, 2))
+
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", execute):
+            folder = quick_submissions.screen(["prefill", "gdn"], "0,1")
+        self.assertEqual(calls, ["R0", "00-0-B1"])
+        summary = lab.read(folder / "quick.json")
+        self.assertEqual(summary["separate_quick_starts"], 4)
+        prefill, decode = summary["workloads"]
+        self.assertAlmostEqual(prefill["gain_vs_R0"], 0.1)
+        self.assertIsNone(decode["gain_vs_R0"])
+        self.assertEqual(decode["next"], "inspect_tokens")
+        self.assertFalse((folder / "manifest.json").exists() or (folder / "result.json").exists())
+        self.assertEqual(lab.evidence_files(self.hub_root), before)
+        self.assertFalse(list(self.workspaces.glob("screen-*")))
+        self.assertEqual(node.inspect_locks(self.locks), {})
+
+        def drift(run, arm, plan, **kwargs):
+            execute(run, arm, plan, **kwargs)
+            Path(self.node_cfg["runtime_env"]).write_text("changed")
+
+        calls.clear()
+        with (
+            patch.object(lab, "doctor", return_value={"extensions": {}}),
+            patch.object(lab, "execute", drift),
+            self.assertRaisesRegex(ValueError, "环境或补丁"),
+        ):
+            quick_submissions.screen(["prefill", "gdn"], "0,1")
+        self.assertEqual(calls, ["R0"])
+        self.assertEqual(len(list(folder.parent.glob("*/failures.jsonl"))), 1)
+        self.assertEqual(node.inspect_locks(self.locks), {})
 
     def test_other_phase_promotion_does_not_block_same_patch_verification(self):
         self._use_local_lab()

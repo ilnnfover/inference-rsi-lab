@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 import statistics
 import tempfile
 import time
@@ -10,6 +11,19 @@ from pathlib import Path
 
 import lab
 from tools.startup import report
+
+
+def mount_id(path):
+    # OverlayFS may give a regular file and its parent different st_dev
+    # values. Compare Linux mounts, including nested bind mounts, instead.
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+        raise ValueError(f"无法核对副本挂载点 {path}")
+    finally:
+        os.close(fd)
 
 
 def check_copy(source, local):
@@ -26,10 +40,11 @@ def check_copy(source, local):
     files = {p.name for p in source.iterdir() if p.name.endswith(suffixes)}
     if files != {p.name for p in local.iterdir() if p.name.endswith(suffixes)} or not required <= files:
         raise ValueError("配置或分片清单不一致")
+    local_mount = mount_id(local)
     total = 0
     for name in sorted(files):
         a, b = source / name, local / name
-        if b.is_symlink() or not b.is_file() or b.stat().st_dev != local.stat().st_dev:
+        if b.is_symlink() or not b.is_file() or mount_id(b) != local_mount:
             raise ValueError(f"副本未实际落盘 {name}")
         if a.stat().st_size != b.stat().st_size or lab.digest(a) != lab.digest(b):
             raise ValueError(f"副本校验失败 {name}")

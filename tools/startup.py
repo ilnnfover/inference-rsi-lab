@@ -11,10 +11,10 @@ from pathlib import Path
 ARM = re.compile(r"^(R[01]|AA[01]|\d+-[01]-B[01]|B[01])\.(?:command\.json|timing\.json|log)$")
 SECONDS = r"(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b"
 PATTERNS = {
-    name: re.compile(prefix + SECONDS, re.I)
+    name: re.compile(prefix + SECONDS, re.IGNORECASE)
     for name, prefix in {
         "weights_s": r"loading weights took\s+",
-        "load_model_s": r"model loading took\s+(?:.*?and\s+)?",
+        "load_model_s": r"(?:model loading took\s+(?:.*?and\s+)?|model runner load_model total time:\s+)",
         "compile_s": r"torch\.compile (?:takes|took)\s+",
         "init_engine_log_s": r"init engine.*?took\s+",
         "capture_s": r"graph captur(?:e|ing) finished in\s+",
@@ -111,7 +111,7 @@ def report(folder):
         metrics[key] = {"n": len(values)}
         if values:
             metrics[key].update(min=min(values), median=statistics.median(values), max=max(values))
-    return {
+    summary = {
         "run": folder.name,
         "workload": {k: plan.get(k) for k in ("phase", "batch", "input_len", "output_len", "rounds")},
         "arms": rows, "unobserved": [arm for arm in order if arm not in present],
@@ -119,6 +119,23 @@ def report(folder):
         "observed_process_card_min": sum(r["process_card_min"] or 0 for r in rows),
         "missing_process_count": sum(r["process_s"] is None for r in rows),
     }
+    if plan.get("quick") and plan.get("screen_workloads"):
+        workloads = plan["screen_workloads"]
+        summary["workload"] = workloads
+        complete = (
+            [r["arm"] for r in rows] == ["R0", "00-0-B1"]
+            and all(r["status"] == "complete" for r in rows)
+        )
+        # Counterfactual only. Count repeated construction, not warmup,
+        # imports or request time, and never extrapolate from a partial pair.
+        summary["resident_screen"] = {
+            "observed_processes": len(rows),
+            "separate_quick_starts": 2 * len(workloads),
+            "estimated_avoided_init_s": (
+                (len(workloads) - 1) * sum(r["engine_init_s"] for r in rows) if complete else None
+            ),
+        }
+    return summary
 
 
 if __name__ == "__main__":
