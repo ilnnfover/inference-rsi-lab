@@ -18,7 +18,8 @@ class PreparedWorker(NPUWorker):
         if loader.load_format != "auto" or model.model_weights or cfg.parallel_config.tensor_parallel_size != 2:
             raise ValueError("CPU 分片探测只支持默认 TP2 加载器")
         start = time.monotonic()
-        root = wait_for_shards(Path(os.environ["RSI_TP2_STATUS"]))
+        status = Path(os.environ["RSI_TP2_STATUS"])
+        root = wait_for_shards(status)
         print("RSI CPU shard gate " + json.dumps({
             "rank": self.rank, "wait_s": time.monotonic() - start, "ready": root is not None,
         }), flush=True)
@@ -30,7 +31,12 @@ class PreparedWorker(NPUWorker):
         try:
             loader.load_format = "sharded_state"
             model.model_weights = str(root)
-            return super().load_model()
+            loaded = super().load_model()
         finally:
             loader.load_format = "auto"
             model.model_weights = previous
+        # ShardedStateLoader copies the tensors. Only acknowledge the final
+        # consumer after successful loading and restoration of its config.
+        if status.with_name("release-on-load").exists():
+            status.with_name(f"loaded-{self.rank}").touch(exist_ok=False)
+        return loaded

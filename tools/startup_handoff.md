@@ -71,6 +71,23 @@ python -m tools.tp2_cost "$trial/summary.json"
 - 控制进程在创建线程和锁卡前导入 CPU 版 PyTorch，仅在导入期间关闭设备后端自动加载，随后恢复环境。不要在启动引擎的 shell 中全局禁用 NPU 扩展。若控制进程已加载 torch_npu，探测直接停止。
 - 单次启动估算另加末轮复用后的释放时长，连续两次按并行准备和复用两轮合计，回收只算一次。两种估算都在墙钟里加一次锁外 `cpu_setup_s`，该项不计卡分钟。初始原生摘要采集单列。比较前先查 `incomparable`。如果主指标漂移超限或按每次启动计算的收益未超过首尾波动，保留原始时间。该实验不证明跨补丁复用安全。
 
+### 同一补丁的两次 Quick 启动
+
+已有本机 `tp2-native` 校准时可以直接运行，无需先跑五次诊断。校准命令见上文。配置、源码或模型变化后须重新核对校准。校准本身需要一次完整的原生启动和设备到主机复制，评估短任务时要单列这笔开销。以下示例使用已登记的同一补丁，依次运行 Prefill 和 Decode。
+
+```bash
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+targets=("$prefix-prefill-comm-01" "$prefix-decode-mmar-01")
+native=runs/.startup-probes/trial-NATIVE
+python -m tools.quick_submissions --devices 0,1 --fast-start --tp2-reference "$native" "${targets[@]}"
+```
+
+- 仅适用于单补丁 `--fast-start`，不支持共享基线。当前仅审查了 `qwen35_mm_allreduce_fused` 的 `bb7e3cee` 版本。按完整补丁摘要、引擎提交、宿主提交与实际开关匹配。该版本只在加载后检查布局并选择前向路径。新增版本应先核实原始参数、别名、切分、加载和后处理约定，再与各自的原始加载对照。禁止仅按文件路径或开关名放行。
+- R0 启动时在 CPU 生成并验证分片，R0 和候选各自启动新引擎。两者只共享本批次封存的只读分片和原有模型描述。候选两卡都成功返回 `load_model` 后，控制进程在后台关闭分片，设备锁保留到进程和回收工作都结束。首次加载、单卡完成以及失败返回均不会触发提前回收。
+- 未审查的补丁、失配的校准、内存不足或构建校验失败会让两次启动都使用原始权重。发布分片后若任一卡加载失败、缺少确认或批内脚本、校准文件发生变化则停止。移除 `--tp2-reference` 恢复原有行为。
+- 先确认 `quick.json` 的 `tp2_shards.used`。未命中时检查 `fallback` 或 `arms.parallel.fallback`。命中时 `arms.parallel` 记录两卡验证和准备开销，`arms.again` 记录释放耗时 `release_s`、释放结束到候选命令返回的间隔 `release_lead_s` 及命令返回后仍需等待的时长 `release_tail_s`。并行时间不可相加。内存峰值按整个 cgroup 采样。
+- 按相同顺序执行一次不带 `--tp2-reference` 的对照，再运行 `python -m tools.quick_value --compare <对照目录> <分片目录>`。要求相同的 Quick 脚本指纹，拒绝把回退当作命中。仅当四组请求的 token 一致且主指标变化在各自噪声阈值内时，才将时间差用于判断收益。
+
 ### 比较设备导出分片的读取顺序
 
 ```bash

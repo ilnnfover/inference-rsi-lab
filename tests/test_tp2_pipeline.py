@@ -56,10 +56,15 @@ class TP2PipelineTest(unittest.TestCase):
         mod.PreparedWorker().load_model()
         self.status.unlink()
         pipeline.publish(self.status, self.root)
+        (self.root / "release-on-load").touch()
         with self.assertRaisesRegex(RuntimeError, "load failed"):
             mod.PreparedWorker().load_model()
         self.assertEqual(calls, [("auto", ""), ("sharded_state", str(self.root))])
         self.assertEqual((config.load_config.load_format, config.model_config.model_weights), ("auto", ""))
+        self.assertFalse((self.root / "loaded-0").exists())
+        mod.PreparedWorker().load_model()
+        self.assertTrue((self.root / "loaded-0").is_file())
+        self.assertFalse((self.root / "loaded-1").exists())
 
     def test_native_aliases_required(self):
         name = "layer.mlp.experts._gate.weight"
