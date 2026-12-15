@@ -160,13 +160,15 @@ class TP2PipelineTest(unittest.TestCase):
         def threads():
             self.assertEqual(os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"], "0")
             self.assertEqual(os.environ["OPENBLAS_NUM_THREADS"], "1")
-            return 4
+            return 192
 
-        torch = SimpleNamespace(get_num_threads=threads, __version__="mock")
+        limits = []
+        torch = SimpleNamespace(get_num_threads=threads, set_num_threads=limits.append, __version__="mock")
         os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "1"
         with patch.dict(sys.modules, torch=torch):
             sys.modules.pop("torch_npu", None)
             self.assertEqual(pipeline.cpu_runtime()["threads"], 4)
+            self.assertEqual(limits, [4])
             sys.modules["torch_npu"] = object()
             with self.assertRaisesRegex(ValueError, "torch_npu"):
                 pipeline.cpu_runtime()

@@ -1,19 +1,35 @@
 """Exercise rank-local reconstruction and file traversal on CPU tensors."""
 
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
 from safetensors import safe_open
 
-from tools import tp2_cache, tp2_cpu, tp2_pack
+from tools import tp2_cache, tp2_cpu, tp2_pack, tp2_pipeline
 from tools import tp2_slices as slices
 from tools.tp2_cache import write_safetensors
 
 
 class Slices(unittest.TestCase):
+    def test_rank_threads_use_the_controller_limit(self):
+        previous = torch.get_num_threads()
+        self.addCleanup(torch.set_num_threads, previous)
+        threads = tp2_pipeline.cpu_runtime()["threads"]
+        barrier = threading.Barrier(2, timeout=10)
+
+        def rank(_):
+            barrier.wait()
+            return torch.get_num_threads()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(list(pool.map(rank, (0, 1))), [threads, threads])
+        self.assertLessEqual(threads, 4)
+
     def test_sealed_readback_and_different_content(self):
         engine = {"tensor_parallel_size": 2, "dtype": "bfloat16"}
         items = [("z", torch.arange(12).reshape(3, 4).T.bfloat16()), ("a", torch.tensor(1.0))]

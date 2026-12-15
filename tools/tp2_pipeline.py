@@ -28,7 +28,10 @@ def cpu_runtime():
 
         if "torch_npu" in sys.modules:
             raise ValueError("CPU 分片控制进程已加载 torch_npu，请使用新进程")
-        threads = torch.get_num_threads()
+        # OMP_NUM_THREADS alone is insufficient after restoring the launch
+        # environment. New rank threads can otherwise select all host CPUs.
+        threads = min(4, torch.get_num_threads())
+        torch.set_num_threads(threads)
     return {"setup_s": time.monotonic() - begin, "threads": threads, "torch": str(torch.__version__)}
 
 
