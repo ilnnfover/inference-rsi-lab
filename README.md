@@ -185,15 +185,66 @@ python lab.py evidence check d01
 
 两条命令均在本地复核清单、补丁、单开关配置、逐臂测量和已有归因。在临时目录用已核对 SHA256 的目标索引脚本重建并检查 `INDEX.md`。脚本升级须先审查再更新登记指纹。预览保存在 Lab 忽略的 `.evidence/<sha256>/`，查看输出的 `preview` 文件。导出不改原实验、目标工作树或远端。
 
+### 在 Lab 内完成 Split-Batch 归档检查
+
+只准备本机预览时仍可用 `export` 和 `check`。要新建证据 PR，可直接用 `accept` 完成导出、复核和目标仓库检查。首次按 [Split-Batch CI](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/4b2e34decf11a04806389eb2099a455af0b49aa2/.github/workflows/ci.yml) 准备独立测试环境，可复用已有的同版本环境。
+
+```bash
+export RSI_EVIDENCE_DIR="$HOME/vllm-ascend-split-batch-hust"
+SB_VENV="$HOME/.venvs/split-batch"
+python lab.py evidence sync
+python -m venv "$SB_VENV"
+env -u PYTHONPATH "$SB_VENV/bin/pip" install 'vllm-hust-ext @ git+https://github.com/vLLM-HUST/extension-manager.git@6a26ae88acc14591817df9069b7c884dd1a4f86d'
+env -u PYTHONPATH "$SB_VENV/bin/pip" install -e "$RSI_EVIDENCE_DIR[test]" build
+python lab.py evidence accept d01 --venv "$SB_VENV"
+```
+
+- Lab 在临时 Git 仓库中加入待发布 JSON 与生成的索引，清空外部 Python 路径，运行目标的 Ruff 检查、格式检查、`pytest @tests/offline-checks.args` 和 `pytest -q -m "not host_tree"`。不会启动服务或推送文件。
+- 成功后在预览旁生成本机 `checks.json`。新建证据 PR 时复用与提交、索引、预览和检查套件匹配的回执。更新目标版本或改变证据后重新执行 `accept`。失败的重跑会使旧回执失效。除根目录索引与研发历史 JSON 外，目标文件变化时先审查差异，再用 `split_checks.suite_hash` 核对并更新 [登记指纹](registry/evidence.json)。
+- 已有正式单算子采集时，可在 `accept` 后附加 `--serving-run <包含 completion.json 的采集目录>`。仅对已登记服务路由的映射算子，核对双宿主提交、阶段及 TP 卡数。非空补丁还需 `--host-pr`，服务端须使用对应 PR 头提交。调用目标的 `serving_sync` 只读复核数值对拍、逐卡归因和三类负载，保留各自结论。原始采集与复核报告只留本机。
+- `repository_checks` 通过表示研发记录可以提交审阅。服务结果中的 `archive_validated` 只说明采集可复核，仍须检查各负载是否退化。未测项标为 `not_checked`。报告从目标规范读取 MOD 数据集与目标，不替代实际测量。仅提交研发记录时不要求另跑服务或 MOD。
+
 **公开发布前必须审阅预览。** 仅在获准对外发布这份记录后，用 GitHub CLI 和目标仓库写权限创建草稿 PR，手动填入核对过的完整摘要。不要把这一步串入自动实验循环。
 
 ```bash
 python lab.py evidence pr d01 --confirm-public-sha256 <已核对的摘要>
 ```
 
-- PR 只写 `docs/optimization-history/rsi-*.json` 和 `INDEX.md`。公开内容包括双宿主提交、负载、测量统计、逐卡数值摘要和来源指纹。未映射的开关只显示摘要。私有运行编号、Agent 身份原文、路径、补丁内容、日志和原始采集均留本机。
+- PR 只写 `docs/optimization-history/rsi-*.json` 和 `INDEX.md`。公开内容包括双宿主提交、负载、测量统计、逐卡数值摘要和来源指纹。未关联宿主 PR 时，未映射的开关只显示摘要。私有运行编号、Agent 身份原文、路径、补丁内容、日志和原始采集均留本机。
 - `archive_uri` 是清单 SHA256 的内容标识，原件仍由实验节点保存。用本机 `receipt.json` 的运行编号、清单摘要、路径和 PR 提交追溯。合并后重新 `sync` 和 `check`，命中相同内容时返回目标快照的永久链接。新归因会生成新摘要。
 - 本机实验、自复验、独立复验分开登记。结果仅适用于进程内负载，`acceptance_passed` 始终为空。服务验收另按目标规范执行，不改 `ops/` 或 `DELIVERY_INDEX.json`。
+
+新版 `rsi-research/v2` 使用 `measurement.metrics` 数组逐项记录指标名、比值、增益和噪声，避免在同一行混写度量名称与数字。旧版历史仍可查询，旧预览需重新导出和审阅。
+
+### 将已晋升的优化交给宿主与 Split-Batch
+
+Lab 负责研发和复验。[vllm-ascend-hust](https://github.com/vLLM-HUST/vllm-ascend-hust/tree/based/split-batch-baseline) 接收宿主实现与测试。[Split-Batch](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust) 保存结构化研发证据，按自己的规范维护正式算子交付与服务验收状态。两个目标仓库均公开，需分别审阅、授权并确认。下列命令不会合并 PR 或推进 Lab 基线。
+
+**交付代码。** 在保存正式复验原件的机器上执行，参数为 `verify-submission --run` 的实验编号。先完成逐卡 `attest` 和 `task promote`。单 Agent 可以使用 `--allow-self` 晋升，公开记录会保留 `self`。初筛、失败、噪声内结果仍可单独归档，不能交付代码。
+
+```bash
+python lab.py host export own01
+python lab.py host check own01
+# 核对输出中的标题、正文、文件路径和 preview 指向的完整补丁，获准公开代码后执行
+python lab.py host pr own01 --confirm-public-sha256 <宿主预览的sha256>
+```
+
+- 前两步离线执行。每步重新核对共享基线、晋升登记、后续失败、逐臂测量和双卡归因。在临时 Git 索引重建已验证的补丁，忽略工作树编辑。预览保存在 `.evidence/host/`。确认值绑定说明、基线、代码树、实验清单和补丁，不能直接填补丁摘要。
+- 支持 `vllm_ascend/` 和 `tests/` 下普通 Python 文件的新增与修改。检查 `AscendConfig` 中默认关闭的布尔开关及目标文件中的属性读取。审阅时仍须确认实际分支、关闭路径无额外导入或副作用、回退条件、单测、作者与许可证，并排查私有内容。其他类型的实现需单独审查交付。
+- `host pr` 用 GitHub CLI 在宿主仓库创建面向 `based/split-batch-baseline` 的草稿 PR，只提交已核对的源码变更。若远端分支已前移，先核对新基线并重新验证。不会覆盖冲突分支或推送 Lab 的 Git 历史。
+
+**关联证据。** 使用上一步返回的宿主 PR 编号，示例以 `$HOST_PR` 表示。需要外部归因文件时，所有命令均加相同的 `--rank-dir`。
+
+```bash
+python lab.py evidence sync
+python lab.py evidence accept own01 --host-pr "$HOST_PR" --venv "$SB_VENV"
+# 审阅 JSON 并获准公开证据后执行
+python lab.py evidence pr own01 --host-pr "$HOST_PR" --confirm-public-sha256 <证据预览的sha256>
+```
+
+带 `--host-pr` 时每步联网只读核对宿主 PR。仅关联打开或已合并的 PR，要求目标分支正确、唯一父提交为实验基线、完整代码树与本次补丁一致。证据记录公开开关、目标文件、PR 链接和头提交，保留实验实际使用的双宿主提交。证据合并后 `evidence sync`，用 `evidence lookup <开关>` 或 `explore --target <目标文件>` 回查。宿主合并后仍需复核基线和开关登记，避免把未合入实验基线的开关当作已启用。
+
+**验收边界。** 按 [算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 保留形状、负载、版本和逐卡命中范围。Lab 仅提交研发记录，不生成缺失的 L0 微基准、服务数值护栏或服务收益。正式算子交付需在 Split-Batch 核验实现归属，补齐 `ops/<operator>/` 的 README、REPORT、基准入口和证据，核对索引并更新指纹。单项服务测量按需执行，组合需重做数值与逐项归因、主测、动态压力和跨相位配对。[MOD 验收](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/mod-acceptance-standard.md) 另按冻结协议完成五数据集和四项目标，未判定时 `acceptance_passed` 保持空值。
 
 ### 查看单机 Agent 能力统计
 

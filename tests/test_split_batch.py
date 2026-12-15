@@ -10,6 +10,7 @@ from unittest.mock import patch
 import catalog
 import lab
 import split_batch as sb
+import split_checks
 from evidence import candidate, digest, save, schedule
 
 FLAG = "qwen35_gdn_decode_preprocess"
@@ -155,6 +156,10 @@ class SplitBatch(unittest.TestCase):
             self.assertEqual(record["verdict"], "within_noise")
             self.assertIsNone(record["acceptance_passed"])
             self.assertNotIn("patch_sha256", record)
+            self.assertEqual(record["schema"], "rsi-research/v2")
+            metrics = {m["name"]: m for m in record["measurement"]["metrics"]}
+            self.assertEqual(metrics["tpot_s"]["gain"], 0)
+            self.assertNotRegex(preview.read_text(), r"(?i)(ttft|tpot|throughput|latency|tokens/s|实测|吞吐|延迟).{0,60}\d")
             self.assertEqual(info, self.archive("check"))
             self.assertEqual(sb.git(self.repo, "status", "--porcelain"), "")
             with self.assertRaisesRegex(ValueError, "SHA256"):
@@ -163,9 +168,114 @@ class SplitBatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "预览"):
                 self.archive("check")
 
+    def test_lookup_linked_candidate_without_operator_registration(self):
+        save(self.repo / sb.HISTORY / "linked.json", {
+            "operator": None, "candidate": "qwen35_new", "workload": {"phase": "decode"},
+            "host_pr": {"flag": "qwen35_new", "target": "ops/new.py", "head": "a" * 40},
+        })
+        sb.git(self.repo, "add", ".")
+        sb.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "link")
+        data = sb.lookup(self.repo, "HEAD", "qwen35_new", target="new.py", phase="decode")
+        self.assertEqual(data["operators"], [])
+        self.assertEqual(data["history"][0]["host_pr"]["head"], "a" * 40)
+
+    def accept(self):
+        results = {"repository_checks": {" ".join(cmd): "OK" for cmd in split_checks.CHECKS}}
+        with patch.object(split_checks, "validate", return_value=results) as validate:
+            info = self.archive("accept", venv=self.root / "venv")
+        validate.assert_called_once()
+        return info
+
+    def test_repository_checks_are_isolated_and_do_not_claim_acceptance(self):
+        measurement(self.run, mismatch=True)
+        record = sb.research_record(self.run, lab.validate_result)
+        venv = self.root / "venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin/python").touch()
+        cfg = venv / "pyvenv.cfg"
+        cfg.write_text("include-system-site-packages = true")
+        with self.assertRaisesRegex(ValueError, "虚拟环境"):
+            split_checks.validate(self.repo, venv, record)
+        cfg.write_text("include-system-site-packages = false")
+        spec = self.repo / "docs/mod-acceptance/evidence.json"
+        spec.parent.mkdir()
+        save(spec, {"sources": {"standard_id": "test"}, "contract": {
+            "datasets": [{"id": "a"}], "targets": {"cost": {}}
+        }})
+        source = self.repo / "src/vllm_ascend_split_batch/__init__.py"
+        source.parent.mkdir(parents=True)
+        source.touch()
+        with patch.object(split_checks, "_command", side_effect=[str(source), "", ""] + ["OK"] * 4) as cmd:
+            result = split_checks.validate(self.repo, venv, record)
+            self.assertNotIn("PYTHONPATH", cmd.call_args.args[1])
+            self.assertEqual(cmd.call_args.args[2:], (str(venv / "bin/pytest"), "-q", "-m", "not host_tree"))
+        self.assertEqual(result["diagnostic"]["verdict"], "reject_tokens")
+        self.assertEqual(result["operator_service"]["status"], "not_checked")
+        self.assertEqual(result["mod"]["datasets"], ["a"])
+        self.assertFalse(result["mod"]["execution_complete"])
+        self.assertIsNone(result["mod"]["acceptance_passed"])
+
+    def test_acceptance_binding_blocks_stale_and_failed_checks(self):
+        measurement(self.run)
+        info = self.archive("export")
+        confirm = info["sha256"]
+        with patch.object(sb, "api", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "evidence accept"):
+                self.archive("pr", confirm=confirm)
+            with self.assertRaisesRegex(ValueError, "登记指纹"):
+                self.archive("accept", venv=self.root)
+            sb.CONFIG["acceptance_suite_sha256"] = split_checks.suite_hash(self.repo, self.commit)
+            accepted = self.accept()
+            checks = Path(accepted["checks_path"])
+            data = json.loads(checks.read_text())
+            data["checks"]["repository_checks"]["ruff check ."] = "changed"
+            checks.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "evidence accept"):
+                self.archive("pr", confirm=confirm)
+            self.accept()
+            with patch.object(sb, "render_index", return_value="changed index"):
+                with self.assertRaisesRegex(ValueError, "evidence accept"):
+                    self.archive("pr", confirm=confirm)
+            with patch.object(split_checks, "validate", side_effect=ValueError("pytest failed")):
+                with self.assertRaisesRegex(ValueError, "pytest failed"):
+                    self.archive("accept", venv=self.root)
+            with self.assertRaisesRegex(ValueError, "evidence accept"):
+                self.archive("pr", confirm=confirm)
+            self.accept()
+            sb.git(self.repo, "-c", "user.name=T", "-c", "user.email=t@example.org",
+                   "commit", "--allow-empty", "-qm", "new base")
+            self.commit = sb.git(self.repo, "rev-parse", "HEAD")
+            with self.assertRaisesRegex(ValueError, "evidence accept"):
+                self.archive("pr", confirm=confirm)
+
+    def test_service_preview_matches_candidate_and_never_applies(self):
+        measurement(self.run)
+        record = sb.research_record(self.run, lab.validate_result)
+        record["environment"]["tp"] = 2
+        run = self.root / "external"
+        directory = run / OP
+        directory.mkdir(parents=True)
+        cfg = {"host_commits": record["host_commits"], "world_size": 2}
+        save(directory / "config.json", cfg)
+        save(directory / "summary.json", {})
+        preview = {"action": "preview", "operator": OP, "workloads": {"sharegpt": {"status": "negative_speedup"}}}
+        with patch.object(split_checks, "_command", return_value=json.dumps(preview)) as command:
+            result = split_checks._service(self.repo, {}, run, record)
+            self.assertEqual(result["workloads"]["sharegpt"], "negative_speedup")
+            self.assertNotIn("--apply", command.call_args.args)
+            for changes in ({"phase": "prefill"}, {"world_size": 1}, {"host_commits": {}}):
+                (directory / "config.json").write_text(json.dumps(dict(cfg, **changes)))
+                with self.assertRaisesRegex(ValueError, "与候选不一致"):
+                    split_checks._service(self.repo, {}, run, record)
+            record["provenance"]["patch_sha256"] = "b" * 64
+            with self.assertRaisesRegex(ValueError, "宿主 PR"):
+                split_checks._service(self.repo, {}, run, record)
+            command.assert_called_once()
+
     def test_publish_only_index_and_preview_once(self):
         measurement(self.run, mismatch=True)
-        info = self.archive("export")
+        sb.CONFIG["acceptance_suite_sha256"] = split_checks.suite_hash(self.repo, self.commit)
+        info = self.accept()
         self.assertEqual(json.loads(Path(info["preview"]).read_text())["verdict"], "reject_tokens")
         replies = [
             {"sha": self.commit, "commit": {"tree": {"sha": "base"}}},
