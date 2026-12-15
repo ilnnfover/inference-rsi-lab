@@ -16,12 +16,12 @@
   "approach": "qwen35-moe-router-fastpath",
   "workspace": "ws-moe-fastpath",
   "devices": "0,1",
-  "status": "active",
+  "status": "released",
   "claimed_at": "2026-12-15T02:22:47.901410+00:00",
-  "updated_at": "2026-12-15T02:22:47.901410+00:00",
+  "updated_at": "2026-12-15T02:47:00.194091+00:00",
   "expires_at": "2026-12-16T02:22:47.901410+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "5-min live Prefill ablation proved npu_moe_gating_top_k_softmax_v2 has 8.94e-8 (1 FP32 ULP) diff vs _C_ascend.moe_gating_top_k flipping hair-trigger req 4 (1/32 mismatch); the remaining 4 strictly bit-exact ops (triton_split_qkv_rmsnorm_rope_1d 2.07x/+2.67ms, 101 cached GemmaRMSNorm 1+w, 40 cached gate.weight_fp32, GDN torch.empty) pass 0/224 mismatches but only save ~4.5ms/448ms (~1.0%) on Prefill (mean -0.06% within noise). Releasing Prefill claim to avoid wasting Mode-C verifier NPU time; re-targeting Decode where the 4 bit-exact ops cover ~3.7% pure NPU time."
 }
