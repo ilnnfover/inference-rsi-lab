@@ -205,7 +205,7 @@ def runtime_env(plan, source):
     return env
 
 
-def execute(run, arm, plan, *, source=None, engine=None):
+def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
     devices = _parse_tp2_devices(plan["devices"])
     active_engine = Path(engine) if engine else ENGINE
     is_ref = arm in ("R0", "R1")
@@ -221,6 +221,10 @@ def execute(run, arm, plan, *, source=None, engine=None):
     save(run / f"{arm}.settings.json", settings)
     env.update(settings["env"])
     cmd = ["bash", str(ROOT / "launch.sh"), str(run), arm]
+    if probe_cache is not None:
+        if not plan.get("cache_probe") or arm not in plan["order"] or is_ref or arm == "profile":
+            raise ValueError("缓存复用仅限独立探测")
+        cmd.extend(["--cache-probe", str(probe_cache)])
     owner = {
         "node_id": plan.get("node", {}).get("node_id", NODE_CFG["node_id"]),
         "agent_id": plan.get("node", {}).get("agent_id", NODE_CFG["agent_id"]),
