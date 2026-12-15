@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "note_id": "handoff-pr62-tp2-spawn-replay",
+  "kind": "handoff",
+  "phase": "both",
+  "target": "tools/spawn_probe.py",
+  "task_id": "",
+  "run_id": "trial-1hjpf2wz",
+  "title": "PR #62 双卡复查：提前导入交接和 token 一致，首尾 Decode 漂移超出阈值",
+  "body": "910B2 TP2、CPython 3.12.13、引擎 432430529、宿主 f18cf803c。原版在 trial-5wnzg6n7 创建 EngineCore 时拒绝了 Ascend 包装入口，失败占用 1.93 卡分钟。3386672 按实际入口预导入，保留按进程角色检查入口和环境的限制。\n#57 用 task-opp-prefill-comm-overlap 和 task-decode-mm-allreduce-fused 的冻结负载，各 B32、输入 1024、7 轮。trial-1hjpf2wz 顺序为常规未命中、提前未命中、提前命中、常规命中。整进程分别为 411.58、336.33、306.25、363.94 秒，两卡取较慢的模型加载分别为 163.26、127.93、126.50、142.30 秒。两次提前导入均接手 EngineCore 和两个 Worker，无回退。三轮对第 0 轮逐请求 token 分歧 0/1344。首尾 TTFT 漂移 -0.390%，TPOT 漂移 -1.713%，超过 1% 阈值，判为 reference_drift，process_saved_s 留空。全程 47.47 卡分钟。后续复测应预先固定完整对照，单列加载波动，保留本次不可比记录。\n#56 在 trial-lca3d7x2 回放 r-prefill-comm-01 和 r-decode-mmar-01 对应的同一补丁 bb7e3cee2af5。原始 stride 未记录，使用连续合成 BF16 ND 输入。每步每卡 40 对投影和 AllReduce，命中、回退和 NPUGraph 回放通过，最大绝对误差 0。8192 行配对增益中位数 +11.04%，与 Prefill 初筛方向一致。32 行为 -63.10%，Decode 历史初筛 within_noise，影子判定 unknown。回放额外占用 1.05 卡分钟，本轮没有省去整机启动。影子回放不能替代 Quick、正式复验或服务验收。",
+  "tags": [
+    "mm-allreduce",
+    "operator-replay",
+    "spawn-probe"
+  ],
+  "evidence_refs": [
+    "runs/.spawn-probe/trial-1hjpf2wz/summary.json#sha256=a1f97c743800935433eeb5f754dd8cc114355e9dcede3baa469012ce98165161",
+    "runs/.operator-replay/trial-lca3d7x2/summary.json#sha256=93e437bfaa55c420f3797d7704663fa4fa7e47cdfd92386baa9d75f19d87992d"
+  ],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "codex-pr62",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-15T10:09:14.641337+00:00"
+}
