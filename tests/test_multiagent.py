@@ -500,6 +500,7 @@ class MultiAgentSystem(unittest.TestCase):
             name = run.name
             self.assertEqual(source is not None, arm in ("R0", "R1"))
             self.assertEqual(plan["engine"].get("language_model_only", False), name != "default")
+            self.assertEqual(plan["engine"]["safetensors_load_strategy"], "lazy")
             self.assertFalse(plan["engine"]["enable_prefix_caching"])
             owner = {"run": name, "sweep": plan["sweep"]}
             with node.acquire_devices(["0", "1"], owner, self.locks):
@@ -518,7 +519,10 @@ class MultiAgentSystem(unittest.TestCase):
                 save(run / f"{arm}.timing.json", {"engine_init_s": 150})
 
         with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", execute):
-            folder = quick_submissions.screen(["prefill", "moe", "gdn"], "0,1", shared=True, check_text=True)
+            folder = quick_submissions.screen(["prefill", "moe", "gdn"], "0,1", shared=True,
+                                             check_text=True, lazy_weights=True)
+        self.assertEqual(lab.read(folder / "quick.json")["safetensors_load_strategy"], "lazy")
+        self.assertNotIn("safetensors_load_strategy", lab.engine_config())
         self.assertEqual(launches, [
             ("default", "R0", 2), ("baseline", "R0", 2), ("candidate-00", "00-0-B1", 2),
             ("candidate-01", "00-0-B1", 1), ("baseline", "R1", 2),

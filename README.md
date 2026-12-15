@@ -172,6 +172,12 @@ python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info \
 - 候选的环境开关必须与基线完全一致，变更范围限于 `tests/`、`vllm_ascend/ascend_config.py` 和 `vllm_ascend/ops/` 下除 `__init__.py` 外的 Python 文件。超出范围的候选保留冷启动。缺少目标记录时按原流程检查模型类。vLLM 自行校验源码哈希和结构，过期时重新检查。请只对确认不改变模型类属性的补丁使用此选项。
 - `quick.json` 中的 `model_info_eligible` 只列出允许复用的组。运行 `python -m tools.startup <目录>` 查看每个进程的 `model_info_hit` 与 `registry_inspect_s`。命中以宿主日志为准，缺日志为 `null`。该耗时已计入引擎初始化。若共享模式的 R0 未命中、R1 命中，按每组单独运行时各付一次冷启动估算，`estimated_avoided_init_s` 为 (G−1) × R0 初始化时间 − R1 初始化时间。负值表示多启动一次末尾基线的额外成本。正式复验保持原有隔离方式。
 
+### 权重已驻留系统页缓存时按需读取
+
+在同机重复运行 Safetensors 模型时，可给 `tools.quick_submissions` 添加 `--lazy-weights`。该选项为本次预筛的所有进程设置 `safetensors_load_strategy="lazy"`，保留内存映射读取，跳过 NFS 上可能触发的自动预取。默认、首尾基线和候选对照的读取方式一致。不会修改模型文件或正式复验设置。
+
+适用条件是当前加载器使用默认策略，且权重页已驻留。可用 `fincore` 查看各分片的驻留情况。首次加载、页缓存不足或挂载不同的机器建议先运行下文的 `tools.startup_probe` 做对照。不要为测试清空整机页缓存。
+
 ### 跳过 Quick 的编译缓存读写
 
 每次预筛进程退出后都会清理独立的 vLLM 缓存目录。在这个场景下，可用 `--no-compile-cache` 跳过 vLLM 的编译缓存读写和 AOT 产物保存。仍然执行 AOT 编译和图捕获。权重加载、预热和测量轮次保持原样。
