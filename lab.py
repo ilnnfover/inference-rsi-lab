@@ -672,10 +672,16 @@ def _apply_combination(engine, parts, patches):
     return git(engine, "diff", "--binary", "HEAD")
 
 
+def _create_run(run):
+    # Snapshotting the environment can fail before plan.json exists.
+    run.mkdir(parents=True, exist_ok=False)
+    save(run / "scope.json", {"local_parent": NODE_CFG.get("local_parent")})
+
+
 def combine(ids, run_name, devices=None, *, hub_root=None):
     parts, patches, wl = _combination(ids, hub_root, local_only=True)
     run = RUNS / node.sanitize_id(run_name, "run")
-    run.mkdir(parents=True, exist_ok=False)
+    _create_run(run)
     flags = [p["flag"] for p in parts]
     plan = dict(wl, mode="live", combination=parts, engine=engine_config(), node=node.identity(NODE_CFG),
                 devices=devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"),
@@ -958,7 +964,7 @@ def verify_submission(
         agent=agent,
         hub_root=hub_root,
     )
-    run.mkdir(parents=True, exist_ok=False)
+    _create_run(run)
 
     root = Path(NODE_CFG["workspaces_dir"]).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -2112,6 +2118,7 @@ def _main(argv):
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--quick", action="store_true", help="verify 仅预筛 R0 和首个 B1，不生成正式结论")
     parser.add_argument("--draft", action="store_true", help="learn 仅生成本地复盘草稿")
+    parser.add_argument("--save-review", action="store_true", help="learn 将已复核的草稿保存到当前 Hub 的 notes")
     parser.add_argument("--rule", help="已复核的诊断建议")
     parser.add_argument("--profile-rounds", type=int, help="Prefill 采集请求批次，默认 5")
     parser.add_argument("--input-len", type=int, help="Prefill 输入长度（默认 1024）；Decode 可替代单档 --kv-lens")
@@ -2139,9 +2146,15 @@ def _main(argv):
     if args.quick and args.cmd != "verify":
         parser.error("--quick 仅适用于 verify")
     if args.draft:
-        if args.cmd != "learn" or args.share_note or args.rule or not args.name:
+        if args.cmd != "learn" or args.save_review or args.share_note or args.rule or not args.name:
             parser.error("本机复盘草稿仅使用 learn <编号> --draft")
         print(progress.draft_lesson(RUNS / node.sanitize_id(args.name, "run")))
+        return
+    if args.save_review:
+        if args.cmd != "learn" or args.share_note or args.rule or not args.name:
+            parser.error("保存复盘请单独使用 learn <编号> --save-review")
+        run = RUNS / node.sanitize_id(args.name, "run")
+        print(progress.save_review(run, node.identity(NODE_CFG, agent=args.agent), NODE_CFG.get("local_parent")))
         return
     if args.cmd == "next":
         _print_json(progress.next_runs(RUNS, args.name, NODE_CFG["locks_dir"], hub.list_verifications()))
@@ -2224,7 +2237,7 @@ def _main(argv):
             with node.acquire_devices(_parse_tp2_devices(sweep_devices), sweep_owner, NODE_CFG["locks_dir"]):
                 for name, n in runs:
                     run = RUNS / name
-                    run.mkdir(parents=True, exist_ok=False)
+                    _create_run(run)
                     print(run, flush=True)
                     single = argparse.Namespace(**(vars(args) | {"input_len": n, "name": name, "sweep": args.name}))
                     with record_failure(run, "profile", errors):
@@ -2274,7 +2287,7 @@ def dispatch(parser, args):
             parser.error("analyze 需要 --raw")
         if run.exists():
             parser.error("已有该编号，请使用新编号以保留原始记录")
-        run.mkdir(parents=True, exist_ok=False)
+        _create_run(run)
     print(run, flush=True)
     if args.quick:
         return quick_screen(run)

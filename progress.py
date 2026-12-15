@@ -1,9 +1,12 @@
 """Read-only local experiment guidance and opt-in failure notes."""
 
+import datetime as dt
 import json
+import re
 import shlex
 from pathlib import Path
 
+import hub
 import node
 from evidence import digest, save, validate_files
 
@@ -75,13 +78,33 @@ def measurement_started(run):
     return any((run / name).exists() for name in markers)
 
 
+def _review_parent(run, plan):
+    scope = run / "scope.json"
+    env = plan.get("environment")
+    if scope.is_symlink() or (run / "plan.json").is_symlink():
+        raise ValueError("实验归属不能使用符号链接")
+    if scope.is_file():
+        record = _read(scope)
+        if "local_parent" not in record:
+            raise ValueError("实验缺少父工作区记录")
+        parent = record["local_parent"]
+        if plan and plan.get("environment", {}).get("local_parent") != parent:
+            raise ValueError("实验计划与父工作区记录不一致")
+    elif (isinstance(env, dict) and env) or plan.get("mode") == "replay":
+        # Older runs only carry their scope in the completed plan.
+        parent = (env or {}).get("local_parent")
+    else:
+        raise ValueError("无法确认实验所属父工作区，只能保留本地草稿")
+    return node.sanitize_id(parent, "父工作区") if parent is not None else None
+
+
 def _next(run, locks_dir, verifications):
     plan = _read(run / "plan.json")
     change = _read(run / "change.json")
     diagnosis = _read(run / "diagnosis.json")
     workspace = ["--workspace", plan["workspace"]] if plan.get("workspace") else []
 
-    parent = plan.get("environment", {}).get("local_parent")
+    parent = (plan.get("environment") or _read(run / "scope.json")).get("local_parent")
     prefix = ["local", node.sanitize_id(parent)] if parent else []
 
     def step(stage, reason, args=None, npu=False):
@@ -167,6 +190,220 @@ def next_runs(root, name, locks_dir, records):
     return rows
 
 
+def _snapshot_sources(run, filename):
+    match = re.fullmatch(r"(ask-msagent(?:-opportunities)?)\.([0-9a-f]{64})\.history_refs\.json", filename)
+    if not match:
+        raise ValueError("历史引用文件名无效")
+    stem, sha = match.groups()
+    prompt = run / f"{stem}.{sha}.md"
+    if not prompt.exists():
+        prompt = run / f"{stem}.md"
+    snapshot = run / filename
+    if (prompt.is_symlink() or not prompt.is_file() or digest(prompt) != sha
+            or snapshot.is_symlink() or not snapshot.is_file()):
+        raise ValueError("历史引用对应的原始提示或快照缺失、已变化")
+    items = json.loads(snapshot.read_text())
+    if not prompt.read_text().endswith(json.dumps(items, ensure_ascii=False)):
+        raise ValueError("历史引用与提示不一致")
+    return [item["source"] for item in items]
+
+
+def history_refs(run):
+    """Select the current prompt versions only when creating the draft."""
+    refs = {}
+    for name in ("ask-msagent", "ask-msagent-opportunities"):
+        prompt = run / f"{name}.md"
+        if not prompt.is_file():
+            continue
+        snapshot = run / f"{name}.{digest(prompt)}.history_refs.json"
+        if not snapshot.is_file():
+            continue
+        for source in _snapshot_sources(run, snapshot.name):
+            refs.setdefault(source, []).append(snapshot.name)
+    return refs
+
+
+def _fields(item, *names):
+    if not isinstance(item, dict) or any(not isinstance(item.get(k, ""), str) for k in names):
+        raise ValueError("复盘字段需为文本")
+    return {k: item.get(k, "").strip() for k in names}
+
+
+def _decisions(run, draft, has_result):
+    hashes = draft.get("history_sha256", {})
+    if not isinstance(hashes, dict):
+        raise TypeError("历史引用快照摘要无效")
+    seen = set()
+    snapshots = {}
+    decisions = []
+    for row in draft.get("history_refs", []):
+        entry = _fields(row, "source", "action", "reason", "changed", "outcome")
+        if not entry["action"]:
+            continue
+        source = entry["source"]
+        prompts = row.get("prompts")
+        if source in seen or entry["action"] not in ("adopted", "modified", "ignored", "retried"):
+            raise ValueError("历史来源不在本轮提示中、重复或决策无效")
+        if (not isinstance(prompts, list) or not prompts or not all(isinstance(p, str) for p in prompts)
+                or len(prompts) != len(set(prompts))):
+            raise ValueError("请保留历史来源对应的提示快照")
+        for name in prompts:
+            if name not in snapshots:
+                snapshots[name] = _snapshot_sources(run, name)
+                if "history_sha256" in draft:
+                    validate_files(run, {name: hashes.get(name)})
+            if source not in snapshots[name]:
+                raise ValueError("历史来源不在原始提示中")
+        seen.add(source)
+        if not entry["reason"] or (entry["action"] == "retried" and not entry["changed"]):
+            raise ValueError("请说明决策原因和重试条件变化")
+        if entry["outcome"] not in ("", "supported", "neutral", "misleading", "inconclusive"):
+            raise ValueError("经验复盘结果无效")
+        if not has_result:
+            entry["outcome"] = "inconclusive"
+        decisions.append(dict(entry, prompts=prompts))
+    return decisions
+
+
+def _context(plan):
+    """Only compare fully identified live workloads. Never publish local paths."""
+    env = plan.get("environment", {})
+    runtime = env.get("runtime", {})
+    hardware = (plan.get("node") or runtime.get("node", {})).get("hardware_tag")
+    engine = dict(plan.get("engine", {}))
+    engine.pop("model", None)
+    if (plan.get("mode") != "live" or not hardware or not env.get("commit") or not env.get("host_commit")
+            or not runtime.get("versions") or not engine or not env.get("model_files")):
+        return None
+    try:
+        workload = hub.canonical_workload(plan)
+    except (ValueError, KeyError, TypeError):
+        return None
+    return hub.canonical_sha256([hardware, env["commit"], env["host_commit"], runtime["versions"],
+                                 env["model_files"], env.get("weights_stat"), engine, plan.get("baseline"), workload])
+
+
+def _proof(run, plan):
+    if plan.get("mode") != "live" or not (run / "manifest.json").is_file():
+        return None
+    if not (run / "result.json").is_file():
+        return None
+    hub._local_result(run, plan)
+    return f"runs/{run.name}/manifest.json#{digest(run / 'manifest.json')}"
+
+
+def _started(run):
+    # Compare real experiment timestamps, never use a checkout's file modification time.
+    for name in ("profile.command.json", "R0.command.json"):
+        path = run / name
+        manifest = _read(run / "manifest.json")
+        if manifest and (not path.is_file() or manifest.get(name) != digest(path)):
+            continue
+        stamp = _read(path).get("start")
+        if stamp:
+            try:
+                value = dt.datetime.fromisoformat(stamp)
+                if value.tzinfo:
+                    return value.timestamp()
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _improvement(run, draft, context, parent):
+    raw = draft.get("improvement")
+    if raw is not None and not isinstance(raw, dict):
+        raise ValueError("每轮至多记录一项改进")
+    if not raw or not any(raw.values()):
+        return None
+    item = _fields(raw, "type", "problem", "condition", "proposal", "validation", "stage", "change_ref", "test")
+    if item["type"] not in ("tool", "workflow", "rule") or not all(
+        item[k] for k in ("problem", "condition", "proposal", "validation")
+    ):
+        raise ValueError("请填写改进类型、问题、适用条件、方案与验证方法")
+    stage = item["stage"]
+    if stage not in ("proposed", "implemented", "tested", "pending_validation", "failed", "withdrawn"):
+        raise ValueError("改进阶段无效")
+    if stage in ("implemented", "tested", "pending_validation") and not item["change_ref"]:
+        raise ValueError("需要代码提交或文档变更引用")
+    if stage in ("tested", "pending_validation", "failed") and not item["test"]:
+        raise ValueError("需要测试或检查结果")
+    followups = []
+    seen = {run.name}
+    for row in raw.get("followups", []):
+        check = _fields(row, "run", "condition", "outcome", "observation")
+        name = node.sanitize_id(check["run"], "复查编号")
+        other = run.parent / name
+        if name in seen or other.is_symlink():
+            raise ValueError("复查需要不同的真实实验编号")
+        seen.add(name)
+        if check["outcome"] not in ("effective", "regressed", "neutral", "inconclusive"):
+            raise ValueError("复查结果无效")
+        plan = _read(other / "plan.json")
+        other_context = _context(plan)
+        if other.exists() and _review_parent(other, plan) != parent:
+            raise ValueError("复查必须在相同父工作区")
+        proof = _proof(other, plan)
+        start, later = _started(run), _started(other)
+        comparable = bool(context and context == other_context and check["condition"] == item["condition"]
+                          and start is not None and later is not None and start < later)
+        followups.append(dict(check, evidence=proof, context=other_context, comparable=comparable))
+    return dict(item, followups=followups)
+
+
+def save_review(run, author, parent=None):
+    """Explicitly publish whitelisted draft fields to the selected (possibly private) Hub."""
+    draft = _read(run.parent / ".drafts" / f"{run.name}.json")
+    plan = _read(run / "plan.json")
+    if draft.get("run") != run.name or run.is_symlink():
+        raise ValueError("请先生成并核对本轮草稿")
+    if _review_parent(run, plan) != parent:
+        raise ValueError("复盘须在原实验的本机父工作区执行")
+    proof = _proof(run, plan)
+    decisions = _decisions(run, draft, bool(proof))
+    context = _context(plan)
+    improvement = _improvement(run, draft, context, parent)
+    if not decisions and not improvement:
+        raise ValueError("没有需要保存的决策或改进")
+    refs = [proof] if proof else []
+    for name in ("failures.jsonl", "change.json", "attribution.json", "plan.json"):
+        path = run / name
+        if path.is_file():
+            refs.append(f"runs/{run.name}/{name}#{digest(path)}")
+    if not refs:
+        raise ValueError("缺少原始实验证据")
+    for name in sorted({name for decision in decisions for name in decision["prompts"]}):
+        refs.append(f"runs/{run.name}/{name}#{digest(run / name)}")
+    if improvement:
+        refs.extend(row["evidence"] for row in improvement["followups"] if row["evidence"])
+    payload = {"history_refs": decisions, "improvement": improvement, "context": context}
+    key = hub.canonical_sha256([author["node_id"], run.name])[:16]
+    note_id = f"rsi-{run.name[:36]}-{key}"
+    path = hub.HUB / "notes" / f"{note_id}.json"
+    body = improvement["problem"] if improvement else "本轮历史经验决策与复查"
+    if path.exists():
+        old = _read(path)
+        if old.get("author") != author or old.get("run_id") != run.name or not old.get("rsi"):
+            raise ValueError("不能覆盖其他 Agent 的复盘")
+        current = {row["source"]: row["prompts"] for row in decisions}
+        for row in old["rsi"]["history_refs"]:
+            if current.get(row["source"]) != row["prompts"]:
+                raise ValueError("请保留已有决策记录及原始提示")
+        previous = old["rsi"].get("improvement")
+        if previous and (not improvement or previous["problem"] != improvement["problem"]):
+            raise ValueError("已有改进请保留，放弃时标记 withdrawn")
+        if previous:
+            past = {row["run"] for row in previous["followups"]}
+            if past.difference(row["run"] for row in improvement["followups"]):
+                raise ValueError("请保留已有的复查记录")
+        hub._write_atomic(path, dict(old, body=body, rsi=payload, evidence_refs=refs, updated_at=node.utc_now()))
+    else:
+        hub.add_note(note_id, kind="decision", title=f"研发复盘 {run.name}", body=body,
+                     phase=plan.get("phase", "both"), run_id=run.name, author=author,
+                     evidence_refs=refs, rsi=payload)
+    return path
+
+
 def draft_lesson(run):
     """Keep one editable note outside the run's immutable manifest."""
     dest = run.parent / ".drafts" / f"{run.name}.json"
@@ -199,12 +436,23 @@ def draft_lesson(run):
         else:
             kind = "execution_error"
         facts.append({"kind": kind, "stage": error.get("stage"), "source": "failures.jsonl"})
-    if not facts:
+    sources = history_refs(run)
+    if not facts and not sources:
         raise ValueError("没有可复盘的结果或失败记录")
+    snapshots = {name for prompts in sources.values() for name in prompts}
     draft = {
         "run": run.name, "phase": plan.get("phase"), "target": diagnosis.get("target", ""),
         "evidence_dir": str(run), "observations": facts, "cause": "",
         "applies_when": "", "retry_when": "",
+        "history_sha256": {name: digest(run / name) for name in sorted(snapshots)},
+        "history_refs": [
+            {"source": src, "prompts": prompts, "action": "", "reason": "", "changed": "", "outcome": ""}
+            for src, prompts in sources.items()
+        ],
+        "improvement": {
+            "type": "", "problem": "", "condition": "", "proposal": "", "validation": "",
+            "stage": "", "change_ref": "", "test": "", "followups": [],
+        },
     }
     dest.parent.mkdir(exist_ok=True)
     try:

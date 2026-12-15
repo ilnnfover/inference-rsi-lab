@@ -148,9 +148,47 @@ python lab.py learn d01 --draft
 
 `next` 只读列出本地轮次、阶段、建议命令、是否需要 NPU 和判断依据。省略编号会列出所有候选。设备状态根据锁文件和本机进程判断，实际执行时重新抢锁。若 `verify` 抢锁失败，可用原编号重试，已有日志保留。计时已开始且中断时保留证据，使用新编号重采。
 
-`learn --draft` 将已有结果、失败日志或归因中的现象整理到 `runs/.drafts/<编号>.json`。重复执行返回同一文件，保留手工编辑。草稿只记录证据位置和简短现象，环境错误与候选表现分开。人工补充原因、适用和重试条件。有完整可复算结果时，可按下文的 `learn --rule` 另行确认复盘建议。
+`learn --draft` 将已有结果、失败日志或归因中的现象整理到 `runs/.drafts/<编号>.json`。重复执行返回同一文件，保留手工编辑。草稿记录证据位置和简短现象，环境错误与候选表现分开。人工补充原因、适用和重试条件。有完整可复算结果时，可按下文的 `learn --rule` 另行确认复盘建议。
 
 每个计时进程的 `<arm>.timing.json` 记录引擎构造、预热和实际请求批次耗时（秒）及完成轮数。`<arm>.command.json` 的 `process_s` 记录启动脚本到进程退出的总时长，包含上述耗时。对同一负载比较双卡成本时可汇总各臂进程秒数乘 2，另计进程之间的锁占用时间。提前停止的实验只统计实际执行的臂和轮次。
+
+#### 可选的历史决策和研发改进
+
+诊断和机会发现提示存在历史引用时，旁边的 `*.history_refs.json` 保存当时的来源和摘要。
+`learn d01 --draft` 按提示哈希提取来源，同一来源只填一次。可以在决策时先记原因，
+复盘时再填写结果。旧实验没有引用文件也可复盘，已有草稿保持原样。没有需要记录的内容时跳过即可。
+重试机会发现时保留被替换的提示。保存决策时按草稿中的 `prompts` 和 `history_sha256` 校验原始提示及快照，
+请保留这两个字段。原件缺失或内容变化时会停止保存。
+
+- `history_refs` 中只填写实际考虑过的条目。选 `adopted`、`modified`、`ignored` 或 `retried`，
+  填写 `reason`，重试还需填写 `changed`。复盘时用 `supported`、`neutral`、`misleading` 或
+  `inconclusive` 描述影响。空结果表示待定。缺少实机结果时按证据不足记录。
+- `improvement` 可空，每轮最多一项。类型为 `tool`、`workflow` 或 `rule`。
+  阶段可选 `proposed`、`implemented`、`tested`、`pending_validation`、`failed`、`withdrawn`。
+  实施后补 `change_ref`，测试后填 `test`。仅检查通过时用 tested 或 pending_validation。
+
+以下为[阶段错配修复](.agents/skills/ascend-inference-loop/references/workload-phase.md)的离线复盘示例。
+
+```json
+{
+  "type": "tool", "problem": "机会阶段与继承的计划不一致", "condition": "跨阶段发布机会",
+  "proposal": "发布及认领前核对阶段", "validation": "检查混合发布回滚和旧数据认领",
+  "stage": "tested", "change_ref": "2bb9b25", "test": "test_workload_phase_checked_before_claim 通过",
+  "followups": []
+}
+```
+
+后续自然遇到同类任务时，可向 followups 追加 `{"run":"d02","condition":"跨阶段发布机会","observation":"记录具体观察","outcome":"inconclusive"}`。
+结果可选 effective、neutral、regressed 或 inconclusive。用同样的 condition 描述相同问题，
+只在确认后续任务实际使用过该改动时给出有效或退化判断。脚本核对时间、硬件、版本、模型和负载，
+不根据单次性能增益推断工具效果。
+
+核对文本已脱敏后运行 `python lab.py learn d01 --save-review`。命令只将已填决策、改进和证据引用写入
+当前 Hub 的一条 decision 笔记，重复保存更新该条记录。默认作者是当前 Agent，可用 `--agent` 指定。
+本机私有实验沿用 `local <父工作区>` 前缀。确认后按 AGENTS.md 提交笔记，工具改动与候选补丁分开提交。
+新实验创建目录时写入 `scope.json`，即使生成计划前失败也能识别父工作区。旧实验按计划判断归属，
+无法确认归属时只能保留本地草稿。
+这条命令不发布推理规则，不修改实验或验收结论。要共享诊断建议仍使用 `learn --rule`。
 
 ### 关闭路径与无补丁源码的对照
 
