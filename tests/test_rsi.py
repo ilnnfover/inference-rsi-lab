@@ -178,6 +178,61 @@ class ReviewTests(unittest.TestCase):
         saved = lab.read(self.cli("--save-review"))
         self.assertEqual(saved["rsi"]["history_refs"][0]["outcome"], "inconclusive")
 
+    def test_pending_and_failure_evidence_from_draft_to_capabilities(self):
+        hub.add_note("n", title="old", kind="dead_end", phase="prefill", body="retry")
+        (self.run / "manifest.json").unlink()
+        (self.run / "result.json").unlink()
+        save(self.run / "profile.json", {"raw": "raw"})
+        analyst.prepare(self.run, self.root)
+        self.campaign("later", day=2)
+        path, draft = self.improvement()
+        draft["history_refs"][0].update(action="adopted", reason="matched")
+        draft["improvement"]["followups"] = [
+            {"run": "later", "condition": "跨阶段发布", "outcome": "effective", "observation": "已拦截"}
+        ]
+        draft["failure_evidence"] = "untrusted"
+        hub._write_atomic(path, draft)
+        change = self.run / "change.json"
+        log = self.run / "failures.jsonl"
+        hub._write_atomic(change, {"flag": "", "change": "", "test": "", "numerical_passed": None})
+        log.write_text('{}\n')
+
+        def check(evidence=None):
+            saved = lab.read(self.cli("--save-review"))
+            profile, = hub.agent_capability_profiles(agent="one")["profiles"]
+            stats = profile["self_improvement"]
+            self.assertEqual(stats["history_by_source"]["notes/n"]["outcomes"], {"pending": 1})
+            self.assertEqual(stats["improvements_effective"], int(bool(evidence)))
+            self.assertEqual(stats["pending_validation"], int(not evidence))
+            self.assertNotIn("private", json.dumps(saved))
+            if evidence:
+                ref = saved["rsi"]["failure_evidence"]
+                self.assertTrue(ref.startswith(f"runs/first/{evidence}#"))
+                self.assertIn(ref, saved["evidence_refs"])
+            else:
+                self.assertNotIn("failure_evidence", saved["rsi"])
+                self.assertEqual(stats["followup_counts"], {"unknown": 1})
+
+        check()
+        hub._write_atomic(change, {"numerical_passed": False, "test": "  "})
+        check()
+        hub._write_atomic(change, {"numerical_passed": False, "test": "private mismatch"})
+        check("change.json")
+        change.unlink()
+        with self.assertRaises(RuntimeError), lab.record_failure(self.run, "check"):
+            raise RuntimeError("private failure")
+        check("failures.jsonl")
+
+    def test_review_rejects_change_that_differs_from_manifest(self):
+        (self.run / "manifest.json").unlink()
+        save(self.run / "change.json", {"numerical_passed": True, "test": "ok"})
+        save(self.run / "manifest.json", evidence_files(self.run))
+        self.improvement()
+        hub._write_atomic(self.run / "change.json", {"numerical_passed": False, "test": "changed"})
+        with self.assertRaisesRegex(ValueError, "已变化 change.json"):
+            self.cli("--save-review")
+        self.assertFalse(hub.HUB.exists())
+
     def test_review_does_not_modify_experiment_or_private_boundary(self):
         self.campaign("later", day=2)
         self.campaign("different", day=2, batch=2)

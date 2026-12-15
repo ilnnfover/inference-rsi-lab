@@ -2421,7 +2421,9 @@ def _count_review(note, stats):
         if action not in ("adopted", "modified", "ignored", "retried"):
             continue
         outcome = row.get("outcome")
-        if not has_result or outcome not in ("supported", "neutral", "misleading", "inconclusive"):
+        if outcome == "":
+            outcome = "pending"
+        elif not has_result or outcome not in ("supported", "neutral", "misleading", "inconclusive"):
             outcome = "inconclusive"
         source = stats["history_by_source"].setdefault(
             row["source"], {"samples": 0, "actions": Counter(), "outcomes": Counter(), "records": []}
@@ -2445,8 +2447,10 @@ def _count_review(note, stats):
     stats["improvements_tested"] += int(tested)
     checks = []
     outcomes = set()
-    has_basis = has_result or any(_review_evidence(refs, origin, name)
-                                  for name in ("failures.jsonl", "change.json", "attribution.json"))
+    failure = review.get("failure_evidence")
+    has_basis = has_result or (failure in refs and any(
+        _review_evidence([failure], origin, name) for name in ("failures.jsonl", "change.json")
+    ))
     followups = item.get("followups")
     for check in followups if isinstance(followups, list) else []:
         if not isinstance(check, dict):

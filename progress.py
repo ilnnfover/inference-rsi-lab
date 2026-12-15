@@ -259,7 +259,7 @@ def _decisions(run, draft, has_result):
             raise ValueError("请说明决策原因和重试条件变化")
         if entry["outcome"] not in ("", "supported", "neutral", "misleading", "inconclusive"):
             raise ValueError("经验复盘结果无效")
-        if not has_result:
+        if entry["outcome"] and not has_result:
             entry["outcome"] = "inconclusive"
         decisions.append(dict(entry, prompts=prompts))
     return decisions
@@ -290,6 +290,19 @@ def _proof(run, plan):
         return None
     hub._local_result(run, plan)
     return f"runs/{run.name}/manifest.json#{digest(run / 'manifest.json')}"
+
+
+def _failure_evidence(run):
+    """Identify a recorded failure locally without publishing logs or test output."""
+    error = _last_error(run)
+    if (error.get("status") == "invalid_experiment"
+            and all(isinstance(error.get(k), str) and error[k].strip() for k in ("stage", "error"))):
+        return "failures.jsonl"
+    change = _read(run / "change.json")
+    if (change.get("numerical_passed") is False
+            and isinstance(change.get("test"), str) and change["test"].strip()):
+        return "change.json"
+    return None
 
 
 def _started(run):
@@ -365,11 +378,23 @@ def save_review(run, author, parent=None):
     improvement = _improvement(run, draft, context, parent)
     if not decisions and not improvement:
         raise ValueError("没有需要保存的决策或改进")
+    # A change template exists as soon as profiling finishes, even before any test.
+    # Other machines can see the references but cannot inspect the local files.
+    manifest = _read(run / "manifest.json")
+    files = {}
     refs = [proof] if proof else []
     for name in ("failures.jsonl", "change.json", "attribution.json", "plan.json"):
         path = run / name
-        if path.is_file():
-            refs.append(f"runs/{run.name}/{name}#{digest(path)}")
+        if path.is_symlink():
+            raise ValueError(f"复盘证据不能使用符号链接 {name}")
+        if name in manifest:
+            files[name] = manifest[name]
+        elif path.is_file():
+            files[name] = digest(path)
+    failure = None if manifest else _failure_evidence(run)
+    validate_files(run, files)
+    file_refs = {name: f"runs/{run.name}/{name}#{sha}" for name, sha in files.items()}
+    refs.extend(file_refs.values())
     if not refs:
         raise ValueError("缺少原始实验证据")
     for name in sorted({name for decision in decisions for name in decision["prompts"]}):
@@ -377,6 +402,8 @@ def save_review(run, author, parent=None):
     if improvement:
         refs.extend(row["evidence"] for row in improvement["followups"] if row["evidence"])
     payload = {"history_refs": decisions, "improvement": improvement, "context": context}
+    if failure in file_refs:
+        payload["failure_evidence"] = file_refs[failure]
     key = hub.canonical_sha256([author["node_id"], run.name])[:16]
     note_id = f"rsi-{run.name[:36]}-{key}"
     path = hub.HUB / "notes" / f"{note_id}.json"

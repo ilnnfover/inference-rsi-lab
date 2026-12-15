@@ -105,4 +105,25 @@ class ImprovementStats(unittest.TestCase):
         self.assertEqual(source["outcomes"], {"misleading": 1, "supported": 1})
         self.assertEqual(source["records"][0]["evidence_refs"], [proof("r1")])
         self.assertEqual(self.stats(model="test-model")["history_decisions"], 3)
-        self.assertEqual(self.stats(agent="peer")["history_by_source"]["notes/n"]["outcomes"], {"inconclusive": 1})
+        self.assertEqual(self.stats(agent="peer")["history_by_source"]["notes/n"]["outcomes"], {"pending": 1})
+
+    def test_unverified_legacy_references_and_pending_decisions(self):
+        row = {"source": "notes/n", "action": "adopted", "reason": "matched"}
+        self.note("old", outcomes=["effective"], history=[
+            dict(row, outcome=""), dict(row, outcome="supported"), dict(row, outcome="inconclusive")
+        ])
+        path = self.root / "notes/old.json"
+        record = json.loads(path.read_text())
+        record["evidence_refs"] = [proof("old-0")] + [
+            f"runs/old/{name}#" + "a" * 64 for name in ("change.json", "failures.jsonl", "attribution.json")
+        ]
+        for failure in (None, "runs/old/change.json#" + "b" * 64, record["evidence_refs"][-1]):
+            with self.subTest(failure=failure):
+                record["rsi"]["failure_evidence"] = failure
+                hub._write_atomic(path, record)
+                stats = self.stats()
+                self.assertEqual(stats["history_by_source"]["notes/n"]["outcomes"],
+                                 {"pending": 1, "inconclusive": 2})
+                self.assertEqual(stats["improvements_effective"], 0)
+                self.assertEqual(stats["pending_validation"], 1)
+                self.assertEqual(stats["followup_counts"], {"unknown": 1})

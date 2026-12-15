@@ -162,7 +162,7 @@ python lab.py learn d01 --draft
 
 - `history_refs` 中只填写实际考虑过的条目。选 `adopted`、`modified`、`ignored` 或 `retried`，
   填写 `reason`，重试还需填写 `changed`。复盘时用 `supported`、`neutral`、`misleading` 或
-  `inconclusive` 描述影响。空结果表示待定。缺少实机结果时按证据不足记录。
+  `inconclusive` 描述影响。空结果在统计中记为待定（`pending`），已填写结论但缺少实机结果时记为证据不足（`inconclusive`）。
 - `improvement` 可空，每轮最多一项。类型为 `tool`、`workflow` 或 `rule`。
   阶段可选 `proposed`、`implemented`、`tested`、`pending_validation`、`failed`、`withdrawn`。
   实施后补 `change_ref`，测试后填 `test`。仅检查通过时用 tested 或 pending_validation。
@@ -325,11 +325,13 @@ python lab.py evidence pr own01 --host-pr "$HOST_PR" --confirm-public-sha256 <�
 - 测试通过后，尚无可判定复查的计入 `pending_validation`。仅在有原始证据、同条件后续实验的
   清单引用和具体观察时，才按复核者的结论计有效、退化或无明显效果。同一改进的多条复查只计一次，
   结论不一致时单列 mixed。失败和撤回单列。没有样本时保留零值。
+- 保存复盘时在原机器核对实验计划和结果摘要。未结案的实验可以用带阶段和错误说明的执行失败记录，
+  或明确标记 `numerical_passed: false` 且填写了测试说明的数值失败记录作为依据。
+  只有原机器检查过的失败引用才计入统计。空白模板和旧笔记中的普通文件引用不能单独证明改进有效。
+  旧的失败复盘可在原机器复核后重新保存。其他机器按已保存的摘要引用汇总，不读取原始日志。
 - `followup_counts` 按复查次数计，证据不足记 unknown，条件不符记 incomparable。
   `improvements` 保留每次复查和证据引用。`history_by_source` 列出各来源的决策次数、做法、
   复盘结果和对应笔记，便于追查重复失败或误判。汇总不增加综合得分，不改变推理候选的验证或晋升。
-
-
 - `local_experiments` 按实机单项实验目录计数。`runs` 包含未完成的实验，`runs_with_errors` 统计有错误日志的实验。Token 一致率和失败率以有有效结果的 `completed` 为分母。输出分歧或性能退化计为失败，`verdicts` 列出各类判定。
 - `local_validation` 统计本机归因次数、双卡命中次数和各类归因判定。`effective_rate` 为本机 `verified_faster` 次数除以有效归因次数。
 - 两组的 `median_primary_gain` 分别取有主指标收益的实验和本机确认提速的实验的中位数，`gain_samples` 为样本数。收益 0.1 表示改善 10%。无样本的比率和中位数显示为 `null`。
