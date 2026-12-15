@@ -238,6 +238,12 @@ python -m tools.spawn_probe --devices 0,1 runs/p02 runs/s01-kv1024
 
 查看 `runs/.spawn-probe/trial-*/summary.json` 的 `process_saved_s`，分别比较两次模型描述未命中和两次命中的整进程时间。如果有回退、缺少交接、缓存命中情况不符或首尾主指标漂移超出负载噪声阈值，节省时间留空。逐请求 token 不一致立即终止，保留失败日志和 `cost.json`。每种缓存状态只有一对观测，不能据此决定默认启用。
 
+### 验证双卡权重常驻的故障恢复
+
+[权重与回收检查](tools/hbm_probe.md)提供独立的双卡实验。在 Ascend 环境用 `python -m tools.hbm_recovery --devices 0,1 --fault-rank 0` 检查异常退出后的重建。
+加 `--projection` 可对一个真实 BF16 投影做独立加载、共享绑定和输出一致性检查。正常时两轮读取复用同一份权重。若任一读取进程崩溃，整组旧权重作废，设备回收后才允许重建。
+此路径仅用于诊断，不接管 Quick、正式验证或在线引擎。
+
 ### 在本机恢复实验和复盘
 
 ```bash
