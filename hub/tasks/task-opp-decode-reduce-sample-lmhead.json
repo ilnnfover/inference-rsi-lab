@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "task_id": "task-opp-decode-reduce-sample-lmhead",
+  "title": "Decode 开启 enable_reduce_sample 消除 lm_head 15.8MB hcom_allGather_",
+  "mode": "solo",
+  "status": "active",
+  "phase": "decode",
+  "target": "vllm_ascend/ops/vocab_parallel_embedding.py",
+  "method": "enable-reduce-sample-tp-argmax",
+  "hypothesis": "复用已有开关 enable_reduce_sample 在各 TP 卡本地对 124160 词表分片取 max 后仅跨卡 gather [32,1] (64字节，通信量缩减 25 万倍)。Qwen3.5 vocab=248320 整除 TP=2 无 padding，Greedy 下与全量 all_gather 数学严格等价，预计省 ~410us/步 (-1.6% 纯 Decode TPOT)。",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+  "workload_locked": false,
+  "confirmation": null,
+  "acceptance": "出现任意 token 分歧，或在 FULL_AND_PIECEWISE 图模式下不兼容/触发退化。",
+  "tags": [
+    "allgather",
+    "decode",
+    "lm-head",
+    "qwen35",
+    "sampler",
+    "wave4"
+  ],
+  "baseline_version": null,
+  "baseline_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "created_by": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "deepseek",
+    "model_name": "deepseek-v4.1-flash",
+    "agent_harness": "codebuddy",
+    "model_declared": true,
+    "identity_key": "deepseek/deepseek-v4.1-flash@codebuddy"
+  },
+  "created_at": "2026-12-15T17:54:00.778633+00:00",
+  "opportunity_id": "opp-decode-reduce-sample-lmhead",
+  "promoted_submission": null
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 2,
+  "task_id": "task-opp-decode-reduce-sample-lmhead",
+  "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-coder_50-auto",
+  "owner": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "deepseek",
+    "model_name": "deepseek-v4.1-flash",
+    "agent_harness": "codebuddy",
+    "model_declared": true,
+    "identity_key": "deepseek/deepseek-v4.1-flash@codebuddy"
+  },
+  "claimed_at": "2026-12-15T17:54:00.780854+00:00",
+  "expires_at": "2026-12-16T17:54:00.780854+00:00"
+}
