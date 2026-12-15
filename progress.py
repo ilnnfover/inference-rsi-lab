@@ -57,10 +57,17 @@ def _retry_command(run, plan):
     while (run.parent / name).exists():
         index += 1
         name = f"{run.name[:52]}-retry{index}"
+    devices = ["--devices", plan["devices"]] if plan.get("devices") else []
     if plan.get("verification_of"):
-        return ["verify-submission", plan["verification_of"], "--run", name]
+        args = ["verify-submission", plan["verification_of"], "--run", name, *devices]
+        for key in ("blocks", "rounds"):
+            if plan.get(key) is not None:
+                args.extend(["--" + key, str(plan[key])])
+        if (plan.get("node") or {}).get("agent_id"):
+            args.extend(["--agent", plan["node"]["agent_id"]])
+        return args
     if plan.get("combination"):
-        return ["combine", *[p["id"] for p in plan["combination"]], "--run", name]
+        return ["combine", *[p["id"] for p in plan["combination"]], "--run", name, *devices]
     args = ["profile", name]
     for key in ("phase", "batch", "input_len", "output_len", "decode_steps", "primary", "rounds",
                 "blocks", "noise_floor", "devices", "workspace"):
@@ -128,6 +135,12 @@ def _next(run, locks_dir, verifications):
         attribution = _read(run / "attribution.json")
         if attribution and attribution.get("evidence", {}).get("manifest_sha256") != digest(run / "manifest.json"):
             return step("inspect", "归因记录与本地证据不一致")
+        if plan.get("verification_of") and attribution:
+            if not record.get("attribution_verdict"):
+                return step("inspect", "归因仅在本机，先同步复验记录，再用原证据重试 attest")
+            if (record["attribution_verdict"] != attribution["verdict"]
+                    or record["attribution_sha256"] != digest(run / "attribution.json")):
+                return step("inspect", "本机与共享归因不一致")
         if attribution or record.get("attribution_verdict"):
             decision = attribution.get("verdict") or record["attribution_verdict"]
             draft = ["learn", run.name, "--draft"] if decision in ("not_activated", "correctness_failed") else None

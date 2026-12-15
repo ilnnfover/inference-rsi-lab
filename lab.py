@@ -625,7 +625,7 @@ def _combination(ids, hub_root, *, local_only=False):
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("需要至少一个提交，且不得重复")
     pin = catalog.read("baseline")
-    local = {x["id"]: x for x in catalog.read("local")}
+    local = catalog.promotions()
     parts, patches, used = [], [], set()
     workload = None
     for sid in ids:
@@ -801,10 +801,10 @@ def _install_layer(engine, entry, overlay, hub_root):
     local, upstream = catalog.read("local"), catalog.read("upstream")
     for part in parts:
         pin["enabled"].append(part["owner"])
-        if part["owner"] == part["id"]:
-            next(x for x in local if x["id"] == part["id"])["patch_only"] = False
+        if not any(x["id"] == part["owner"] for x in upstream):
+            next(x for x in local if x["id"] == part["owner"])["patch_only"] = False
         else:
-            local = [x for x in local if x["id"] != part["id"]]
+            local = [x for x in local if part["flag"] not in x["flags"]]
             keys = next(x for x in upstream if x["id"] == part["owner"])["flags"]
             keys.insert(0, keys.pop(keys.index(part["flag"])))
     for name, data in (("baseline", pin), ("local", local), ("upstream", upstream),
@@ -1009,7 +1009,7 @@ def verify_submission(
         already_promoted = any(
             item.get("submission_id") == sub["submission_id"]
             and item.get("patch_sha256") == sub["patch_sha256"]
-            for item in catalog.read("local")
+            for item in catalog.promotions().values()
         )
         if already_promoted:
             review = dict(sub["review"], reverify_promoted=True)
@@ -1171,14 +1171,17 @@ def attest(run, file, *, hub_root=None):
     if "flags" in change:
         raise ValueError("组合归因请使用 advance-baseline --evidence")
     verdict = _attribution_verdict(run, file, result, record, change["flag"])
-    save(run / "attribution.json", {"verdict": verdict, "evidence": record, "acceptance_passed": None})
+    path = run / "attribution.json"
+    payload = {"verdict": verdict, "evidence": record, "acceptance_passed": None}
+    if path.is_symlink() or (path.exists() and read(path) != payload):
+        raise ValueError("已有不同的本机归因，拒绝覆盖")
+    if not path.exists():
+        save(path, payload)
     if plan.get("verification_of"):
         hub.attach_attribution(
-            plan["verification_of"],
-            run.name,
-            verdict,
-            digest(run / "attribution.json"),
-            hub_root=hub_root,
+            plan["verification_of"], run.name, verdict, digest(path), hub_root=hub_root,
+            expected={"manifest_sha256": digest(run / "manifest.json"), "result_sha256": digest(run / "result.json"),
+                      "patch_sha256": digest(run / "candidate.patch"), "verifier": plan["node"]},
         )
     print(verdict)
 

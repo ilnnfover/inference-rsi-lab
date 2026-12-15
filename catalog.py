@@ -17,6 +17,16 @@ def fingerprint():
     return hashlib.sha256(b"".join(p.read_bytes() for p in sorted(REGISTRY.glob("*.json")))).hexdigest()
 
 
+def promotions():
+    """Look up each phase by submission ID, retaining the single switch owner's id."""
+    rows = {}
+    for item in read("local"):
+        for phase, details in item.get("by_phase", {item["phase"]: {}}).items():
+            row = dict(item, **details, phase=phase)
+            rows[row.get("submission_id", row["id"])] = row
+    return rows
+
+
 def inventory():
     return [dict(item, source=src) for src in ("upstream", "local", "rejected") for item in read(src)]
 

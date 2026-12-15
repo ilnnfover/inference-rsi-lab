@@ -51,14 +51,14 @@ python lab.py workspace create <ws_id>
 2. 多位 Agent（可在不同服务器）分别认领同一任务（默认原子推送），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，提交按初筛参数校验，独立复验按正式参数校验。同一场景内只比较有效正式复验的中位收益和样本量。
 3. 各自提交候选包：`python lab.py submit <run_id> --task <task_id> --approach <approach>`（默认强制要求已完成 `verify`，通过 `binding_sha256` 与 `evidence_digests` 强绑定 `candidate.patch`、`arms.json`、`plan.json`、环境摘要、逐臂 JSONL、`manifest.json` 与 `result.json`）。
 4. 用 `python lab.py task compare <task_id>` 查看横向榜单。**跨服务器绝对收益仅作初筛排序；决赛对比须在同一台服务器、同一对 NPU 上复验。**
-5. 胜出方案获得独立复验的 `verified_faster`，且无待复核的失败或未命中记录后，执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
+5. 同场景全部有效独立复验中超过半数为 `review_signal`，至少一次取得 `verified_faster`，且无待复核的失败或未命中记录后，执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
 
 ### 模式 C：一个 Agent 开发，另一个 Agent 独立验证
 
 1. **开发 Agent**：在隔离工作区完成 `profile` → `diagnose` → `check` → 编码与独立数值测试（`numerical_passed: true`）。
    - 默认在完成 `verify` 后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result`、校验 `arms.json` 与逐臂 JSONL，并用 `binding_sha256` 强绑定补丁、环境、证据摘要链与实测结果。
    - 仅当开发机无空闲 NPU 做纯代码交接时，可显式使用 `python lab.py submit <run_id> --task <task_id> --pre-verify`（标记 `submission_kind: pre_verify_patch`，不附带 `dev_result`）。
-2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，运行单命令独立复验：
+2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，优先验证有明确初筛信号的候选。`paused` 表示相同条件连续两次收益在噪声内，先排查波动再决定是否手动复测。`inspect` 需先检查证据或复验冲突。独立复验命令如下。
    ```bash
    python lab.py verify-submission <submission_id> --devices 0,1
    ```

@@ -286,6 +286,42 @@ class MultiAgentSystem(unittest.TestCase):
         records = hub.list_verifications(submission_id="gdn")
         self.assertEqual(hub.evaluate_submission(sub, records, task)["stage"], "revise")
 
+    def test_attest_requires_exact_verification_and_retries_safely(self):
+        self._use_local_lab()
+        sub = self._candidate("gdn")
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", self._simulate):
+            v = lab.verify_submission("gdn", run_name="own")
+        run = self.runs / "own"
+        proof = self._proofs(run, [sub["flag"]])[0]
+        path = self.hub_root / "verifications/gdn__own.json"
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "唯一"):
+            lab.attest(run, proof)
+        for key in ("verifier", "manifest_sha256", "result_sha256", "patch_sha256"):
+            bad = dict(v)
+            if key == "verifier":
+                bad.update(verifier=dict(v["verifier"], agent_id="other"), independent=True)
+            else:
+                bad[key] = "c" * 64
+            bad["binding_sha256"] = hub.verification_binding_sha256(bad)
+            hub._write_atomic(path, bad)
+            with self.assertRaises(ValueError):
+                lab.attest(run, proof)
+            self.assertIsNone(lab.read(path)["attribution_verdict"])
+        hub._write_atomic(path, v)
+        duplicate = path.with_name("duplicate.json")
+        shutil.copyfile(path, duplicate)
+        with self.assertRaisesRegex(ValueError, "唯一"):
+            lab.attest(run, proof)
+        duplicate.unlink()
+        lab.attest(run, proof)
+        signed = path.read_bytes()
+        lab.attest(run, proof)
+        self.assertEqual(path.read_bytes(), signed)
+        self.assertEqual(hub.board()["tasks"][0]["stage"], "promote_self")
+        with self.assertRaisesRegex(ValueError, "拒绝覆盖"):
+            hub.attach_attribution("gdn", "own", "not_activated", "e" * 64, expected=v)
+
     def test_confirmation_is_frozen_separately_from_screen(self):
         self._use_local_lab()
         lab._dispatch_hub(["task", "create", "protocol", "--mode", "competitive", "--phase", "decode",
@@ -979,6 +1015,33 @@ class MultiAgentSystem(unittest.TestCase):
             self.assertIsNone(result["attribution_verdict"])
             self.assertEqual(catalog.read("local")[0]["submission_id"], "prefill")
 
+        # One neutral and one positive require inspection before recording Decode.
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", self._simulate):
+            for name in ("d2", "d3"):
+                lab.verify_submission("gdn", agent="other", run_name=name)
+                trial = self.runs / name
+                lab.attest(trial, self._proofs(trial, [flag])[0])
+                if name == "d2":
+                    self.assertEqual(hub.compare_task("gdn")["leaderboard"][0]["stage"], "inspect")
+            hub.promote_submission("gdn")
+            hub.promote_submission("prefill")
+            item, = catalog.read("local")
+            self.assertEqual(item["phase"], "both")
+            self.assertEqual(item["by_phase"]["prefill"]["verifications"], ["p"])
+            self.assertEqual(item["by_phase"]["decode"]["verifications"], ["d2", "d3"])
+            for sid in ("prefill", "gdn"):
+                parts, _, wl = lab._combination([sid], self.hub_root)
+                self.assertEqual(parts[0]["owner"], item["id"])
+                self.assertEqual(wl["phase"], catalog.promotions()[sid]["phase"])
+            lab.combine(["gdn"], "dual")
+            run = self.runs / "dual"
+            new = lab.advance_baseline(run, "dual-stage", self._proofs(run, [flag]), confirm=True)
+            self.assertEqual(new["enabled"], ["prefill"])
+            item["patch_sha256"] = "a" * 64
+            hub._write_atomic(self.registry / "local.json", [item])
+            with self.assertRaisesRegex(ValueError, "已存在开关"):
+                hub.promote_submission("gdn")
+
     def test_versioned_baseline_catalog_isolation(self):
         self._use_local_lab()
         other_entry = {
@@ -1017,20 +1080,58 @@ class MultiAgentSystem(unittest.TestCase):
                 self.seed_engine, diag, {"flag": "qwen35_v2_only", "action": "new", "review": "dup"}, "decode"
             )
 
-    def test_rank_uses_confirmed_median_and_failure_veto(self):
+    def test_rank_uses_all_valid_measurements_and_failure_veto(self):
         self._use_local_lab()
         sub = self._candidate("gdn")
         for i, gain in enumerate([0.9, 0.04, 0.05]):
             self._verification(sub, f"v{i}", hit="verified_faster", gain=gain)
         self._verification(sub, "screen", gain=0.99)
         row, = hub.compare_task("gdn")["leaderboard"]
-        self.assertEqual((row["median_independent_gain"], row["gain_samples"]), (0.05, 3))
+        self.assertAlmostEqual(row["median_independent_gain"], 0.475)
+        self.assertEqual(row["gain_samples"], 4)
+        self.assertEqual(row["independent_verified_faster"], 3)
         self._verification(sub, "contradiction", hit="correctness_failed")
         row, = hub.compare_task("gdn")["leaderboard"]
-        self.assertEqual((row["stage"], row["independent_failures"], row["gain_samples"]), ("revise", 1, 0))
-        self.assertIsNone(row["median_independent_gain"])
+        self.assertEqual((row["stage"], row["independent_failures"], row["gain_samples"]), ("revise", 1, 4))
         with self.assertRaisesRegex(ValueError, "失败"):
             hub.promote_submission("gdn")
+
+    def test_noise_streak_pauses_but_manual_recheck_is_possible(self):
+        self._use_local_lab()
+        sub = self._candidate("gdn", workload={"blocks": 1})
+        for i in range(4):
+            self._verification(sub, f"n{i}", "within_noise", gain=-0.006)
+        self.assertEqual(hub.board()["tasks"][0]["stage"], "paused")
+        self.assertFalse(hub.board()["mode_c_verification_queue"])
+        action, = hub.explore()["suggested_next_actions"]
+        self.assertEqual(action["action"], "inspect")
+        records = hub.list_verifications("gdn")
+        other = dict(records[-1], devices="2,3")
+        self.assertFalse(hub._repeated_noise([records[-2], other]))
+        self.assertEqual(lab._preflight_verification("gdn", run_name="explicit")[4]["blocks"], 2)
+        self._verification(sub, "outlier", hit="verified_faster", gain=0.035)
+        row, = hub.compare_task("gdn")["leaderboard"]
+        self.assertEqual((row["stage"], row["gain_samples"], row["median_independent_gain"]),
+                         ("inspect", 5, -0.006))
+        self.assertEqual(row["independent_verified_faster"], 1)
+        for allow_self in (True, False):
+            with self.assertRaisesRegex(ValueError, "复核"):
+                hub.promote_submission("gdn", allow_self=allow_self)
+        self.assertEqual(catalog.read("local"), [])
+
+    def test_queue_ranks_screen_signal_before_unmeasured_and_noise(self):
+        self._use_local_lab()
+        self._candidate("moe")
+        for name, tpot in (("a", 0.995), ("z", 0.94)):
+            hub.create_task(name, title=name, phase="decode", target="ops/gdn.py")
+            hub.claim_task(name, author=node.identity(self.node_cfg))
+            ws = node.prepare_workspace(name, catalog.read("baseline"), cfg=self.node_cfg, seed_repo=self.seed_engine)
+            self._make_dev_run(name, ws, f"qwen35_{name}", "ops/gdn.py", "fuse", f"# {name}",
+                               with_verified_result=True, tpot_b1=tpot)
+            lab.submit_run(name, task_id=name, submission_id=name, engine=ws)
+        rows = hub.board()["mode_c_verification_queue"]
+        self.assertEqual([r["priority"] for r in rows], ["high", "medium", "low"])
+        self.assertEqual(hub.explore()["suggested_next_actions"][0]["items"], ["z", "moe", "a"])
 
     def test_expired_claim_and_closed_task(self):
         self._use_local_lab()
@@ -1296,6 +1397,7 @@ class MultiAgentSystem(unittest.TestCase):
         ):
             own = lab.verify_submission("gdn", run_name="own")
             self.assertEqual(hub.board()["tasks"][0]["stage"], "attest_self")
+            self.assertEqual(hub.compare_task("gdn")["leaderboard"][0]["stage"], "attest_self")
             self.assertFalse(own["independent"])
             public = split_batch.research_record(self.runs / "own", lab.validate_result)
             self.assertEqual(public["provenance"]["verification"], "self")
@@ -1304,6 +1406,7 @@ class MultiAgentSystem(unittest.TestCase):
                 hub.promote_submission("gdn")
             action, = hub.explore()["suggested_next_actions"]
             self.assertEqual(action["stage"], "promote_self")
+            self.assertEqual(hub.compare_task("gdn")["leaderboard"][0]["stage"], "promote_self")
             self.assertIn("--allow-self", action["action"])
             self.assertEqual(len(hub.board()["mode_c_verification_queue"]), 1)
             registered = hub.promote_submission("gdn", allow_self=True)["promoted"]
@@ -1524,7 +1627,7 @@ class MultiAgentSystem(unittest.TestCase):
             self.assertEqual(v["base_commit"], shared["development"])
             self.assertEqual(v["verdict"], "review_signal")
         self.assertEqual(catalog.read("baseline"), pin)
-        hub.attach_attribution("new", "verified-new", "verified_faster", "e" * 64)
+        hub.attach_attribution("new", "verified-new", "verified_faster", "e" * 64, expected=v)
         hub.promote_submission("new")
         with patch.object(lab, "ENGINE", self.seed_engine), patch.object(catalog, "REGISTRY", self.registry):
             lab._select_workspace("remote")

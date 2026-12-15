@@ -507,7 +507,7 @@ class OpportunitiesAndReports(unittest.TestCase):
                 },
                 "arm_jsonl": {"R0.jsonl": "c" * 64},
             }
-            hub.record_verification(
+            verification = hub.record_verification(
                 sub,
                 verify_id="indep-rep-1",
                 run_id="s2-v-rep",
@@ -530,9 +530,13 @@ class OpportunitiesAndReports(unittest.TestCase):
 
             check_rejected()  # independent signal without L4
             for verdict in ("correctness_failed", "not_activated"):
-                hub.attach_attribution("sub-rep-1", "s2-v-rep", verdict, "d" * 64, hub_root=self.hub_root)
+                hub.attach_attribution("sub-rep-1", "s2-v-rep", verdict, "d" * 64,
+                                       hub_root=self.hub_root, expected=verification)
                 check_rejected()
-            hub.attach_attribution("sub-rep-1", "s2-v-rep", "verified_faster", "d" * 64, hub_root=self.hub_root)
+                # Each negative case starts from the same unattested fixture.
+                hub._write_atomic(self.hub_root / "verifications/sub-rep-1__indep-rep-1.json", verification)
+            hub.attach_attribution("sub-rep-1", "s2-v-rep", "verified_faster", "d" * 64,
+                                   hub_root=self.hub_root, expected=verification)
             md_after = (sub_dir / "REPORT.md").read_text()
             self.assertIn("indep-rep-1", md_after)
             self.assertIn("verified_faster", md_after)
