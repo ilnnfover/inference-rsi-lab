@@ -3,7 +3,7 @@
   "task_id": "task-prefill-hccl-aiv-expansion",
   "title": "Prefill TP2 HCCL AIV 集合通信展开优化（替代默认 AI_CPU）",
   "mode": "solo",
-  "status": "open",
+  "status": "active",
   "phase": "prefill",
   "target": "vllm_ascend/platform.py",
   "method": "hccl-op-expansion-aiv",
