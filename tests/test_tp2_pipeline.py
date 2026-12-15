@@ -151,6 +151,22 @@ class TP2PipelineTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pipeline.gates(self.root / "R0.log")
 
+    def test_cpu_backend_environment_never_reaches_the_launcher(self):
+        def threads():
+            self.assertEqual(os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"], "0")
+            self.assertEqual(os.environ["OPENBLAS_NUM_THREADS"], "1")
+            return 4
+
+        torch = SimpleNamespace(get_num_threads=threads, __version__="mock")
+        os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "1"
+        with patch.dict(sys.modules, torch=torch):
+            sys.modules.pop("torch_npu", None)
+            self.assertEqual(pipeline.cpu_runtime()["threads"], 4)
+            sys.modules["torch_npu"] = object()
+            with self.assertRaisesRegex(ValueError, "torch_npu"):
+                pipeline.cpu_runtime()
+        self.assertEqual(dict(os.environ), {"TORCH_DEVICE_BACKEND_AUTOLOAD": "1"})
+
     def test_cost_gates_and_release_once(self):
         workloads = [{"phase": "prefill", "primary": "ttft_s", "noise_floor": 0.01}]
         arms = []
@@ -161,13 +177,15 @@ class TP2PipelineTest(unittest.TestCase):
                 "cpu_shards": {"wait_s": {"0": 1, "1": 2}, "release_s": 1,
                                "checks": [{"checked": 3, "native": 3, "differences": []}] * 2},
             })
-        summary = {"arms": arms, "card_minutes": 20}
+        summary = {"arms": arms, "card_minutes": 20, "cpu_runtime": {"setup_s": 2}}
         cost = tp2_cost.report(summary, workloads)
-        self.assertEqual(cost["1"]["saved_s"], 20)
-        self.assertEqual(cost["2"]["saved_s"], 41)
+        self.assertEqual(cost["1"]["saved_s"], 18)
+        self.assertEqual(cost["2"]["saved_s"], 39)
+        self.assertAlmostEqual(cost["1"]["saved_card_minutes"], 20 / 30)
+        self.assertAlmostEqual(cost["2"]["saved_card_minutes"], 41 / 30)
         arms[3]["workloads"][0]["ratio"] = 1.02
         cost = tp2_cost.report(summary, workloads)
-        self.assertEqual(cost["1"]["saved_s"], 20)
+        self.assertEqual(cost["1"]["saved_s"], 18)
         self.assertIsNone(cost["2"]["saved_s"])
         arms[4]["workloads"][0]["ratio"] = 0.97
         self.assertIsNone(tp2_cost.report(summary, workloads)["1"]["saved_s"])

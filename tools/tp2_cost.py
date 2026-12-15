@@ -58,6 +58,9 @@ def cpu_report(summary, workloads):
         if row["status"] != "complete" or not math.isfinite(wall) or not wall >= row["process_s"] > 0:
             raise ValueError("分片实验计时不完整")
     start, serial, parallel, again, end = rows
+    setup = summary["cpu_runtime"]["setup_s"]
+    if not math.isfinite(setup) or setup < 0:
+        raise ValueError("锁外 CPU 初始化计时无效")
     for row in (serial, parallel, again):
         measured = row["cpu_shards"]
         if measured.get("fallback") or set(map(str, measured["wait_s"])) != {"0", "1"}:
@@ -79,8 +82,10 @@ def cpu_report(summary, workloads):
     reasons = [] if all(c["stable"] for c in drift) else ["reference_drift"]
     result = {"scope": "clean_cpu_shards", "acceptance_passed": None,
               "reference_drift": drift, "candidate_drift": candidates, "control_spread_s": spread,
-              "serial_s": serial["arm_wall_s"], "observed_card_minutes": summary["card_minutes"]}
-    for n, old, new in ((1, baseline / 2, first), (2, baseline, double)):
+              "cpu_setup_s": setup, "serial_s": serial["arm_wall_s"] + setup,
+              "observed_card_minutes": summary["card_minutes"]}
+    for n, old, held in ((1, baseline / 2, first), (2, baseline, double)):
+        new = held + setup
         blockers = list(reasons)
         for name in ("parallel", "again")[:n]:
             if not all(c["stable"] for c in candidates[name]):
@@ -90,7 +95,7 @@ def cpu_report(summary, workloads):
         result[str(n)] = {
             "control_s": old, "parallel_s": new, "incomparable": blockers,
             "saved_s": None if blockers else old - new,
-            "saved_card_minutes": None if blockers else (old - new) / 30,
+            "saved_card_minutes": None if blockers else (old - held) / 30,
         }
     return result
 

@@ -169,6 +169,7 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
         scripts.append(Path(engine["model"]) / "model.safetensors.index.json")
         scripts.append(cpu_reference / "summary.json")
         common["tp2_reference"] = cpu_reference.name
+        common["cpu_runtime"] = tp2_pipeline.cpu_runtime()
         preparation = tp2_pipeline.Pipeline(engine, records, workers=8)
     if diagnostic == "tp2-native":
         scripts.extend(Path(__file__).with_name(name) for name in ("tp2_native.py", "tp2_cpu.py", "tp2_slices.py"))
@@ -273,8 +274,11 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
                 frozen.update({f"{trial.folder.name}/{k}": v for k, v in lab.evidence_files(trial.folder).items()})
                 print(json.dumps(row), flush=True)
             elapsed = time.monotonic() - started
-    lab.save(folder / "summary.json", {"scope": "startup_probe", "acceptance_passed": None,
-                                       "wall_s": elapsed, "card_minutes": elapsed / 30, "arms": rows})
+    summary = {"scope": "startup_probe", "acceptance_passed": None,
+               "wall_s": elapsed, "card_minutes": elapsed / 30, "arms": rows}
+    if "cpu_runtime" in common:
+        summary["cpu_runtime"] = common["cpu_runtime"]
+    lab.save(folder / "summary.json", summary)
     return folder
 
 

@@ -2,12 +2,14 @@
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import lab
 from tools import tp2_pack
@@ -15,6 +17,18 @@ from tools import tp2_pack
 STATUS = "RSI_TP2_STATUS"
 MARKER = "RSI CPU shard gate "
 SCRIPTS = ("tp2_cache.py", "tp2_cpu.py", "tp2_pack.py", "tp2_pipeline.py", "tp2_ready.py", "tp2_slices.py")
+
+
+def cpu_runtime():
+    """Initialize only the supervisor's CPU backend before starting any threads."""
+    begin = time.monotonic()
+    with patch.dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0", OPENBLAS_NUM_THREADS="1"):
+        import torch
+
+        if "torch_npu" in sys.modules:
+            raise ValueError("CPU 分片控制进程已加载 torch_npu，请使用新进程")
+        threads = torch.get_num_threads()
+    return {"setup_s": time.monotonic() - begin, "threads": threads, "torch": str(torch.__version__)}
 
 
 @contextmanager
