@@ -86,6 +86,21 @@ def parse_log(path):
     return values
 
 
+def arm_status(exit_code, elapsed, timing, planned):
+    if type(exit_code) is not int:
+        return "incomplete"
+    if exit_code != 0:
+        return "failed"
+    actual = timing.get("rounds")
+    if type(planned) is not int or planned <= 0 or type(actual) is not int or not 0 <= actual <= planned:
+        return "incomplete"
+    if actual < planned:
+        return "early_stop"
+    if elapsed is None or any(seconds(timing.get(k)) is None for k in TIMINGS):
+        return "incomplete"
+    return "complete"
+
+
 def single_report(folder):
     plan = read(folder / "plan.json")
     present = {m[1] for path in folder.iterdir() if (m := ARM.fullmatch(path.name))}
@@ -93,30 +108,40 @@ def single_report(folder):
     labels = [arm for arm in order if arm in present] + sorted(present.difference(order))
     if not order:
         labels.sort(key=lambda a: timestamp(read(folder / f"{a}.command.json").get("start")) or math.inf)
+    launches = [(folder, label, plan) for label in labels]
+    missing = [arm for arm in order if arm not in present]
+    workloads = plan.get("screen_workloads") if plan.get("quick") else None
+    resident = bool(workloads) and order == ["R0", "00-0-B1"]
+    quick = read(folder / "quick.json") if resident else {}
+    control = folder / "default"
+    has_control = resident and (
+        control.is_dir() or (folder / "text_check.json").is_file()
+        or (folder / "compile_cache_check.json").is_file() or quick.get("engine_starts") == 3
+    )
+    if has_control:
+        if any(ARM.fullmatch(p.name) for p in control.glob("R0.*")):
+            launches.insert(0, (control, "R0", read(control / "plan.json")))
+        else:
+            missing.insert(0, "default/R0")
     rows = []
     previous_end = None
-    for label in labels:
-        cmd = read(folder / f"{label}.command.json")
-        timing = read(folder / f"{label}.timing.json")
+    for base, label, arm_plan in launches:
+        cmd = read(base / f"{label}.command.json")
+        timing = read(base / f"{label}.timing.json")
         start = timestamp(cmd.get("start"))
         end = timestamp(cmd.get("end"))
         elapsed = seconds(cmd.get("process_s"))
-        status = "incomplete"
-        if cmd.get("exit_code") == 0:
-            if timing.get("rounds") is not None and timing["rounds"] != plan.get("rounds"):
-                status = "early_stop"
-            elif elapsed is not None and all(seconds(timing.get(k)) is not None for k in TIMINGS):
-                status = "complete"
-        elif type(cmd.get("exit_code")) is int:
-            status = "failed"
+        status = arm_status(cmd.get("exit_code"), elapsed, timing, arm_plan.get("rounds"))
         gap = seconds(start - previous_end) if start is not None and previous_end is not None else None
         previous_end = end
         row = {
             "arm": label, "status": status, "process_s": elapsed, "gap_s": gap,
             "process_card_min": elapsed / 30 if elapsed is not None else None,
             **{key: seconds(timing.get(key)) for key in (*TIMINGS, "before_engine_s", "shutdown_s")},
-            **parse_log(folder / f"{label}.log"),
+            **parse_log(base / f"{label}.log"),
         }
+        if has_control:
+            row["folder"] = base.name
         row["outside_worker_timers_s"] = None
         if elapsed is not None and all(row[k] is not None for k in TIMINGS):
             row["outside_worker_timers_s"] = seconds(elapsed - sum(row[k] for k in TIMINGS))
@@ -133,27 +158,27 @@ def single_report(folder):
     summary = {
         "run": folder.name,
         "workload": {k: plan.get(k) for k in ("phase", "batch", "input_len", "output_len", "rounds")},
-        "arms": rows, "unobserved": [arm for arm in order if arm not in present],
+        "arms": rows, "unobserved": missing,
         "complete_arm_stats": metrics,
         "observed_process_card_min": sum(r["process_card_min"] or 0 for r in rows),
         "missing_process_count": sum(r["process_s"] is None for r in rows),
     }
-    if plan.get("quick") and plan.get("screen_workloads"):
-        workloads = plan["screen_workloads"]
+    if workloads:
         summary["workload"] = workloads
-        if order != ["R0", "00-0-B1"]:
-            return summary
-        complete = (
-            [r["arm"] for r in rows] == ["R0", "00-0-B1"]
-            and all(r["status"] == "complete" for r in rows)
-        )
-        # Counterfactual only. Count repeated construction, not warmup,
-        # imports or request time, and never extrapolate from a partial pair.
+    if resident:
+        complete = not missing and labels == order and all(r["status"] == "complete" for r in rows)
+        if has_control:
+            summary["text_check"] = read(folder / "text_check.json") or None
+            summary["compile_cache_check"] = read(folder / "compile_cache_check.json") or None
+        # Only the two screen engines would be rebuilt for each additional workload.
+        pair = rows[-len(order):]
         summary["resident_screen"] = {
             "observed_processes": len(rows),
             "separate_quick_starts": 2 * len(workloads),
+            "extra_control_starts": int(has_control),
+            "total_card_minutes": quick.get("total_card_minutes"),
             "estimated_avoided_init_s": (
-                (len(workloads) - 1) * sum(r["engine_init_s"] for r in rows) if complete else None
+                (len(workloads) - 1) * sum(r["engine_init_s"] for r in pair) if complete else None
             ),
         }
     return summary
@@ -162,12 +187,7 @@ def single_report(folder):
 def report(folder):
     """Report a shared Quick batch in launch order, with the optional control charged once."""
     if not (folder / "batch.json").is_file():
-        summary = single_report(folder)
-        if read(folder / "default/plan.json").get("quick_compile_cache") is True:
-            summary["compile_cache_check"] = read(folder / "compile_cache_check.json") or None
-            summary["control"] = single_report(folder / "default")
-            summary["total_card_minutes"] = read(folder / "quick.json").get("total_card_minutes")
-        return summary
+        return single_report(folder)
     batch = read(folder / "batch.json")
     groups = batch.get("groups")
     if not groups or groups != [f"candidate-{i:02d}" for i in range(len(groups))]:

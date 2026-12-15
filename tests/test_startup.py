@@ -69,6 +69,68 @@ class Startup(unittest.TestCase):
             self.assertEqual(result["workload"], workloads)
             self.assertEqual(result["resident_screen"]["estimated_avoided_init_s"], None if arm == "R0" else 480)
 
+    def test_resident_screen_accounts_for_text_control_once(self):
+        plan = {
+            "quick": True, "screen_workloads": [{"phase": "prefill"}, {"phase": "decode"}],
+            "order": ["R0", "00-0-B1"], "rounds": 6,
+        }
+        lab.save(self.root / "plan.json", plan)
+        lab.save(self.root / "quick.json", {"total_card_minutes": 31})
+        lab.save(self.root / "text_check.json", {"tokens_match": True})
+        control = self.root / "default"
+        control.mkdir()
+        lab.save(control / "plan.json", dict(plan, order=["R0"]))
+
+        def record(folder, arm, start, end):
+            lab.save(folder / f"{arm}.command.json", {
+                "start": f"2026-01-01T00:{start}+00:00", "end": f"2026-01-01T00:{end}+00:00",
+                "process_s": 300, "exit_code": 0,
+            })
+            lab.save(folder / f"{arm}.timing.json", {
+                "rounds": 6, "engine_init_s": 250 if folder == control else 210, "warmup_s": 5, "measurement_s": 20,
+            })
+
+        record(self.root, "R0", "05:03", "10:03")
+        record(self.root, "00-0-B1", "10:08", "15:08")
+        partial = report(self.root)
+        self.assertEqual(partial["unobserved"], ["default/R0"])
+        self.assertIsNone(partial["resident_screen"]["estimated_avoided_init_s"])
+        record(control, "R0", "00:00", "05:00")
+        summary = report(self.root)
+        self.assertEqual([r["arm"] for r in summary["arms"]], ["R0", "R0", "00-0-B1"])
+        self.assertEqual(summary["arms"][0]["folder"], "default")
+        self.assertEqual([r["gap_s"] for r in summary["arms"]], [None, 3, 5])
+        self.assertEqual(summary["observed_process_card_min"], 30)
+        self.assertEqual(summary["resident_screen"]["observed_processes"], 3)
+        self.assertEqual(summary["resident_screen"]["extra_control_starts"], 1)
+        self.assertEqual(summary["resident_screen"]["estimated_avoided_init_s"], 420)
+        self.assertEqual(summary["resident_screen"]["total_card_minutes"], 31)
+        self.assertTrue(summary["text_check"]["tokens_match"])
+        (control / "R0.timing.json").unlink()
+        self.assertIsNone(report(self.root)["resident_screen"]["estimated_avoided_init_s"])
+
+    def test_startup_requires_explicit_valid_round_counts(self):
+        plan = {
+            "quick": True, "screen_workloads": [{"phase": "prefill"}, {"phase": "decode"}],
+            "order": ["R0", "00-0-B1"], "rounds": 6,
+        }
+        timing = {"engine_init_s": 210, "warmup_s": 5, "measurement_s": 20}
+        for arm in plan["order"]:
+            lab.save(self.root / f"{arm}.command.json", {"process_s": 300, "exit_code": 0})
+        lab.save(self.root / "R0.timing.json", dict(timing, rounds=6))
+        for planned, actual in [(6, None), (None, 6), (6, 6.0), (6, True), (6, 7), (0, 0)]:
+            with self.subTest(planned=planned, actual=actual):
+                current = dict(plan, rounds=planned)
+                if planned is None:
+                    del current["rounds"]
+                (self.root / "plan.json").write_text(json.dumps(current))
+                (self.root / "00-0-B1.timing.json").write_text(
+                    json.dumps(timing if actual is None else dict(timing, rounds=actual))
+                )
+                summary = report(self.root)
+                self.assertEqual(summary["arms"][1]["status"], "incomplete")
+                self.assertIsNone(summary["resident_screen"]["estimated_avoided_init_s"])
+
     def test_shared_report_separates_control_and_baseline(self):
         groups = [f"candidate-{i:02d}" for i in range(4)]
         lab.save(self.root / "batch.json", {"groups": groups, "text_check": True})
@@ -113,6 +175,10 @@ class Startup(unittest.TestCase):
         self.assertEqual([r["model_info_hit"] for r in rows], [None, False, None, None, None, None, True])
         self.assertEqual([rows[1]["registry_inspect_s"], rows[-1]["registry_inspect_s"]], [23.45, 0.00012])
         self.assertEqual(summary["shared_screen"]["estimated_avoided_init_s"], 3 * 210 - 187)
+        timing = lab.read(warm)
+        del timing["rounds"]
+        warm.write_text(json.dumps(timing))
+        self.assertIsNone(report(self.root)["shared_screen"]["estimated_avoided_init_s"])
         (self.root / "baseline/R1.timing.json").unlink()
         self.assertIsNone(report(self.root)["shared_screen"]["estimated_avoided_init_s"])
 

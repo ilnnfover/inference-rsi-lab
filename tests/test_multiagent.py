@@ -431,6 +431,55 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(len(list(folder.parent.glob("*/failures.jsonl"))), 1)
         self.assertEqual(node.inspect_locks(self.locks), {})
 
+    def test_quick_checks_inline_submission_evidence(self):
+        self._use_local_lab()
+        self._candidate("gdn")
+        path = self.hub_root / "submissions/gdn/submission.json"
+        original = lab.read(path)
+        legacy = lab.read(path)
+        del legacy["evidence_digests"]["inline_sha256"]
+        legacy["binding_sha256"] = hub.submission_binding_sha256(legacy)
+        for sub in (original, legacy):
+            path.write_text(json.dumps(sub))
+            quick_submissions.load_groups(["gdn"], False)
+            for field, key in (("change", "test"), ("diagnosis", "method"), ("review", "target")):
+                with self.subTest(legacy=sub is legacy, field=field):
+                    altered = {**sub, field: {**sub[field], key: ""}}
+                    path.write_text(json.dumps(altered))
+                    with self.assertRaisesRegex(ValueError, "提交.*校验失败"):
+                        quick_submissions.load_groups(["gdn"], False)
+        unbound = dict(original, schema_version=2)
+        del unbound["binding_sha256"]
+        path.write_text(json.dumps(unbound))
+        with self.assertRaisesRegex(ValueError, "绑定"):
+            quick_submissions.load_groups(["gdn"], False)
+
+    def test_legacy_submission_accepts_compact_json_only_with_original_hash(self):
+        self._use_local_lab()
+        self._candidate("gdn")
+        path = self.hub_root / "submissions/gdn/submission.json"
+        legacy = lab.read(path)
+        del legacy["evidence_digests"]["inline_sha256"]
+        legacy["change"]["test"] = "数值测试通过"
+        for raw in (
+            json.dumps(legacy["change"], ensure_ascii=False, separators=(",", ":")) + "\n",
+            json.dumps(legacy["change"]),
+            json.dumps(legacy["change"], indent=4) + "\n",
+        ):
+            with self.subTest(raw=raw):
+                change = self.runs / "gdn/change.json"
+                change.write_text(raw)
+                legacy["change_sha256"] = digest(change)
+                legacy["evidence_digests"]["files"]["change.json"] = digest(change)
+                legacy["binding_sha256"] = hub.submission_binding_sha256(legacy)
+                path.write_text(json.dumps(legacy))
+                quick_submissions.load_groups(["gdn"], False)
+                lab._preflight_verification("gdn")
+                altered = dict(legacy, change=dict(legacy["change"], test="替换测试说明"))
+                path.write_text(json.dumps(altered))
+                with self.assertRaisesRegex(ValueError, "change 内容校验失败"):
+                    hub.load_submission("gdn")
+
     def test_shared_quick_references_and_text_control(self):
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()
@@ -484,7 +533,12 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertIsNone(a["gain_vs_R0"])
         self.assertTrue(a["reference_mismatches"])
         self.assertEqual(b["reference_index"], c["reference_index"])
-        self.assertAlmostEqual(c["gain_vs_R0"], 0.1)
+        self.assertAlmostEqual(b["gain_vs_R0"], 0.1)
+        self.assertTrue(b["order_matched"])
+        self.assertTrue(c["reference_stable"])
+        self.assertFalse(c["order_matched"])
+        self.assertEqual(c["next"], "incomparable_order")
+        self.assertIsNone(c["gain_vs_R0"])
         self.assertFalse((folder / "manifest.json").exists() or (folder / "result.json").exists())
         self.assertEqual(lab.evidence_files(self.hub_root), before)
         self.assertEqual(node.inspect_locks(self.locks), {})
@@ -590,6 +644,35 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertTrue((folder / "failures.jsonl").is_file())
         self.assertFalse((folder / "quick.json").exists())
         self.assertEqual(node.inspect_locks(self.locks), {})
+
+    def test_quick_requires_same_completed_prefix_for_gain(self):
+        wl = {"phase": "decode", "primary": "tpot_s", "batch": 1, "input_len": 32, "output_len": 2,
+              "decode_steps": 1, "rounds": 3, "noise_floor": 0.01, "blocks": 2, "submission_id": "m"}
+        workloads = [dict(wl, input_len=n) for n in (32, 64, 96)]
+        refs = {}
+        for i, workload in enumerate(workloads):
+            folder = self.runs / str(i)
+            folder.mkdir()
+            refs[hub.workload_sha256(workload)] = folder
+            for arm in ("R0", "R1", "00-0-B1"):
+                _write_arm(folder / f"{arm}.jsonl", tpot=0.9 if candidate(arm) else 1)
+
+        # The last position matches even when the first two workloads are reversed.
+        a, b, c = workloads
+        for order in ([b, a, c], [a, a, c]):
+            rows = quick_submissions.results(self.runs, {"screen_workloads": order}, refs)
+            self.assertIsNone(rows[2]["gain_vs_R0"])
+            self.assertEqual(rows[2]["next"], "incomparable_order")
+        plan = {"screen_workloads": workloads}
+        for arm in ("00-0-B1", "R1"):
+            path = self.runs / "0" / f"{arm}.jsonl"
+            _write_arm(path, tokens=(1, 3), n=1)
+            rows = quick_submissions.results(self.runs, plan, refs)
+            self.assertTrue(rows[0]["mismatches" if candidate(arm) else "reference_mismatches"])
+            self.assertEqual([r["gain_vs_R0"] for r in rows], [None] * 3)
+            if candidate(arm):
+                self.assertIsNone(quick_submissions.results(self.runs, plan)[1]["gain_vs_R0"])
+            _write_arm(path)
 
     def test_shared_quick_suppresses_drift_and_rejects_different_inputs(self):
         wl = {"phase": "decode", "primary": "tpot_s", "batch": 1, "input_len": 32, "output_len": 2,

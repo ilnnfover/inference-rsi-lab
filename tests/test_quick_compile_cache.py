@@ -53,6 +53,8 @@ class QuickCompileCache(unittest.TestCase):
             lab.save(root / "plan.json", dict(self.plan, order=["R0", "00-0-B1"]))
             lab.save(root / "quick.json", {"total_card_minutes": 27.5})
             lab.save(root / "compile_cache_check.json", {"tokens_match": True})
+            for folder, arm in ((control, "R0"), (root, "R0"), (root, "00-0-B1")):
+                lab.save(folder / f"{arm}.command.json", {"exit_code": 0, "process_s": 270})
             (control / "R0.log").write_text(
                 "Using cache directory: /tmp/example for vLLM's torch.compile\n"
                 "unable to save AOT compiled function to rank_0\n"
@@ -61,10 +63,13 @@ class QuickCompileCache(unittest.TestCase):
             (root / "R0.log").write_text("vLLM's torch.compile cache is disabled.\n")
             (root / "00-0-B1.log").write_text("Quick AOT compile enabled, compile cache enabled False\n")
             summary = startup.report(root)
-            self.assertEqual(summary["total_card_minutes"], 27.5)
+            self.assertEqual(summary["resident_screen"]["total_card_minutes"], 27.5)
+            self.assertEqual(summary["resident_screen"]["extra_control_starts"], 1)
+            self.assertEqual(summary["observed_process_card_min"], 27)
             self.assertTrue(summary["compile_cache_check"]["tokens_match"])
-            before = summary["control"]["arms"][0]
-            after, unknown = summary["arms"]
+            self.assertNotIn("control", summary)
+            before, after, unknown = summary["arms"]
+            self.assertEqual(before["folder"], "default")
             self.assertIs(before["compile_cache_enabled"], True)
             self.assertIs(after["compile_cache_enabled"], False)
             self.assertIsNone(unknown["compile_cache_enabled"])
