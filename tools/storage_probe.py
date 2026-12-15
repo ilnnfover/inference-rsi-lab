@@ -4,9 +4,11 @@ import argparse
 import json
 import math
 import os
+import re
 import statistics
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import lab
@@ -26,7 +28,12 @@ def mount_id(path):
         os.close(fd)
 
 
-def check_copy(source, local):
+def model_files(folder):
+    suffixes = (".json", ".jinja", ".model", ".txt", ".safetensors", ".py")
+    return {p.name for p in folder.iterdir() if p.name.endswith(suffixes)}
+
+
+def checkpoint_files(source):
     source_files = {p.name for p in source.glob("*.safetensors")}
     required = {"config.json", "tokenizer.json", "chat_template.jinja"}
     index = "model.safetensors.index.json"
@@ -36,20 +43,108 @@ def check_copy(source, local):
             raise ValueError("分片索引与权重不一致")
     if not source_files:
         raise ValueError("未找到模型分片")
-    suffixes = (".json", ".jinja", ".model", ".txt", ".safetensors", ".py")
-    files = {p.name for p in source.iterdir() if p.name.endswith(suffixes)}
-    if files != {p.name for p in local.iterdir() if p.name.endswith(suffixes)} or not required <= files:
+    files = model_files(source)
+    if not required <= files or not all((source / name).is_file() for name in files):
+        raise ValueError("配置或分片清单不一致")
+    return files
+
+
+def copy_layout(source, local):
+    files = checkpoint_files(source)
+    if files != model_files(local):
         raise ValueError("配置或分片清单不一致")
     local_mount = mount_id(local)
-    total = 0
     for name in sorted(files):
         a, b = source / name, local / name
         if b.is_symlink() or not b.is_file() or mount_id(b) != local_mount:
             raise ValueError(f"副本未实际落盘 {name}")
-        if a.stat().st_size != b.stat().st_size or lab.digest(a) != lab.digest(b):
+        if a.stat().st_size != b.stat().st_size:
+            raise ValueError(f"副本大小校验失败 {name}")
+    return files
+
+
+def check_copy(source, local):
+    total = 0
+    for name in sorted(copy_layout(source, local)):
+        a, b = source / name, local / name
+        if lab.digest(a) != lab.digest(b):
             raise ValueError(f"副本校验失败 {name}")
         total += b.stat().st_size
     return total
+
+
+def pcie_nvme(device):
+    """Require positive evidence for every backing disk, including LVM stripes."""
+    block = device.resolve(strict=True)
+    if (block / "partition").exists():
+        block = block.parent
+    slaves = block / "slaves"
+    backing = list(slaves.iterdir()) if slaves.is_dir() else []
+    if backing:
+        return all(pcie_nvme(part) for part in backing)
+    return (re.fullmatch(r"nvme\d+n\d+", block.name) is not None
+            and (block.parent / "transport").read_text().strip() == "pcie")
+
+
+def storage(path):
+    """Report only mount properties, without publishing host or volume identifiers."""
+    mount = str(mount_id(path))
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split()
+        if fields[0] != mount:
+            continue
+        sep = fields.index("-")
+        fs, source = fields[sep + 1:sep + 3]
+        kind = "unconfirmed"
+        if fs in ("nfs", "nfs4"):
+            kind = "nfs"
+        elif source.startswith("/dev/longhorn/"):
+            kind = "longhorn"
+        elif fs in ("ext4", "xfs"):
+            try:
+                if pcie_nvme(Path("/sys/dev/block") / fields[2]):
+                    kind = "pcie_nvme"
+            except OSError:
+                pass  # Containers may hide some or all of the backing devices.
+        stat = os.statvfs(path)
+        return {"filesystem": fs, "backing": kind, "read_only": bool(stat.f_flag & os.ST_RDONLY),
+                "available_bytes": stat.f_bavail * stat.f_frsize}
+    raise ValueError("未找到目标挂载点")
+
+
+def preflight(source, local):
+    """Inspect a prospective path or a staged copy without reading tensor payloads."""
+    source = source.resolve(strict=True)
+    if local.is_symlink() and not local.exists():
+        raise ValueError("副本目录软链接失效")
+    existing = local.exists()
+    target = (local if existing else local.parent).resolve(strict=True)
+    if not target.is_dir():
+        raise ValueError("需要目录或已有父目录的新路径")
+    src, dst = storage(source), storage(target)
+    files = checkpoint_files(source)
+    shards = [source / name for name in files if name.endswith(".safetensors")]
+    size = sum((source / name).stat().st_size for name in files)
+    issues = []
+    if src["backing"] != "nfs":
+        issues.append("source_not_nfs")
+    source_mount = mount_id(source)
+    if any(mount_id(p.resolve()) != source_mount for p in shards):
+        issues.append("source_shards_on_other_mount")
+    if source.stat().st_dev == target.stat().st_dev:
+        issues.append("same_filesystem")
+    if dst["backing"] != "pcie_nvme":
+        issues.append("pcie_nvme_unconfirmed")
+    if existing:
+        copy_layout(source, target)
+    else:
+        if dst["read_only"] or not os.access(target, os.W_OK | os.X_OK):
+            issues.append("not_writable")
+        if dst["available_bytes"] < size:
+            issues.append("insufficient_space")
+    return {"scope": "storage_preflight", "existing": existing, "source": src, "target": dst,
+            "files": len(files), "shards": len(shards), "required_bytes": size,
+            "issues": issues, "hashes_checked": False}
 
 
 def costs(rows, setup_s):
@@ -63,16 +158,43 @@ def costs(rows, setup_s):
             "estimated_break_even_starts": recover}
 
 
-def probe(run, local, copy_s, pairs):
+def stage_stats(rows):
+    stats = {}
+    for kind in ("source", "local"):
+        samples = [r for r in rows if r["storage"] == kind]
+        stats[kind] = {}
+        for key in ("weights_s", "load_model_s", "process_s", "process_card_min"):
+            values = [r[key] for r in samples if r.get(key) is not None]
+            stats[kind][key] = {"n": len(values)}
+            if values:
+                stats[kind][key].update(min=min(values), median=statistics.median(values), max=max(values))
+    return stats
+
+
+@contextmanager
+def track_cost(output, copy_s, verify_s, copy_occupied):
+    start = time.monotonic()
+    cost = {"copy_s": copy_s, "verify_s": verify_s,
+            "copy_card_minutes": {"yes": copy_s / 30, "no": 0, "unknown": None}[copy_occupied]}
+    try:
+        yield cost
+    finally:
+        locked = time.monotonic() - start
+        cost.update(locked_s=locked, locked_card_minutes=locked / 30)
+        lab.save(output / "cost.json", cost)
+
+
+def probe(run, local, copy_s, pairs, copy_occupied="unknown"):
     if pairs < 3 or copy_s < 0 or not math.isfinite(copy_s):
         raise ValueError("至少三对启动，复制秒数应为非负有限数")
     plan = lab.read(run / "plan.json")
     if plan["mode"] != "live" or plan["engine"]["tensor_parallel_size"] != 2:
         raise ValueError("需要实机 TP2 计划")
-    source = Path(plan["engine"]["model"])
+    source = Path(plan["engine"]["model"]).resolve(strict=True)
     local = local.resolve(strict=True)
     if source.stat().st_dev == local.stat().st_dev:
         raise ValueError("需要两个不同文件系统上的模型目录")
+    layout = preflight(source, local)
     start = time.monotonic()
     size = check_copy(source, local)
     verify_s = time.monotonic() - start
@@ -95,6 +217,7 @@ def probe(run, local, copy_s, pairs):
     with (
         lab.record_failure(output, "storage"),
         lab.node.acquire_devices(lab._parse_tp2_devices(plan["devices"]), owner, lab.NODE_CFG["locks_dir"]),
+        track_cost(output, copy_s, verify_s, copy_occupied) as cost,
         lab.reference_source(plan) as clean,
     ):
         for i in range(pairs):
@@ -117,7 +240,8 @@ def probe(run, local, copy_s, pairs):
                 if row["status"] != "complete":
                     raise ValueError(f"计时不完整 {folder.name}")
                 rows.append(dict(row, storage=kind, pair=i))
-    result = {"copy_s": copy_s, "verify_s": verify_s, "bytes": size, "rows": rows,
+    result = {**cost, "bytes": size, "rows": rows, "stage_stats": stage_stats(rows),
+              "storage_check": dict(layout, hashes_checked=True),
               **costs(rows, copy_s + verify_s)}
     lab.save(output / "storage.json", result)
     print(json.dumps(result, indent=2))
@@ -125,12 +249,24 @@ def probe(run, local, copy_s, pairs):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run", type=Path)
+    parser.add_argument("run", type=Path, nargs="?", help="live profile directory, optional for --preflight")
     parser.add_argument("local", type=Path)
-    parser.add_argument("--copy-s", type=float, required=True)
+    parser.add_argument("--preflight", action="store_true", help="read-only check of destination before staging")
+    parser.add_argument("--copy-s", type=float)
+    parser.add_argument("--copy-occupied", choices=("yes", "no", "unknown"), default="unknown",
+                        help="whether the manual copy held both devices")
     parser.add_argument("--pairs", type=int, default=3)
     parser.add_argument("--workspace")
     args = parser.parse_args()
     if args.workspace:
         lab._select_workspace(args.workspace)
-    probe(args.run.resolve(strict=True), args.local, args.copy_s, args.pairs)
+    if args.preflight:
+        engine = lab.read(args.run / "plan.json")["engine"] if args.run else lab.engine_config()
+        result = preflight(Path(engine["model"]), args.local)
+        print(json.dumps(result, indent=2))
+        if result["issues"]:
+            raise SystemExit(1)
+    else:
+        if args.run is None or args.copy_s is None:
+            parser.error("实机对照需指定采集目录和 --copy-s")
+        probe(args.run.resolve(strict=True), args.local, args.copy_s, args.pairs, args.copy_occupied)

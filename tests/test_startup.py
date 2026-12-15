@@ -6,7 +6,15 @@ from unittest.mock import patch
 
 import lab
 from tools.startup import report
-from tools.storage_probe import check_copy, costs, probe
+from tools.storage_probe import (
+    check_copy,
+    costs,
+    pcie_nvme,
+    preflight,
+    probe,
+    stage_stats,
+    track_cost,
+)
 
 
 class Startup(unittest.TestCase):
@@ -200,6 +208,75 @@ class Startup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "落盘"):
             check_copy(a, b)
 
+    def test_storage_preflight_uses_resolved_mount_without_copy_or_hash(self):
+        source = self.root / "source"
+        source.mkdir()
+        for name in ("config.json", "tokenizer.json", "chat_template.jinja", "a.safetensors"):
+            (source / name).write_bytes(b"ok")
+        alias = self.root / "nested"
+        alias.symlink_to(source)
+        nfs = {"backing": "nfs", "read_only": True, "available_bytes": 100}
+        disk = {"backing": "pcie_nvme", "read_only": True, "available_bytes": 7}
+        dest = self.root / "not-yet-copied"
+        with (
+            patch("tools.storage_probe.storage", side_effect=[nfs, nfs, nfs, disk]) as storage,
+            patch.object(lab, "digest", side_effect=AssertionError("preflight must not hash weights")),
+            patch.object(lab.node, "acquire_devices") as lock,
+        ):
+            duplicate = preflight(source, alias)
+            self.assertIn("same_filesystem", duplicate["issues"])
+            self.assertIn("pcie_nvme_unconfirmed", duplicate["issues"])
+            self.assertEqual(storage.call_args.args, (source,))
+            staged = preflight(source, dest)
+            self.assertIn("not_writable", staged["issues"])
+            self.assertIn("insufficient_space", staged["issues"])
+            self.assertEqual(staged["required_bytes"], 8)
+            self.assertEqual(staged["shards"], 1)
+            self.assertFalse(staged["hashes_checked"])
+            self.assertFalse(dest.exists())
+            lock.assert_not_called()
+
+    def test_nvme_checks_all_underlying_devices_and_transport(self):
+        mapped = self.root / "dm-0"
+        slaves = mapped / "slaves"
+        slaves.mkdir(parents=True)
+        for i in range(2):
+            controller = self.root / f"nvme{i}"
+            namespace = controller / f"nvme{i}n1"
+            partition = namespace / f"nvme{i}n1p1"
+            partition.mkdir(parents=True)
+            (controller / "transport").write_text("pcie\n")
+            (partition / "partition").touch()
+            (slaves / partition.name).symlink_to(partition)
+        self.assertTrue(pcie_nvme(mapped))
+        (self.root / "nvme1/transport").write_text("tcp\n")
+        self.assertFalse(pcie_nvme(mapped))
+        (self.root / "sdb").mkdir()
+        self.assertFalse(pcie_nvme(self.root / "sdb"))
+
+    def test_storage_failure_charges_elapsed_lock_time(self):
+        with (
+            patch("tools.storage_probe.time.monotonic", side_effect=[10, 100]),
+            self.assertRaisesRegex(RuntimeError, "stop"),
+            track_cost(self.root, 60, 15, "yes"),
+        ):
+            raise RuntimeError("stop")
+        cost = lab.read(self.root / "cost.json")
+        self.assertEqual(cost["copy_card_minutes"], 2)
+        self.assertEqual(cost["locked_card_minutes"], 3)
+        self.assertEqual(cost["verify_s"], 15)
+
+    def test_storage_stage_stats_skip_missing_log_fields(self):
+        rows = [
+            {"storage": "local", "weights_s": 2, "load_model_s": 5, "process_s": 10},
+            {"storage": "local", "weights_s": None, "load_model_s": 7, "process_s": 12},
+            {"storage": "source", "process_s": 22},
+        ]
+        results = stage_stats(rows)
+        self.assertEqual(results["source"]["weights_s"], {"n": 0})
+        self.assertEqual(results["local"]["weights_s"]["n"], 1)
+        self.assertEqual(results["local"]["load_model_s"], {"n": 2, "min": 5, "max": 7, "median": 6})
+
     def test_storage_cost(self):
         def rows(a, b):
             return [{"storage": k, "process_s": v} for k, times in (("source", a), ("local", b)) for v in times]
@@ -242,6 +319,10 @@ class Startup(unittest.TestCase):
             ):
                 probe(run, local, 10, 3)
             result = lab.read(next(self.root.glob(".storage/*/storage.json")))
+            self.assertTrue(result["storage_check"]["hashes_checked"])
+            self.assertIsNone(result["copy_card_minutes"])
+            self.assertGreater(result["locked_card_minutes"], 0)
+            self.assertEqual(result["stage_stats"]["source"]["process_s"]["n"], 3)
             self.assertEqual([r["storage"] for r in result["rows"]],
                              ["source", "local", "local", "source", "source", "local"])
             self.assertEqual(list(run.iterdir()), [run / "plan.json"])

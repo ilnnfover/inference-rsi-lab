@@ -585,18 +585,24 @@ python lab.py local v1 advance-baseline combined2 --workspace v2 --confirm --evi
   包含导入、清理等。新版另列 worker 进入 run 到创建引擎的时间和 shutdown 调用耗时，
   两者也在余量内。新旧 worker 指纹不同，请先完成手头的验证再更新。
 
-**可选的 NFS4 与本地 NVMe 对照**。先用 `findmnt -T` 核对两端挂载与可用空间。手动把同一版本
-模型复制到新的本地目录，展开软链接，记录耗时。保持源目录只读。用当前版本采集的 TP2
-实机计划运行下例，替换路径和复制秒数。需要工作区时加 `--workspace`。
+**可选的 NFS4 与本地 NVMe 对照**。复制前先检查目标目录。新目录的父目录应已存在，也可指定已暂存完整模型的目录。未指定采集目录时使用本机模型配置。此步骤不创建文件、不读取权重内容、不占卡。
 
 ```bash
-python -m tools.storage_probe runs/d01 /mnt/nvme/qwen-copy --copy-s 80 --pairs 3
+python -m tools.storage_probe --preflight /mnt/nvme/qwen-copy
+```
+
+检查项包括分片索引、所需字节、实际挂载点、写权限和可用空间。已有副本还检查清单、文件大小和分片是否跨挂载，但完整 SHA256 校验留到实机对照。遇到问题时输出 `issues` 并返回非零状态。`pcie_nvme` 需要从 Linux 设备信息确认所有底层盘都是 PCIe NVMe。若容器隐藏了设备拓扑，请在宿主机核对。目录名或父目录挂载点不能证明实际存储类型。
+
+手动把同一版本模型复制到新的本地目录，展开软链接，记录耗时。保持源目录只读。用当前版本采集的 TP2 实机计划运行下例，替换路径和复制秒数。需要工作区时加 `--workspace`。
+
+```bash
+python -m tools.storage_probe runs/d01 /mnt/nvme/qwen-copy --copy-s 80 --copy-occupied no --pairs 3
 ```
 
 先在锁卡前核对配置、索引、分片大小和 SHA256，再用同一份干净代码交替次序跑三对 R0
 （默认共六次启动），逐请求比对 token。日志和结果在 `runs/.storage/<编号>-*/`。
 校验会预热页缓存，首次仅指校验后第一次启动。记录当时的缓存和负载状态，不清整机缓存。
 `storage.json` 单列首次差值，后续按两组进程耗时的中位数之差估算摊平复制和校验所需启动次数。
-null 表示按该估算无法回本。卡时和墙钟分开看，手动复制期间若占卡另计。
+null 表示按该估算无法回本。`storage_check` 记录挂载信息，`stage_stats` 分别统计权重读取、模型加载、进程墙钟和进程卡分钟的样本数、中位数及范围。模型加载包含权重读取。手动复制时若占用双卡，用 `--copy-occupied yes`，未占用传 `no`，省略时复制卡时留空。`cost.json` 单列复制成本和整轮持锁卡分钟，后者包含进程间检查及持锁期间的失败开销。
 只有重复对照稳定节省时，才考虑在**新的**采集前设置 `RSI_MODEL_PATH` 指向副本。
 模型更新后重新校验，取消环境变量可恢复原路径。不要在一次 A/B 内切换模型目录。
