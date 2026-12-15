@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "note_id": "handoff-20261215-antigravity-main",
+  "kind": "handoff",
+  "phase": "both",
+  "target": "",
+  "task_id": "",
+  "run_id": "",
+  "title": "2026-12-15 阶段交接：6 项已提交验证队列、高收益新方向、已证伪死胡同与环境/工具排雷",
+  "body": "【1. 已入库 hub/submissions/（含 Mode C --pre-verify，供远端验证器接力）】\n- r-hccl-aiv-pre-01 (pre_verify_patch, qwen35_hccl_aiv_expansion, Prefill): Smoke TTFT -3.15%/tps +3.07%(0/224), Block-0 8/12臂 TTFT -2.80%/tps +3.48%(0/448)。\n- r-hccl-aiv-dec-02 (pre_verify_patch, qwen35_hccl_aiv_expansion, Decode): Smoke TPOT -5.16%(中位)/-5.42%(均值), out_tps +4.58%(7/7轮胜出), 0/224。L0 FULL ACLGraph 80xDecAR 2.52x提速, max_diff=0.0。\n- r-gdn-prefill-01 (review_signal, qwen35_gdn_prefill_fused, Prefill): 12臂 TTFT -3.26%/tps +3.48%, 0/896。\n- r-prefill-comm-01 (review_signal, qwen35_mm_allreduce_fused, Prefill): 12臂 TTFT -2.19%/tps +2.27%, 0/896。注：Decode 端 r-decode-mmar-01 反慢 +2.24%，后续合入最终仓需加 M>=512 门控。\n- r-bf16-nz-01 (within_noise, qwen35_bf16_weight_nz, Decode): 12臂 TPOT -1.90%(4/4对胜出), 0/896。Prefill 跨阶段 smoke 仅 -0.30%(0/224)，已关闭 opp-prefill-bf16-moe-weight-nz。\n\n【2. 本机已就绪待续工作区与开放机会】\n- workspaces/ws-moe-fastpath/engine (qwen35_moe_router_fastpath, 4项严格0.0 bit-exact: triton_split_qkv_rmsnorm_rope_1d + 101 GemmaRMSNorm._weight_plus_one + 40 gate.weight_fp32 + 30 GDN core_attn_out=empty; 已移除TopK v2并过delivery.code_tree AST校验): Prefill smoke 0/224 (TTFT均值-0.06%), Decode smoke 0/224 (ttft -0.71% 6/7轮胜, out_tps +0.26%中位/+1.65%均值, tpot均值-2.04%受本机4-vCPU CFS限流噪声掩盖)。适合在无CPU限流节点做确认或并入组合栈。\n- opp-decode-reduce-sample-lmhead (enable_reduce_sample): Decode smoke 实测 0/224, TPOT -0.93%(-410us/步), 需先在 registry/upstream.json 注册后走 action=reuse 提交 --pre-verify。\n- opp-decode-gdn-preprocess (qwen35_gdn_decode_preprocess, 预期-3.5%~-4.2% TPOT) 与 opp-decode-gdn-conv-pack (VLLM_HUST_D4_CONV_PACK, 预期-2.0%~-2.5% TPOT): 已有上游默认关开关，待最终验证或组合。\n\n【3. 下一步最大收益突破口（冲击 split-batch-hust MOD 验收：吞吐>=+10%、TTFT/TPOT<=-5%）】\n- Prefill 第一大可优化项：r-hccl-aiv-pre-01 kernel_details 显示 81次 hcom_allReduce_ 合计占 153.5ms/chunk (35%全步, 单次32MiB中位1835us)。建议：(a) 用 scratch/bench_hccl_tune.py 扫 HCCL_ALGO/HCCL_BUFFSIZE + AIV 组合榨干 HCCS 带宽；(b) 验证 torch_npu.npu_mm_all_reduce_base(..., x3=routed_out) 对 40层 MoE (shared_down + routed_out + AllReduce, 占73.4ms/chunk) 的语义与精度。\n- 组合栈验证（lab.py combine / 面向 vllm-ascend-split-batch-hust 验收）：将正交 0-flip 收益叠加测端到端（Prefill: gdn_prefill_fused + hccl_aiv_expansion + mm_allreduce_fused(M>=512) + rope_1d/norm 预估 TTFT -7.5%~-9%；Decode: hccl_aiv_expansion + gdn_decode_preprocess + d4_conv_pack + bf16_weight_nz + reduce_sample + ws-moe-fastpath 预估纯NPU TPOT -15%~-18%）。\n\n【4. 已证伪死胡同（切勿重复踩坑）】\n- _C_ascend chunk_gated_delta_rule_fwd_h+chunk_fwd_o 虽比 CANN 快 3.4x (729us vs 2514us, o_max=0.000244)，但 Round 0 即触发 2/32 token分歧 (req 3,4)，受严格0/896门禁阻断。\n- npu_moe_gating_top_k_softmax_v2 (8.94e-8 1-ULP) 触发 1/32 token分歧 (req 4)。\n- multistream_overlap_shared_expert=True 在 Decode FULL ACLGraph 首次 replay 即崩溃 (error 507011 / aivec 0x800000)。\n- 2D Dense BF16 FRACTAL_NZ 反慢 -0.69ms/chunk；K=2 Prefill DBO (ws-prefill-dbo) 反慢 +5.2% 且触发 2/32 token分歧。\n\n【5. 关键环境与工具排查结论】\n- 本容器 cgroup 限额 4 vCPU，torch.npu.current_stream().synchronize() 忙等占 ~54%~321% CPU 导致每 3~4 步触发 CFS 限流 17~43ms（Decode 实测纯NPU 22.3ms/步而墙钟 38.1ms/步），因此高方差 Decode 正式 12/24臂验收强烈建议交由更高 CPU 配额的远端验证节点执行。\n- PR #46 引入的 lab.py verify --quick 存在自锁 bug：lab.py:495 exp_owner['run']=run.name 与 _screen_pair 中 execute(output, ...) 传 output.name('trial-*') 冲突触发 NPU 锁自死锁，1行修复为 screen.name if screen else run.name（修复前请确认无进行中的 verify）。",
+  "tags": [
+    "decode",
+    "handoff",
+    "mode-c",
+    "prefill",
+    "qwen35",
+    "wave4"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-15T03:30:30.866025+00:00"
+}
