@@ -1,0 +1,288 @@
+"""Replay completed Quick submission batches to measure costs and model screening tradeoffs."""
+
+import argparse
+import json
+import math
+from collections import defaultdict
+from pathlib import Path
+
+import lab
+from evidence import positive
+from tools import quick_submissions as quick
+from tools import startup
+
+
+def cost(root, summary, folders, device_ids):
+    """Charge the whole device reservation once, including optional control launches."""
+    expected = set()
+    for folder in folders:
+        plan = lab.read(folder / "plan.json")
+        if plan["devices"] != device_ids or not plan.get("quick") or plan["mode"] != "live":
+            raise ValueError("Quick 设备或运行模式不一致")
+        for arm in plan["order"]:
+            if arm in ("R0", "R1") and lab.read(folder / f"{arm}.settings.json") != plan["baseline"]:
+                raise ValueError("Quick 基线开关不匹配")
+            expected.add(folder / f"{arm}.command.json")
+    if set(root.rglob("*.command.json")) != expected or len(expected) != summary["engine_starts"]:
+        raise ValueError("Quick 启动记录不完整或有额外进程")
+    totals = dict.fromkeys(("process_s", *startup.TIMINGS), 0.0)
+    for path in sorted(expected):
+        cmd = lab.read(path)
+        if cmd["exit_code"] != 0 or cmd["devices"] != device_ids:
+            raise ValueError(f"启动未成功或设备不符 {path}")
+        elapsed = positive(cmd["process_s"])
+        timing = lab.read(path.with_name(path.name.removesuffix(".command.json") + ".timing.json"))
+        values = {k: positive(timing[k]) for k in startup.TIMINGS}
+        if sum(values.values()) > elapsed + 1e-6:
+            raise ValueError("启动、预热及请求计时超过进程总耗时")
+        totals["process_s"] += elapsed
+        for key, seconds in values.items():
+            totals[key] += seconds
+    # Pre-#55 grouped (non-shared) trials had only one pair and no control.
+    legacy = "total_wall_s" not in summary and "total_card_minutes" not in summary
+    if legacy and (len(folders) != 1 or len(expected) != 2):
+        raise ValueError("共享预筛缺少全批占卡成本")
+    key = "pair" if legacy else "total"
+    wall = positive(summary[f"{key}_wall_s"])
+    minutes = positive(summary[f"{key}_card_minutes"])
+    if (not math.isclose(minutes, wall / 30) or totals["process_s"] > wall + 1e-6
+            or positive(summary["pair_wall_s"]) > wall + 1e-6):
+        raise ValueError("Quick 墙钟、进程耗时与卡分钟不一致")
+    identity = lab.hub.canonical_sha256(sorted(lab.digest(p) for p in expected))
+    return {"card_minutes": minutes, "starts": len(expected), "cost_basis": key, "batch_id": identity,
+            "timings": totals}
+
+
+def check_submission(sub, wl, plan):
+    env = plan["environment"]
+    if (sub.get("schema_version", 1) < 3 or sub["patch_sha256"] != plan["patch_sha256"]
+            or sub["base_commit"] != env["commit"] or sub["host_commit"] != env["host_commit"]
+            or sub["flag"] != plan["flag"] or sub["workload_sha256"] != lab.hub.workload_sha256(wl)):
+        raise ValueError("Quick 提交、补丁或负载不匹配")
+
+
+def check_switches(root, flag, baseline):
+    arms = lab.read(root / "arms.json")
+    enabled = lab.catalog.switches(flag, True)
+    if (arms["reference"] != baseline or arms["B1"] != enabled
+            or lab.read(root / "00-0-B1.settings.json") != enabled):
+        raise ValueError("Quick 开关不匹配")
+
+
+def load_pair(root, sid):
+    """Local verify --quick predates submission, so require an explicit bound ID."""
+    summary = lab.read(root / "quick.json")
+    plan = lab.read(root / "plan.json")
+    if (summary["scope"] != "quick_screen" or summary["acceptance_passed"] is not None
+            or plan["order"] != ["R0", "00-0-B1"] or summary["order"] != plan["order"]):
+        raise ValueError("需要完整的单负载 Quick 对照")
+    lab._parse_tp2_devices(plan["devices"])
+    sub, _ = lab.hub.load_submission(sid)
+    check_switches(root, sub["flag"], plan["baseline"])
+    check_submission(sub, plan, dict(plan, flag=sub["flag"], patch_sha256=lab.digest(root / "candidate.patch")))
+    billing = cost(root, dict(summary, engine_starts=2), [root], plan["devices"])
+    pair = quick.compare_files(root / "R0.jsonl", root / "00-0-B1.jsonl", plan)
+    key = plan["primary"]
+    row = {"submission_id": sid, "noise_floor": plan["noise_floor"],
+           "next": "inspect_tokens" if pair["mismatches"] else "needs_full_verify",
+           "gain": None if pair["mismatches"] else lab.gain(key, pair["median"][key])}
+    return dict(billing, path=str(root), rows=[row])
+
+
+def load_batch(root):
+    summary = lab.read(root / "quick.json")
+    if (summary["scope"] != "quick_screen" or summary["acceptance_passed"] is not None
+            or "workloads" not in summary):
+        raise ValueError("仅支持已完成的 Quick 提交批次")
+    shared = summary.get("shared_baseline", False)
+    refs = None
+    groups = [root]
+    controls = []
+    if shared:
+        batch = lab.read(root / "batch.json")
+        names = batch["groups"]
+        if (not names or names != [f"candidate-{i:02d}" for i in range(len(names))]
+                or batch["reference"] != "baseline" or batch["order"] != ["R0", *names, "R1"]):
+            raise ValueError("共享预筛分组或基线顺序异常")
+        groups = [root / name for name in names]
+        baseline = root / "baseline"
+        controls.append(baseline)
+        if batch.get("text_check") or batch.get("compile_cache_check"):
+            controls.append(root / "default")
+        base = lab.read(baseline / "plan.json")
+        if base["order"] != ["R0", "R1"] or not base.get("shared_reference"):
+            raise ValueError("缺少共享首尾基线")
+        refs = {lab.hub.workload_sha256(w): baseline / str(i) for i, w in enumerate(base["screen_workloads"])}
+        if len(refs) != len(base["screen_workloads"]):
+            raise ValueError("基线负载重复")
+    else:
+        base = lab.read(root / "plan.json")
+    lab._parse_tp2_devices(base["devices"])
+    billing = cost(root, summary, controls + groups, base["devices"])
+    rows = []
+    for folder in groups:
+        plan = lab.read(folder / "plan.json")
+        env = plan["environment"]
+        if (plan["order"] != (["00-0-B1"] if shared else ["R0", "00-0-B1"])
+                or plan["engine"] != base["engine"] or plan["baseline"] != base["baseline"]
+                or env != dict(base["environment"], source=env["source"])):
+            raise ValueError("候选与基线的配置、环境或启动顺序不一致")
+        lab.validate_files(folder, {"candidate.patch": plan["patch_sha256"]})
+        check_switches(folder, plan["flag"], plan["baseline"])
+        for i, wl in enumerate(plan["screen_workloads"]):
+            if refs is not None:
+                ref = refs[lab.hub.workload_sha256(wl)]
+                lab.validate_files(folder, {f"{i}/R0.jsonl": lab.digest(ref / "R0.jsonl")})
+        # Historical quick.json may predate reference-order and drift fixes.
+        for row, wl in zip(quick.results(folder, plan, refs), plan["screen_workloads"], strict=True):
+            sub, _ = lab.hub.load_submission(row["submission_id"])
+            check_submission(sub, wl, plan)
+            rows.append({"submission_id": row["submission_id"], "next": row["next"],
+                         "gain": row["gain_vs_R0"], "noise_floor": wl["noise_floor"]})
+    ids = [r["submission_id"] for r in rows]
+    if not ids or len(set(ids)) != len(ids) or ids != [w["submission_id"] for w in summary["workloads"]]:
+        raise ValueError("Quick 提交列表重复或与批次不一致")
+    return dict(billing, path=str(root), rows=rows)
+
+
+def compare_iterations(before, after):
+    """Compare two full two-arm screens, without assuming equal output from equal shapes."""
+    iterations = []
+    for root in (before, after):
+        plan = lab.read(root / "plan.json")
+        summary = lab.read(root / "quick.json")
+        if (summary.get("shared_baseline") or summary["engine_starts"] != 2
+                or plan["order"] != ["R0", "00-0-B1"]):
+            raise ValueError("需要同一补丁的两次完整双臂预筛")
+        batch = load_batch(root)
+        if any(row["next"] != "needs_full_verify" for row in batch["rows"]):
+            raise ValueError("预筛轮次不完整或 token 不一致")
+        elapsed = positive(summary["time_to_result_s"])
+        if elapsed < summary["total_wall_s"]:
+            raise ValueError("结果时间短于占卡时间")
+        # The temporary checkout and trial ID always change. Only the four
+        # startup options may differ in otherwise comparable plans.
+        signature = dict(plan)
+        signature["environment"] = dict(plan["environment"], source=None)
+        signature["engine"] = dict(plan["engine"])
+        for key in ("language_model_only", "safetensors_load_strategy"):
+            signature["engine"].pop(key, None)
+        for key in ("sweep", "reuse_model_info", "quick_compile_cache"):
+            signature.pop(key, None)
+        iterations.append((signature, batch, elapsed))
+    (plan, base, old), (other, trial, new) = iterations
+    if plan != other or base["batch_id"] == trial["batch_id"]:
+        raise ValueError("请提供同环境、同负载与同补丁的两次独立执行")
+    pairs = []
+    for i, workload in enumerate(plan["screen_workloads"]):
+        for arm in plan["order"]:
+            path = Path(str(i), arm + ".jsonl")
+            pair = quick.compare_files(before / path, after / path, workload)
+            if pair["mismatches"] or pair["requests"] != pair["planned"]:
+                raise ValueError(f"{arm} {workload['phase']} 两次预筛的 token 不一致或未跑满")
+            change = pair["median"][workload["primary"]] - 1
+            pairs.append({"arm": arm, "phase": workload["phase"], "requests": pair["requests"],
+                          "primary_change": change, "within_noise": abs(change) <= workload["noise_floor"] + 1e-12})
+    return {
+        "scope": "quick_iteration_comparison", "acceptance_passed": None, "pairs": pairs,
+        "time_to_result_s": [old, new], "observed_saved_s": old - new,
+        "observed_fraction_saved": 1 - new / old,
+        "card_minutes": [base["card_minutes"], trial["card_minutes"]],
+        "timings": [base["timings"], trial["timings"]],
+    }
+
+
+def outcome(sid):
+    """Match exact confirmation settings, independently of development results."""
+    sub, _ = lab.hub.load_submission(sid)
+    task = lab.hub.get_task(sub["task_id"])
+    target = lab.hub.confirmation(sub["workload"], task.get("confirmation"))
+    records = lab.hub.list_verifications(submission_id=sid)
+    evidence = lab.hub.evaluate_submission(sub, records, task)
+    matching = [r for r in records if r.get("schema_version", 1) >= 3 and r["independent"]
+                and r["workload_sha256"] == lab.hub.workload_sha256(target)]
+    if any(r in evidence["confirmed"] for r in matching):
+        return "verified_faster"
+    if any(r["verdict"] == "review_signal" for r in matching):
+        return "review_signal"
+    if matching and all(r["verdict"] == "within_noise" for r in matching):
+        return "within_noise"
+    return "other_formal" if matching else "no_formal"
+
+
+def scenario(deferred, outcomes, minutes, audit_count, verify_minutes):
+    """One possible avoided confirmation per submission, even across repeated trials."""
+    audited = min(audit_count, len(deferred))
+    avoided = len(deferred) - audited
+    positives = {sid for sid, label in outcomes.items() if label == "verified_faster"}
+    at_risk = sorted(positives.intersection(deferred))
+    return {
+        "deferred_before_audit": sorted(deferred),
+        "audit_count": audited, "potentially_avoided": avoided,
+        "confirmed_at_risk_before_audit": at_risk,
+        "miss_rate_before_audit": len(at_risk) / len(positives) if positives else None,
+        "deferred_without_formal": sorted(s for s in deferred if outcomes[s] == "no_formal"),
+        "deferred_review_signals": sorted(s for s in deferred if outcomes[s] == "review_signal"),
+        "break_even_card_minutes_per_avoided": minutes / avoided if avoided else None,
+        "estimated_net_card_minutes_saved": None if verify_minutes is None else avoided * verify_minutes - minutes,
+    }
+
+
+def analyze(paths, *, pairs=(), audit_count=0, verify_minutes=None):
+    inputs = [(p.resolve(), None) for p in paths] + [(Path(p).resolve(), sid) for p, sid in pairs]
+    roots = [p for p, _ in inputs]
+    if not roots or len(set(roots)) != len(roots):
+        raise ValueError("请提供不重复的批次目录")
+    if type(audit_count) is not int or audit_count < 0:
+        raise ValueError("抽查数量不能为负数")
+    if verify_minutes is not None:
+        positive(verify_minutes)
+    batches = [load_batch(root) if sid is None else load_pair(root, sid) for root, sid in inputs]
+    if len({b["batch_id"] for b in batches}) != len(batches):
+        raise ValueError("相同启动记录不能重复计费")
+    minutes = sum(b["card_minutes"] for b in batches)
+    observed = defaultdict(list)
+    for batch in batches:
+        for row in batch["rows"]:
+            observed[row["submission_id"]].append(row)
+    outcomes = {sid: outcome(sid) for sid in observed}
+    scenarios = {}
+    for name, sign in (("at_or_below_negative_noise_floor", -1), ("not_above_noise_floor", 1)):
+        deferred = []
+        for sid, rows in observed.items():
+            # Unknown, unstable, token mismatches and conflicting repeats
+            # always retain full verification. Never average across machines.
+            if all(r["next"] == "needs_full_verify" and r["gain"] is not None
+                   and r["gain"] <= sign * r["noise_floor"] for r in rows):
+                deferred.append(sid)
+        scenarios[name] = scenario(deferred, outcomes, minutes, audit_count, verify_minutes)
+    totals = {key: sum(b["timings"][key] for b in batches) for key in batches[0]["timings"]}
+    return {
+        "scope": "quick_value_diagnostic", "acceptance_passed": None, "timings": totals,
+        "batches": batches, "starts": sum(b["starts"] for b in batches),
+        "observations": sum(map(len, observed.values())), "unique_submissions": len(observed),
+        "screen_card_minutes": minutes, "measured_net_card_minutes_saved": None,
+        "confirmed_count": sum(label == "verified_faster" for label in outcomes.values()),
+        "outcomes": outcomes, "assumed_verification_card_minutes": verify_minutes,
+        "scenarios": scenarios,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directories", type=Path, nargs="*", help="completed quick_submissions batches")
+    parser.add_argument("--pair", action="append", nargs=2, metavar=("DIRECTORY", "SUBMISSION"), default=[],
+                        help="completed verify --quick directory and subsequent submission")
+    parser.add_argument("--audit-count", type=int, default=0, help="deferred submissions still fully verified")
+    parser.add_argument("--verify-minutes", type=float, help="assumed card-minutes per independent confirmation")
+    parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="compare two timed, unshared screens for identical submissions")
+    args = parser.parse_args()
+    if args.compare:
+        if args.directories or args.pair or args.audit_count or args.verify_minutes is not None:
+            parser.error("--compare 仅接收两个预筛目录")
+        result = compare_iterations(*args.compare)
+    else:
+        result = analyze(args.directories, pairs=args.pair, audit_count=args.audit_count,
+                         verify_minutes=args.verify_minutes)
+    print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))

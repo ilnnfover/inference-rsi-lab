@@ -19,6 +19,10 @@ PATTERNS = {
         "weights_s": r"loading weights took\s+",
         "load_model_s": r"(?:model loading took\s+(?:.*?and\s+)?|model runner load_model total time:\s+)",
         "compile_s": r"torch\.compile (?:takes|took)\s+",
+        "initial_run_s": r"Initial profiling/warmup run took\s+",
+        "compile_with_initial_run_s": r"torch\.compile and initial profiling/warmup run together took\s+",
+        "prefetch_s": r"Prefetching checkpoint files into page cache finished in\s+",
+        "graph_compile_s": r"Compiling a graph for compile range .*? takes\s+",
         "init_engine_log_s": r"init engine.*?took\s+",
         "capture_s": r"graph captur(?:e|ing) finished in\s+",
         "warmup_log_s": r"warmup (?:model )?took\s+",
@@ -59,9 +63,12 @@ def parse_log(path):
     values = dict.fromkeys(PATTERNS)
     values["broadcast_warning"] = None
     values["model_info_hit"] = None
+    values["compile_cache_enabled"] = None
+    values["aot_save_failures"] = None
     if not path.is_file():
         return values
     values["broadcast_warning"] = False
+    values["aot_save_failures"] = 0
     with path.open(errors="replace") as lines:
         for line in lines:
             line = ANSI.sub("", line)
@@ -69,6 +76,12 @@ def parse_log(path):
                 values["broadcast_warning"] = True
             if hit := MODEL_INFO_RESULT.search(line):
                 values["model_info_hit"] = bool(hit[1])
+            if "vLLM's torch.compile cache is disabled" in line:
+                values["compile_cache_enabled"] = False
+            elif "Using cache directory:" in line and "for vLLM's torch.compile" in line:
+                values["compile_cache_enabled"] = True
+            if "unable to save AOT compiled function" in line:
+                values["aot_save_failures"] += 1
             for key, regex in PATTERNS.items():
                 match = regex.search(line)
                 if match and (value := seconds(float(match[1]))) is not None:
@@ -106,7 +119,8 @@ def single_report(folder):
     quick = read(folder / "quick.json") if resident else {}
     control = folder / "default"
     has_control = resident and (
-        control.is_dir() or (folder / "text_check.json").is_file() or quick.get("engine_starts") == 3
+        control.is_dir() or (folder / "text_check.json").is_file()
+        or (folder / "compile_cache_check.json").is_file() or quick.get("engine_starts") == 3
     )
     if has_control:
         if any(ARM.fullmatch(p.name) for p in control.glob("R0.*")):
@@ -159,6 +173,7 @@ def single_report(folder):
         complete = not missing and labels == order and all(r["status"] == "complete" for r in rows)
         if has_control:
             summary["text_check"] = read(folder / "text_check.json") or None
+            summary["compile_cache_check"] = read(folder / "compile_cache_check.json") or None
         # Only the two screen engines would be rebuilt for each additional workload.
         pair = rows[-len(order):]
         summary["resident_screen"] = {
@@ -182,7 +197,8 @@ def report(folder):
     if not groups or groups != [f"candidate-{i:02d}" for i in range(len(groups))]:
         raise ValueError("预筛分组清单无效")
     order = [("baseline", "R0"), *((name, "00-0-B1") for name in groups), ("baseline", "R1")]
-    if batch["text_check"]:
+    has_control = batch["text_check"] or batch.get("compile_cache_check", False)
+    if has_control:
         order.insert(0, ("default", "R0"))
     reports = {name: single_report(folder / name) for name in dict.fromkeys(name for name, _ in order)}
     rows, missing = [], []
@@ -215,12 +231,13 @@ def report(folder):
         "missing_process_count": sum(r["process_s"] is None for r in rows),
         "shared_screen": {
             "groups": len(groups), "grouped_starts": 2 * len(groups),
-            "shared_starts": len(groups) + 2, "extra_control_starts": int(batch["text_check"]),
+            "shared_starts": len(groups) + 2, "extra_control_starts": int(has_control),
             "estimated_avoided_init_s": avoided,
             "screen_wall_s": quick.get("pair_wall_s"), "total_wall_s": quick.get("total_wall_s"),
             "total_card_minutes": quick.get("total_card_minutes"),
         },
         "text_check": read(folder / "text_check.json") or None,
+        "compile_cache_check": read(folder / "compile_cache_check.json") or None,
     }
 
 
