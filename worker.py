@@ -17,6 +17,7 @@ def prompts(plan, index):
 
 
 async def run(folder, arm):
+    run_start = time.perf_counter()
     vllm_host = os.environ.get("ASCEND_VLLM_HOST", "/root/npu-stack/git/vllm-partial")
     for name, path in [
         ("vllm_ascend", os.environ["ASCEND_QWEN_SOURCE"]),
@@ -60,6 +61,8 @@ async def run(folder, arm):
     init_start = time.perf_counter()
     engine = AsyncLLM.from_engine_args(args)
     timing = {"engine_init_s": time.perf_counter() - init_start, "measurement_s": 0.0, "rounds": 0}
+
+    timing["before_engine_s"] = init_start - run_start
 
     async def request(prompt, ident):
         start, first = time.perf_counter(), None
@@ -160,7 +163,9 @@ async def run(folder, arm):
                         print("token mismatch, stopping", arm, i)
                         break
     finally:
+        shutdown_start = time.perf_counter()
         engine.shutdown(timeout=60)
+        timing["shutdown_s"] = time.perf_counter() - shutdown_start
         # Release the reference captured by request() before interpreter teardown.
         engine = None
     with (folder / f"{arm}.timing.json").open("x") as out:
