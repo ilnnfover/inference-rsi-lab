@@ -52,13 +52,13 @@ python lab.py diagnose offline01
 
 ### 新实验
 
-按 [环境说明](../优化环境说明书.md) 选择空闲设备，使用 `npu-smi info -m` 的 Chip Logic ID 设置 ASCEND_RT_VISIBLE_DEVICES。doctor 和 plan.json 中的 logical_to_physical 保存逻辑号与物理设备的映射。从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，每个长度五组 ABBA 共需 24 个独立计时进程（含四次对照），另有一个采集进程。
+按 [环境说明](../优化环境说明书.md) 选择空闲设备，使用 `npu-smi info -m` 的 Chip Logic ID 设置 ASCEND_RT_VISIBLE_DEVICES。doctor 和 plan.json 中的 logical_to_physical 保存逻辑号与物理设备的映射。从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，每个长度默认一组 ABBA 初筛，共 8 个计时进程（含四次对照），另有一个采集进程。
 
 ```bash
 npu-smi info
 npu-smi info -m
 export ASCEND_RT_VISIBLE_DEVICES=0,1
-python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-steps 32 --rounds 7 --blocks 5 --primary tpot_s --msagent
+python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-steps 32 --rounds 7 --blocks 1 --primary tpot_s --msagent
 ```
 
 [配置](qwen35.json) 固定 BF16、TP2、图模式、种子和调度上限。Prefill 输入 1024、输出 1，采集批次由 `--profile-rounds` 指定，默认 5。Decode 输出 64，`--kv-lens` 指定不同的初始 prompt 长度。每个进程先预热一轮。
@@ -347,10 +347,10 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 
 ### 开关收益筛选
 
-1. `--blocks` 默认 2 组，ABBA 使用两种波动带中较大的一项。Prefill 默认主指标 TTFT，可改为 input_tokens_per_s。Decode 默认 TPOT，可改为 output_tokens_per_s。
+1. `--blocks` 默认 1 组，ABBA 使用两种波动带中较大的一项。Prefill 默认主指标 TTFT，可改为 input_tokens_per_s。Decode 默认 TPOT，可改为 output_tokens_per_s。
 2. 吞吐按整批计算，时延逐请求等权平均，单 token 输出不计算 TPOT。
 3. 每对相邻异臂先算逐轮 B1/B0 倍率中位数，再取跨对中位数。任一指标退化超过自身波动带记 regression。主指标在带内记 within_noise。主指标改善超出波动带但各对方向不一致记 needs_retest。各对方向一致且无超限退化记 review_signal，允许其他指标持平。
-4. 每个 ABBA 组取正反两对主指标增益均值，超过该指标波动带记一次胜出。单侧精确符号检验以组为单位，假设各组独立。默认两组只适合筛选，五组全胜可达到 p=0.03125。实验前选定组数，不按结果追加组数或更换主指标。
+4. 每个 ABBA 组取正反两对主指标增益均值，超过该指标波动带记一次胜出。单侧精确符号检验以组为单位，假设各组独立。两组全胜时 p=0.25。保留 `sign_test_p` 供诊断，归因与晋升不以 p 值为门槛，不能据此宣称统计显著。实验前选定组数，不按结果追加组数或更换主指标。
 
 ### 证据完整性
 
@@ -358,14 +358,14 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 
 ### 归因与复盘
 
-另做带插桩的双卡归因，保留原始命中记录、形状、调用次数、耗时和回退。按 [证据格式](AGENTS.md#逐卡归因) 准备文件，再执行以下命令。
+一组初筛得到 `review_signal` 后，先[提交并另起复验](#从初筛到独立复验)。以下以复验编号 `verify-gdn-b` 为例。另做带插桩的双卡归因，保留原始命中记录、形状、调用次数、耗时和回退。按 [证据格式](AGENTS.md#逐卡归因) 准备文件，再执行以下命令。
 
 ```bash
-python lab.py attest d01 --evidence runs/d01/l4.json
-python lab.py learn d01 --rule '在相同请求连续 Decode 时，核对已计算 token 数再对齐两卡，避免错配相邻步。'
+python lab.py attest verify-gdn-b --evidence runs/verify-gdn-b/l4.json
+python lab.py learn verify-gdn-b --rule '在相同请求连续 Decode 时，核对已计算 token 数再对齐两卡，避免错配相邻步。'
 ```
 
-attest 校验文件摘要与申报值，无法自动判读任意算子的插桩语义。仅在 review_signal、p ≤ 0.05、两卡命中与数值测试通过时，独立的 attribution.json 可标记 verified_faster。未命中记 not_activated，数值失败记 correctness_failed。原始 result.json 保持不变。learn 独立复算测量，用于人工复核后的诊断经验，允许记录失败，不覆盖既有条目。
+attest 校验文件摘要与申报值，无法自动判读任意算子的插桩语义。仅在完成至少两组 ABBA、得到 review_signal、两卡命中与数值测试通过时，独立的 attribution.json 可标记 verified_faster。未命中记 not_activated，数值失败记 correctness_failed。原始 result.json 保持不变。learn 独立复算测量，用于人工复核后的诊断经验，允许记录失败，不覆盖既有条目。
 
 **所有结果仅限本次进程内负载**，不自动启用、合入或替代正式验收。acceptance_passed 始终为 null。正式服务仍需按协议验证吞吐、TTFT、TPOT、质量、算力、五数据集、长窗口和成本。
 
@@ -533,7 +533,7 @@ python lab.py task renew t-gdn-unpack --claim-id srv-b-agent2 --lease-hours 24
 python lab.py task conflicts
 
 # 模式 B：多 Agent 竞争实现同一优化（mode=competitive 分别锁定初筛和正式复验参数）
-python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 5 --rounds 7 --target ops/fused_moe/shared_experts.py
+python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 --target ops/fused_moe/shared_experts.py
 python lab.py task claim t-moe-epi --approach triton-fused --workspace ws-b1 --devices 2,3
 python lab.py profile s1-d01 --task t-moe-epi --use-task-workload --workspace ws-b1 --devices 2,3
 # 完成 verify 后提交（记录真实模型身份、分阶段贡献者与全字段绑定研发报告）
@@ -571,11 +571,13 @@ python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --sh
 
 ### 从初筛到独立复验
 
-`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认两组初筛，独立复验另起一轮，默认至少五组，沿用原轮数和噪声下限。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。旧任务无需迁移。
+参考 [Split-Batch 算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 进行同工况配对比较。两组是 Lab 为控制双卡成本采用的研发门槛。默认四对主指标增益都要为正，跨对中位收益必须超过波动带，其他指标不得超限退化。收益接近噪声或跨机器结论冲突时，先排查差异，再另起预先指定更多组的实验。已有归因结论不会自动升级。
+
+`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认一组初筛（8 次计时启动），独立复验另起两组（12 次计时启动），两次实验各自校准，不能拼接。复验默认沿用初筛的轮数和噪声下限，组数取初筛组数和 2 的较大值。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。已有锁定任务沿用原定复验参数。
 
 ```bash
-python lab.py task create t-gdn --title "GDN" --mode competitive --phase decode --blocks 2 \
-  --confirm-blocks 5 --confirm-rounds 7 --confirm-noise-floor 0.01
+python lab.py task create t-gdn --title "GDN" --mode competitive --phase decode --blocks 1 \
+  --confirm-blocks 2 --confirm-rounds 7 --confirm-noise-floor 0.01
 python lab.py verify-submission sub-gdn --run verify-gdn-b --devices 0,1
 ```
 
@@ -608,7 +610,7 @@ python lab.py inventory --workspace next01
 python lab.py profile next02 --workspace next01 --phase decode --input-len 1024 --devices 0,1
 ```
 
-每份证据的 `manifest_sha256` 必须指向本次组合，`flag` 为对应开关。只有组合输出一致、无退化、主指标达到 `review_signal` 且 p ≤ 0.05、每个开关双卡命中并通过数值检查，才会创建新工作区。使用新编号，已有工作区不会被覆盖。后续 `check` 和 `verify` 也传入相同的 `--workspace`。不传该参数即可回到原基线。未指定 `--share` 的新基线只供本机继续实验，不能以原基线的名义提交。不会修改共享清单、推送引擎或改变服务默认配置。
+每份证据的 `manifest_sha256` 必须指向本次组合，`flag` 为对应开关。只有组合输出一致、无退化、至少两组 ABBA 得到 `review_signal`、每个开关双卡命中并通过数值检查，才会创建新工作区。使用新编号，已有工作区不会被覆盖。后续 `check` 和 `verify` 也传入相同的 `--workspace`。不传该参数即可回到原基线。未指定 `--share` 的新基线只供本机继续实验，不能以原基线的名义提交。不会修改共享清单、推送引擎或改变服务默认配置。
 
 ### 在下一台服务器继续研发
 
@@ -639,7 +641,7 @@ python lab.py verify-submission sub-on-v2 --workspace review-v2 --devices 0,1
 
 - 接手任务前查 `board` 的 `last_release` 或 `explore` 的 `last_releases`，确认上一次暂缓的原因是否仍成立。默认重新认领会分配新编号。续期、释放和转交请使用最新返回的 `claim_id`，显式指定已有编号会被拒绝。
 - 查看 `screening` 中同一主指标的 `gain` 和 `noise`，两者均以比例表示。若收益在噪声带内，先检查基线波动、卡组占用和同机干扰，再决定是否复验。初筛结果原样保留。
-- `next` 对组数不足或符号检验未达阈值的信号提示 `retest`。新建独立轮次，预先固定至少五组、每臂至少三轮，禁止按结果追加组数。强自复验信号在看板上标记为 `attest_self`，完成归因后可按 `promote_self` 的提示显式执行 `task promote <id> --allow-self`。独立复验入口和计分口径保持不变。
+- 此前未完成归因的一组初筛信号由 `next` 提示 `retest`。新建独立轮次，预先固定至少两组、每臂至少三轮，禁止按结果追加组数。强自复验信号在看板上标记为 `attest_self`，完成归因后可按 `promote_self` 的提示显式执行 `task promote <id> --allow-self`。独立复验入口和计分口径保持不变。
 - `attest` 与 `advance-baseline` 要求两个 rank 各自提供独立文件，路径相对于归因 JSON 所在目录，不允许目录外路径或重复引用同一文件。校验文件和摘要后仍须人工核对各卡的采集来源、调用次数与回退。
 
 ### 在本机基线上连续优化

@@ -150,7 +150,9 @@ def attribution(run, result, flag, rank_dir):
         files.add((file.stat().st_dev, file.stat().st_ino))
     if len(files) != 2:
         raise ValueError("需要两个独立的逐卡文件")
-    verdict, hit = assess_attribution(result, record, digest(run / "manifest.json"), flag, evidence_dir=base)
+    verdict, hit = assess_attribution(
+        result, record, digest(run / "manifest.json"), flag, evidence_dir=base, saved_verdict=saved["verdict"]
+    )
     if verdict != saved["verdict"]:
         raise ValueError("归因复算不一致")
     ranks = {}

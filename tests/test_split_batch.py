@@ -24,7 +24,7 @@ def measurement(run, *, mismatch=False, faster=False):
         "phase": "decode",
         "batch": 1,
         "rounds": 3,
-        "blocks": 5,
+        "blocks": 2,
         "noise_floor": 0.01,
         "primary": "tpot_s",
         "input_len": 32,
@@ -33,7 +33,7 @@ def measurement(run, *, mismatch=False, faster=False):
         "environment": {"commit": "1" * 40, "host_commit": "2" * 40, "source": "/private-machine"},
         "node": {"agent_id": "private-agent"},
         "baseline": catalog.switches(),
-        "order": schedule(5),
+        "order": schedule(2),
     }
     save(run / "plan.json", plan)
     save(
@@ -363,6 +363,11 @@ class SplitBatch(unittest.TestCase):
         record = sb.research_record(self.run, lab.validate_result)
         self.assertEqual(record["verdict"], "verified_faster")
         self.assertNotIn("private", str(record))
+        # A saved decision made with the old significance gate must not be upgraded.
+        (self.run / "attribution.json").write_text(
+            json.dumps({"evidence": proof, "verdict": "needs_retest"})
+        )
+        self.assertEqual(sb.research_record(self.run, lab.validate_result)["verdict"], "needs_retest")
         path.write_text("changed")
         with self.assertRaisesRegex(ValueError, "无效归因"):
             sb.research_record(self.run, lab.validate_result)

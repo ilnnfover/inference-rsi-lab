@@ -220,10 +220,12 @@ class MultiAgentSystem(unittest.TestCase):
 
     def _verification(self, sub, name, verdict="review_signal", hit=None, gain=0.1):
         files = {"candidate.patch": sub["patch_sha256"], "manifest.json": "a" * 64, "result.json": "b" * 64}
+        plan = hub.confirmation(sub["workload"])
         hub.record_verification(
             sub, verify_id=name, run_id=name, verifier={"node_id": "b", "agent_id": "verifier"},
-            plan=hub.confirmation(sub["workload"]),
-            result={"verdict": verdict, "sign_test_p": 0.03125, "gains": {"tpot_s": gain}},
+            plan=plan,
+            result={"verdict": verdict, "sign_test_p": 0.5 ** plan["blocks"],
+                    "block_gains": [gain] * plan["blocks"], "gains": {"tpot_s": gain}},
             manifest_sha256=files["manifest.json"], result_sha256=files["result.json"],
             evidence_digests={"files": files, "arm_jsonl": {"R0.jsonl": "c" * 64}},
             attribution_verdict=hit, attribution_sha256="e" * 64 if hit else None,
@@ -241,9 +243,9 @@ class MultiAgentSystem(unittest.TestCase):
     def _simulate(run, arm, plan, **kwargs):
         _write_arm(run / f"{arm}.jsonl", tpot=0.9 if candidate(arm) else 1.0, n=plan["rounds"])
 
-    def test_two_block_competition_confirms_with_five(self):
+    def test_one_block_screen_confirms_with_two(self):
         self._use_local_lab()
-        workload = {"batch": 1, "input_len": 32, "output_len": 2, "decode_steps": 1, "rounds": 3, "blocks": 2}
+        workload = {"batch": 1, "input_len": 32, "output_len": 2, "decode_steps": 1, "rounds": 3, "blocks": 1}
         hub.create_opportunity("a", title="a", phase="decode", observation="slow", target="ops/gdn.py",
                                hypothesis="fuse", falsifier="no improvement", workload=workload,
                                recommended_mode="competitive")
@@ -254,12 +256,35 @@ class MultiAgentSystem(unittest.TestCase):
                              approach="fuse", engine=self.seed_engine, pre_verify=True)
         with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", self._simulate):
             verification = lab.verify_submission("candidate", agent="other", run_name="confirm")
-        self.assertEqual(verification["sign_test_p"], 0.03125)
+        self.assertEqual(task["confirmation"]["blocks"], 2)
+        self.assertEqual(verification["sign_test_p"], 0.25)
+        self.assertEqual(len(verification["block_gains"]), 2)
+        self.assertEqual(len(lab.read(self.runs / "confirm/plan.json")["order"]), 12)
+        self.assertIsNone(verification["acceptance_passed"])
         self.assertNotEqual(sub["workload_sha256"], verification["workload_sha256"])
         self.assertEqual(hub.scenario(sub["workload"]), hub.scenario(verification["workload"]))
-        hub.attach_attribution("candidate", "confirm", "verified_faster", "d" * 64)
+        self.assertEqual(hub.compare_task(task["task_id"])["leaderboard"][0]["stage"], "attest")
+        with self.assertRaisesRegex(ValueError, "晋升门槛"):
+            hub.promote_submission("candidate")
+        run = self.runs / "confirm"
+        lab.attest(run, self._proofs(run, [sub["flag"]])[0])
         self.assertEqual(hub.compare_task(task["task_id"])["leaderboard"][0]["stage"], "promote")
         hub.promote_submission("candidate")
+        self.assertTrue(catalog.read("local")[0]["performance_verified"])
+
+    def test_old_screen_does_not_override_locked_confirmation(self):
+        self._use_local_lab()
+        sub = self._candidate("gdn", workload={"blocks": 2})
+        self._verification(sub, "old-screen", hit="verified_faster")
+        task = dict(hub.get_task("gdn"), workload_locked=True, workload=sub["workload"],
+                    workload_sha256=sub["workload_sha256"], confirmation={"blocks": 5})
+        records = hub.list_verifications(submission_id="gdn")
+        result = hub.evaluate_submission(sub, records, task)
+        self.assertEqual(result["stage"], "retest")
+        self.assertFalse(result["confirmed"])
+        self._verification(sub, "failed", verdict="regression")
+        records = hub.list_verifications(submission_id="gdn")
+        self.assertEqual(hub.evaluate_submission(sub, records, task)["stage"], "revise")
 
     def test_confirmation_is_frozen_separately_from_screen(self):
         self._use_local_lab()
@@ -1043,16 +1068,27 @@ class MultiAgentSystem(unittest.TestCase):
         hub.update_claim("solo", second["claim_id"], status="abandoned", note="new reason")
         self.assertEqual(hub.board()["tasks"][0]["last_release"]["note"], "new reason")
 
+    def test_one_block_with_valid_l4_is_still_a_screen(self):
+        self._use_local_lab()
+        task = hub.create_task("test", title="test", phase="decode")
+        self.assertEqual(task["workload"]["blocks"], 1)
+        run = self._make_dev_run("dev", self.seed_engine, "qwen35_test", "ops/gdn.py", "fuse",
+                                 "# qwen35_test", workload={"blocks": 1}, with_verified_result=True)
+        self.assertEqual(lab.validate_result(run)["verdict"], "review_signal")
+        lab.attest(run, self._proofs(run, ["qwen35_test"])[0])
+        self.assertEqual(lab.read(run / "attribution.json")["verdict"], "needs_retest")
+
     def test_unlocked_confirmation_rejects_invalid_overrides_before_allocating(self):
         self._use_local_lab()
         self._candidate("gdn")
         with patch.object(hub, "verification_lease") as lease, patch.object(node, "prepare_workspace") as prepare:
-            for option, value in (("--blocks", "2"), ("--rounds", "1")):
+            for option, value in (("--blocks", "1"), ("--rounds", "1")):
                 with self.assertRaises(ValueError):
                     lab._dispatch_hub(["verify-submission", "gdn", "--run", "bad", option, value])
             lease.assert_not_called()
             prepare.assert_not_called()
             self.assertFalse((self.runs / "bad").exists())
+        self.assertEqual(lab._preflight_verification("gdn", blocks=2)[4]["blocks"], 2)
         wl = lab._preflight_verification("gdn", blocks=6, rounds=9)[4]
         self.assertEqual((wl["blocks"], wl["rounds"]), (6, 9))
 
@@ -1253,7 +1289,7 @@ class MultiAgentSystem(unittest.TestCase):
 
     def test_single_self_promotion_upgrade_and_late_failure(self):
         self._use_local_lab()
-        sub = self._candidate("gdn")
+        sub = self._candidate("gdn", workload={"blocks": 1})
         with (
             patch.object(lab, "doctor", return_value={"extensions": {}}),
             patch.object(lab, "execute", self._simulate),
@@ -1427,7 +1463,8 @@ class MultiAgentSystem(unittest.TestCase):
         hub.create_task("other", title="other", mode="solo", phase="decode", target="__init__.py")
         hub.claim_task("other", author=node.identity(self.node_cfg))
         ws = node.prepare_workspace("other", pin, cfg=self.node_cfg, seed_repo=self.seed_engine)
-        self._make_dev_run("other", ws, "qwen35_other", "__init__.py", "other", "# qwen35_other\n")
+        self._make_dev_run("other", ws, "qwen35_other", "__init__.py", "other", "# qwen35_other\n",
+                           workload={"blocks": 1})
         cfg = ws / "vllm_ascend/ascend_config.py"
         cfg.write_text(config.read_text().replace("# insert here", "qwen35_other: bool = False"))
         other = lab.submit_run("other", task_id="other", submission_id="other", engine=ws, pre_verify=True)
@@ -1447,6 +1484,7 @@ class MultiAgentSystem(unittest.TestCase):
         with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", fake_execute):
             self.assertEqual(lab.combine(ids, "combo")["verdict"], "review_signal")
         run = self.runs / "combo"
+        self.assertEqual(lab.validate_result(run)["sign_test_p"], 0.25)
         evidence = self._proofs(run, flags)
         with self.assertRaisesRegex(ValueError, "confirm"):
             lab.advance_baseline(run, "next", evidence)
@@ -2232,7 +2270,8 @@ class MultiAgentSystem(unittest.TestCase):
                     run_id="vb",
                     verifier={"node_id": "srv-b", "agent_id": "v-b", "hardware_tag": "Ascend910B2"},
                     plan=dict(ver_plan, rounds=7),
-                    result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.04}, "sign_test_p": 0.03125, "mismatches": []},
+                    result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.04},
+                            "block_gains": [0.04] * 5, "sign_test_p": 0.03125, "mismatches": []},
                     manifest_sha256="b" * 64,
                     result_sha256="d" * 64,
                     evidence_digests=fake_ev(sub1, "b" * 64, "d" * 64),
@@ -2246,7 +2285,8 @@ class MultiAgentSystem(unittest.TestCase):
                 run_id="v1",
                 verifier={"node_id": "srv-b", "agent_id": "v-b", "hardware_tag": "Ascend910B2"},
                 plan=ver_plan,
-                result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.04}, "sign_test_p": 0.03125, "mismatches": []},
+                result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.04},
+                        "block_gains": [0.04] * 5, "sign_test_p": 0.03125, "mismatches": []},
                 manifest_sha256="b" * 64,
                 result_sha256="1" * 64,
                 evidence_digests=fake_ev(sub1, "b" * 64, "1" * 64),
@@ -2258,7 +2298,8 @@ class MultiAgentSystem(unittest.TestCase):
                 run_id="v2",
                 verifier={"node_id": "srv-a", "agent_id": "v-a", "hardware_tag": "Ascend910B2"},
                 plan=ver_plan,
-                result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.11}, "sign_test_p": 0.03125, "mismatches": []},
+                result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.11},
+                        "block_gains": [0.11] * 5, "sign_test_p": 0.03125, "mismatches": []},
                 manifest_sha256="c" * 64,
                 result_sha256="2" * 64,
                 evidence_digests=fake_ev(sub2, "c" * 64, "2" * 64),

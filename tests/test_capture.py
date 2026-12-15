@@ -120,6 +120,8 @@ class Capture(unittest.TestCase):
             for n in [128, 1024, 4096]:
                 plan = json.loads((Path(root) / f"d-kv{n}/plan.json").read_text())
                 self.assertEqual(plan["input_len"], n)
+                self.assertEqual(plan["blocks"], 1)
+                self.assertEqual(len(plan["order"]), 8)
                 self.assertEqual(plan["profile_rounds"], 1)
                 self.assertEqual(plan["decode_steps"], 32)
             with (

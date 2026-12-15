@@ -14,7 +14,9 @@ from pathlib import Path
 
 import catalog
 import node
-from evidence import assess_attribution, digest, positive, save, validate_files
+from evidence import (
+    MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, assess_attribution, confirmation_signal, digest, positive, save, validate_files,
+)
 
 ROOT = Path(__file__).resolve().parent
 HUB = ROOT / "hub"
@@ -122,13 +124,13 @@ def scenario(workload):
 
 def confirmation(workload, settings=None):
     wl = canonical_workload(workload)
-    wl["blocks"] = max(5, wl["blocks"])
+    wl["blocks"] = max(MIN_CONFIRM_BLOCKS, wl["blocks"])
     for key in ("blocks", "rounds", "noise_floor"):
         if (settings or {}).get(key) is not None:
             wl[key] = settings[key]
     wl = canonical_workload(wl)
-    if wl["blocks"] < 5:
-        raise ValueError("正式复验需预先指定至少 5 组 ABBA")
+    if wl["blocks"] < MIN_CONFIRM_BLOCKS:
+        raise ValueError(f"正式复验需预先指定至少 {MIN_CONFIRM_BLOCKS} 组 ABBA")
     return wl
 
 
@@ -343,7 +345,7 @@ def _build_workload(phase, workload, original=None):
         "decode_steps": None if actual == "prefill" else 32,
         "primary": "ttft_s" if actual == "prefill" else "tpot_s",
         "rounds": 7,
-        "blocks": 2,
+        "blocks": SCREEN_BLOCKS,
         "noise_floor": 0.01,
     }
     for source in (original, workload):
@@ -1446,6 +1448,8 @@ def record_verification(
             "noise_floor": plan["noise_floor"],
         }
     )
+    if wl["blocks"] < MIN_CONFIRM_BLOCKS:
+        raise ValueError(f"正式复验需预先指定至少 {MIN_CONFIRM_BLOCKS} 组 ABBA")
     assert_workload_matches(task, wl, context="独立验证", formal=True)
     if scenario(wl) != scenario(submission["workload"]):
         raise ValueError("复验场景与提交不一致")
@@ -1631,10 +1635,6 @@ def _failed(v):
             or v.get("attribution_verdict") in ("correctness_failed", "not_activated"))
 
 
-def _significant(v):
-    return v.get("sign_test_p") is not None and 0 <= v["sign_test_p"] <= 0.05
-
-
 def evaluate_submission(sub, records, task, *, allow_self=False):
     """One evidence gate for ranking, promotion, planning and attribution of credit."""
     assert_workload_matches(task, sub["workload"], context="提交")
@@ -1644,20 +1644,26 @@ def evaluate_submission(sub, records, task, *, allow_self=False):
     if _failed(sub.get("dev_result") or {}):
         failures.append("dev_result")
     independent = []
+    signals = []
     for v in records:
         validate_verification_record(v, sub)
         if scenario(v["workload"]) != scenario(sub["workload"]):
             raise ValueError("复验场景与提交不一致")
-        # A historical two-block screen still contributes negative evidence.
-        if v["workload"]["blocks"] >= 5 or v["workload_sha256"] != task.get("workload_sha256"):
+        # A historical screen may match the development plan but not the locked confirmation.
+        screen_only = (
+            task.get("workload_locked")
+            and v["workload_sha256"] == task["workload_sha256"]
+            and v["workload"] != confirmation(task["workload"], task.get("confirmation"))
+        )
+        if not screen_only:
             assert_workload_matches(task, v["workload"], context="独立验证", formal=True)
+            if confirmation_signal(v, v["workload"]["blocks"]):
+                signals.append(v)
         if _failed(v):
             failures.append(v["verify_id"])
         if v["independent"]:
             independent.append(v)
-    signals = [v for v in records if v["verdict"] == "review_signal"]
-    strong = [v for v in signals if _significant(v) and v["workload"]["blocks"] >= 5]
-    hits = [v for v in strong if v.get("attribution_verdict") == "verified_faster"]
+    hits = [v for v in signals if v.get("attribution_verdict") == "verified_faster"]
     confirmed = [v for v in hits if v["independent"]]
     self_confirmed = [v for v in hits if not v["independent"]]
     level = None
@@ -1668,11 +1674,11 @@ def evaluate_submission(sub, records, task, *, allow_self=False):
     else:
         if self_confirmed:
             level = "self"
-        if any(v["independent"] and not v.get("attribution_verdict") for v in strong):
+        if any(v["independent"] and not v.get("attribution_verdict") for v in signals):
             stage = "attest"
         elif self_confirmed:
             stage = "self_verified" if task.get("promoted_submission") == sub["submission_id"] else "promote_self"
-        elif any(not v.get("attribution_verdict") for v in strong):
+        elif any(not v.get("attribution_verdict") for v in signals):
             stage = "attest_self"
         else:
             stage = "retest" if independent else "verify"
@@ -1720,9 +1726,8 @@ def promote_submission(
     reg = Path(registry_dir) if registry_dir else catalog.REGISTRY
     sub, task, passing, _ = promotion_evidence(submission_id, base, allow_self=allow_self, require_l4=require_l4)
     hits = [v for v in passing if v.get("attribution_verdict") == "verified_faster"]
-    confirmed = [v for v in hits if _significant(v) and v["workload"]["blocks"] >= 5]
-    independent = any(v["independent"] for v in confirmed)
-    level = "independent" if independent else "self" if confirmed else "screen"
+    independent = any(v["independent"] for v in hits)
+    level = "independent" if independent else "self" if hits else "screen"
     local_path = reg / "local.json"
     local_items = _read_json(local_path) if local_path.is_file() else []
     item_id = sub["submission_id"]
@@ -1824,7 +1829,7 @@ def _extract_run_evidence(run_dir):
                 "decode_steps": plan.get("decode_steps"),
                 "primary": plan.get("primary") or ("ttft_s" if plan["phase"] == "prefill" else "tpot_s"),
                 "rounds": plan.get("rounds", 7),
-                "blocks": plan.get("blocks", 2),
+                "blocks": plan.get("blocks", SCREEN_BLOCKS),
                 "noise_floor": plan.get("noise_floor", 0.01),
             }
     if (run / "profile.json").is_file():
@@ -2337,7 +2342,9 @@ def _local_attribution(run, result):
     manifest = _read_json(run / "manifest.json")
     validate_files(run, {"change.json": manifest["change.json"]})
     flag = _read_json(run / "change.json")["flag"]
-    verdict, hit = assess_attribution(result, saved["evidence"], digest(run / "manifest.json"), flag)
+    verdict, hit = assess_attribution(
+        result, saved["evidence"], digest(run / "manifest.json"), flag, saved_verdict=saved["verdict"]
+    )
     if verdict != saved["verdict"]:
         raise ValueError("本机归因判定不一致")
     return verdict, hit

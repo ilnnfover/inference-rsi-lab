@@ -118,6 +118,13 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.campaign(ttft=1.2)["verdict"], "regression")
         self.assertEqual(self.campaign(rate=102, tpot=0.98)["verdict"], "review_signal")
 
+    def test_two_blocks_reject_one_reversed_pair_despite_positive_median(self):
+        self.campaign()
+        self.arm(self.run / "01-1-B1.jsonl", tpot=1.02)
+        result = evaluate(self.run, self.plan)
+        self.assertGreater(result["gains"]["tpot_s"], result["noise"]["tpot_s"])
+        self.assertEqual(result["verdict"], "needs_retest")
+
     def test_abba_order_and_instability(self):
         self.assertEqual(
             schedule(1), ["R0", "AA0", "AA1", "R1", "00-0-B0", "00-0-B1", "00-1-B1", "00-1-B0"]
