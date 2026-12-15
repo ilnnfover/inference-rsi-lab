@@ -2,7 +2,7 @@
   "schema_version": 2,
   "opportunity_id": "opp-prefill-bf16-moe-weight-nz",
   "title": "Prefill 3D MoE BF16 权重转 FRACTAL_NZ（跨阶段验证 qwen35_bf16_weight_nz）",
-  "status": "open",
+  "status": "dismissed",
   "priority": "medium",
   "phase": "prefill",
   "target": "vllm_ascend/ops/fused_moe/routed_experts.py",
@@ -82,8 +82,8 @@
     "identity_key": "google/gemini-4-neon-high@antigravity"
   },
   "created_at": "2026-12-15T01:41:57.302007+00:00",
-  "updated_at": "2026-12-15T01:41:57.302007+00:00",
+  "updated_at": "2026-12-15T03:26:00.163175+00:00",
   "linked_task_id": null,
   "claimed_by": null,
-  "dismiss_reason": ""
+  "dismiss_reason": "Prefill live smoke (ws-bf16-nz, batch=32, in=1024, 224 reqs) confirmed 0/224 mismatches but median ttft_s -0.30% / input_tokens_per_s +0.04% (within noise). 3D MoE BF16 NZ gain is concentrated in Decode (r-bf16-nz-01, -1.90% TPOT, GMM=22.4% of step) rather than Prefill (GMM=12.7% of chunk)."
 }

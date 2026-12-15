@@ -107,6 +107,7 @@ class Capture(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as root,
             patch.object(lab, "RUNS", Path(root)),
+            patch.dict(lab.NODE_CFG, locks_dir=Path(root) / ".locks"),
             patch.object(lab, "execute") as execute,
             patch.object(lab, "handoff"),
             patch.object(lab, "snapshot", return_value={}),

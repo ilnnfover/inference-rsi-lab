@@ -1,0 +1,134 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import lab
+from tools.startup import report
+from tools.storage_probe import check_copy, costs, probe
+
+
+class Startup(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_nested_and_incomplete(self):
+        root = self.root
+        lab.save(root / "plan.json", {"order": ["R0", "AA0", "AA1", "R1", "00-0-B0"], "rounds": 7})
+        for arm in ("profile", "export", "R0", "AA0"):
+            lab.save(root / f"{arm}.command.json", {
+                "start": f"2026-01-01T00:{'05:03' if arm == 'AA0' else '00:00'}+00:00",
+                "end": f"2026-01-01T00:{'10:03' if arm == 'AA0' else '05:00'}+00:00",
+                "process_s": 300, "exit_code": 0,
+            })
+            lab.save(root / f"{arm}.timing.json", dict(
+                engine_init_s=240, warmup_s=3, measurement_s=12, rounds=1 if arm == "AA0" else 7,
+            ))
+            (root / f"{arm}.log").write_text(
+                "Loading weights took 68.12 seconds\nLoading weights took 72.82 seconds\n"
+                "Model loading took 32 GiB memory and 77.14 seconds\n"
+                "Model runner load_model total time: 78.12 seconds\n"
+                "torch.compile takes 55.0 s in total\n"
+                "No available shared memory broadcast block found in 60 seconds\n"
+                "Graph capturing finished in 16 secs, took 1.09 GiB\n"
+                "init engine (profile, create kv cache, warmup model) took 60.20 seconds\n"
+            )
+        lab.save(root / "AA1.command.json", {"exit_code": 1, "process_s": 60})
+        (root / "R1.log").touch()
+        (root / "R1.timing.json").write_text("{")
+        before = lab.evidence_files(root)
+        output = report(root)
+        self.assertEqual(lab.evidence_files(root), before)
+        a, b, c, d = output["arms"]
+        self.assertEqual([a["weights_s"], a["load_model_s"], a["compile_s"], a["capture_s"],
+                          a["init_engine_log_s"]], [72.82, 78.12, 55, 16, 60.2])
+        self.assertTrue(a["broadcast_warning"])
+        self.assertEqual(a["outside_worker_timers_s"], 45)
+        self.assertEqual(b["gap_s"], 3)
+        self.assertEqual([b["status"], c["status"], d["status"]], ["early_stop", "failed", "incomplete"])
+        self.assertEqual(output["unobserved"], ["00-0-B0"])
+        self.assertEqual(output["complete_arm_stats"]["weights_s"]["n"], 1)
+        self.assertEqual(output["observed_process_card_min"], 22)
+        self.assertIsNone(d["weights_s"])
+
+    def test_resident_screen_estimate_requires_complete_pair(self):
+        order = ["R0", "00-0-B1"]
+        workloads = [{"phase": "prefill"}, {"phase": "decode"}]
+        lab.save(self.root / "plan.json", {
+            "quick": True, "screen_workloads": workloads, "order": order, "rounds": 14,
+        })
+        for arm in order:
+            lab.save(self.root / f"{arm}.command.json", {"process_s": 300, "exit_code": 0})
+            lab.save(self.root / f"{arm}.timing.json", {
+                "rounds": 14, "engine_init_s": 240, "warmup_s": 5, "measurement_s": 30,
+            })
+            result = report(self.root)
+            self.assertEqual(result["workload"], workloads)
+            self.assertEqual(result["resident_screen"]["estimated_avoided_init_s"], None if arm == "R0" else 480)
+
+    def test_copy(self):
+        a, b = self.root / "a", self.root / "b"
+        for folder in (a, b):
+            folder.mkdir()
+            for name in ("config.json", "tokenizer.json", "chat_template.jinja", "a.safetensors"):
+                (folder / name).write_bytes(b"ok")
+        self.assertEqual(check_copy(a, b), 8)
+        with patch("tools.storage_probe.mount_id", side_effect=[1, 2]), self.assertRaisesRegex(ValueError, "落盘"):
+            check_copy(a, b)
+        shard = b / "a.safetensors"
+        shard.write_bytes(b"no")
+        with self.assertRaisesRegex(ValueError, "校验"):
+            check_copy(a, b)
+        shard.unlink()
+        shard.symlink_to(a / shard.name)
+        with self.assertRaisesRegex(ValueError, "落盘"):
+            check_copy(a, b)
+
+    def test_storage_cost(self):
+        def rows(a, b):
+            return [{"storage": k, "process_s": v} for k, times in (("source", a), ("local", b)) for v in times]
+        self.assertEqual(costs(rows([105, 90, 90], [80, 80, 80]), 50)["estimated_break_even_starts"], 4)
+        self.assertIsNone(costs(rows([105, 80], [80, 81]), 50)["estimated_break_even_starts"])
+
+    @unittest.skipUnless(Path("/dev/shm").is_dir(), "requires tmpfs for a second filesystem")
+    def test_probe(self):
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as tmp:
+            local = Path(tmp)
+            if local.stat().st_dev == self.root.stat().st_dev:
+                self.skipTest("need separate filesystems")
+            for folder in (self.root, local):
+                for name in ("config.json", "tokenizer.json", "chat_template.jinja", "a.safetensors"):
+                    (folder / name).write_bytes(b"ok")
+            run = self.root / "original"
+            run.mkdir()
+            lab.save(run / "plan.json", dict(
+                mode="live", devices="0,1", rounds=3, batch=1, input_len=32, output_len=1,
+                engine={"model": str(self.root), "tensor_parallel_size": 2}, environment={"weights_stat": {}},
+            ))
+
+            def execute(folder, arm, plan, *, source):
+                self.assertEqual(arm, "R0")
+                owner = {"run": folder.name, "sweep": plan.get("sweep")}
+                with lab.node.acquire_devices(["0", "1"], owner, lab.NODE_CFG["locks_dir"]):
+                    self.assertEqual(len(lab.node._HELD_LOCKS), 2)
+                lab.save(folder / "R0.command.json", dict(process_s=7, exit_code=0))
+                lab.save(folder / "R0.timing.json", dict(engine_init_s=4, warmup_s=1, measurement_s=1, rounds=3))
+                with (folder / "R0.jsonl").open("w") as out:
+                    for i in range(3):
+                        print(json.dumps(dict(round=i, prompt_sha256="x", batch=1, output_tokens_per_s=1,
+                                              requests=[dict(tokens=[1], ttft_s=1)])), file=out)
+
+            with (
+                patch.object(lab, "snapshot", return_value={"weights_stat": {}}),
+                patch.object(lab, "reference_source"),
+                patch.object(lab, "execute", execute),
+                patch.dict(lab.NODE_CFG, locks_dir=self.root / "locks"),
+            ):
+                probe(run, local, 10, 3)
+            result = lab.read(next(self.root.glob(".storage/*/storage.json")))
+            self.assertEqual([r["storage"] for r in result["rows"]],
+                             ["source", "local", "local", "source", "source", "local"])
+            self.assertEqual(list(run.iterdir()), [run / "plan.json"])

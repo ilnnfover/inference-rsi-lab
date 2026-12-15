@@ -109,6 +109,35 @@ cat runs/d01/lesson.md
 
 verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。失败记录见 failures.jsonl。已开始计时的编号不可重跑。
 
+### 可选的双臂预筛
+
+完成 check 和数值测试后，可先执行 `python lab.py verify d01 --quick`，需要工作区时沿用
+`--workspace`。每次在同一组卡上独立启动干净的 R0 和开启补丁的首个 B1，沿用原负载、
+轮数（默认 7）、输入和设备锁。每次输出到新的 `runs/.quick/d01/trial-*/`，失败日志也留在这里。
+
+`quick.json` 中 `gain_vs_R0` 是主指标的配对中位增益（0.02 表示快 2%），包含补丁本身的影响。
+token 不一致会提前停止，此时增益为空。单对结果只能帮助排错和排序，不能据此永久淘汰候选。
+需要结论时用同一编号重新执行普通 `verify`，完整重测所有臂。预筛不生成正式清单、能力记录或验收证据。
+
+评估预筛是否省卡时，统计整批候选的预筛、失败早停和完整复验，包括对低收益候选的抽查。
+`pair_card_minutes` 只覆盖两臂及臂间检查。若所有候选都进入完整复验，预筛会额外消耗两次启动。
+
+### 同一补丁的多负载预筛
+
+已提交的同一补丁如果需要在多个负载上预筛，可以让每个进程顺序完成整组负载。以两个阶段为例，分别预筛要启动四次，合并后只启动两次。先查看本地看板的待复验分组，再按希望的执行顺序指定同一组里的提交编号。
+
+```bash
+python -m tools.quick_submissions --list
+python -m tools.quick_submissions --devices 0,1 \
+  coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-pre-01 \
+  coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-dec-02
+```
+
+- 工具复核提交绑定、基线、开关、补丁 SHA256 和数值测试声明。只接受同一基线、相同开关和完全相同的补丁。使用隔离工作区，全程持有本机 TP2 锁。不会认领共享复验任务或写入 Hub。
+- 干净 R0 和开启补丁的 B1 各自只创建一次引擎，两者的进程和编译缓存独立。进程内复用权重、编译结果和图，不在运行中切换开关。每个负载保留原批量、长度和轮次，单独预热、记录请求和计时。关闭前缀缓存，转换负载前要求 KV 块可释放，失败即停止。
+- 输出目录为 `runs/.quick/submissions/trial-*/`。按参数顺序从 `0/` 开始分存逐轮 JSONL，`quick.json` 按负载分别报告主指标和逐请求 token 分歧。有分歧的负载提前结束且增益为空。重复使用引擎可能引入顺序效应，单对结果仅供排错与排序。正式独立复验仍需对每份提交分别执行完整 `verify-submission`。
+- 对输出目录运行 `python -m tools.startup <目录>`。完整两臂的 `estimated_avoided_init_s` 按两次实测引擎初始化耗时之和乘以负载数减一估算，假定分开启动的初始化成本相同。该估算不含导入和退出开销，实际双卡占用参考 `quick.json` 中的 `pair_card_minutes`。中断或轮次不全时不估算。
+
 ### 在本机恢复实验和复盘
 
 ```bash
@@ -119,9 +148,47 @@ python lab.py learn d01 --draft
 
 `next` 只读列出本地轮次、阶段、建议命令、是否需要 NPU 和判断依据。省略编号会列出所有候选。设备状态根据锁文件和本机进程判断，实际执行时重新抢锁。若 `verify` 抢锁失败，可用原编号重试，已有日志保留。计时已开始且中断时保留证据，使用新编号重采。
 
-`learn --draft` 将已有结果、失败日志或归因中的现象整理到 `runs/.drafts/<编号>.json`。重复执行返回同一文件，保留手工编辑。草稿只记录证据位置和简短现象，环境错误与候选表现分开。人工补充原因、适用和重试条件。有完整可复算结果时，可按下文的 `learn --rule` 另行确认复盘建议。
+`learn --draft` 将已有结果、失败日志或归因中的现象整理到 `runs/.drafts/<编号>.json`。重复执行返回同一文件，保留手工编辑。草稿记录证据位置和简短现象，环境错误与候选表现分开。人工补充原因、适用和重试条件。有完整可复算结果时，可按下文的 `learn --rule` 另行确认复盘建议。
 
 每个计时进程的 `<arm>.timing.json` 记录引擎构造、预热和实际请求批次耗时（秒）及完成轮数。`<arm>.command.json` 的 `process_s` 记录启动脚本到进程退出的总时长，包含上述耗时。对同一负载比较双卡成本时可汇总各臂进程秒数乘 2，另计进程之间的锁占用时间。提前停止的实验只统计实际执行的臂和轮次。
+
+#### 可选的历史决策和研发改进
+
+诊断和机会发现提示存在历史引用时，旁边的 `*.history_refs.json` 保存当时的来源和摘要。
+`learn d01 --draft` 按提示哈希提取来源，同一来源只填一次。可以在决策时先记原因，
+复盘时再填写结果。旧实验没有引用文件也可复盘，已有草稿保持原样。没有需要记录的内容时跳过即可。
+重试机会发现时保留被替换的提示。保存决策时按草稿中的 `prompts` 和 `history_sha256` 校验原始提示及快照，
+请保留这两个字段。原件缺失或内容变化时会停止保存。
+
+- `history_refs` 中只填写实际考虑过的条目。选 `adopted`、`modified`、`ignored` 或 `retried`，
+  填写 `reason`，重试还需填写 `changed`。复盘时用 `supported`、`neutral`、`misleading` 或
+  `inconclusive` 描述影响。空结果表示待定。缺少实机结果时按证据不足记录。
+- `improvement` 可空，每轮最多一项。类型为 `tool`、`workflow` 或 `rule`。
+  阶段可选 `proposed`、`implemented`、`tested`、`pending_validation`、`failed`、`withdrawn`。
+  实施后补 `change_ref`，测试后填 `test`。仅检查通过时用 tested 或 pending_validation。
+
+以下为[阶段错配修复](.agents/skills/ascend-inference-loop/references/workload-phase.md)的离线复盘示例。
+
+```json
+{
+  "type": "tool", "problem": "机会阶段与继承的计划不一致", "condition": "跨阶段发布机会",
+  "proposal": "发布及认领前核对阶段", "validation": "检查混合发布回滚和旧数据认领",
+  "stage": "tested", "change_ref": "2bb9b25", "test": "test_workload_phase_checked_before_claim 通过",
+  "followups": []
+}
+```
+
+后续自然遇到同类任务时，可向 followups 追加 `{"run":"d02","condition":"跨阶段发布机会","observation":"记录具体观察","outcome":"inconclusive"}`。
+结果可选 effective、neutral、regressed 或 inconclusive。用同样的 condition 描述相同问题，
+只在确认后续任务实际使用过该改动时给出有效或退化判断。脚本核对时间、硬件、版本、模型和负载，
+不根据单次性能增益推断工具效果。
+
+核对文本已脱敏后运行 `python lab.py learn d01 --save-review`。命令只将已填决策、改进和证据引用写入
+当前 Hub 的一条 decision 笔记，重复保存更新该条记录。默认作者是当前 Agent，可用 `--agent` 指定。
+本机私有实验沿用 `local <父工作区>` 前缀。确认后按 AGENTS.md 提交笔记，工具改动与候选补丁分开提交。
+新实验创建目录时写入 `scope.json`，即使生成计划前失败也能识别父工作区。旧实验按计划判断归属，
+无法确认归属时只能保留本地草稿。
+这条命令不发布推理规则，不修改实验或验收结论。要共享诊断建议仍使用 `learn --rule`。
 
 ### 关闭路径与无补丁源码的对照
 
@@ -454,3 +521,32 @@ python lab.py local v1 advance-baseline combined2 --workspace v2 --confirm --evi
 ```
 
 两次归因各自准备当轮绑定的双卡材料。确认推进后使用 `local v2`，`v1` 的提交、启用项和开发工作树均保留。若要从 `v1` 重新采集，先保存自己的候选修改并恢复干净工作树。用 `local v1 board` 查该轮任务，用 `next <run>` 查看恢复命令。该模式不推送认领、不使用远端复验租约、不支持共享版本发布。原始基线和已发布的共享版本继续走原流程。
+
+## 启动耗时和权重位置对照
+
+在仓库根目录用 `python -m tools.startup runs/d01 runs/d02` 只读分析已有对照日志。
+不启动引擎，不需要 NPU。按计划顺序逐臂列出数据，排除 profile、export。双 rank 的相同
+阶段取最大值，广播告警只标记。统计仅含完整臂，失败和早停仍计入已知的进程双卡分钟。
+`gap_s` 是相邻命令的间隔，未计入进程时长。锁卡还包含校验和命令之间的时间。
+
+- `engine_init_s` 覆盖引擎创建。日志中的权重、编译、图捕获和 init engine 可能重叠，
+  不应相加。日志 warmup 和 worker 的预热请求分别列出。缺少记录时返回 null。
+- `outside_worker_timers_s` 是进程总时长扣除引擎创建、预热请求和测量后的余量，
+  包含导入、清理等。新版另列 worker 进入 run 到创建引擎的时间和 shutdown 调用耗时，
+  两者也在余量内。新旧 worker 指纹不同，请先完成手头的验证再更新。
+
+**可选的 NFS4 与本地 NVMe 对照**。先用 `findmnt -T` 核对两端挂载与可用空间。手动把同一版本
+模型复制到新的本地目录，展开软链接，记录耗时。保持源目录只读。用当前版本采集的 TP2
+实机计划运行下例，替换路径和复制秒数。需要工作区时加 `--workspace`。
+
+```bash
+python -m tools.storage_probe runs/d01 /mnt/nvme/qwen-copy --copy-s 80 --pairs 3
+```
+
+先在锁卡前核对配置、索引、分片大小和 SHA256，再用同一份干净代码交替次序跑三对 R0
+（默认共六次启动），逐请求比对 token。日志和结果在 `runs/.storage/<编号>-*/`。
+校验会预热页缓存，首次仅指校验后第一次启动。记录当时的缓存和负载状态，不清整机缓存。
+`storage.json` 单列首次差值，后续按两组进程耗时的中位数之差估算摊平复制和校验所需启动次数。
+null 表示按该估算无法回本。卡时和墙钟分开看，手动复制期间若占卡另计。
+只有重复对照稳定节省时，才考虑在**新的**采集前设置 `RSI_MODEL_PATH` 指向副本。
+模型更新后重新校验，取消环境变量可恢复原路径。不要在一次 A/B 内切换模型目录。

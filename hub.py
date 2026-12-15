@@ -2686,6 +2686,7 @@ def add_note(
     evidence_refs=None,
     author=None,
     hub_root=None,
+    rsi=None,
 ):
     base = ensure_layout(hub_root)
     nid = node.sanitize_id(note_id, "note_id")
@@ -2713,6 +2714,8 @@ def add_note(
         "author": author or node.identity(),
         "created_at": node.utc_now(),
     }
+    if rsi is not None:
+        record["rsi"] = rsi
     save(path, record)
     return record
 

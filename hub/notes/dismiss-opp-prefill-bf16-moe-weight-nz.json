@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "note_id": "dismiss-opp-prefill-bf16-moe-weight-nz",
+  "kind": "dead_end",
+  "phase": "prefill",
+  "target": "vllm_ascend/ops/fused_moe/routed_experts.py",
+  "task_id": "",
+  "run_id": "",
+  "title": "[Dismissed] Prefill 3D MoE BF16 权重转 FRACTAL_NZ（跨阶段验证 qwen35_bf16_weight_nz）",
+  "body": "Prefill live smoke (ws-bf16-nz, batch=32, in=1024, 224 reqs) confirmed 0/224 mismatches but median ttft_s -0.30% / input_tokens_per_s +0.04% (within noise). 3D MoE BF16 NZ gain is concentrated in Decode (r-bf16-nz-01, -1.90% TPOT, GMM=22.4% of step) rather than Prefill (GMM=12.7% of chunk).",
+  "tags": [
+    "bf16",
+    "dismissed-opportunity",
+    "fractal-nz",
+    "moe",
+    "prefill",
+    "qwen35",
+    "wave4"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-15T03:26:00.164474+00:00"
+}

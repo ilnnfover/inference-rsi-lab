@@ -12,10 +12,15 @@ if [[ "$2" != export ]]; then
     # Isolate vLLM torch.compile cache per arm so repeated runs on the same
     # workspace do not load stale dynamo graphs with missing Triton kernel_idx
     # entries in kernel_side_table.id_to_kernel (seen in r-gdn-pre-01 AA0).
-    arm_cache="$(mktemp -d "${TMPDIR:-/tmp}/vllm-arm-cache-XXXXXX")"
-    trap 'rm -rf "$arm_cache"' EXIT
-    export VLLM_CACHE_ROOT="$arm_cache"
-    python -u "$root/worker.py" "$@"
+    if [[ $# == 4 && "$3" == --cache-probe && "$2" =~ ^[0-9]+-[01]-B[01]$ && -d "$4" ]]; then
+        export VLLM_CACHE_ROOT="$4"
+        echo "probe VLLM_CACHE_ROOT=$VLLM_CACHE_ROOT"
+    else
+        arm_cache="$(mktemp -d "${TMPDIR:-/tmp}/vllm-arm-cache-XXXXXX")"
+        trap 'rm -rf "$arm_cache"' EXIT
+        export VLLM_CACHE_ROOT="$arm_cache"
+    fi
+    python -u "$root/worker.py" "$1" "$2"
     exit $?
 fi
 # Export both ranks synchronously outside the daemon workers before handoff.
