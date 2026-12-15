@@ -175,13 +175,13 @@ def results(folder, plan, references=None):
     return rows
 
 
-def text_check(control, baseline):
+def compare_control(control, baseline, variant):
     rows = []
     for i, wl in enumerate(baseline.workloads):
         pair = compare_files(control.folder / str(i) / "R0.jsonl", baseline.folder / str(i) / "R0.jsonl", wl)
         rows.append({"phase": wl["phase"], "requests": pair["requests"], "mismatches": pair["mismatches"]})
     costs = {}
-    for name, trial in (("default", control), ("text_only", baseline)):
+    for name, trial in (("default", control), (variant, baseline)):
         costs[name] = {
             "process_s": lab.read(trial.folder / "R0.command.json")["process_s"],
             "engine_init_s": lab.read(trial.folder / "R0.timing.json")["engine_init_s"],
@@ -223,10 +223,12 @@ def measure(folder, groups, baseline, control, clean, shared):
         frozen[seed.relative_to(folder).as_posix()] = seed_sha
         lab.validate_files(folder, frozen)
     if control:
-        comparison = text_check(control, baseline)
-        lab.save(folder / "text_check.json", comparison)
+        check_cache = control.plan.get("quick_compile_cache") is True
+        comparison = compare_control(control, baseline, "no_compile_cache" if check_cache else "text_only")
+        lab.save(folder / ("compile_cache_check.json" if check_cache else "text_check.json"), comparison)
         if not comparison["tokens_match"]:
-            raise ValueError("纯文本基线与默认输出不一致，停止预筛")
+            name = "关闭编译缓存后的基线" if check_cache else "纯文本基线"
+            raise ValueError(f"{name}与默认输出不一致，停止预筛")
     refs = None
     if shared:
         refs = {lab.hub.workload_sha256(w): baseline.folder / str(i) for i, w in enumerate(baseline.workloads)}
@@ -250,7 +252,11 @@ def measure(folder, groups, baseline, control, clean, shared):
     return rows, wall
 
 
-def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reuse_model_info=False):
+def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reuse_model_info=False,
+           compile_cache=None, lazy_weights=False):
+    check_cache = compile_cache == "check"
+    if compile_cache not in (None, "off", "check") or (check_cache and check_text):
+        raise ValueError("一次只对照一项启动设置，编译缓存对照可与 --text-only 组合")
     device_ids = lab._parse_tp2_devices(devices)
     batches, pin = load_groups(ids, shared)
     cfg = lab.NODE_CFG
@@ -263,6 +269,10 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
     default_engine = lab.engine_config()
     if default_engine["enable_prefix_caching"]:
         raise ValueError("复用引擎预筛需要禁用前缀缓存")
+    if lazy_weights:
+        if default_engine.get("safetensors_load_strategy") or default_engine.get("model_loader_extra_config"):
+            raise ValueError("按需读取需要默认的 Safetensors 加载配置")
+        default_engine = dict(default_engine, safetensors_load_strategy="lazy")
     common = {
         "mode": "live", "quick": True, "node": lab.node.identity(cfg), "devices": devices,
         "engine": dict(default_engine, language_model_only=True) if text_only or check_text else default_engine,
@@ -272,6 +282,8 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
     }
     if reuse_model_info:
         common["reuse_model_info"] = True
+    if compile_cache:
+        common["quick_compile_cache"] = False
     with lab.record_failure(folder, "quick-submissions"), ExitStack() as stack:
         groups = []
         for index, (subs, path) in enumerate(batches):
@@ -289,13 +301,18 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
                     unique[lab.hub.workload_sha256(wl)] = lab.hub.canonical_workload(wl)
             baseline = reference(folder / "baseline", common, clean, list(unique.values()), ["R0", "R1"])
             lab.save(folder / "batch.json", {
-                "groups": [g.folder.name for g in groups], "reference": "baseline", "text_check": check_text,
+                "groups": [g.folder.name for g in groups], "reference": "baseline",
+                "text_check": check_text, "compile_cache_check": check_cache,
                 "order": ["R0", *(g.folder.name for g in groups), "R1"],
             })
         control = None
-        if check_text:
-            control = reference(folder / "default", dict(common, engine=default_engine, reuse_model_info=False),
-                                clean, baseline.workloads, ["R0"])
+        if check_text or check_cache:
+            settings = dict(common, reuse_model_info=False)
+            if check_text:
+                settings["engine"] = default_engine
+            else:
+                settings["quick_compile_cache"] = True
+            control = reference(folder / "default", settings, clean, baseline.workloads, ["R0"])
         for group in groups:
             expected = dict(baseline.plan["environment"], source=str(group.engine))
             if group.plan["environment"] != expected:
@@ -307,7 +324,7 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
             occupied = time.monotonic() - start
     summary = {
         "scope": "quick_screen", "acceptance_passed": None, "workloads": rows,
-        "engine_starts": len(groups) + 1 + int(shared) + int(check_text),
+        "engine_starts": len(groups) + 1 + int(shared) + int(control is not None),
         "separate_quick_starts": 2 * len(ids), "grouped_starts": 2 * len(groups),
         "text_only": text_only or check_text, "shared_baseline": shared,
         "pair_wall_s": wall, "pair_card_minutes": wall / 30, "total_wall_s": occupied,
@@ -315,6 +332,10 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
     }
     if reuse_model_info:
         summary["model_info_eligible"] = [g.folder.name for g in groups if g.plan["reuse_model_info"]]
+    if compile_cache:
+        summary.update(quick_compile_cache=False, compile_cache_check=check_cache)
+    if lazy_weights:
+        summary["safetensors_load_strategy"] = "lazy"
     lab.save(folder / "quick.json", summary)
     print(json.dumps(summary, indent=2))
     return folder
@@ -327,17 +348,26 @@ if __name__ == "__main__":
     parser.add_argument("--list", action="store_true", help="list pending groups without using NPUs")
     parser.add_argument("--shared-baseline", action="store_true", help="share clean R0/R1 across patch groups")
     parser.add_argument("--reuse-model-info", action="store_true", help="seed eligible engines with clean R0 model info")
+    parser.add_argument("--lazy-weights", action="store_true", help="skip automatic safetensors prefetch on warm storage")
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument("--no-compile-cache", dest="compile_cache", action="store_const", const="off",
+                       help="keep AOT compilation and skip vLLM compile cache reads and writes")
+    cache.add_argument("--check-compile-cache", dest="compile_cache", action="store_const", const="check",
+                       help="compare a cache-enabled R0 with a cache-disabled R0, then screen without the cache")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--text-only", action="store_true", help="disable multimodal inputs in all Quick engines")
     mode.add_argument("--check-text-only", action="store_true", help="compare default and text-only R0 before screening")
     args = parser.parse_args()
     if args.list:
         if (args.submissions or args.devices or args.text_only or args.check_text_only
-                or args.shared_baseline or args.reuse_model_info):
+                or args.shared_baseline or args.reuse_model_info or args.compile_cache or args.lazy_weights):
             parser.error("--list 仅列出待预筛分组")
         print(json.dumps(pending_groups(), indent=2))
+    elif args.check_text_only and args.compile_cache == "check":
+        parser.error("一次只对照一项启动设置，编译缓存对照可与 --text-only 组合")
     elif not args.submissions or not args.devices:
         parser.error("预筛需要提交编号和 --devices")
     else:
         screen(args.submissions, args.devices, shared=args.shared_baseline,
-               text_only=args.text_only, check_text=args.check_text_only, reuse_model_info=args.reuse_model_info)
+               text_only=args.text_only, check_text=args.check_text_only, reuse_model_info=args.reuse_model_info,
+               compile_cache=args.compile_cache, lazy_weights=args.lazy_weights)
