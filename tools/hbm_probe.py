@@ -99,24 +99,61 @@ def check_rank(rank, abort_first, timeout):
             "free_after": npu.mem_get_info()[0]}
 
 
-def holder(devices, abort_first, timeout):
+def check_release(rank, timeout):
+    """Observe both reader exit modes before the same holder exits."""
+    npu = runtime(rank).npu
+
+    def snapshot():
+        npu.synchronize()
+        return {"allocated": npu.memory_allocated(rank), "reserved": npu.memory_reserved(rank)}
+
+    def collect():
+        gc.collect()
+        npu.ipc_collect()
+        npu.empty_cache()
+        return snapshot()
+
+    records = []
+    for abort in (False, True):
+        before = collect()
+        npu.reset_peak_memory_stats()
+        result = check_rank(rank, abort, timeout)
+        after = snapshot()
+        peak = npu.max_memory_allocated(rank)
+        cleaned = collect()
+        time.sleep(2)
+        later = collect()
+        records.append(dict(result, abort=abort, before=before, peak=peak, after=after,
+                            ipc_collect=cleaned, after_2s=later,
+                            allocated_delta_bytes=later["allocated"] - before["allocated"]))
+    return {"rank": rank, "records": records}
+
+
+def holder(devices, abort_first, timeout, audit_release=False):
     # The lock holder never initializes an NPU. Wait for this process to exit
     # before unlocking so even an IPC failure tears down the owner context.
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = devices
     for rank in range(2):
-        print(json.dumps(check_rank(rank, abort_first, timeout)), flush=True)
+        result = check_release(rank, timeout) if audit_release else check_rank(rank, abort_first, timeout)
+        print(json.dumps(result), flush=True)
 
 
-def probe(devices, abort_first, timeout):
+def probe(devices, abort_first, timeout, *, audit_release=False):
     ids = lab._parse_tp2_devices(devices)
+    if abort_first and audit_release:
+        raise ValueError("回收对照已经包含异常退出")
     if not 1 <= timeout <= 600:
         raise ValueError("每步等待时间应为 1 至 600 秒")
     cfg = lab.NODE_CFG
     owner = {"run": "hbm-probe", "stage": "ipc", "node_id": cfg["node_id"], "agent_id": cfg["agent_id"]}
     with lab.node.acquire_devices(ids, owner, cfg["locks_dir"]):
         versions = {p: importlib.metadata.version(p) for p in ("torch", "torch-npu")}
-        print(json.dumps({"versions": versions, "devices": ids, "abort_first": abort_first}), flush=True)
-        process = multiprocessing.get_context("spawn").Process(target=holder, args=(devices, abort_first, timeout))
+        info = {"versions": versions, "devices": ids, "abort_first": abort_first}
+        if audit_release:
+            info["audit_release"] = True
+        print(json.dumps(info), flush=True)
+        process = multiprocessing.get_context("spawn").Process(
+            target=holder, args=(devices, abort_first, timeout, audit_release))
         process.start()
         try:
             process.join()
@@ -132,7 +169,10 @@ def probe(devices, abort_first, timeout):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--devices", required=True, help="two Ascend logical devices, e.g. 0,1")
-    parser.add_argument("--abort-first", action="store_true", help="simulate an abrupt first reader exit")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--abort-first", action="store_true", help="simulate an abrupt first reader exit")
+    modes.add_argument("--audit-release", action="store_true",
+                       help="compare normal and abrupt reader exits with two explicit IPC collections")
     parser.add_argument("--timeout", type=int, default=90, help="seconds per reader response or join")
     args = parser.parse_args()
-    probe(args.devices, args.abort_first, args.timeout)
+    probe(args.devices, args.abort_first, args.timeout, audit_release=args.audit_release)

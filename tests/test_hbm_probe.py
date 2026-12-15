@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 from tools import hbm_probe
 
@@ -57,6 +57,8 @@ class HBMProbe(unittest.TestCase):
                 self.assertEqual(hbm_probe.lab.node.inspect_locks(tmp), {})
 
     def test_reject_before_device_access(self):
+        with self.assertRaisesRegex(ValueError, "回收对照"):
+            hbm_probe.probe("0,1", True, 90, audit_release=True)
         with self.assertRaises(ValueError):
             hbm_probe.probe("0,0", False, 20)
         with self.assertRaises(ValueError):
@@ -65,3 +67,24 @@ class HBMProbe(unittest.TestCase):
         pipe.poll.return_value = False
         with self.assertRaises(TimeoutError):
             hbm_probe.receive(pipe, 1)
+
+    def test_retention_relative_to_each_start(self):
+        npu = Mock()
+        npu.memory_allocated.side_effect = [64, 64, 64, 64, 96, 8800, 8800, 8800]
+        npu.memory_reserved.return_value = 2097152
+        npu.max_memory_allocated.side_effect = [8768, 8800]
+        with (
+            patch.object(hbm_probe, "runtime", return_value=Mock(npu=npu)),
+            patch.object(hbm_probe, "check_rank", return_value={"rank": 1}) as check,
+            patch.object(hbm_probe.time, "sleep") as sleep,
+        ):
+            report = hbm_probe.check_release(1, 45)
+        self.assertEqual(check.call_args_list, [call(1, False, 45), call(1, True, 45)])
+        self.assertEqual(sleep.call_args_list, [call(2), call(2)])
+        self.assertEqual(npu.ipc_collect.call_count, 6)
+        normal, aborted = report["records"]
+        self.assertEqual(normal["allocated_delta_bytes"], 0)
+        self.assertEqual(aborted["allocated_delta_bytes"], 8704)
+        self.assertEqual(aborted["peak"], 8800)
+        self.assertEqual(aborted["after_2s"]["reserved"], 2097152)
+        json.dumps(report)

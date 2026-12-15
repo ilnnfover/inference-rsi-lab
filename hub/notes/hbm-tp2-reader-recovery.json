@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "note_id": "hbm-tp2-reader-recovery",
+  "kind": "technique",
+  "phase": "both",
+  "target": "tools/hbm_recovery.py",
+  "task_id": "",
+  "run_id": "recovery-7ejniqdl",
+  "title": "TP2 共享权重在读取进程崩溃后成组重建，单层 BF16 投影已验证",
+  "body": "关联 #45。仅在持有者进程内执行 ipc_collect 和 empty_cache 无法保证崩溃后的 IPC 分配回收。由不初始化 NPU 的监督进程持有双卡锁，先回收两边的读取进程，再让旧持有者退出，废弃全部旧管道。确认双卡无设备进程且 HBM 已恢复后才允许重新加载。失败请求作废，正常读者复用同一份权重。再次失败即停止。\n小张量初测 recovery-1ze2zmsl 在逻辑卡 0 以退出码 23 模拟故障，持有者退出前卡 0 仍有 8704 字节。最初驱动进程表已空但双卡用量仍短时偏高 25 MiB。为此在真实分片实验前补充等待显存回落的检查，驱动按整数 MiB 报告，允许高于本轮基线 1 MiB。初测 110.29 秒，3.68 卡分钟。\n真实分片 recovery-7ejniqdl 固定 Qwen3.5-35B-A3B 的第 3 号注意力层输出投影，沿输入维切分为每卡 2048×2048 BF16，8 MiB。首次独立加载对照 15.86 秒。持有者准备 11.06 秒，第一轮复用 15.81 秒。第二轮在卡 1 直接退出，旧持有者退出前仍分配 8389120 字节，退出后双卡恢复到 3430 / 3432 MiB。新持有者准备 10.90 秒，后两轮 15.30、15.20 秒。各次成功读取的参数哈希、三行单位向量投影输出和独立对照一致，读取进程绑定参数时指针相同。正常释放后两卡分配器残留均为 0，驱动最终记录 3431 / 3433 MiB，稍后复查 3430 / 3432 MiB。持锁共 113.96 秒，3.80 卡分钟。\nIPC 超期引用的运行库告警仍可出现在故障持有者退出时。回收依赖其进程退出，不能让原进程继续服务。单层数据没有证明端到端加速，不能覆盖完整模型别名、打包布局、HCCL、图捕获、KV 状态和请求 token。保留默认独立引擎和正式复验规则。",
+  "tags": [
+    "bf16",
+    "hbm-ipc",
+    "reader-recovery",
+    "tp2"
+  ],
+  "evidence_refs": [
+    "runs/.hbm-probe/recovery-1ze2zmsl/summary.json#sha256=e91dc6a0a2268b5816ad1d174a6a32cd5498e4afbd5e96fb0b81d7c01cf132fd",
+    "runs/.hbm-probe/recovery-1ze2zmsl/cost.json#sha256=d1943e660be49ab6d37de16108154587162c414ce1e68608e69c64016f24d436",
+    "runs/.hbm-probe/recovery-7ejniqdl/summary.json#sha256=2d9aa613e8f655731ae37debf17f4f6f29d877a095b436c4e15542a727236bb3",
+    "runs/.hbm-probe/recovery-7ejniqdl/cost.json#sha256=dcad1028e373b618cd74c3c8923860afb756f9e86ca84bce84879dcf99875777",
+    "runs/.hbm-probe/recovery-7ejniqdl/postcheck.json#sha256=0c1ea9d797b037ba30911d8d87167d25e4ba9f6036dae98c2dc1174cdb9f4f45"
+  ],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "codex-pr62",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-15T12:21:01.611703+00:00"
+}

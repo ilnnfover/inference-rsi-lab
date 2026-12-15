@@ -109,6 +109,21 @@ cat runs/d01/lesson.md
 
 verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。失败记录见 failures.jsonl。已开始计时的编号不可重跑。
 
+### 在预筛前回放 MM-AllReduce 子图
+
+用同一补丁的历史提交和本机双卡采集做影子评估。每个 `--case` 指定一个提交编号和一份对应的 live 采集目录，允许单独测一个阶段。下例中的采集只保存在采集机器上，换机时需提供与提交基线和负载哈希一致的本机数据。
+
+```bash
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+python -m tools.operator_replay --devices 0,1 \
+  --case "$prefix-prefill-comm-01" runs/p02 \
+  --case "$prefix-decode-mmar-01" runs/s01-kv1024
+```
+
+- 加 `--extract-only` 仅校验提交、采集摘要和双卡逻辑步，写出 `runs/.operator-replay/trial-*/replay.json`，不占卡。当前仅支持固定 Qwen3.5-35B-A3B BF16 TP2 的 `qwen35_mm_allreduce_fused`。每步每卡要有 40 对相邻、同模型的 MatMulV2/V3 和 AllReduce，记录调度 token 数和实际执行行数。采集未提供原始 stride，使用固定种子的连续 ND 合成输入。依赖真实 stride、权重、路由、跨层状态或缺失上下文时直接跑整机。
+- 双卡模式在临时工作区应用提交补丁，直接设置通信域和布局标志，调用候选层的 forward。检查融合调用、强制关闭布局标志后的回退和 BF16 数值，再改变输入验证 NPUGraph 重放。基线用普通线性层计算加 HCCL AllReduce。该测试不覆盖模型初始化、开关传递、整图编译、通信重叠或逐请求 token 一致性。
+- `rank-*.json` 保留原始计时，每轮取双卡较慢值。`summary.json` 按形状报告配对中位增益，并按实际调用次数加权两侧耗时中位数来估算子图增益。只与历史开发信号比较方向，噪声、token 分歧和缺少结论的样本归为 `unknown`。所有样本仍需整机验证。超时或失败时检查 `failures.jsonl` 和 `rank-*.log`。双卡运行的 `cost.json` 记录持锁卡分钟，计入失败和复测。没有避免整机启动时，这些都是额外开销。
+
 ### 可选的双臂预筛
 
 完成 check 和数值测试后，可先执行 `python lab.py verify d01 --quick`，需要工作区时沿用
@@ -121,6 +136,21 @@ token 不一致会提前停止，此时增益为空。单对结果只能帮助�
 
 评估预筛是否省卡时，统计整批候选的预筛、失败早停和完整复验，包括对低收益候选的抽查。
 `pair_card_minutes` 只覆盖两臂及臂间检查。若所有候选都进入完整复验，预筛会额外消耗两次启动。
+
+有完整的本机开发实验和对应提交时，可以离线复算同一批候选。以下命令不启动引擎，目录须包含绑定到提交的原始证据。
+
+```bash
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+python -m tools.quick_history \
+  --case "$prefix-gdn-prefill-01" runs/r-gdn-prefill-01 \
+  --case "$prefix-prefill-comm-01" runs/r-prefill-comm-01 \
+  --case "$prefix-decode-mmar-01" runs/r-decode-mmar-01 \
+  --case "$prefix-bf16-nz-01" runs/r-bf16-nz-01
+```
+
+工具校验提交摘要、清单和全轮结果，取每个实验的 R0 与首个 B1 作回顾性对照。两次启动之间隔着其他臂，无法复现一次独立 Quick 的缓存和调度状态。
+按两次进程耗时估算新增双卡分钟，分别列出暂缓后全部抽查和完全不抽查的成本，不含臂间空档。暂缓条件分别按增益不超过负噪声下限、增益不超过正噪声下限模拟。
+`review_signal` 只表示开发信号，噪声内的结果保持未定。不能从这些估算推断正式漏检率、实际净节省或改变验证顺序。
 
 ### 同一补丁的多负载预筛
 
@@ -171,6 +201,48 @@ python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info \
 - 仅从本次干净 R0 取出宿主 `Qwen3_5MoeForConditionalGeneration` 的一份 JSON，保存为 `R0.modelinfo.json` 并校验 SHA256。额外的默认配置对照始终独立启动。候选和 R1 各用新的缓存目录，互不回写。编译图、权重、KV 和 Triton 缓存均不随这份文件传递。
 - 候选的环境开关必须与基线完全一致，变更范围限于 `tests/`、`vllm_ascend/ascend_config.py` 和 `vllm_ascend/ops/` 下除 `__init__.py` 外的 Python 文件。超出范围的候选保留冷启动。缺少目标记录时按原流程检查模型类。vLLM 自行校验源码哈希和结构，过期时重新检查。请只对确认不改变模型类属性的补丁使用此选项。
 - `quick.json` 中的 `model_info_eligible` 只列出允许复用的组。运行 `python -m tools.startup <目录>` 查看每个进程的 `model_info_hit` 与 `registry_inspect_s`。命中以宿主日志为准，缺日志为 `null`。该耗时已计入引擎初始化。若共享模式的 R0 未命中、R1 命中，按每组单独运行时各付一次冷启动估算，`estimated_avoided_init_s` 为 (G−1) × R0 初始化时间 − R1 初始化时间。负值表示多启动一次末尾基线的额外成本。正式复验保持原有隔离方式。
+
+### 单独测量跨进程导入的并行空间
+
+运行 `python -m tools.import_probe --devices 0,1`。工具在双卡锁内使用固定的无补丁源码，每臂使用独立的 vLLM 缓存和 4 个全新 spawn 进程。顺序为串行、并行、并行、串行。串行模式按 Frontend、EngineCore、两个 TP Worker 的依赖逐级启动，两个 Worker 同时运行。并行模式同时启动 4 个进程，提前导入各自入口模块。Ascend 平台插件可能随模块导入激活。两种模式都等待上一层就绪后才显式注册通用插件，TP 进程再导入 Ascend Worker。每个进程就绪时检查源码路径、NPU 和分布式初始化状态。
+
+结果写到 `runs/.import-probe/trial-*/`。逐臂 JSON 的时间戳相对本臂起点，`imported` 表示完成入口导入，`released` 表示父级已就绪且本进程收到放行消息，`plugins` 表示显式插件调用结束。`summary.json` 的 `ready_s` 从开始创建进程计到全部就绪，`wall_s` 还包括读取内存和等待退出。CPU 秒为四个子进程到就绪时的合计，PSS 为全部就绪时读取的内存占用。`cost.json` 单列整轮占锁成本，包括失败耗时。
+
+这里用消息模拟父子依赖，不传递真实引擎配置，不加载权重或运行请求。导入阶段的差值不能直接推算整机加速。该工具独立于 Quick 和正式验证。
+
+### 在真实 TP2 引擎中验证提前导入
+
+在 Linux CPython 3.12、同一组空闲双卡上运行以下独立实验。换机时可直接使用仓库中已登记的 Prefill 和 Decode 任务。工具校验任务基线和负载哈希，只读取负载，不认领任务或加载候选补丁。
+
+```bash
+python -m tools.spawn_probe --devices 0,1 \
+  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
+```
+
+也可以用本机两份 live 采集计划提供负载，顺序为 Prefill、Decode。两种方式都用同一份干净基线按纯文本 Quick 配置启动四次完整引擎。选择一种方式运行即可。
+
+```bash
+python -m tools.spawn_probe --devices 0,1 runs/p02 runs/s01-kv1024
+```
+
+| 顺序 | 启动方式 | 模型描述 |
+|---|---|---|
+| 0 | 常规 spawn，记录各级创建子进程时的环境变化 | 冷启动 |
+| 1 | 提前导入 | 冷启动 |
+| 2 | 提前导入 | 复用第 0 轮模型描述 |
+| 3 | 常规 spawn | 复用第 0 轮模型描述 |
+
+每轮使用独立的 vLLM 缓存。第 0 轮记录 EngineCore 和两个 Worker 的实际入口以及白名单内的环境差异。固定版本的 Ascend 插件即使未开启 DyntraLB 也会包装 EngineCore，工具按第 0 轮记录预导入对应模块。仅接受上游入口、该 Ascend 包装入口和指定的 Worker 入口。记录中出现未知入口时终止实验。含本机路径的 `*.env.json` 只留在本机。
+
+提前导入使用全新的解释器，在父级实际调用 `start()` 时交接配置、管道和资源跟踪器。交接前进程退出、超时、入口、环境或 CPU 亲和性变化时，回到正常 spawn。开始交接后发生异常则终止本轮，避免同一个任务执行两次。此路径依赖 CPython 的内部接口，限定在该工具的子进程内，不修改正式验证或默认 Quick。
+
+查看 `runs/.spawn-probe/trial-*/summary.json` 的 `process_saved_s`，分别比较两次模型描述未命中和两次命中的整进程时间。如果有回退、缺少交接、缓存命中情况不符或首尾主指标漂移超出负载噪声阈值，节省时间留空。逐请求 token 不一致立即终止，保留失败日志和 `cost.json`。每种缓存状态只有一对观测，不能据此决定默认启用。
+
+### 验证双卡权重常驻的故障恢复
+
+[权重与回收检查](tools/hbm_probe.md)提供独立的双卡实验。在 Ascend 环境用 `python -m tools.hbm_recovery --devices 0,1 --fault-rank 0` 检查异常退出后的重建。
+加 `--projection` 可对一个真实 BF16 投影做独立加载、共享绑定和输出一致性检查。正常时两轮读取复用同一份权重。若任一读取进程崩溃，整组旧权重作废，设备回收后才允许重建。
+此路径仅用于诊断，不接管 Quick、正式验证或在线引擎。
 
 ### 在本机恢复实验和复盘
 
