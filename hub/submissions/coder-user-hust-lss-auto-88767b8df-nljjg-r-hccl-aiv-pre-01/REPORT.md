@@ -12,7 +12,7 @@
 | Workload | batch=32, in=1024, out=1, decode_steps=None, rounds=7, blocks=2 |
 | Baseline / Host | `432430529560` / `f18cf803c5f6` |
 | Dev Verdict | `pre_verify (未本地计时)` |
-| Independent Verifications | 0 条独立复验（共 0 条） |
+| Independent Verifications | 1 条独立复验（共 1 条） |
 | Code Reviews | 0 条代码审查 |
 
 ## 0. 分阶段贡献者（真实模型身份）
@@ -52,7 +52,9 @@
 
 ### 4.2 独立验证记录（Mode C / 跨机复验）
 
-- 暂无独立验证记录。其他服务器可执行下方命令直接复验。
+| Verify ID | 验证者身份 | 独立 | 硬件 | Verdict | 主指标增益 | p 值 | L4 归因 |
+|---|---|---|---|---|---|---|---|
+| `v-hccl-aiv-pre-01` | `deepseek/deepseek-v4.1-flash@codebuddy` | `True` | `Ascend910B2` | `within_noise` | `+2.58%` | `0.96875` | `unverified` |
 
 ### 4.3 代码审查记录（Code Reviews）
 
@@ -75,6 +77,6 @@ python lab.py report verify coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-
 - `workload_sha256`: `88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343`
 - `submission_binding_sha256`: `329a01dae62dbea4ecfb4953dead490ebdfffa813131c0b0e64f1aeae6b59757`
 - `report_binding_sha256`: `87c4d2a0f1f8d84ec1e730dc80910d25f3096788444f0628d6282bde7526a0b7`
-- `live_binding_sha256`: `b702b745d4abbc779eff5d6e122f598498415b1174a6710ab50c585985043ff5`
+- `live_binding_sha256`: `1f392ebb6b11aea2c77b3b8cb04813c8afbb2fa45b2a25ef50a7f028104b29d9`
 
 > **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。
