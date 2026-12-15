@@ -1,0 +1,175 @@
+import io
+import json
+import multiprocessing as mp
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from tools import early_spawn as early
+from tools import spawn_entry as entry
+from tools import spawn_probe as probe
+
+
+def report_to_parent(conn, value):
+    conn.send((os.getpid(), mp.parent_process().pid, value, os.environ.get("RSI_HANDOFF_TEST")))
+    assert conn.recv() == "close"
+
+
+def start_workers(queue, value):
+    ctx = mp.get_context("spawn")
+    children = []
+    for index in range(2):
+        reader, writer = ctx.Pipe()
+        proc = ctx.Process(name=f"worker{index}", target=report_to_parent, args=(writer, value + index), daemon=True)
+        proc.start()
+        writer.close()
+        children.append((reader, proc))
+    for reader, proc in children:
+        assert reader.poll(15)
+        queue.put((proc.pid, reader.recv()))
+        reader.send("close")
+        reader.close()
+        proc.join(15)
+        assert proc.exitcode == 0
+
+
+def spec(target, **kwargs):
+    return {"module": target.__module__, "target": target.__qualname__, **kwargs}
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux only")
+class EarlySpawnTests(unittest.TestCase):
+    def setUp(self):
+        self.ctx = mp.get_context("spawn")
+        base = Path(__file__).resolve().parent
+        paths = os.pathsep.join((str(base.parent), str(base), os.environ.get("PYTHONPATH", "")))
+        patcher = patch.dict(os.environ, {"PYTHONPATH": paths, "RSI_HANDOFF_TEST": "before"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_two_level_handoff_with_real_queue_pipe_and_sentinels(self):
+        children = {f"worker{i}": spec(report_to_parent) for i in range(2)}
+        specs = {"core": spec(start_workers, children=children, env={"RSI_HANDOFF_TEST": "ready"})}
+        queue = self.ctx.Queue()
+        self.addCleanup(queue.close)
+        original = mp.context.SpawnProcess._Popen
+        capture = io.StringIO()
+        with redirect_stdout(capture), early.prepared(specs):
+            os.environ["RSI_HANDOFF_TEST"] = "ready"
+            proc = self.ctx.Process(name="core", target=start_workers, args=(queue, 42))
+            proc.start()
+            proc.join(25)
+            self.assertEqual(proc.exitcode, 0)
+            for i in range(2):
+                pid, result = queue.get(timeout=5)
+                self.assertEqual(result, (pid, proc.pid, 42 + i, "ready"))
+        self.assertIn("prepared core", capture.getvalue())
+        self.assertIs(mp.context.SpawnProcess._Popen, original)
+
+    def test_stale_environment_or_timeout_uses_normal_spawn(self):
+        for timeout in (0.000001, 10):
+            with self.subTest(timeout=timeout):
+                capture = io.StringIO()
+                reader, writer = self.ctx.Pipe()
+                with redirect_stdout(capture), early.prepared({"test": spec(report_to_parent)}, timeout=timeout):
+                    if timeout == 10:
+                        os.environ["RSI_HANDOFF_TEST"] = "changed"
+                    proc = self.ctx.Process(name="test", target=report_to_parent, args=(writer, "once"))
+                    proc.start()
+                    writer.close()
+                    self.assertTrue(reader.poll(10))
+                    self.assertEqual(reader.recv(), (proc.pid, os.getpid(), "once", os.environ["RSI_HANDOFF_TEST"]))
+                    reader.send("close")
+                    reader.close()
+                    proc.join(10)
+                    self.assertEqual(proc.exitcode, 0)
+                self.assertIn("fallback test", capture.getvalue())
+
+    def test_unclaimed_slot_is_reaped_on_exception(self):
+        original = early._Slot
+        slots = []
+
+        def capture(*args):
+            slot = original(*args)
+            slots.append(slot.pid)
+            return slot
+
+        with (
+            patch.object(early, "_Slot", side_effect=capture),
+            self.assertRaisesRegex(RuntimeError, "cancelled"),
+            early.prepared({"unused": spec(start_workers)}),
+        ):
+            raise RuntimeError("cancelled")
+        self.assertEqual(len(slots), 1)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(slots[0], os.WNOHANG)
+
+    def test_failure_during_transfer_never_retries_work(self):
+        with (
+            patch.object(mp.context.SpawnProcess, "_Popen") as normal,
+            patch.object(early.reduction, "sendfds", side_effect=BrokenPipeError),
+            early.prepared({"test": spec(report_to_parent)}),
+            self.assertRaises(BrokenPipeError),
+        ):
+            self.ctx.Process(name="test", target=report_to_parent).start()
+        normal.assert_not_called()
+
+
+class ProbeTests(unittest.TestCase):
+    def test_decorated_log_and_token_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "0").mkdir()
+            plan = {"rounds": 3, "screen_workloads": [
+                {"phase": "prefill", "primary": "ttft_s", "batch": 1, "rounds": 3, "input_len": 8, "output_len": 1},
+            ]}
+            (root / "R1.log").write_text(
+                "RSI spawn prepared EngineCore\n(EngineCore pid=10) RSI spawn prepared VllmWorker-0\n"
+                "(EngineCore pid=10) RSI spawn prepared VllmWorker-1\n"
+                "Loaded model info for class vllm.model_executor.models.qwen3_5.Qwen3_5MoeForConditionalGeneration from cache\n"
+            )
+            (root / "R1.timing.json").write_text(json.dumps({
+                "before_engine_s": 1, "engine_init_s": 2, "warmup_s": 1, "measurement_s": 2, "rounds": 3,
+            }))
+            rows = [{"batch": 1, "round": i, "prompt_sha256": "x", "output_tokens_per_s": 2,
+                     "requests": [{"tokens": [42], "ttft_s": .5}]} for i in range(3)]
+            data = "\n".join(map(json.dumps, rows))
+            (root / "0/R0.jsonl").write_text(data)
+            (root / "0/R1.jsonl").write_text(data)
+            row = probe.analyze(root, "R1", "early", plan, root, 7)
+            self.assertEqual(set(row["prepared"]), probe.EXPECTED)
+            self.assertTrue(row["model_info_hit"])
+            self.assertEqual(row["primary_drift"], [0])
+            (root / "0/R1.jsonl").write_text(data.replace("[42]", "[77]", 1))
+            with self.assertRaisesRegex(ValueError, "token"):
+                probe.analyze(root, "R1", "early", plan, root, 7)
+            self.assertEqual(json.loads((root / "mismatch.json").read_text())["mismatches"], [[0, 0]])
+
+    def test_capture_excludes_unspecified_env(self):
+        self.assertEqual(entry.changes({"OTHER": "a"}, {"OTHER": "a", "TORCHINDUCTOR_COMPILE_THREADS": "1"}),
+                         {"TORCHINDUCTOR_COMPILE_THREADS": "1"})
+        with self.assertRaises(ValueError):
+            entry.changes({}, {"ASCEND_RT_VISIBLE_DEVICES": "1,0"})
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "EngineCore.env.json").write_text('{"PYTHONPATH": "other"}')
+            with self.assertRaises(ValueError):
+                entry.specs(Path(tmp))
+
+    def test_cache_pairing_fallback_and_reference_drift(self):
+        rows = [{"mode": mode, "arm": arm, "process_s": t, "model_info_hit": arm == "R1",
+                 "prepared": list(probe.EXPECTED) if mode == "early" else [], "fallback": [],
+                 "primary_drift": [0, 0]} for (mode, arm), t in zip(probe.ORDER, (300, 254, 240, 277), strict=True)]
+        workloads = [{"noise_floor": .01}, {"noise_floor": .02}]
+        result = probe.summarize(rows, workloads)
+        self.assertIsNone(result["acceptance_passed"])
+        self.assertEqual(result["process_saved_s"], {"miss": 46, "hit": 37})
+        for i, key, bad in ((1, "fallback", ["core"]), (1, "prepared", []), (2, "model_info_hit", None),
+                            (3, "primary_drift", [0, -.03])):
+            with self.subTest(key=key), patch.dict(rows[i], {key: bad}):
+                self.assertIsNone(probe.summarize(rows, workloads)["process_saved_s"])
+        with self.assertRaises(ValueError):
+            probe.summarize(rows[:3], workloads)
