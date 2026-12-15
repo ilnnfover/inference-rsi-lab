@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "note_id": "insight-16core-cfs-noise-and-hccl-aiv-dec-02-stop",
+  "kind": "insight",
+  "phase": "decode",
+  "target": "",
+  "task_id": "",
+  "run_id": "v-hccl-aiv-dec-02",
+  "title": "16 核配额将 Decode CFS 长尾从 ~60ms 降至 30ms，但残余臂间漂移使 TPOT A/A 噪声带为 4.12%；hccl-aiv-dec-02 复验中途停止",
+  "body": "1) 16 核配额（/sys/fs/cgroup/cpu.max=1600000 100000）下 Decode 同工况采集 r-noise16-01（batch32/in1024/out64/steps32，FULL_AND_PIECEWISE）：step P50 27.03ms、P95 29.59ms、worst 53.03ms（4 核时为 P50 27.4-27.7ms、P95 59.5-64.1ms、worst 68.1-75.5ms）；采集期间 CFS 仅 2/7408 周期限流、5.5s（此前累计 5006/65397 周期、4155s）。 2) 墙钟 R0 measurement_s 25.57s（此前 26.39-27.08s），7 轮 output_tokens_per_s 波动 1.42%（此前 8.0-9.9%）。 3) 但 v-hccl-aiv-dec-02 基线四臂 R0/AA0/AA1/R1 的 A/A 噪声带仍有：tpot_s 4.12%（参考）/3.16%（OFF 路径），output_tokens_per_s 2.75%/2.20%，ttft_s 1.56%/1.07%；残余为臂间约 2%-3% 漂移，期间 nr_throttled 保持 2 无新增，说明不是 CFS 限流。 4) r-hccl-aiv-dec-02（qwen35_hccl_aiv_expansion Decode，预计 TPOT -5%）独立复验在完成 10/24 臂（停在 01-1-B1）后按用户指示停止：已完成配对全部 0 token 分歧；Block 0 TPOT 平均 +3.15%（两对 +2.42%/+3.87%），Block 1 第一对 +1.04%，未形成最终结论。认领已释放并推送（c1cb98b），现场保留在 runs/v-hccl-aiv-dec-02；继续复验须用新编号。 结论：16 核已消除 CFS 尖刺并显著减小同臂抖动，但 Decode 小收益（约 2%-4%）仍易落入残余臂间漂移噪声带，正式复验仍需关注跨臂漂移。",
+  "tags": [
+    "16core",
+    "cfs",
+    "decode",
+    "hccl-aiv",
+    "noise",
+    "verification"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "codebuddy-ds41f",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "deepseek",
+    "model_name": "deepseek-v4.1-flash",
+    "agent_harness": "codebuddy",
+    "model_declared": true,
+    "identity_key": "deepseek/deepseek-v4.1-flash@codebuddy"
+  },
+  "created_at": "2026-12-15T08:09:21.230403+00:00"
+}
