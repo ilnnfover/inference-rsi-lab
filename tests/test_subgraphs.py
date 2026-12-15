@@ -51,6 +51,18 @@ class Subgraphs(unittest.TestCase):
         self.assertEqual(result["key_not_called"], 2)
         self.assertIsNone(self.events[2]["backend_s"])
 
+    def test_region_cost_excludes_hits_triton_and_different_layouts(self):
+        for i, name in enumerate(["a", "hit", "a", "b", "b", "c"]):
+            self.call(name, i, 6)
+            self.events[-1].update(
+                diagnostic={"operations": "same", "input_layout": int(name == "c"), "triton_calls": int(name == "b")},
+                backend_s=None if name == "hit" else i + 1,
+            )
+        result, = summarize(self.events, [1])
+        self.assertEqual(result["repeated_non_triton"], [
+            {"indices": [0, 2], "backend_s": 4, "after_first_s": 3},
+        ])
+
     def test_restores_hooks_on_failure(self):
         key, backend = self.cache.autograd_cache_key, self.compiler.compile
         with self.assertRaisesRegex(RuntimeError, "compiler failed"):

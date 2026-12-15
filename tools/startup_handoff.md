@@ -54,3 +54,5 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=2 python -m tools.tp2_slices "$m
 ```
 
 `tp2_cost` 的 2、4、8 次结果是按进程时间估计的摊销，不含批间调度和预处理成本。实测占卡看汇总的 `card_minutes`。CPU 核对只取第 0 层 GDN、MoE 和第 3 层 QKV 的两卡张量，按名称、dtype、shape、内容与别名核验。任一不一致先排查加载布局，不得将样本摘要用于加载模型。
+
+保留同目录的 `probe.json`。若首尾任一负载的主指标漂移超过其登记的噪声阈值，或平均进程节省未超过首尾进程时间差，`tp2_cost` 保留原始耗时并在 `incomparable` 列出原因，跳过回本估算。

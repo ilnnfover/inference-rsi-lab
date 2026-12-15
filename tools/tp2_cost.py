@@ -32,7 +32,23 @@ def projection(base, fill, reuse):
             "estimates": values}
 
 
-def report(summary):
+def reference_drift(control, workloads):
+    checks = []
+    for metric, wl in zip(control["workloads"], workloads, strict=True):
+        if metric["phase"] != wl["phase"] or metric["primary"] != wl["primary"]:
+            raise ValueError("首尾对照和登记负载不符")
+        delta = metric["ratio"] - 1
+        limit = wl["noise_floor"]
+        if not math.isfinite(delta) or not math.isfinite(limit) or limit < 0:
+            raise ValueError("缺少有效的对照或漂移阈值")
+        checks.append({"phase": wl["phase"], "delta": delta, "limit": limit,
+                       "stable": abs(delta) <= limit})
+    if not checks:
+        raise ValueError("缺少对照负载")
+    return checks
+
+
+def report(summary, workloads):
     rows = summary["arms"]
     variants = [r["variant"] for r in rows]
     old = ["start", "fill", "reuse-1", "reuse-2", "end"]
@@ -40,7 +56,9 @@ def report(summary):
     if variants not in (old, paired) or any(r["status"] != "complete" for r in rows):
         raise ValueError("需要完整的 TP2 分片对照")
     baseline = [rows[0]["process_s"], rows[-1]["process_s"]]
+    checks = reference_drift(rows[-1], workloads)
     result = {"scope": "process_only_estimates", "acceptance_passed": None,
+              "reference_drift": checks,
               "observed_card_minutes": summary["card_minutes"],
               "control_spread_s": abs(baseline[0] - baseline[1])}
     if variants == paired and len({tuple(sorted(r["tensors"].items())) for r in rows[2:-1]}) != 1:
@@ -49,10 +67,17 @@ def report(summary):
         if not group:
             continue
         times = [r["process_s"] for r in group]
+        reasons = []
+        if not all(c["stable"] for c in checks):
+            reasons.append("reference_drift")
+        if statistics.mean(baseline) - statistics.mean(times) <= result["control_spread_s"]:
+            reasons.append("saving_within_control_spread_or_negative")
         result[name] = {
             "process_s": times, "load_model_s": [r["load_model_s"] for r in group],
-            "mean": projection(statistics.mean(baseline), rows[1]["process_s"], statistics.mean(times)),
-            "conservative": projection(min(baseline), rows[1]["process_s"], max(times)),
+            "incomparable": reasons,
+            "mean": None if reasons else projection(statistics.mean(baseline), rows[1]["process_s"],
+                                                     statistics.mean(times)),
+            "conservative": None if reasons else projection(min(baseline), rows[1]["process_s"], max(times)),
         }
     if "offset" in result:
         result["paired_load_model_saved_s"] = [
@@ -65,4 +90,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("summary", type=Path)
     args = parser.parse_args()
-    print(json.dumps(report(json.loads(args.summary.read_text())), indent=2, allow_nan=False))
+    plan = json.loads(args.summary.with_name("probe.json").read_text())
+    summary = json.loads(args.summary.read_text())
+    if plan["order"] != [r["variant"] for r in summary["arms"]]:
+        raise ValueError("计划和实测的启动顺序不符")
+    print(json.dumps(report(summary, plan["workloads"]), indent=2, allow_nan=False))

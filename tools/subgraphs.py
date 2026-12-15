@@ -122,6 +122,21 @@ def trace(original, autograd_cache, stop_compiling, rank, emit):
     return traced
 
 
+def repeated_regions(rows):
+    """Locate matching observations, never a proof of graph equivalence."""
+    patterns = defaultdict(list)
+    for row in rows:
+        meta = row.get("diagnostic")
+        if row["outcome"] == "compiled" and meta and meta["triton_calls"] == 0:
+            patterns[row["count"], tuple(sorted(meta.items()))].append(row)
+    return [
+        {"indices": [r["index"] for r in group],
+         "backend_s": sum(r["backend_s"] for r in group),
+         "after_first_s": sum(r["backend_s"] for r in group[1:])}
+        for group in patterns.values() if len({r["index"] for r in group}) > 1
+    ]
+
+
 def summarize(events, ranks):
     groups = defaultdict(list)
     if {e["rank"] for e in events} != set(ranks):
@@ -153,6 +168,7 @@ def summarize(events, ranks):
             "operation_patterns": len({d["operations"] for d in diagnostics}) if diagnostics else None,
             "metadata_patterns": len({tuple(sorted(d.items())) for d in diagnostics}) if diagnostics else None,
             "graphs_with_triton": sum(d["triton_calls"] > 0 for d in diagnostics) if diagnostics else None,
+            "repeated_non_triton": repeated_regions(rows),
         })
     return results
 

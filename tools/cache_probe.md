@@ -53,6 +53,7 @@ python -m tools.cache_probe runs/d01 --workspace ws1 --subgraphs B1
 | memory_hits | 后端抛出 StopCompiling，管理器接手并成功返回的次数 |
 | manager_loads | 未进入后端 compile 的次数。若加载内部回退到重编译，需另查后端日志 |
 | backend_compiles / backend_s | 正常返回的后端 compile 调用次数及组内累计耗时。该层内部仍可能有缓存 |
+| repeated_non_triton | 同一 rank 和编译范围内，未观察到 Triton 且诊断信息相同的不同子图编号。`after_first_s` 仅统计首个之后的后端耗时，不能直接视为可节省时间 |
 | phases | 日志可见的 Dynamo 转换、整体编译、首次 profiling 和图捕获时长，逐项取最大值。缺失为 null |
 
 不要叠加双卡时间、嵌套阶段或把插桩时间作为性能结果。查重复工作时先核对实际键、形状、stride、动态约束、常量、别名、融合配置与内核绑定。若大量提交没有键，可参考 [PyTorch 区域编译示例](https://docs.pytorch.org/tutorials/recipes/regional_compilation.html)，只对可独立验证的重复层尝试缩小编译范围。不能仅凭图文本相似、索引相同或重复层数共享函数。性能复测需关闭插桩，分别检查 Prefill 与 Decode。

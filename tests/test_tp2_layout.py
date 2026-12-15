@@ -42,17 +42,26 @@ class LayoutProbe(unittest.TestCase):
         arms = [{"variant": n, "process_s": t, "status": "complete", "load_model_s": t - 80, "tensors": {"0": 3, "1": 3}}
                 for n, t in zip(names, times, strict=True)]
         summary = {"card_minutes": 21, "arms": arms}
-        result = tp2_cost.report(summary)
+        workloads = [{"phase": "decode", "primary": "tpot_s", "noise_floor": 0.01}]
+        arms[-1]["workloads"] = [{"phase": "decode", "primary": "tpot_s", "ratio": 1.002}]
+        result = tp2_cost.report(summary, workloads)
         self.assertEqual(result["paired_load_model_saved_s"], [1, 3])
         self.assertEqual(result["key"]["mean"]["break_even_starts"], 4)
         self.assertEqual(result["key"]["conservative"]["break_even_starts"], 5)
         self.assertIsNone(tp2_cost.projection(100, 120, 101)["break_even_starts"])
+        arms[-1]["workloads"][0]["ratio"] = 0.982
+        drifted = tp2_cost.report(summary, workloads)
+        self.assertEqual(drifted["key"]["incomparable"], ["reference_drift"])
+        self.assertIsNone(drifted["key"]["mean"])
+        arms[-1]["workloads"][0]["ratio"] = 1
+        arms[-1]["process_s"] = 120
+        self.assertIsNone(tp2_cost.report(summary, workloads)["key"]["conservative"])
         arms[3]["tensors"]["0"] = 2
         with self.assertRaises(ValueError):
-            tp2_cost.report(summary)
+            tp2_cost.report(summary, workloads)
         arms.pop()
         with self.assertRaises(ValueError):
-            tp2_cost.report(summary)
+            tp2_cost.report(summary, workloads)
 
     def test_model_slices_reject_same_shape_different_content_and_aliases(self):
         ranks = {str(r): {k: {"shape": [2], "sha256": f"{k}-{r}", "aliases": []} for k in tp2_slices.NAMES}
