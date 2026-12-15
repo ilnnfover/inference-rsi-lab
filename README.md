@@ -138,6 +138,25 @@ python -m tools.quick_submissions --devices 0,1 \
 - 输出目录为 `runs/.quick/submissions/trial-*/`。按参数顺序从 `0/` 开始分存逐轮 JSONL，`quick.json` 按负载分别报告主指标和逐请求 token 分歧。有分歧的负载提前结束且增益为空。重复使用引擎可能引入顺序效应，单对结果仅供排错与排序。正式独立复验仍需对每份提交分别执行完整 `verify-submission`。
 - 对输出目录运行 `python -m tools.startup <目录>`。完整两臂的 `estimated_avoided_init_s` 按两次实测引擎初始化耗时之和乘以负载数减一估算，假定分开启动的初始化成本相同。该估算不含导入和退出开销，实际双卡占用参考 `quick.json` 中的 `pair_card_minutes`。中断或轮次不全时不估算。
 
+### 多补丁共享首尾基线与纯文本预筛
+
+`--shared-baseline` 按补丁、开关和基线把指定的提交分组，每组有独立工作区、进程和编译缓存。所有组在同一对卡上依次执行。干净基线在开头和末尾各启动一次，用完整的负载 SHA256 去重并配对。每份候选只测自己的负载。G 组共启动 G+2 次，分组单独预筛要 2G 次。三组以上才会减少启动次数。
+
+先运行 `python -m tools.quick_submissions --list`，审阅代码后显式列出要运行的提交。下面的例子选了四组共六份提交，按首次出现的顺序执行各组和基线负载。相同补丁的多个负载建议沿用同一阶段顺序。
+
+```bash
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+python -m tools.quick_submissions --devices 0,1 --shared-baseline --check-text-only \
+  "$prefix-hccl-aiv-pre-01" "$prefix-hccl-aiv-dec-02" \
+  "$prefix-prefill-comm-01" "$prefix-decode-mmar-01" \
+  "$prefix-gdn-prefill-01" "$prefix-bf16-nz-01"
+```
+
+- 默认保持原引擎配置。`--text-only` 仅对 Quick 的 token ID 输入启用 `language_model_only=True`，两侧使用相同设置。禁用多模态输入会改变引擎配置和内存布局，结果仅适用于本次文本预筛。不要用于含图片或视频的请求。
+- 新环境或新模型可先用 `--check-text-only`。它先额外启动一次默认配置的干净引擎，再启动纯文本 R0。两者使用相同负载和提示，逐请求比对 token，发现分歧即停止，不启动候选。结果见 `text_check.json`。这是一次按固定顺序执行的启动对照，可能受文件缓存和系统负载影响。后续同环境可单用 `--text-only` 省去这次对照。
+- 共享批次写到 `runs/.quick/shared/trial-*/`。在 `batch.json` 查看组顺序，在 `candidate-*/plan.json` 查看提交和负载。每组按 SHA256 取得对应的 R0 副本。首尾基线的输入必须一致。逐请求 token 不同，或主指标的逐轮 R1/R0 比值中位数与 1 的差值绝对值超过该负载的 `noise_floor` 时，该负载标为 `unstable_reference`，增益留空。候选的 token 分歧也单独保留。其余结果仍只作初筛，正式复验必须重新独立运行。
+- 把批次目录传给 `python -m tools.startup <目录>` 可按启动顺序查看成本。共享模式下 `quick.json` 的 `pair_wall_s` 覆盖首个预筛基线 R0 到末尾 R1 的测量与校验，`total_wall_s` 和 `total_card_minutes` 还计入可选的默认配置对照。启动数 `engine_starts` 包含额外对照。`estimated_avoided_init_s` 用两次干净基线的平均初始化耗时乘以 G−2，仅在全部进程完整时估算。它不包含纯文本设置带来的变化，也不代表实测墙钟差。
+
 ### 在本机恢复实验和复盘
 
 ```bash

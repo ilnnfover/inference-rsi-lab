@@ -431,6 +431,108 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(len(list(folder.parent.glob("*/failures.jsonl"))), 1)
         self.assertEqual(node.inspect_locks(self.locks), {})
 
+    def test_shared_quick_references_and_text_control(self):
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        self._candidate("gdn")
+        self._candidate("moe")
+        # The same patch also targets another phase. Its two workloads
+        # share one B1 and the Decode reference is measured only once.
+        hub.create_task("prefill", title="prefill", phase="prefill")
+        hub.claim_task("prefill", author=node.identity(self.node_cfg))
+        self._make_dev_run("prefill", self.seed_engine, "qwen35_gdn", "ops/gdn.py", "prefill", "# qwen35_gdn\n",
+                           workload={"phase": "prefill", "primary": "ttft_s", "output_len": 1, "decode_steps": None})
+        lab.submit_run("prefill", task_id="prefill", submission_id="prefill", pre_verify=True)
+        before = lab.evidence_files(self.hub_root)
+        launches = []
+        engines = {}
+
+        def execute(run, arm, plan, *, source, engine):
+            name = run.name
+            self.assertEqual(source is not None, arm in ("R0", "R1"))
+            self.assertEqual(plan["engine"].get("language_model_only", False), name != "default")
+            self.assertFalse(plan["engine"]["enable_prefix_caching"])
+            owner = {"run": name, "sweep": plan["sweep"]}
+            with node.acquire_devices(["0", "1"], owner, self.locks):
+                self.assertEqual(len(node._HELD_LOCKS), 2)
+                launches.append((name, arm, len(plan["screen_workloads"])))
+                engines[name] = source or engine
+                for i, wl in enumerate(plan["screen_workloads"]):
+                    tokens = (1,) if wl["phase"] == "prefill" else (1, 2)
+                    if arm == "R1" and wl["phase"] == "prefill":
+                        tokens = (2,)
+                    if name == "candidate-01":
+                        self.assertEqual(lab.digest(run / str(i) / "R0.jsonl"),
+                                         lab.digest(run.parent / "baseline/1/R0.jsonl"))
+                    _write_arm(run / str(i) / f"{arm}.jsonl", tokens=tokens, tpot=0.9 if candidate(arm) else 1)
+                save(run / f"{arm}.command.json", {"process_s": 200})
+                save(run / f"{arm}.timing.json", {"engine_init_s": 150})
+
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", execute):
+            folder = quick_submissions.screen(["prefill", "moe", "gdn"], "0,1", shared=True, check_text=True)
+        self.assertEqual(launches, [
+            ("default", "R0", 2), ("baseline", "R0", 2), ("candidate-00", "00-0-B1", 2),
+            ("candidate-01", "00-0-B1", 1), ("baseline", "R1", 2),
+        ])
+        self.assertEqual(engines["default"], engines["baseline"])
+        self.assertEqual(len(set(engines.values())), 3)
+        self.assertTrue(lab.read(folder / "text_check.json")["tokens_match"])
+        summary = lab.read(folder / "quick.json")
+        self.assertEqual(summary["engine_starts"], 5)
+        a, b, c = summary["workloads"]
+        self.assertEqual(a["next"], "unstable_reference")
+        self.assertIsNone(a["gain_vs_R0"])
+        self.assertTrue(a["reference_mismatches"])
+        self.assertEqual(b["reference_index"], c["reference_index"])
+        self.assertAlmostEqual(c["gain_vs_R0"], 0.1)
+        self.assertFalse((folder / "manifest.json").exists() or (folder / "result.json").exists())
+        self.assertEqual(lab.evidence_files(self.hub_root), before)
+        self.assertEqual(node.inspect_locks(self.locks), {})
+        self.assertFalse(any(w.exists() for w in engines.values()))
+
+    def test_text_only_mismatch_stops_before_patch(self):
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        self._candidate("gdn")
+        calls = []
+
+        def execute(run, arm, plan, **kwargs):
+            calls.append(arm)
+            _write_arm(run / "0" / f"{arm}.jsonl", tokens=(1, 3) if run.name == "default" else (1, 2))
+            save(run / f"{arm}.command.json", {"process_s": 200})
+            save(run / f"{arm}.timing.json", {"engine_init_s": 150})
+
+        with (
+            patch.object(lab, "doctor", return_value={"extensions": {}}),
+            patch.object(lab, "execute", execute),
+            self.assertRaisesRegex(ValueError, "纯文本基线"),
+        ):
+            quick_submissions.screen(["gdn"], "0,1", shared=True, check_text=True)
+        self.assertEqual(calls, ["R0", "R0"])
+        folder = next((self.runs / ".quick/shared").iterdir())
+        self.assertFalse(lab.read(folder / "text_check.json")["tokens_match"])
+        self.assertTrue((folder / "failures.jsonl").is_file())
+        self.assertFalse((folder / "quick.json").exists())
+        self.assertEqual(node.inspect_locks(self.locks), {})
+
+    def test_shared_quick_suppresses_drift_and_rejects_different_inputs(self):
+        wl = {"phase": "decode", "primary": "tpot_s", "batch": 1, "input_len": 32, "output_len": 2,
+              "decode_steps": 1, "rounds": 3, "noise_floor": 0.01, "blocks": 2, "submission_id": "m"}
+        plan = {"screen_workloads": [wl]}
+        folder = self.runs / "0"
+        folder.mkdir()
+        refs = {hub.workload_sha256(wl): folder}
+        _write_arm(folder / "R0.jsonl")
+        _write_arm(folder / "00-0-B1.jsonl", tpot=0.9)
+        for time, expected in [(1.01, True), (1.02, False), (0.98, False)]:
+            _write_arm(folder / "R1.jsonl", tpot=time)
+            row = quick_submissions.results(self.runs, plan, refs)[0]
+            self.assertEqual(row["reference_stable"], expected)
+            self.assertEqual(row["gain_vs_R0"] is not None, expected)
+        _write_arm(folder / "R1.jsonl", prompt="wrong")
+        with self.assertRaisesRegex(ValueError, "输入不一致"):
+            quick_submissions.results(self.runs, plan, refs)
+
     def test_other_phase_promotion_does_not_block_same_patch_verification(self):
         self._use_local_lab()
         decode = self._candidate("gdn")
