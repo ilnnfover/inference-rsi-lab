@@ -672,10 +672,16 @@ def _apply_combination(engine, parts, patches):
     return git(engine, "diff", "--binary", "HEAD")
 
 
+def _create_run(run):
+    # Snapshotting the environment can fail before plan.json exists.
+    run.mkdir(parents=True, exist_ok=False)
+    save(run / "scope.json", {"local_parent": NODE_CFG.get("local_parent")})
+
+
 def combine(ids, run_name, devices=None, *, hub_root=None):
     parts, patches, wl = _combination(ids, hub_root, local_only=True)
     run = RUNS / node.sanitize_id(run_name, "run")
-    run.mkdir(parents=True, exist_ok=False)
+    _create_run(run)
     flags = [p["flag"] for p in parts]
     plan = dict(wl, mode="live", combination=parts, engine=engine_config(), node=node.identity(NODE_CFG),
                 devices=devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"),
@@ -958,7 +964,7 @@ def verify_submission(
         agent=agent,
         hub_root=hub_root,
     )
-    run.mkdir(parents=True, exist_ok=False)
+    _create_run(run)
 
     root = Path(NODE_CFG["workspaces_dir"]).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -2231,7 +2237,7 @@ def _main(argv):
             with node.acquire_devices(_parse_tp2_devices(sweep_devices), sweep_owner, NODE_CFG["locks_dir"]):
                 for name, n in runs:
                     run = RUNS / name
-                    run.mkdir(parents=True, exist_ok=False)
+                    _create_run(run)
                     print(run, flush=True)
                     single = argparse.Namespace(**(vars(args) | {"input_len": n, "name": name, "sweep": args.name}))
                     with record_failure(run, "profile", errors):
@@ -2281,7 +2287,7 @@ def dispatch(parser, args):
             parser.error("analyze 需要 --raw")
         if run.exists():
             parser.error("已有该编号，请使用新编号以保留原始记录")
-        run.mkdir(parents=True, exist_ok=False)
+        _create_run(run)
     print(run, flush=True)
     if args.quick:
         return quick_screen(run)

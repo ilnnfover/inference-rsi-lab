@@ -101,6 +101,71 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(lab.read(self.cli("--draft")), old)
         self.assertFalse(hub.HUB.exists())
 
+    def test_failure_before_plan_stays_in_original_hub(self):
+        self.run = self.runs / "early"
+        private = self.runs / ".local-hubs" / "v1" / "commit"
+        with patch.dict(lab.NODE_CFG, local_parent="v1"), patch.object(hub, "HUB", private):
+            with patch("sys.stdout", new_callable=io.StringIO), self.assertRaisesRegex(ValueError, "batch"):
+                lab._main(["profile", "early", "--batch", "0"])
+            self.assertFalse((self.run / "plan.json").exists())
+            self.improvement()
+            self.assertTrue(self.cli("--save-review").is_relative_to(private))
+            status, = progress.next_runs(self.runs, "early", self.root / "locks", [])
+            self.assertIn("local v1 learn early", status["command"])
+        with self.assertRaisesRegex(ValueError, "父工作区"):
+            self.cli("--save-review")
+        (self.run / "scope.json").unlink()
+        with self.assertRaisesRegex(ValueError, "无法确认"):
+            self.cli("--save-review")
+        self.assertFalse(hub.HUB.exists())
+
+    def test_scope_checked_for_original_and_followup(self):
+        other = self.runs / "private"
+        with patch.dict(lab.NODE_CFG, local_parent="v1"):
+            lab._create_run(other)
+        path, draft = self.improvement()
+        draft["improvement"]["followups"] = [{"run": "private", "outcome": "inconclusive"}]
+        hub._write_atomic(path, draft)
+        with self.assertRaisesRegex(ValueError, "复查必须"):
+            self.cli("--save-review")
+        save(self.run / "scope.json", {"local_parent": "v2"})
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            self.cli("--save-review")
+        self.assertFalse(hub.HUB.exists())
+
+    def test_discovery_retry_keeps_draft_snapshot_even_when_source_disappears(self):
+        hub.add_note("n", title="old", kind="dead_end", phase="prefill", body="original")
+        (self.run / "manifest.json").unlink()
+        (self.run / "result.json").unlink()
+        save(self.run / "profile.json", {"raw": "raw"})
+        analyst.prepare_discovery(self.run, self.root)
+        path = self.cli("--draft")
+        draft = lab.read(path)
+        row, = draft["history_refs"]
+        row.update(action="adopted", reason="original advice")
+        hub._write_atomic(path, draft)
+        snapshot, = row["prompts"]
+        original = self.run / snapshot
+        note = hub.HUB / "notes/n.json"
+        hub._write_atomic(note, dict(lab.read(note), body="new advice"))
+        analyst.prepare_discovery(self.run, self.root)
+        self.assertNotEqual(progress.history_refs(self.run)["notes/n"], row["prompts"])
+        saved = self.cli("--save-review")
+        before = lab.read(saved)
+        self.assertEqual(before["rsi"]["history_refs"][0]["prompts"], [snapshot])
+        note.unlink()
+        analyst.prepare_discovery(self.run, self.root)
+        self.assertFalse(progress.history_refs(self.run))
+        self.assertEqual(lab.read(self.cli("--save-review"))["evidence_refs"], before["evidence_refs"])
+        with original.open("a") as out:
+            out.write(" ")
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            self.cli("--save-review")
+        original.unlink()
+        with self.assertRaisesRegex(ValueError, "缺失"):
+            self.cli("--save-review")
+        self.assertEqual(lab.read(saved)["rsi"], before["rsi"])
+
     def test_decision_without_result(self):
         hub.add_note("n", title="old", kind="dead_end", phase="prefill", body="retry")
         save(self.run / "profile.json", {"raw": "raw"})

@@ -157,6 +157,8 @@ python lab.py learn d01 --draft
 诊断和机会发现提示存在历史引用时，旁边的 `*.history_refs.json` 保存当时的来源和摘要。
 `learn d01 --draft` 按提示哈希提取来源，同一来源只填一次。可以在决策时先记原因，
 复盘时再填写结果。旧实验没有引用文件也可复盘，已有草稿保持原样。没有需要记录的内容时跳过即可。
+重试机会发现时保留被替换的提示。保存决策时按草稿中的 `prompts` 和 `history_sha256` 校验原始提示及快照，
+请保留这两个字段。原件缺失或内容变化时会停止保存。
 
 - `history_refs` 中只填写实际考虑过的条目。选 `adopted`、`modified`、`ignored` 或 `retried`，
   填写 `reason`，重试还需填写 `changed`。复盘时用 `supported`、`neutral`、`misleading` 或
@@ -184,6 +186,8 @@ python lab.py learn d01 --draft
 核对文本已脱敏后运行 `python lab.py learn d01 --save-review`。命令只将已填决策、改进和证据引用写入
 当前 Hub 的一条 decision 笔记，重复保存更新该条记录。默认作者是当前 Agent，可用 `--agent` 指定。
 本机私有实验沿用 `local <父工作区>` 前缀。确认后按 AGENTS.md 提交笔记，工具改动与候选补丁分开提交。
+新实验创建目录时写入 `scope.json`，即使生成计划前失败也能识别父工作区。旧实验按计划判断归属，
+无法确认归属时只能保留本地草稿。
 这条命令不发布推理规则，不修改实验或验收结论。要共享诊断建议仍使用 `learn --rule`。
 
 ### 关闭路径与无补丁源码的对照
