@@ -760,12 +760,12 @@ python -m tools.storage_probe runs/d01 /mnt/nvme/qwen-copy --copy-s 80 --copy-oc
 ```bash
 storage_args=(--task task-opp-prefill-comm-overlap --devices 0,1 /mnt/nvme/qwen-copy)
 python -m tools.storage_probe --preflight "${storage_args[@]}"
-python -m tools.storage_probe --existing-copy --pairs 3 "${storage_args[@]}"
+python -m tools.storage_probe --existing-copy --pairs 3 --page-cache "${storage_args[@]}"
 ```
 
 先在锁卡前核对配置、索引、分片大小和 SHA256，再用同一份干净代码交替次序跑三对 R0
 （默认共六次启动），逐请求比对 token。日志和结果在 `runs/.storage/<编号>-*/`。
-校验会预热页缓存，首次仅指校验后第一次启动。记录当时的缓存和负载状态，不清整机缓存。
+校验会预热页缓存，首次仅指校验后第一次启动。可选的 `--page-cache` 在校验前后和六次启动结束后用 `fincore` 估计两地权重页的驻留比例，记录在 `storage.json` 的 `page_cache`。采样在设备锁外，耗时单列为 `sample_s`。缺少工具、计数异常或测量失败时 `fraction` 为 `null`。不要清空整机缓存。
 `storage.json` 单列首次差值，后续按两组进程耗时的中位数之差估算摊平复制和校验所需启动次数。
 null 表示按该估算无法回本。`storage_check` 记录挂载信息，`stage_stats` 分别统计权重读取、模型加载、进程墙钟和进程卡分钟的样本数、中位数及范围。模型加载包含权重读取。手动复制时若占用双卡，用 `--copy-occupied yes`，未占用传 `no`，省略时复制卡时留空。`cost.json` 单列复制成本和整轮持锁卡分钟，后者包含进程间检查及持锁期间的失败开销。
 只有重复对照稳定节省时，才考虑在**新的**采集前设置 `RSI_MODEL_PATH` 指向副本。
