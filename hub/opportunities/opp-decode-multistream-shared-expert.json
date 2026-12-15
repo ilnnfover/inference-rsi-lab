@@ -2,7 +2,7 @@
   "schema_version": 2,
   "opportunity_id": "opp-decode-multistream-shared-expert",
   "title": "Decode/Prefill 开启 multistream_overlap_shared_expert 双流并行 Shared Expert 与 Routed MoE",
-  "status": "open",
+  "status": "dismissed",
   "priority": "high",
   "phase": "decode",
   "target": "vllm_ascend/ops/fused_moe/shared_experts.py",
@@ -87,8 +87,8 @@
     "identity_key": "google/gemini-4-neon-high@antigravity"
   },
   "created_at": "2026-12-15T01:41:57.092228+00:00",
-  "updated_at": "2026-12-15T01:41:57.092228+00:00",
+  "updated_at": "2026-12-15T02:52:44.591207+00:00",
   "linked_task_id": null,
   "claimed_by": null,
-  "dismiss_reason": ""
+  "dismiss_reason": "5-min live Qwen3.5-35B-A3B TP2 Decode smoke with multistream_overlap_shared_expert=True crashed immediately on first acl_graph.py:252 Replaying aclgraph with aclrtSynchronizeEvent error 507011 / aivec 0x800000 (MTE accesses an invalid GM address): secondary shared_experts_calculation_stream() allocations are incompatible with FULL_AND_PIECEWISE ACLGraph replay on CANN 9.1.0 / 910B2."
 }

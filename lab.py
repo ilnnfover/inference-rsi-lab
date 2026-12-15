@@ -31,6 +31,7 @@ from evidence import (
     digest,
     evaluate,
     evidence_files,
+    gain,
     save,
     schedule,
     validate_files,
@@ -205,7 +206,7 @@ def runtime_env(plan, source):
     return env
 
 
-def execute(run, arm, plan, *, source=None, engine=None):
+def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
     devices = _parse_tp2_devices(plan["devices"])
     active_engine = Path(engine) if engine else ENGINE
     is_ref = arm in ("R0", "R1")
@@ -221,6 +222,10 @@ def execute(run, arm, plan, *, source=None, engine=None):
     save(run / f"{arm}.settings.json", settings)
     env.update(settings["env"])
     cmd = ["bash", str(ROOT / "launch.sh"), str(run), arm]
+    if probe_cache is not None:
+        if not plan.get("cache_probe") or arm not in plan["order"] or is_ref or arm == "profile":
+            raise ValueError("缓存复用仅限独立探测")
+        cmd.extend(["--cache-probe", str(probe_cache)])
     owner = {
         "node_id": plan.get("node", {}).get("node_id", NODE_CFG["node_id"]),
         "agent_id": plan.get("node", {}).get("agent_id", NODE_CFG["agent_id"]),
@@ -440,7 +445,17 @@ def preflight(run):
     print(json.dumps(review, ensure_ascii=False, indent=2))
 
 
-def verify(run):
+def quick_screen(run):
+    root = run.parent / ".quick" / run.name
+    root.mkdir(parents=True, exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix="trial-", dir=root))
+    print(output, flush=True)
+    with record_failure(output, "quick"):
+        verify(run, screen=output)
+    return output
+
+
+def verify(run, *, screen=None):
     plan = read(run / "plan.json")
     review = proposal(run)
     if not (run / "review.json").exists() or review != read(run / "review.json"):
@@ -477,9 +492,9 @@ def verify(run):
     exp_owner = {
         "node_id": plan.get("node", {}).get("node_id", NODE_CFG["node_id"]),
         "agent_id": plan.get("node", {}).get("agent_id", NODE_CFG["agent_id"]),
-        "run": run.name,
+        "run": screen.name if screen else run.name,
         "scope": "experiment",
-        "stage": "verify",
+        "stage": "quick" if screen else "verify",
     }
     with (
         node.acquire_devices(_parse_tp2_devices(plan["devices"]), exp_owner, NODE_CFG["locks_dir"]),
@@ -488,12 +503,14 @@ def verify(run):
         if progress.measurement_started(run) or read(run / "plan.json") != plan:
             raise ValueError("实验已开始或计划已变化")
         check()
-        (run / "candidate.patch").write_bytes(patch)
         arms = {
             "reference": plan["baseline"],
             "B0": catalog.switches(flag, False),
             "B1": catalog.switches(flag, True),
         }
+        if screen:
+            return _screen_pair(screen, run, plan, arms, patch, source, check, review)
+        (run / "candidate.patch").write_bytes(patch)
         save(run / "arms.json", arms)
         frozen["arms.json"] = digest(run / "arms.json")
         frozen["candidate.patch"] = digest(run / "candidate.patch")
@@ -510,6 +527,39 @@ def verify(run):
     validate_files(run, read(run / "inputs.json"))
     validate_files(run, review["agent_files"])
     finish(run, plan)
+
+
+def _screen_pair(output, run, plan, arms, patch, source, check, review):
+    order = ["R0", "00-0-B1"]
+    save(output / "plan.json", dict(plan, order=order, quick=True))
+    save(output / "arms.json", arms)
+    (output / "candidate.patch").write_bytes(patch)
+    frozen = evidence_files(output)
+    started = time.monotonic()
+    for arm in order:
+        execute(output, arm, plan, source=source if arm == "R0" else None)
+        check()
+        validate_files(output, frozen)
+    elapsed = time.monotonic() - started
+    validate_files(run, read(run / "inputs.json"))
+    validate_files(run, review["agent_files"])
+    pair = compare(output / "R0.jsonl", output / "00-0-B1.jsonl", plan)
+    primary = plan["primary"]
+    summary = {
+        "scope": "quick_screen",
+        "acceptance_passed": None,
+        "order": order,
+        "primary": primary,
+        "gain_vs_R0": None if pair["mismatches"] else gain(primary, pair["median"][primary]),
+        "requests": pair["requests"],
+        "planned": pair["planned"],
+        "mismatches": pair["mismatches"],
+        "next": "inspect_tokens" if pair["mismatches"] else "needs_full_verify",
+        "pair_wall_s": elapsed,
+        "pair_card_minutes": elapsed * 2 / 60,
+    }
+    save(output / "quick.json", summary)
+    _print_json(summary)
 
 
 def _apply_patch(engine_dir, patch_path, expected_sha):
@@ -2060,6 +2110,7 @@ def _main(argv):
     parser.add_argument("--phase", choices=["prefill", "decode"], default="prefill")
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--quick", action="store_true", help="verify 仅预筛 R0 和首个 B1，不生成正式结论")
     parser.add_argument("--draft", action="store_true", help="learn 仅生成本地复盘草稿")
     parser.add_argument("--save-review", action="store_true", help="learn 将已复核的草稿保存到当前 Hub 的 notes")
     parser.add_argument("--rule", help="已复核的诊断建议")
@@ -2086,6 +2137,8 @@ def _main(argv):
     parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
     args = parser.parse_args(argv)
+    if args.quick and args.cmd != "verify":
+        parser.error("--quick 仅适用于 verify")
     if args.draft:
         if args.cmd != "learn" or args.save_review or args.share_note or args.rule or not args.name:
             parser.error("本机复盘草稿仅使用 learn <编号> --draft")
@@ -2230,6 +2283,8 @@ def dispatch(parser, args):
             parser.error("已有该编号，请使用新编号以保留原始记录")
         run.mkdir(parents=True, exist_ok=False)
     print(run, flush=True)
+    if args.quick:
+        return quick_screen(run)
     with record_failure(run, args.cmd):
         if args.cmd == "diagnose":
             analyst.diagnose(run, ENGINE)

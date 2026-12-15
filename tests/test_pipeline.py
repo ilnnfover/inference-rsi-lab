@@ -20,6 +20,7 @@ class Pipeline(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.enterContext(patch.dict(lab.NODE_CFG, locks_dir=self.root / ".locks"))
         self.csv = {r: self.root / (r + ".csv") for r in ("0", "1")}
         self.write("0", [(1, 10), (2, 11), (3, 13)])
         self.write("1", [(1, 15), (2, 17), (3, 16)])
@@ -224,8 +225,63 @@ class Pipeline(unittest.TestCase):
         ):
             asyncio.run(worker.run(self.root, "R0"))
         timing = lab.read(self.root / "R0.timing.json")
-        self.assertEqual(timing, {"engine_init_s": 1, "warmup_s": 6, "measurement_s": 12.0, "rounds": 3})
+        self.assertEqual(timing, {
+            "before_engine_s": 1, "engine_init_s": 1, "warmup_s": 6, "measurement_s": 12.0,
+            "rounds": 3, "shutdown_s": 1,
+        })
         self.assertEqual(len((self.root / "R0.jsonl").read_text().splitlines()), 3)
+
+    def test_screen_reuses_engine_and_requires_reset(self):
+        events = []
+
+        class Engine:
+            async def generate(self, prompt, params, ident):
+                events.append((ident, params.max_tokens))
+                yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[42] * params.max_tokens)])
+
+            async def reset_prefix_cache(self):
+                events.append("reset")
+                return allow_reset
+
+            def shutdown(self, timeout):
+                events.append("shutdown")
+
+        def create(args):
+            events.append("start")
+            return Engine()
+
+        modules = {
+            "vllm": SimpleNamespace(SamplingParams=SimpleNamespace),
+            "vllm.engine.arg_utils": SimpleNamespace(AsyncEngineArgs=SimpleNamespace),
+            "vllm.sampling_params": SimpleNamespace(RequestOutputKind=SimpleNamespace(CUMULATIVE=1)),
+            "vllm.v1.engine.async_llm": SimpleNamespace(AsyncLLM=SimpleNamespace(from_engine_args=create)),
+        }
+        workloads = [{"batch": 1, "input_len": 32, "output_len": n, "rounds": 3} for n in (1, 2)]
+        paths = {"ASCEND_QWEN_SOURCE": str(self.root), "ASCEND_VLLM_HOST": str(self.root)}
+        with (
+            patch.dict("os.environ", paths, clear=True),
+            patch.dict("sys.modules", modules),
+            patch("worker.importlib.util.find_spec", return_value=SimpleNamespace(origin=self.root / "pkg")),
+        ):
+            for allow_reset in (True, False):
+                events.clear()
+                folder = self.root / str(allow_reset)
+                for index in ("0", "1"):
+                    (folder / index).mkdir(parents=True)
+                save(folder / "plan.json", {"quick": True, "engine": {}, "screen_workloads": workloads})
+                save(folder / "R0.settings.json", {"env": {}, "additional_config": {}})
+                if not allow_reset:
+                    with self.assertRaisesRegex(RuntimeError, "KV"):
+                        asyncio.run(worker.run(folder, "R0"))
+                    self.assertEqual(events[-2:], ["reset", "shutdown"])
+                    self.assertFalse((folder / "1/R0.jsonl").exists())
+                    continue
+                asyncio.run(worker.run(folder, "R0"))
+                self.assertEqual(events, ["start", *[(f"0:{i}-0", 1) for i in range(-1, 3)], "reset",
+                                          *[(f"1:{i}-0", 2) for i in range(-1, 3)], "shutdown"])
+                timing = lab.read(folder / "R0.timing.json")
+                self.assertEqual([w["rounds"] for w in timing["workloads"]], [3, 3])
+                self.assertEqual(timing["rounds"], 6)
 
     def test_worker_batch_sync_enqueues_all_requests_while_paused(self):
         events = []

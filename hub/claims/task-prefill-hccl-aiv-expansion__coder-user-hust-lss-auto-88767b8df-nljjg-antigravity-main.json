@@ -16,12 +16,12 @@
   "approach": "qwen35-hccl-aiv-expansion",
   "workspace": "ws-hccl-aiv",
   "devices": "0,1",
-  "status": "active",
+  "status": "submitted",
   "claimed_at": "2026-12-15T00:41:48.024451+00:00",
-  "updated_at": "2026-12-15T00:41:48.024451+00:00",
+  "updated_at": "2026-12-15T02:21:00.841299+00:00",
   "expires_at": "2026-12-16T00:41:48.024451+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "submission=coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-pre-01"
 }

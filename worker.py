@@ -17,6 +17,7 @@ def prompts(plan, index):
 
 
 async def run(folder, arm):
+    run_start = time.perf_counter()
     vllm_host = os.environ.get("ASCEND_VLLM_HOST", "/root/npu-stack/git/vllm-partial")
     for name, path in [
         ("vllm_ascend", os.environ["ASCEND_QWEN_SOURCE"]),
@@ -27,9 +28,7 @@ async def run(folder, arm):
             raise RuntimeError(f"源码加载错误 {src}")
         print(name, src)
 
-    from vllm import SamplingParams
     from vllm.engine.arg_utils import AsyncEngineArgs
-    from vllm.sampling_params import RequestOutputKind
     from vllm.v1.engine.async_llm import AsyncLLM
 
     plan = json.loads((folder / "plan.json").read_text())
@@ -50,6 +49,42 @@ async def run(folder, arm):
         }
     print("additional_config", config)
     args = AsyncEngineArgs(**plan["engine"], additional_config=config, **extra)
+    init_start = time.perf_counter()
+    engine = AsyncLLM.from_engine_args(args)
+    timing = {"engine_init_s": time.perf_counter() - init_start, "measurement_s": 0.0, "rounds": 0}
+
+    timing["before_engine_s"] = init_start - run_start
+
+    try:
+        workloads = plan.get("screen_workloads")
+        if workloads is None:
+            await run_workload(engine, folder, arm, plan, timing)
+        else:
+            if not plan.get("quick") or arm not in ("R0", "00-0-B1") or not workloads:
+                raise ValueError("多负载仅用于 Quick 预筛")
+            timing.update(warmup_s=0.0, workloads=[])
+            for index, workload in enumerate(workloads):
+                if index and not await engine.reset_prefix_cache():
+                    raise RuntimeError("上一个负载的 KV 块未释放，终止预筛")
+                stats = {"measurement_s": 0.0, "rounds": 0}
+                await run_workload(engine, folder / str(index), arm, workload, stats, f"{index}:")
+                timing["workloads"].append(stats)
+                for key in ("warmup_s", "measurement_s", "rounds"):
+                    timing[key] += stats[key]
+    finally:
+        shutdown_start = time.perf_counter()
+        engine.shutdown(timeout=60)
+        timing["shutdown_s"] = time.perf_counter() - shutdown_start
+        # Release the reference captured by request() before interpreter teardown.
+        engine = None
+    with (folder / f"{arm}.timing.json").open("x") as out:
+        json.dump(timing, out, allow_nan=False)
+
+
+async def run_workload(engine, folder, arm, plan, timing, prefix=""):
+    from vllm import SamplingParams
+    from vllm.sampling_params import RequestOutputKind
+
     params = SamplingParams(
         temperature=0,
         max_tokens=plan["output_len"],
@@ -57,9 +92,6 @@ async def run(folder, arm):
         output_kind=RequestOutputKind.CUMULATIVE,
         detokenize=False,
     )
-    init_start = time.perf_counter()
-    engine = AsyncLLM.from_engine_args(args)
-    timing = {"engine_init_s": time.perf_counter() - init_start, "measurement_s": 0.0, "rounds": 0}
 
     async def request(prompt, ident):
         start, first = time.perf_counter(), None
@@ -100,7 +132,7 @@ async def run(folder, arm):
             resumed = False
             try:
                 collectors = [
-                    await engine.add_request(f"{i}-{j}", {"prompt_token_ids": p}, params)
+                    await engine.add_request(f"{prefix}{i}-{j}", {"prompt_token_ids": p}, params)
                     for j, p in enumerate(inputs)
                 ]
                 start = time.perf_counter()
@@ -113,7 +145,7 @@ async def run(folder, arm):
             rows = await asyncio.gather(*(consume(q, start) for q in collectors))
         else:
             start = time.perf_counter()
-            rows = await asyncio.gather(*(request(p, f"{i}-{j}") for j, p in enumerate(inputs)))
+            rows = await asyncio.gather(*(request(p, f"{prefix}{i}-{j}") for j, p in enumerate(inputs)))
         elapsed = time.perf_counter() - start
         if i >= 0:
             timing["measurement_s"] += elapsed
@@ -127,44 +159,37 @@ async def run(folder, arm):
             "output_tokens_per_s": len(rows) * plan["output_len"] / elapsed,
         }
 
-    try:
-        warmup_start = time.perf_counter()
-        await measure(-1)
-        timing["warmup_s"] = time.perf_counter() - warmup_start
-        if arm == "profile":
-            await engine.start_profile()
-            try:
-                with (folder / "profile-rounds.jsonl").open("x") as log:
-                    # A Decode window uses one persistent cohort, with the profiler
-                    # armed but inactive while the worker builds the prompt KV.
-                    rounds = 1 if plan["phase"] == "decode" else plan["profile_rounds"]
-                    for i in range(rounds):
-                        print(json.dumps(await measure(i)), file=log, flush=True)
-            finally:
-                await engine.stop_profile()
-            return
-        reference = []
-        if arm != "R0":
-            reference = [json.loads(x) for x in (folder / "R0.jsonl").read_text().splitlines()]
-        with (folder / f"{arm}.jsonl").open("x") as out:
-            for i in range(plan["rounds"]):
-                row = await measure(i)
-                print(json.dumps(row), file=out, flush=True)
-                if reference:
-                    if row["prompt_sha256"] != reference[i]["prompt_sha256"]:
-                        raise ValueError("输入不匹配")
-                    if any(
-                        a["tokens"] != b["tokens"]
-                        for a, b in zip(row["requests"], reference[i]["requests"], strict=True)
-                    ):
-                        print("token mismatch, stopping", arm, i)
-                        break
-    finally:
-        engine.shutdown(timeout=60)
-        # Release the reference captured by request() before interpreter teardown.
-        engine = None
-    with (folder / f"{arm}.timing.json").open("x") as out:
-        json.dump(timing, out, allow_nan=False)
+    warmup_start = time.perf_counter()
+    await measure(-1)
+    timing["warmup_s"] = time.perf_counter() - warmup_start
+    if arm == "profile":
+        await engine.start_profile()
+        try:
+            with (folder / "profile-rounds.jsonl").open("x") as log:
+                # A Decode window uses one persistent cohort, with the profiler
+                # armed but inactive while the worker builds the prompt KV.
+                rounds = 1 if plan["phase"] == "decode" else plan["profile_rounds"]
+                for i in range(rounds):
+                    print(json.dumps(await measure(i)), file=log, flush=True)
+        finally:
+            await engine.stop_profile()
+        return
+    reference = []
+    if arm != "R0":
+        reference = [json.loads(x) for x in (folder / "R0.jsonl").read_text().splitlines()]
+    with (folder / f"{arm}.jsonl").open("x") as out:
+        for i in range(plan["rounds"]):
+            row = await measure(i)
+            print(json.dumps(row), file=out, flush=True)
+            if reference:
+                if row["prompt_sha256"] != reference[i]["prompt_sha256"]:
+                    raise ValueError("输入不匹配")
+                if any(
+                    a["tokens"] != b["tokens"]
+                    for a, b in zip(row["requests"], reference[i]["requests"], strict=True)
+                ):
+                    print("token mismatch, stopping", arm, i)
+                    break
 
 
 if __name__ == "__main__":

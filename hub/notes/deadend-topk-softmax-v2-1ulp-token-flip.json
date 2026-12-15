@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-topk-softmax-v2-1ulp-token-flip",
+  "kind": "dead_end",
+  "phase": "both",
+  "target": "vllm_ascend/device/device_op.py",
+  "task_id": "",
+  "run_id": "",
+  "title": "910B2 勿用 npu_moe_gating_top_k_softmax_v2 替换 _C_ascend.moe_gating_top_k：1 FP32 ULP (8.94e-8) 触发 req 4 (1/32) greedy token 分歧",
+  "body": "L0 实测 npu_moe_gating_top_k_softmax_v2(renorm=1) 比 910B2 实际命中的 BaseDeviceAdaptor._C_ascend.moe_gating_top_k 快 2.36x (M=8192: 182.8->77.6us, 40L 省 4.20ms; M=32: 90.9->75.8us)，且 8192 token 专家 ID 100% 相同 (torch.equal)，但 FP32 权重存在 8.94e-8 (1 FP32 ULP) 微小差异（即使 renorm=0 后手工除 sum 仍有 5.96e-8）。在 Qwen3.5-35B-A3B 40 层 MoE 实机 Prefill 冒烟中触发 1/32 分歧（req 4: [220]->[13]）；关闭该子项后其余 4 项严格 0.000000 逐位一致优化（triton_split_qkv_rmsnorm_rope_1d、101x GemmaRMSNorm 预缓存 1+w、40x gate.weight_fp32、GDN core_attn_out=empty）立刻恢复 0/224 token 分歧。",
+  "tags": [
+    "1ulp",
+    "910b2",
+    "dead-end",
+    "moe-router",
+    "token-mismatch",
+    "topk"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-15T02:47:00.395421+00:00"
+}

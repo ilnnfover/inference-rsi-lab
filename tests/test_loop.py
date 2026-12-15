@@ -196,6 +196,8 @@ class Loop(unittest.TestCase):
         self.assertNotEqual(prompts(self.plan, 1), prompts(self.plan, 2))
 
     def test_single_flag_handoff(self):
+        self.run = self.run / "trial"
+        self.run.mkdir()
         src = self.run / "src"
         pkg = src / "vllm_ascend"
         pkg.mkdir(parents=True)
@@ -206,7 +208,10 @@ class Loop(unittest.TestCase):
             self.assertEqual(source is not None, arm in ("R0", "R1"))
             if arm == "profile":
                 return
-            self.arm(run / (arm + ".jsonl"), tokens=[1])
+            with lab.node.acquire_devices(
+                plan["devices"].split(","), {"run": run.name}, lab.NODE_CFG["locks_dir"]
+            ):
+                self.arm(run / (arm + ".jsonl"), tokens=[1])
 
         def fake_handoff(run, raw, csv_only):
             raw.mkdir()
@@ -278,6 +283,32 @@ class Loop(unittest.TestCase):
             for filename in ("candidate.patch", "arms.json", "R0.jsonl"):
                 self.assertFalse((self.run / filename).exists())
             self.assertTrue((self.run / "failures.jsonl").exists())
+            before = lab.evidence_files(self.run)
+            with patch.object(lab, "RUNS", self.run.parent), patch.object(
+                lab, "execute", wraps=fake_execute
+            ) as launch:
+                lab._main(["verify", "trial", "--quick"])
+                screen = next((self.run.parent / ".quick" / "trial").iterdir())
+                self.assertEqual([c.args[1] for c in launch.call_args_list], ["R0", "00-0-B1"])
+            summary = lab.read(screen / "quick.json")
+            self.assertEqual(summary["gain_vs_R0"], 0)
+            self.assertEqual(summary["next"], "needs_full_verify")
+            self.assertFalse((screen / "manifest.json").exists())
+            self.assertFalse((screen / "result.json").exists())
+
+            def diverge(folder, arm, plan, *, source=None):
+                if arm == "R0":
+                    return fake_execute(folder, arm, plan, source=source)
+                self.arm(folder / (arm + ".jsonl"), tokens=[2], n=1)
+
+            with patch.object(lab, "execute", diverge):
+                mismatch = lab.read(lab.quick_screen(self.run) / "quick.json")
+                self.assertIsNone(mismatch["gain_vs_R0"])
+                self.assertEqual(mismatch["mismatches"], [[0, 0]])
+            with patch.object(lab, "execute", side_effect=RuntimeError("crash")), self.assertRaises(RuntimeError):
+                lab.quick_screen(self.run)
+            self.assertEqual(len(list(screen.parent.glob("*/failures.jsonl"))), 1)
+            self.assertEqual(lab.evidence_files(self.run), before)
             lab.verify(self.run)
             with self.assertRaisesRegex(ValueError, "未执行"):
                 lab.verify(self.run)
