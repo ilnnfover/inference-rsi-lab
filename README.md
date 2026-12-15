@@ -109,6 +109,21 @@ cat runs/d01/lesson.md
 
 verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。失败记录见 failures.jsonl。已开始计时的编号不可重跑。
 
+### 在预筛前回放 MM-AllReduce 子图
+
+用同一补丁的历史提交和本机双卡采集做影子评估。每个 `--case` 指定一个提交编号和一份对应的 live 采集目录，允许单独测一个阶段。下例中的采集只保存在采集机器上，换机时需提供与提交基线和负载哈希一致的本机数据。
+
+```bash
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+python -m tools.operator_replay --devices 0,1 \
+  --case "$prefix-prefill-comm-01" runs/p02 \
+  --case "$prefix-decode-mmar-01" runs/s01-kv1024
+```
+
+- 加 `--extract-only` 仅校验提交、采集摘要和双卡逻辑步，写出 `runs/.operator-replay/trial-*/replay.json`，不占卡。当前仅支持固定 Qwen3.5-35B-A3B BF16 TP2 的 `qwen35_mm_allreduce_fused`。每步每卡要有 40 对相邻、同模型的 MatMulV2/V3 和 AllReduce，记录调度 token 数和实际执行行数。采集未提供原始 stride，使用固定种子的连续 ND 合成输入。依赖真实 stride、权重、路由、跨层状态或缺失上下文时直接跑整机。
+- 双卡模式在临时工作区应用提交补丁，直接设置通信域和布局标志，调用候选层的 forward。检查融合调用、强制关闭布局标志后的回退和 BF16 数值，再改变输入验证 NPUGraph 重放。基线用普通线性层计算加 HCCL AllReduce。该测试不覆盖模型初始化、开关传递、整图编译、通信重叠或逐请求 token 一致性。
+- `rank-*.json` 保留原始计时，每轮取双卡较慢值。`summary.json` 按形状报告配对中位增益，并按实际调用次数加权两侧耗时中位数来估算子图增益。只与历史开发信号比较方向，噪声、token 分歧和缺少结论的样本归为 `unknown`。所有样本仍需整机验证。超时或失败时检查 `failures.jsonl` 和 `rank-*.log`。双卡运行的 `cost.json` 记录持锁卡分钟，计入失败和复测。没有避免整机启动时，这些都是额外开销。
+
 ### 可选的双臂预筛
 
 完成 check 和数值测试后，可先执行 `python lab.py verify d01 --quick`，需要工作区时沿用
