@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-chunk-gdn-ascendc-token-flip",
+  "kind": "dead_end",
+  "phase": "prefill",
+  "target": "vllm_ascend/ops/gdn.py",
+  "task_id": "",
+  "run_id": "",
+  "title": "替换 CANN npu_chunk_gated_delta_rule 为 _C_ascend fwd_h+fwd_o 触发 2/32 token 分歧",
+  "body": "L0 实测 _C_ascend.chunk_gated_delta_rule_fwd_h (383.8us) + chunk_fwd_o (345.4us) 仅 729us，较 CANN 单体 npu_chunk_gated_delta_rule (2514us, 占 Prefill 16.7%) 快 3.4x，输出误差极小 (o_max=0.000244, o_mean=0.000005)。但实机 0/224 证伪 smoke (ws-gdn-chunk-cube, batch=32, in=1024, 切换 gdn.py:702 走 chunk_gated_delta_rule) 在 Round 0 即触发 2/32 请求分歧 (req 3 与 req 4)，verdict=reject_tokens。结论：在严格 0/896 greedy 逐 token 一致门禁下，不可用非逐位一致的 chunk GDN 实现替换 CANN npu_chunk_gated_delta_rule。",
+  "tags": [
+    "ascendc",
+    "chunk-gdn",
+    "dead-end",
+    "gdn",
+    "prefill",
+    "token-flip",
+    "wave4"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "antigravity-main",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "google",
+    "model_name": "gemini-4-neon-high",
+    "agent_harness": "antigravity",
+    "model_declared": true,
+    "identity_key": "google/gemini-4-neon-high@antigravity"
+  },
+  "created_at": "2026-12-15T03:26:48.541169+00:00"
+}
