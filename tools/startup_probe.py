@@ -12,7 +12,7 @@ from tools import quick_submissions as quick
 from tools import startup
 
 
-def variants(engine, threads, shards=None):
+def variants(engine, threads, shards=None, diagnostic=None):
     if engine.get("enforce_eager") or engine.get("enable_prefix_caching"):
         raise ValueError("探测需要图编译和关闭前缀缓存")
     if engine.get("safetensors_load_strategy") or engine.get("model_loader_extra_config"):
@@ -21,6 +21,18 @@ def variants(engine, threads, shards=None):
         raise ValueError("权重读取线程数须为 0 到 8")
     base = dict(engine, language_model_only=True)
     lazy = dict(base, safetensors_load_strategy="lazy")
+    if diagnostic:
+        if threads or shards is not None or engine.get("worker_cls"):
+            raise ValueError("单项启动诊断不能组合加载器或自定义 worker")
+        if diagnostic == "shutdown":
+            for name in ("start", "end"):
+                yield name, "aot", dict(lazy, worker_cls="tools.exit_worker.ExitWorker")
+        elif diagnostic == "subgraphs":
+            yield "start", "aot", lazy
+            yield "trace", "aot", dict(lazy, worker_cls="tools.subgraph_worker.SubgraphWorker")
+        else:
+            raise ValueError("未知诊断")
+        return
     if shards is not None:
         if threads:
             raise ValueError("TP2 分片与多线程探测不能同时启用")
@@ -66,24 +78,42 @@ def metrics(trial, first):
     return dict(arm, variant=trial.folder.name, compile_and_first_run_s=combined, workloads=pairs)
 
 
-def probe(source, devices, threads=0, *, tp2_shards=False):
-    """Inherit only canonical workloads, never settings or code, from a Quick plan."""
-    ids = lab._parse_tp2_devices(devices)
+def load_workloads(source, tasks):
+    """Inherit only canonical workloads, never settings or code, from another node."""
+    if bool(source) == bool(tasks):
+        raise ValueError("指定 Quick 计划目录或 --tasks 两个任务")
+    if tasks:
+        workloads = []
+        for task_id in tasks:
+            task = lab.hub.get_task(task_id)
+            lab.hub.check_baseline(task)
+            wl = lab.hub.canonical_workload(task["workload"])
+            if lab.hub.workload_sha256(wl) != task["workload_sha256"]:
+                raise ValueError(f"任务负载摘要不匹配 {task_id}")
+            workloads.append(wl)
+        if [wl["phase"] for wl in workloads] != ["prefill", "decode"]:
+            raise ValueError("按 Prefill、Decode 顺序传入两个任务")
+        return workloads
     original = lab.read(source / "plan.json")
     if not original.get("quick") or not original.get("screen_workloads"):
         raise ValueError("请指定包含多负载 Quick 计划的目录")
-    workloads = [lab.hub.canonical_workload(w) for w in original["screen_workloads"]]
+    return [lab.hub.canonical_workload(w) for w in original["screen_workloads"]]
+
+
+def probe(source, devices, threads=0, *, tp2_shards=False, tasks=None, diagnostic=None):
+    ids = lab._parse_tp2_devices(devices)
+    workloads = load_workloads(source, tasks)
     engine = lab.engine_config()
     if tp2_shards:
         from tools.tp2_cache import temporary_shards
 
         with temporary_shards(engine) as shards:
-            return run(engine, workloads, ids, devices, threads, shards)
-    return run(engine, workloads, ids, devices, threads, None)
+            return run(engine, workloads, ids, devices, threads, shards, diagnostic)
+    return run(engine, workloads, ids, devices, threads, None, diagnostic)
 
 
-def run(engine, workloads, ids, devices, threads, shards):
-    conditions = list(variants(engine, threads, shards))
+def run(engine, workloads, ids, devices, threads, shards, diagnostic=None):
+    conditions = list(variants(engine, threads, shards, diagnostic))
     env = lab.snapshot({"engine": engine})
     pin = lab.catalog.read("baseline")
     if env["commit"] != pin["development"] or env["host_commit"] != pin["host"]:
@@ -100,6 +130,14 @@ def run(engine, workloads, ids, devices, threads, shards):
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
     }
     scripts = [Path(__file__), Path(startup.__file__)]
+    if diagnostic == "shutdown":
+        from tools import exit_trace
+
+        scripts.extend([Path(exit_trace.__file__), Path(__file__).with_name("exit_worker.py")])
+    if diagnostic == "subgraphs":
+        from tools import subgraphs
+
+        scripts.extend([Path(subgraphs.__file__), Path(__file__).with_name("subgraph_worker.py")])
     if shards is not None:
         scripts.extend(Path(__file__).with_name(name) for name in ("tp2_cache.py", "tp2_export.py"))
     hashes = {p.name: lab.digest(p) for p in scripts}
@@ -132,7 +170,10 @@ def run(engine, workloads, ids, devices, threads, shards):
                 reuse = trial.folder.name.startswith("reuse-")
                 if reuse:
                     shards.check()
-                with shards.exporting() if fill else nullcontext():
+                context = shards.exporting() if fill else nullcontext()
+                if diagnostic == "shutdown":
+                    context = exit_trace.watch(trial.folder)
+                with context:
                     lab.execute(trial.folder, "R0", trial.plan, source=clean)
                 log = trial.folder / "R0.log"
                 if fill:
@@ -143,6 +184,12 @@ def run(engine, workloads, ids, devices, threads, shards):
                         raise ValueError("缺少 sharded_state 分片加载证据")
                 check(trial)
                 row = metrics(trial, trials[0])
+                if diagnostic == "shutdown":
+                    row["exit"] = lab.read(trial.folder / "shutdown.json")
+                if diagnostic == "subgraphs" and trial.folder.name == "trace":
+                    report = subgraphs.report(log, ranks=(0, 1))
+                    lab.save(trial.folder / "subgraphs.json", report)
+                    row["groups"] = report["groups"]
                 if fill:
                     row["shards"] = stats
                 rows.append(row)
@@ -157,10 +204,13 @@ def run(engine, workloads, ids, devices, threads, shards):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="Quick plan directory, e.g. a shared batch's baseline/")
+    parser.add_argument("source", type=Path, nargs="?", help="Quick plan directory, e.g. a shared batch's baseline/")
+    parser.add_argument("--tasks", nargs=2, metavar=("PREFILL", "DECODE"))
     parser.add_argument("--devices", required=True)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--threads", type=int, default=0, help="also test a threaded safetensors loader per rank")
     group.add_argument("--tp2-shards", action="store_true", help="probe sealed, temporary TP2 checkpoints")
+    group.add_argument("--diagnostic", choices=("shutdown", "subgraphs"))
     args = parser.parse_args()
-    probe(args.source, args.devices, args.threads, tp2_shards=args.tp2_shards)
+    probe(args.source, args.devices, args.threads, tp2_shards=args.tp2_shards, tasks=args.tasks,
+          diagnostic=args.diagnostic)
