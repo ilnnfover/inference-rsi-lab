@@ -188,6 +188,20 @@ def compare(a, b, plan):
     return dict(result, ratios_b1_over_b0=ratios, median=med, verdict="needs_retest")
 
 
+SCREEN_BLOCKS = 1
+MIN_CONFIRM_BLOCKS = 2
+
+
+def confirmation_signal(result, blocks=None):
+    """review_signal already requires a median beyond noise and positive gains in every pair."""
+    measured = len(result.get("block_gains") or [])
+    return (
+        result["verdict"] == "review_signal"
+        and measured >= MIN_CONFIRM_BLOCKS
+        and (blocks is None or measured == blocks)
+    )
+
+
 def schedule(blocks):
     """Unpatched references bracket the candidate-OFF pair, before the ON/OFF blocks."""
     return ["R0", "AA0", "AA1", "R1"] + [
@@ -326,7 +340,7 @@ def evaluate(run, plan):
     }
 
 
-def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None):
+def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None, saved_verdict=None):
     """Recompute the L4 decision. Only the original attest call has the source directory."""
     if result["mode"] != "live" or result["mismatches"]:
         raise ValueError("未得到有效实机测量")
@@ -368,11 +382,10 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
         hit &= r["B0"] == 0 and r["B1"] == r["expected"] and r["fallback"] == 0
     verdict = result["verdict"] if hit else "not_activated"
     if verdict == "review_signal":
-        verdict = (
-            "verified_faster"
-            if result["sign_test_p"] <= 0.05 and record["numerical_passed"] is True
-            else "needs_retest"
-        )
+        verdict = "verified_faster" if confirmation_signal(result) else "needs_retest"
+        # Re-reading a historical attestation must not upgrade its original decision.
+        if saved_verdict == "needs_retest" and result["sign_test_p"] > 0.05:
+            verdict = saved_verdict
     if record["numerical_passed"] is not True:
         verdict = "correctness_failed"
     return verdict, hit

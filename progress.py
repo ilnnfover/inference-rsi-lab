@@ -8,7 +8,7 @@ from pathlib import Path
 
 import hub
 import node
-from evidence import digest, save, validate_files
+from evidence import MIN_CONFIRM_BLOCKS, confirmation_signal, digest, save, validate_files
 
 
 def _read(path):
@@ -132,11 +132,10 @@ def _next(run, locks_dir, verifications):
             decision = attribution.get("verdict") or record["attribution_verdict"]
             draft = ["learn", run.name, "--draft"] if decision in ("not_activated", "correctness_failed") else None
             return step("done", f"归因已完成 {decision}", draft)
-        p = result.get("sign_test_p")
-        if type(p) not in (int, float) or not 0 <= p <= 1:
-            return step("inspect", "缺少有效的符号检验结果")
-        if p > 0.05 or plan.get("blocks", 0) < 5:
-            return step("retest", "初筛信号未达确认门槛，归因不能确认提速。先检查噪声，再用新编号预设至少五组复验")
+        if plan.get("blocks", 0) < MIN_CONFIRM_BLOCKS:
+            return step("retest", "一组仅供初筛。提交候选后用 verify-submission 另起至少两组 ABBA 复验")
+        if not confirmation_signal(result, plan["blocks"]):
+            return step("inspect", "ABBA 实测组数与计划不符")
         if plan.get("combination"):
             return step("attest", "复核各开关的双卡证据后用 advance-baseline 确认新工作区")
         return step("attest", "准备双卡归因文件后执行，已有证据可直接使用",

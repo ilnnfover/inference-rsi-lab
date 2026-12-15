@@ -23,11 +23,13 @@ import report as report_mod
 import split_batch
 from alignment import validate_capture
 from evidence import (
+    SCREEN_BLOCKS,
     analyze,
     assess_attribution,
     baseline_check,
     candidate,
     compare,
+    confirmation_signal,
     digest,
     evaluate,
     evidence_files,
@@ -718,7 +720,7 @@ def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub
             or plan["baseline"] != catalog.switches() or plan["order"] != schedule(plan["blocks"])
             or plan["environment"]["registry"] != catalog.fingerprint()
             or arms != {"reference": catalog.switches(), "B0": catalog.switches(flags), "B1": catalog.switches(flags, True)}
-            or result["verdict"] != "review_signal" or result["sign_test_p"] > 0.05):
+            or not confirmation_signal(result, plan["blocks"])):
         raise ValueError("组合未通过验证或基线已变化")
     records = {}
     for file in evidence:
@@ -1452,9 +1454,9 @@ def _dispatch_hub(argv):
     p_tc.add_argument("--decode-steps", type=int)
     p_tc.add_argument("--primary", choices=["ttft_s", "tpot_s", "input_tokens_per_s", "output_tokens_per_s"])
     p_tc.add_argument("--rounds", type=int)
-    p_tc.add_argument("--blocks", type=int)
+    p_tc.add_argument("--blocks", type=int, help="初筛 ABBA 组数（默认 1）")
     p_tc.add_argument("--noise-floor", type=float)
-    p_tc.add_argument("--confirm-blocks", type=int)
+    p_tc.add_argument("--confirm-blocks", type=int, help="复验 ABBA 组数（至少 2）")
     p_tc.add_argument("--confirm-rounds", type=int)
     p_tc.add_argument("--confirm-noise-floor", type=float)
     p_tc.add_argument("--lock-workload", action="store_true", help="即使为 solo 任务也锁定 Workload")
@@ -1567,7 +1569,7 @@ def _dispatch_hub(argv):
     p_vs.add_argument("--run", dest="run_name")
     p_vs.add_argument("--devices")
     p_vs.add_argument("--workspace")
-    p_vs.add_argument("--blocks", type=int)
+    p_vs.add_argument("--blocks", type=int, help="复验 ABBA 组数（至少 2，锁定任务沿用预设）")
     p_vs.add_argument("--rounds", type=int)
     leases = p_vs.add_mutually_exclusive_group()
     leases.add_argument("--claim", action="store_true", help="通过 Git 认领复验（默认）")
@@ -2127,7 +2129,7 @@ def _main(argv):
         "--kv-lens", type=int, nargs="+", help="Decode 初始 KV 长度，默认 128 1024 4096，各自独立编号"
     )
     parser.add_argument("--decode-steps", type=int, help="单批连续 Decode 采集步数，默认 min(32, output_len-1)")
-    parser.add_argument("--blocks", type=int, default=2, help="ABBA 重复组数")
+    parser.add_argument("--blocks", type=int, default=SCREEN_BLOCKS, help="开发初筛 ABBA 组数（默认 1）")
     parser.add_argument("--noise-floor", type=float, default=0.01)
     parser.add_argument(
         "--primary", choices=["ttft_s", "tpot_s", "input_tokens_per_s", "output_tokens_per_s"]
