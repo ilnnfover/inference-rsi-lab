@@ -618,6 +618,18 @@ python -m tools.startup_probe runs/.quick/shared/trial-XXXX/baseline --devices 0
 - `weights_s` 已包含在 `load_model_s` 内。后台 `prefetch_s` 可与加载重叠，两卡同阶段日志取最大值。不要把所有阶段耗时相加。端到端成本用 `process_s`，整轮占卡用 `card_minutes`。
 - 结合首尾基线判断波动，按每个阶段的 `ratio` 检查主指标相对首进程的变化。保留系统页缓存，关注冷、热缓存的区别。单次探测仅用于筛选启动配置，不能替代独立复验或服务验收。常规 Quick 的编译路径不变。
 
+#### 测量 TP2 权重预分片
+
+```bash
+python -m tools.startup_probe runs/.quick/shared/trial-XXXX/baseline --devices 0,1 --tp2-shards
+```
+
+该选项单独使用，与 `--threads` 互斥。五个进程都使用 AOT，继续隔离编译缓存。首尾对照使用原始权重和 `lazy` 读取。`fill` 在每个 rank 完成原始权重加载后、执行设备布局转换前，将其参数按 vLLM 的 `sharded_state` 格式写到匿名内存文件。父进程封存分片，再用两个独立进程 `reuse-1` 和 `reuse-2` 读取各自的分片。各进程仍从原始模型目录读取配置和分词器。
+
+该探测仅面向当前 BF16 TP2 基线，需要 Linux 的 memfd 文件封印、可访问父进程文件描述符的 `/proc` 和 cgroup v2。启动前要求主机与当前 cgroup 都能容纳两倍原始权重加 12 GiB。请为其他同时运行的任务留出余量。分片放在主机内存中，仅在本次探测内可用。正常完成或捕获异常时自动释放，目录内只保留测量证据。不会写入原始模型目录或改变常规 Quick、正式复验的加载方式。
+
+查看 `fill` 的 `shards.bytes` 和 `shards.parts` 估算内存成本。按首尾对照 `process_s` 的均值估算一次正常启动的耗时。导出额外成本为 `fill` 耗时减去对照均值，每次复用节省为对照均值减去两次复用的均值。只有当节省超过首尾波动时才适合估算回本次数。另用 `load_model_s` 检查加载阶段的变化。
+
 **可选的 NFS4 与本地 NVMe 对照**。先用 `findmnt -T` 核对两端挂载与可用空间。手动把同一版本
 模型复制到新的本地目录，展开软链接，记录耗时。保持源目录只读。用当前版本采集的 TP2
 实机计划运行下例，替换路径和复制秒数。需要工作区时加 `--workspace`。

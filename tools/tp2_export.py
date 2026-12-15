@@ -1,0 +1,62 @@
+"""Imported only by the clean reference workers of the TP2 export arm."""
+
+import os
+import time
+from pathlib import Path
+
+from safetensors.torch import save
+from vllm.distributed import get_tensor_model_parallel_rank
+from vllm.model_executor.model_loader import DefaultModelLoader, ShardedStateLoader, register_model_loader
+from vllm_ascend.worker.worker import NPUWorker
+
+from tools.tp2_cache import GIB, PART
+
+
+def write_part(root, rank, part, tensors):
+    path = root / PART.format(rank=rank, part=part)
+    with path.open("r+b") as out:
+        target = os.readlink(f"/proc/self/fd/{out.fileno()}")
+        if target != f"/memfd:rsi-tp2-{rank}-{part} (deleted)" or os.fstat(out.fileno()).st_size:
+            raise ValueError("需要空的匿名 TP2 分片")
+        out.write(save(tensors))
+
+
+@register_model_loader("rsi_tp2_export")
+class ExportLoader(DefaultModelLoader):
+    def __init__(self, load_config):
+        # Restore normal HF checkpoint discovery for DefaultModelLoader.
+        load_config.load_format = "auto"
+        super().__init__(load_config)
+
+    def load_weights(self, model, model_config):
+        super().load_weights(model, model_config)
+        # BaseModelLoader will apply device-specific transformations after this
+        # hook, both here and when the native sharded_state loader replays it.
+        start = time.monotonic()
+        root = Path(os.environ["RSI_TP2_EXPORT_DIR"])
+        rank = get_tensor_model_parallel_rank()
+        state = ShardedStateLoader._filter_subtensors(model.state_dict())
+        part = size = 0
+        tensors = {}
+        for name, tensor in state.items():
+            if tensors and size + tensor.nbytes > GIB:
+                write_part(root, rank, part, tensors)
+                tensors.clear()
+                part += 1
+                size = 0
+            tensors[name] = tensor.detach().cpu().contiguous()
+            size += tensor.nbytes
+        write_part(root, rank, part, tensors)
+        print(f"TP2 export rank={rank} parts={part + 1} export_s={time.monotonic() - start:.3f}", flush=True)
+
+
+class ExportWorker(NPUWorker):
+    def load_model(self):
+        config = self.vllm_config.load_config
+        if config.load_format != "auto" or not os.environ.get("RSI_TP2_EXPORT_DIR"):
+            raise ValueError("TP2 分片仅用于独立导出探测")
+        config.load_format = "rsi_tp2_export"
+        try:
+            super().load_model()
+        finally:
+            config.load_format = "auto"

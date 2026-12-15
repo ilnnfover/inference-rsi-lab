@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -621,6 +622,110 @@ class MultiAgentSystem(unittest.TestCase):
                 startup_probe.probe(self.runs, "0,1")
             self.assertEqual(calls, ["start", "lazy"])
         self.assertEqual(node.inspect_locks(self.locks), {})
+
+    @unittest.skipUnless(hasattr(os, "memfd_create"), "requires Linux memfd")
+    def test_tp2_probe_seals_shards_and_releases_them_on_error(self):
+        from tools import tp2_cache
+
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        workload = {"batch": 1, "input_len": 32, "output_len": 2, "phase": "decode", "primary": "tpot_s",
+                    "rounds": 3, "noise_floor": 0.01, "blocks": 2, "decode_steps": 1}
+        save(self.runs / "plan.json", {"quick": True, "screen_workloads": [workload]})
+        calls = []
+        roots = []
+
+        def execute(run, arm, plan, *, source):
+            self.assertEqual(arm, "R0")
+            self.assertEqual(plan["startup_compiler"], "aot")
+            self.assertIs(plan["quick_compile_cache"], False)
+            config = plan["engine"]
+            calls.append(run.name)
+            if run.name == "fill":
+                self.assertEqual(config["worker_cls"], "tools.tp2_export.ExportWorker")
+                root = Path(os.environ["RSI_TP2_EXPORT_DIR"])
+                roots.append(root)
+                for rank in range(2):
+                    with (root / tp2_cache.PART.format(rank=rank, part=0)).open("r+b") as out:
+                        out.write(bytes([rank]))
+            else:
+                self.assertNotIn("RSI_TP2_EXPORT_DIR", os.environ)
+                self.assertNotIn("worker_cls", config)
+            if run.name.startswith("reuse-"):
+                self.assertEqual(config["load_format"], "sharded_state")
+                self.assertEqual(Path(config["model_weights"]), roots[-1])
+                shards = sorted(roots[-1].iterdir())
+                self.assertEqual([p.read_bytes() for p in shards], [b"\0", b"\1"])
+                with self.assertRaises(PermissionError), shards[0].open("r+b", buffering=0) as out:
+                    out.write(b"X")
+                if tamper:
+                    shards[0].unlink()
+                    shards[0].symlink_to(shards[1])
+            else:
+                self.assertEqual(config["safetensors_load_strategy"], "lazy")
+                self.assertNotIn("model_weights", config)
+            _write_arm(run / "0/R0.jsonl", tokens=(1, 2))
+            save(run / "R0.command.json", {"exit_code": 0, "process_s": 200})
+            save(run / "R0.timing.json", {"rounds": 3, "measurement_s": 1, "warmup_s": 1, "engine_init_s": 180})
+            (run / "R0.log").write_text(
+                "vLLM's torch.compile cache is disabled.\nGraph capturing finished in 16 secs\n"
+                "Loading weights took 28 seconds\nModel runner load_model total time: 33 seconds\n"
+                "torch.compile took 50 s in total\nInitial profiling/warmup run took 1.5 s\n"
+            )
+
+        with (
+            patch.object(lab, "doctor", return_value={"extensions": {}}),
+            patch.object(lab, "execute", execute),
+            patch.object(tp2_cache, "memory_available", return_value=20 * tp2_cache.GIB),
+        ):
+            tamper = False
+            folder = startup_probe.probe(self.runs, "0,1", tp2_shards=True)
+            self.assertEqual(calls, ["start", "fill", "reuse-1", "reuse-2", "end"])
+            self.assertFalse(roots[-1].exists())
+            summary = lab.read(folder / "summary.json")
+            self.assertEqual(summary["arms"][1]["shards"], {"parts": 2, "bytes": 2})
+            self.assertIsNone(summary["acceptance_passed"])
+            calls.clear()
+            tamper = True
+            with self.assertRaisesRegex(ValueError, "TP2 分片发生变化"):
+                startup_probe.probe(self.runs, "0,1", tp2_shards=True)
+            self.assertEqual(calls, ["start", "fill", "reuse-1"])
+            self.assertFalse(roots[-1].exists())
+        self.assertEqual(node.inspect_locks(self.locks), {})
+
+    @unittest.skipUnless(hasattr(os, "memfd_create"), "requires Linux memfd")
+    def test_tp2_probe_requires_memory_and_both_ranks(self):
+        from tools import tp2_cache
+
+        self._use_local_lab()
+        engine = lab.engine_config()
+        with self.assertRaisesRegex(ValueError, "BF16 TP2"), tp2_cache.temporary_shards(
+            dict(engine, tensor_parallel_size=4)
+        ):
+            self.fail("unexpected TP4 export")
+        with (
+            patch.object(tp2_cache, "memory_available", return_value=0),
+            self.assertRaisesRegex(ValueError, "内存不足"),
+            tp2_cache.temporary_shards(engine),
+        ):
+            self.fail("allocated shards without memory")
+        with (
+            patch.object(tp2_cache, "memory_available", return_value=20 * tp2_cache.GIB),
+            tp2_cache.temporary_shards(engine, parts=1) as shards,
+        ):
+            with self.assertRaisesRegex(ValueError, "不能同时启用"):
+                list(startup_probe.variants(engine, 2, shards))
+            with self.assertRaisesRegex(RuntimeError, "interrupted"), shards.exporting():
+                raise RuntimeError("interrupted")
+            self.assertNotIn("RSI_TP2_EXPORT_DIR", os.environ)
+            with (shards.root / tp2_cache.PART.format(rank=0, part=0)).open("r+b") as out:
+                out.write(b"rank 0")
+            with self.assertRaisesRegex(ValueError, "缺少 TP2"):
+                shards.seal()
+        self.assertFalse(shards.root.exists())
+        for fd in shards.files.values():
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
     def test_quick_compile_cache_control_and_mismatch(self):
         self._use_local_lab()
