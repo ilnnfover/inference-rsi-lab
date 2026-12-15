@@ -158,6 +158,25 @@ python -m tools.quick_submissions --devices 0,1 --shared-baseline --check-text-o
 - 比较耗时要求当前负载和所有前置负载顺序一致，且前置负载均跑满计划轮数。否则 `order_matched=false`，保留 token 比对并将增益留空。如果没有基线漂移或 token 分歧，`next` 标为 `incomparable_order`。例如上例的 BF16 NZ 只测 Decode，而基线先测 Prefill 再测 Decode。要查看该项增益，可将它与其他只测 Decode 的补丁分批运行，或单独预筛。
 - 把批次目录传给 `python -m tools.startup <目录>` 可按启动顺序查看成本。共享模式下 `quick.json` 的 `pair_wall_s` 覆盖首个预筛基线 R0 到末尾 R1 的测量与校验，`total_wall_s` 和 `total_card_minutes` 还计入可选的默认配置对照。启动数 `engine_starts` 包含额外对照。默认情况下，`estimated_avoided_init_s` 用两次干净基线的平均初始化耗时乘以 G−2，仅在全部进程完整时估算。它不包含纯文本设置带来的变化，也不代表实测墙钟差。
 
+### 缩短一轮文本 Quick 的等待时间
+
+在相同设备上反复测试同一个已驻留页缓存的模型时，可选 `--fast-start`。该参数等价于 `--text-only --reuse-model-info --lazy-weights --no-compile-cache`，可与 `--shared-baseline` 配合。仍在独立进程内执行 AOT 编译和图捕获。只在补丁允许时复用本批 R0 的模型描述，既不复用编译图，也不跨补丁复用权重。模型有多模态输入或权重尚未驻留时，使用默认配置。单项排查请单独执行 `--check-text-only` 或 `--check-compile-cache`。
+
+下面两项提交的补丁、开关和基线相同，合并测试只需启动一次 R0、一次候选。首次评估在同机用相同的提交和顺序分别执行普通和加速配置。后续迭代只需运行选定配置。
+
+```bash
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+targets=("$prefix-prefill-comm-01" "$prefix-decode-mmar-01")
+python -m tools.quick_submissions --devices 0,1 "${targets[@]}"
+python -m tools.quick_submissions --devices 0,1 --fast-start "${targets[@]}"
+# 替换为以上两条命令各自输出的目录
+python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/.quick/submissions/trial-AFTER
+```
+
+`quick.json` 中 `time_to_result_s` 从进入预筛函数到汇总结束，包含准备工作区、等待卡、实际运行、比对和清理。它不含 Python 启动和最终汇总文件写入。`total_wall_s` 只计设备锁内的时间，`total_card_minutes` 为双卡实际占用。两次时间差只代表当次观察。更换配置后，要检查同一臂的主指标变化和补丁相对基线的方向。若波动超过噪声阈值，先用原配置复核。
+
+`--compare` 只接受两个完整的、未共享基线的双臂批次。它从原始记录重新验证两轮的环境、提交、负载、请求和 token，按 R0 对 R0、候选对候选核对各自的主指标，任何输入或输出分歧都会终止比较。预筛不产生正式验收结论。
+
 ### 核算 Quick 的成本和漏检风险
 
 在完成预筛的机器上，可用 `tools.quick_value` 只读复算一批或多批结果。参数是 `tools.quick_submissions` 生成的批次目录。对单负载 `lab.py verify --quick` 的结果，用 `--pair 目录 后续提交编号` 绑定同一补丁、开关和负载。命令只读取本地文件和仓库证据。

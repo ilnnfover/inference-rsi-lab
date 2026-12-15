@@ -71,6 +71,37 @@ class BatchTests(unittest.TestCase):
               total_card_minutes=6, total_wall_s=180, workloads=[{"submission_id": "s", "gain_vs_R0": .5}]))
         return baseline, candidate
 
+    def test_compare_finished_iterations_and_reject_changed_inputs(self):
+        self.launch(".", ["R0", "00-0-B1"], screen_workloads=[dict(self.wl, submission_id="s")],
+                    patch_sha256=self.sub["patch_sha256"], flag="test")
+        (self.root / "0").mkdir()
+        for name in ("R0", "00-0-B1"):
+            arm(self.root / f"0/{name}.jsonl", 1)
+        summary = dict(self.summary, engine_starts=2, workloads=[{"submission_id": "s"}],
+                       time_to_result_s=140, total_wall_s=120, total_card_minutes=4)
+        write(self.root / "quick.json", summary)
+        fast = self.root.parent / "fast"
+        shutil.copytree(self.root, fast)
+        with self.assertRaisesRegex(ValueError, "独立执行"):
+            value.compare_iterations(self.root, fast)
+        write(fast / "quick.json", dict(summary, time_to_result_s=130))
+        cmd = fast / "R0.command.json"
+        write(cmd, dict(lab.read(cmd), process_s=19))
+        plan = dict(lab.read(fast / "plan.json"), engine={"language_model_only": True}, quick_compile_cache=False)
+        write(fast / "plan.json", plan)
+        result = value.compare_iterations(self.root, fast)
+        self.assertEqual(result["observed_saved_s"], 10)
+        self.assertEqual(sum(r["requests"] for r in result["pairs"]), 6)
+        self.assertIsNone(result["acceptance_passed"])
+        write(fast / "plan.json", dict(plan, engine={"enforce_eager": True}))
+        with self.assertRaisesRegex(ValueError, "同环境"):
+            value.compare_iterations(self.root, fast)
+        write(fast / "plan.json", plan)
+        for name in ("R0", "00-0-B1"):
+            arm(fast / f"0/{name}.jsonl", 1, token=7)
+        with self.assertRaisesRegex(ValueError, "token"):
+            value.compare_iterations(self.root, fast)
+
     def test_shared_recomputes_gain_and_charges_all_controls(self):
         baseline, candidate = self.shared()
         report = value.analyze([self.root], verify_minutes=10)

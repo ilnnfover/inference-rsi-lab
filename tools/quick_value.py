@@ -145,6 +145,53 @@ def load_batch(root):
     return dict(billing, path=str(root), rows=rows)
 
 
+def compare_iterations(before, after):
+    """Compare two full two-arm screens, without assuming equal output from equal shapes."""
+    iterations = []
+    for root in (before, after):
+        plan = lab.read(root / "plan.json")
+        summary = lab.read(root / "quick.json")
+        if (summary.get("shared_baseline") or summary["engine_starts"] != 2
+                or plan["order"] != ["R0", "00-0-B1"]):
+            raise ValueError("需要同一补丁的两次完整双臂预筛")
+        batch = load_batch(root)
+        if any(row["next"] != "needs_full_verify" for row in batch["rows"]):
+            raise ValueError("预筛轮次不完整或 token 不一致")
+        elapsed = positive(summary["time_to_result_s"])
+        if elapsed < summary["total_wall_s"]:
+            raise ValueError("结果时间短于占卡时间")
+        # The temporary checkout and trial ID always change. Only the four
+        # startup options may differ in otherwise comparable plans.
+        signature = dict(plan)
+        signature["environment"] = dict(plan["environment"], source=None)
+        signature["engine"] = dict(plan["engine"])
+        for key in ("language_model_only", "safetensors_load_strategy"):
+            signature["engine"].pop(key, None)
+        for key in ("sweep", "reuse_model_info", "quick_compile_cache"):
+            signature.pop(key, None)
+        iterations.append((signature, batch, elapsed))
+    (plan, base, old), (other, trial, new) = iterations
+    if plan != other or base["batch_id"] == trial["batch_id"]:
+        raise ValueError("请提供同环境、同负载与同补丁的两次独立执行")
+    pairs = []
+    for i, workload in enumerate(plan["screen_workloads"]):
+        for arm in plan["order"]:
+            path = Path(str(i), arm + ".jsonl")
+            pair = quick.compare_files(before / path, after / path, workload)
+            if pair["mismatches"] or pair["requests"] != pair["planned"]:
+                raise ValueError(f"{arm} {workload['phase']} 两次预筛的 token 不一致或未跑满")
+            change = pair["median"][workload["primary"]] - 1
+            pairs.append({"arm": arm, "phase": workload["phase"], "requests": pair["requests"],
+                          "primary_change": change, "within_noise": abs(change) <= workload["noise_floor"] + 1e-12})
+    return {
+        "scope": "quick_iteration_comparison", "acceptance_passed": None, "pairs": pairs,
+        "time_to_result_s": [old, new], "observed_saved_s": old - new,
+        "observed_fraction_saved": 1 - new / old,
+        "card_minutes": [base["card_minutes"], trial["card_minutes"]],
+        "timings": [base["timings"], trial["timings"]],
+    }
+
+
 def outcome(sid):
     """Match exact confirmation settings, independently of development results."""
     sub, _ = lab.hub.load_submission(sid)
@@ -228,7 +275,14 @@ if __name__ == "__main__":
                         help="completed verify --quick directory and subsequent submission")
     parser.add_argument("--audit-count", type=int, default=0, help="deferred submissions still fully verified")
     parser.add_argument("--verify-minutes", type=float, help="assumed card-minutes per independent confirmation")
+    parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="compare two timed, unshared screens for identical submissions")
     args = parser.parse_args()
-    print(json.dumps(analyze(args.directories, pairs=args.pair, audit_count=args.audit_count,
-                             verify_minutes=args.verify_minutes),
-                     ensure_ascii=False, indent=2, allow_nan=False))
+    if args.compare:
+        if args.directories or args.pair or args.audit_count or args.verify_minutes is not None:
+            parser.error("--compare 仅接收两个预筛目录")
+        result = compare_iterations(*args.compare)
+    else:
+        result = analyze(args.directories, pairs=args.pair, audit_count=args.audit_count,
+                         verify_minutes=args.verify_minutes)
+    print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
