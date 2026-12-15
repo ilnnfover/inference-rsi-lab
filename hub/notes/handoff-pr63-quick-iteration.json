@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "note_id": "handoff-pr63-quick-iteration",
+  "kind": "handoff",
+  "phase": "both",
+  "target": "tools/quick_submissions.py",
+  "task_id": "",
+  "run_id": "trial-9635vc7m",
+  "title": "双卡文本 Quick 单次对照节省 137.8 秒，NFS4 和 NVMe 副本校验一致",
+  "body": "910B2 TP2，Qwen3.5-35B-A3B BF16，开发引擎 432430529，宿主 f18cf803c。以同一补丁的 prefill-comm-01 和 decode-mmar-01 为一组，按 Prefill、Decode 顺序，每个负载 B32，输入 1024，预热后测量 7 轮。两次预筛均保留独立的 R0 和候选进程。普通组 trial-4mcq60gy 先跑，--fast-start 组 trial-9635vc7m 后跑。使用只读 NFS4 模型源，开始前 fincore 显示权重页约 99.98% 驻留。\n#25 从预筛函数入口到输出结果，普通组 670.37 秒，加速组 532.57 秒，本次减少 137.80 秒（20.56%）。双卡实际占用 22.19 和 17.59 卡分钟。两次启动的引擎初始化合计从 501.03 降到 362.81 秒，实际请求测量合计 75.49 和 75.42 秒。候选命中本轮基线的模型描述。逐臂跨配置对齐 896 个请求，输入和 token 全部一致，主指标差值范围 −0.696% 至 +0.358%。两组候选相对各自基线的 Prefill 增益 +1.92% 和 +2.46%，Decode +0.03% 和 +0.90%。单次固定顺序对照可能受系统负载和缓存影响，不能据此确认补丁的推理收益或推断正式复验提速。\n#44、#60 在 trial-urncby9h 中两次独立启动均按 rank 报 AOT 保存失败，清理前无可加载编译产物。插桩下每个 rank 提交 41 个子图，后端执行 41 次，未调用自动求导缓存取键函数。30 个含 Triton，出现 30 种索引摘要。非 Triton 子图中有 9 个诊断信息相同，除首个之外合计约 2.61 秒，不能证明可以安全复用。继续按臂隔离。\n#43 本机只读 NFS 4.2 和 XFS 上既有 PCIe NVMe 副本通过挂载、清单和逐文件 SHA-256 检查。25 个文件含 14 个权重分片，共 71,926,978,559 字节。本次锁外校验约 194.16 秒，原始复制耗时未知，未执行交替加载计时。请在有权使用副本且双卡空闲时复查，使用 tools.storage_probe 的 --existing-copy 记录未知复制成本。\n#58 主机分片只在干净对照上研究，未用于此次 Quick。#61 退出对照已中断，不计为提速证据。跨节点复测见 README 的“缩短一轮文本 Quick 的等待时间”和 tools/startup_handoff.md。",
+  "tags": [
+    "compile-cache",
+    "fast-start",
+    "quick",
+    "storage",
+    "subgraphs"
+  ],
+  "evidence_refs": [
+    "runs/.quick/submissions/trial-4mcq60gy/quick.json#sha256=d3b8f79083845107e10143d04d8c5374278fd4ef48afcb19df7f2be664ed2a15",
+    "runs/.quick/submissions/trial-9635vc7m/quick.json#sha256=0c17abe0f439668ac9bea9c86f03a93f441a6c2437fcbda54794d6638aefa61e",
+    "runs/.handoff/tp2-86/iteration.json#sha256=89413eeb5e61c98a61d27b2682f329d9938a114c9938ef24a4f5e09bfc4b9167",
+    "runs/.startup-probes/trial-urncby9h/summary.json#sha256=021c0e98001290e0a440abc891e3e804e6cc6168aaa95a1b5e61da3eca1d4b88",
+    "runs/.handoff/tp2-86/nvme_preflight.json#sha256=709c65599b56ba65cfe2578a1e2b1641b2777cb15edbce0dc439e0eba518c53c",
+    "runs/.handoff/tp2-86/nvme_hash.log#sha256=991e050421d5eae7dd6119c5558b438355c2f555f5e6f4c0807bf392f342da4c"
+  ],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "codex-efficiency",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-15T11:50:34.827255+00:00"
+}
