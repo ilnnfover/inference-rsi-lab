@@ -59,6 +59,18 @@ class Shards:
         self.sizes = {}
 
     def seal(self, log):
+        if not log.is_file():
+            raise ValueError("缺少 TP2 双卡导出日志")
+        exports = re.findall(r"TP2 export rank=(\d+) parts=(\d+) export_s=([\d.]+)", log.read_text(errors="replace"))
+        if sorted(r for r, _, _ in exports) != ["0", "1"]:
+            raise ValueError("缺少 TP2 双卡导出计时")
+        stats = self.seal_parts({int(r): int(n) for r, n, _ in exports})
+        stats["export_s"] = {rank: float(seconds) for rank, _, seconds in exports}
+        return stats
+
+    def seal_parts(self, counts):
+        if set(counts) != {0, 1} or any(type(n) is not int or n < 1 for n in counts.values()):
+            raise ValueError("无效的 TP2 双卡分片数量")
         for path, fd in self.files.items():
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
             size = os.fstat(fd).st_size
@@ -67,14 +79,10 @@ class Shards:
             else:
                 path.unlink()
         self.check()
-        exports = re.findall(r"TP2 export rank=(\d+) parts=(\d+) export_s=([\d.]+)", log.read_text(errors="replace"))
-        if sorted(r for r, _, _ in exports) != ["0", "1"]:
-            raise ValueError("缺少 TP2 双卡导出计时")
-        expected = {self.root / PART.format(rank=r, part=i) for r, n, _ in exports for i in range(int(n))}
+        expected = {self.root / PART.format(rank=r, part=i) for r, n in counts.items() for i in range(n)}
         if self.sizes.keys() != expected:
             raise ValueError("TP2 导出分片数量不一致")
-        return {"parts": len(self.sizes), "bytes": sum(self.sizes.values()),
-                "export_s": {rank: float(seconds) for rank, _, seconds in exports}}
+        return {"parts": len(self.sizes), "bytes": sum(self.sizes.values())}
 
     def check(self):
         if any(self.root / PART.format(rank=r, part=0) not in self.sizes for r in range(2)):

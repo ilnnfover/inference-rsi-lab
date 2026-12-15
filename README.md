@@ -665,7 +665,7 @@ python lab.py local v1 advance-baseline combined2 --workspace v2 --confirm --evi
 
 ## 启动耗时和权重位置对照
 
-双卡实验的设备检查、标准负载、退出诊断、子图编译记录和 TP2 分片读取顺序对照见 [TP2 启动实验交接](tools/startup_handoff.md)。
+双卡实验的设备检查、标准负载、退出诊断、子图编译记录和 TP2 分片读取顺序对照见 [TP2 启动实验交接](tools/startup_handoff.md)。在同一干净引擎上比较 CPU 分片准备与启动重叠，见[逐张量校验和串并行对照](tools/startup_handoff.md#直接从原始权重生成-cpu-分片)。
 
 在仓库根目录用 `python -m tools.startup runs/d01 runs/d02` 只读分析已有对照日志。
 不启动引擎，不需要 NPU。按计划顺序逐臂列出数据，排除 profile、export。双 rank 的相同

@@ -11,8 +11,8 @@ PREFIX = "language_model.model.layers."
 QKV = PREFIX + "3.self_attn.qkv_proj.weight"
 GDN = PREFIX + "0.linear_attn.in_proj_qkvz.weight"
 BA = PREFIX + "0.linear_attn.in_proj_ba.weight"
-GATE = PREFIX + "0.mlp.experts.w13_weight"
-DOWN = PREFIX + "0.mlp.experts.w2_weight"
+GATE = PREFIX + "0.mlp.experts.routed_experts.w13_weight"
+DOWN = PREFIX + "0.mlp.experts.routed_experts.w2_weight"
 NAMES = (QKV, GDN, BA, GATE, DOWN)
 MARKER = "RSI_TP2_SAMPLE "
 

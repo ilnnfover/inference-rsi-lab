@@ -42,6 +42,28 @@ python -m tools.startup_probe "${workloads[@]}" --diagnostic subgraphs
 
 ## 主机 TP2 分片
 
+### 直接从原始权重生成 CPU 分片
+
+仅在固定的 Qwen3.5-35B-A3B、BF16、TP2、关闭专家并行的干净文本引擎中使用。先核对当前物理卡、设备锁和主机内存。需要 Linux memfd、文件封印、可读取父进程 fd 的 /proc、cgroup v2，以及可在实验控制进程中导入的 CPU 版 PyTorch 和 safetensors。按上文设置 `workloads`。可用空间检查和进程退出回收与原 TP2 导出实验相同。
+
+```bash
+python -m tools.startup_probe "${workloads[@]}" --diagnostic tp2-native
+native=runs/.startup-probes/trial-NATIVE
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m tools.startup_probe "${workloads[@]}" --cpu-reference "$native"
+trial=runs/.startup-probes/trial-CPU
+python -m tools.tp2_cost "$trial/summary.json"
+```
+
+将两个示例目录换成各次命令首行打印的路径。第一次用原生加载器采集设备布局转换前的双卡参数摘要，记录名称、形状、类型、精确别名、内容 SHA-256 和原始负载。采集本身需一次完整启动，包含额外的设备到主机复制，单列成本。此对照仅适用于创建它的可信本机环境。参数、基线、设备、脚本或索引变化后需要重新核对。
+
+第二条探测依次运行原始按需加载、串行准备、并行准备、同批再用一次、原始尾对照，共五次启动。串行和并行均从原始文件重新构造，不共享预制分片。控制进程按两个 rank 同时生成，封存后用 safetensors 从头回读，最多用八个线程核对逐张量摘要。覆盖拆分后合并的 QKV、GDN 和 MoE，保留注意力默认缩放标量及共享专家的规范键。两卡等待同一份就绪记录。准备失败时回退到原始加载并停止该批比较。进入分片加载后出错则停止，不在单卡重试。所有分片仅存在于本批匿名内存，退出后回收。普通 Quick 和正式复验不使用此入口。
+
+- `arm_wall_s` 从进入本次准备或启动到退出和本次清理完成，包含串行准备。每次执行的结果检查、臂间准备和等卡另计，整批占卡看 `card_minutes`。
+- `cpu_shards` 单列写入、后验校验、准备墙钟、准备 CPU 时间和每个 Worker 在加载前等待的时间。并行时这些时间有重叠。内存是每 0.5 秒采样的 cgroup 使用量，包含同组其他进程和文件页。
+- 单次启动估算另加末轮复用后的释放时长，连续两次按并行准备和复用两轮合计，回收只算一次。估算不含初始原生摘要采集。比较前先查 `incomparable`。如果主指标漂移超限或按每次启动计算的收益未超过首尾波动，保留原始时间。该实验不证明跨补丁复用安全。
+
+### 比较设备导出分片的读取顺序
+
 ```bash
 python -m tools.startup_probe "${workloads[@]}" --diagnostic tp2-order
 ```
