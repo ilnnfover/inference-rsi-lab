@@ -12,9 +12,12 @@ import threading
 import time
 from contextlib import contextmanager
 from functools import wraps
+from itertools import pairwise
 from pathlib import Path
 
 from tools import startup
+
+RUNTIME_PHASES = ("_npu_shutdown_synchronize", "_destructor_process_group", "_npu_shutdown")
 
 LOG_MARKERS = {
     "frontend": "MPClient: start timeout=",
@@ -106,11 +109,20 @@ def timeline(path, exited):
             spans.append({"phase": key[0], "thread": key[1], "edge": row["edge"],
                           "duration_s": row["time"] - start.pop(key)})
     end = next((r["time"] for r in events if r["phase"] == "worker" and r["edge"] == "end"), None)
-    return {"pid": events[0]["pid"], "spans": spans, "unfinished": list(start),
-            "exit_after_cleanup_s": exited - end if end is not None and exited is not None else None}
+    result = {"pid": events[0]["pid"], "spans": spans, "unfinished": list(start),
+              "exit_after_cleanup_s": exited - end if end is not None and exited is not None else None}
+    runtime = [r for r in events if r["phase"] in RUNTIME_PHASES]
+    if runtime and end is not None and exited is not None:
+        edges = [(name, edge) for name in RUNTIME_PHASES for edge in ("begin", "end")]
+        times = [end, *(r["time"] for r in runtime), exited]
+        if ([(r["phase"], r["edge"]) for r in runtime] == edges
+                and all(a <= b for a, b in pairwise(times))):
+            result["runtime_start_after_cleanup_s"] = times[1] - end
+            result["exit_after_npu_shutdown_s"] = exited - times[-2]
+    return result
 
 
-def validate_exit(report, *, freeze):
+def validate_exit(report, *, freeze, runtime=False):
     if (set(report["ranks"]) != {"0", "1"} or "worker_kill" in report["signals"]
             or report["shutdown_s"] is None):
         raise ValueError("缺少完整退出证据或 Worker 被强制结束")
@@ -121,6 +133,8 @@ def validate_exit(report, *, freeze):
                 or any(s["edge"] != "end" for s in row["spans"])
                 or row["exit_after_cleanup_s"] is None or row["exit_after_cleanup_s"] < 0):
             raise ValueError("Worker 清理不完整")
+        if runtime and "exit_after_npu_shutdown_s" not in row:
+            raise ValueError("缺少完整且有序的 torch_npu 退出计时")
         if stages.count("freeze_gc") != int(freeze) or (
             freeze and stages.index("freeze_gc") < stages.index("worker")
         ):

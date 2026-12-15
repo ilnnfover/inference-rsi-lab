@@ -11,6 +11,8 @@ import lab
 from tools import quick_submissions as quick
 from tools import startup
 
+SHUTDOWN_PROBES = ("shutdown", "shutdown-gc", "shutdown-runtime")
+
 
 def variants(engine, threads, shards=None, diagnostic=None):
     if engine.get("enforce_eager") or engine.get("enable_prefix_caching"):
@@ -33,6 +35,8 @@ def variants(engine, threads, shards=None, diagnostic=None):
                 for name in ("freeze-1", "freeze-2"):
                     yield name, "aot", dict(lazy, worker_cls="tools.exit_worker.FreezeExitWorker")
             yield "end", "aot", original
+        elif diagnostic == "shutdown-runtime":
+            yield "runtime", "aot", dict(lazy, worker_cls="tools.exit_worker.RuntimeExitWorker")
         elif diagnostic == "tp2-cpu":
             yield "start", "aot", lazy
             for name in ("serial", "parallel", "again"):
@@ -169,7 +173,7 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
     if diagnostic == "tp2-native":
         scripts.extend(Path(__file__).with_name(name) for name in ("tp2_native.py", "tp2_cpu.py", "tp2_slices.py"))
         scripts.append(Path(engine["model"]) / "model.safetensors.index.json")
-    if diagnostic in ("shutdown", "shutdown-gc"):
+    if diagnostic in SHUTDOWN_PROBES:
         from tools import exit_trace
 
         scripts.extend([Path(exit_trace.__file__), Path(__file__).with_name("exit_worker.py")])
@@ -220,7 +224,7 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
                 use_cpu = pipeline is not None and trial.folder.name in ("serial", "parallel", "again")
                 if use_cpu:
                     context = pipeline.arm(trial.folder)
-                if diagnostic in ("shutdown", "shutdown-gc"):
+                if diagnostic in SHUTDOWN_PROBES:
                     context = exit_trace.watch(trial.folder)
                 if diagnostic == "tp2-native":
                     from tools.tp2_cpu import capture_directory
@@ -249,9 +253,10 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
                     row["manifest"] = {
                         str(rank): lab.digest(trial.folder / f"rank-{rank}.json") for rank in (0, 1)
                     }
-                if diagnostic in ("shutdown", "shutdown-gc"):
+                if diagnostic in SHUTDOWN_PROBES:
                     row["exit"] = lab.read(trial.folder / "shutdown.json")
-                    exit_trace.validate_exit(row["exit"], freeze=trial.folder.name.startswith("freeze-"))
+                    exit_trace.validate_exit(row["exit"], freeze=trial.folder.name.startswith("freeze-"),
+                                             runtime=diagnostic == "shutdown-runtime")
                 if diagnostic == "tp2-order" and reuse:
                     row["tensors"] = tp2_cost.order(log, "offset" in trial.folder.name)
                 if diagnostic == "subgraphs":
@@ -282,7 +287,7 @@ if __name__ == "__main__":
     group.add_argument("--threads", type=int, default=0, help="also test a threaded safetensors loader per rank")
     group.add_argument("--tp2-shards", action="store_true", help="probe sealed, temporary TP2 checkpoints")
     group.add_argument("--cpu-reference", type=Path, help="compare CPU preparation against a tp2-native probe")
-    group.add_argument("--diagnostic", choices=("shutdown", "shutdown-gc", "subgraphs", "tp2-order", "tp2-native"))
+    group.add_argument("--diagnostic", choices=(*SHUTDOWN_PROBES, "subgraphs", "tp2-order", "tp2-native"))
     args = parser.parse_args()
     probe(args.source, args.devices, args.threads, tp2_shards=args.tp2_shards, tasks=args.tasks,
           diagnostic=args.diagnostic, cpu_reference=args.cpu_reference)

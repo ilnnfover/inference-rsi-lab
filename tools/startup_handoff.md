@@ -1,6 +1,6 @@
 # TP2 启动实验交接
 
-四个诊断使用登记的 Qwen3.5-35B-A3B BF16 负载。每组以同一份干净引擎为准，正式 verify、profile 和交付验收独立进行。代码和脚本指纹必须对得上，完成当前测量后再切换分支。只共享 Git 中的脚本和脱敏摘要，保留本机的模型、凭据、设备配置和原始日志。
+启动诊断使用登记的 Qwen3.5-35B-A3B BF16 负载。每组以同一份干净引擎为准，正式 verify、profile 和交付验收独立进行。代码和脚本指纹必须对得上，完成当前测量后再切换分支。只共享 Git 中的脚本和脱敏摘要，保留本机的模型、凭据、设备配置和原始日志。
 
 ## 先确认节点
 
@@ -23,6 +23,14 @@ python -m tools.startup_probe "${workloads[@]}" --diagnostic shutdown
 ```
 
 两次均关闭编译缓存并按需加载。对比每次的 `shutdown.json` 和 `exit/rank-*.jsonl`。外层 SIGTERM 正常通知 EngineCore，宽限期后的 Worker SIGTERM 单独计数。探针记录队列关闭、NPUWorker 清理、通信组销毁时间以及 pidfd 观察到的实际退出。不同 rank 的时间不可相加。设备锁一直覆盖退出后 npu-smi 采样，整批耗时中含采样开销。显存记录为可见物理卡的单次采样，新增共享内存条目数覆盖整个容器。两项都需要结合下一轮启动检查。探针不会缩短宽限期或额外发送信号。
+
+### 拆解 Worker 清理后的退出时间
+
+```bash
+python -m tools.startup_probe "${workloads[@]}" --diagnostic shutdown-runtime
+```
+
+一次独立启动，保留原有退出回调。按卡查看 `runtime/shutdown.json` 中的 `ranks`。从 Worker 清理完成到第一个回调内设备调用开始的间隔为 `runtime_start_after_cleanup_s`。在 `spans` 中依次查找 `_npu_shutdown_synchronize`、`_destructor_process_group`、`_npu_shutdown`。最后一项返回到 pidfd 观察到进程退出的时间为 `exit_after_npu_shutdown_s`，仍可能包含其他退出回调与解释器清理。以上时间都包含在 `exit_after_cleanup_s` 内。任一 rank 缺少有序的完整计时即停止诊断。该模式依赖当前固定的 torch_npu 版本。
 
 ### 对照 Worker 退出前的循环垃圾回收
 
