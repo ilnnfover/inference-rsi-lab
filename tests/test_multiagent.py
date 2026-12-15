@@ -783,6 +783,32 @@ class MultiAgentSystem(unittest.TestCase):
         with patch.object(os, "writev", return_value=1), self.assertRaisesRegex(OSError, "未完整写入"):
             write_safetensors(fd, tensors)
 
+    def test_fast_start_keeps_both_arms_and_reports_wait_time(self):
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        self._candidate("gdn")
+        calls = []
+
+        def execute(run, arm, plan, **kwargs):
+            calls.append(arm)
+            self.assertTrue(plan["engine"]["language_model_only"])
+            self.assertEqual(plan["engine"]["safetensors_load_strategy"], "lazy")
+            self.assertIs(plan["quick_compile_cache"], False)
+            self.assertIn("reuse_model_info", plan)
+            _write_arm(run / "0" / f"{arm}.jsonl", tokens=(1, 2))
+
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", execute):
+            for extra in ({"check_text": True}, {"compile_cache": "check"}):
+                with self.assertRaisesRegex(ValueError, "fast-start"):
+                    quick_submissions.screen(["gdn"], "0,1", fast_start=True, **extra)
+            folder = quick_submissions.screen(["gdn"], "0,1", fast_start=True)
+        self.assertEqual(calls, ["R0", "00-0-B1"])
+        summary = lab.read(folder / "quick.json")
+        self.assertTrue(summary["fast_start"])
+        self.assertGreaterEqual(summary["time_to_result_s"], summary["total_wall_s"])
+        self.assertIsNone(summary["acceptance_passed"])
+        self.assertEqual(summary["workloads"][0]["next"], "needs_full_verify")
+
     def test_quick_compile_cache_control_and_mismatch(self):
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()
