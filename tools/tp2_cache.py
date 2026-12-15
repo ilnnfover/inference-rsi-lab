@@ -1,15 +1,45 @@
 """One local startup probe owns all anonymous, sealed TP2 checkpoint parts."""
 
 import fcntl
+import json
+import math
 import os
+import re
+import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-
 PART = "model-rank-{rank}-part-{part}.safetensors"
 GIB = 1 << 30
 SEALS = fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SEAL
+
+
+def write_safetensors(fd, tensors):
+    """Write a single BF16/F32 part without building a second full-size bytes object."""
+    if sys.byteorder != "little" or not tensors or "__metadata__" in tensors:
+        raise ValueError("不支持的 TP2 分片格式")
+    header = {}
+    buffers = []
+    offset = 0
+    for name, (dtype, shape, data) in tensors.items():
+        data = data.cast("B")
+        width = {"BF16": 2, "F32": 4}.get(dtype)
+        if not width or data.nbytes != math.prod(shape) * width:
+            raise ValueError("TP2 张量类型或尺寸无效")
+        end = offset + data.nbytes
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, end]}
+        buffers.append(data)
+        offset = end
+    # Safetensors starts with a little-endian u64 and a space-padded JSON header.
+    encoded = json.dumps(header, separators=(",", ":")).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    vectors = [len(encoded).to_bytes(8, "little"), encoded, *buffers]
+    limit = os.sysconf("SC_IOV_MAX")
+    for i in range(0, len(vectors), limit):
+        chunk = vectors[i:i + limit]
+        if os.writev(fd, chunk) != sum(len(v) for v in chunk):
+            raise OSError("TP2 分片未完整写入")
 
 
 def memory_available():
@@ -28,7 +58,7 @@ class Shards:
         self.files = files
         self.sizes = {}
 
-    def seal(self):
+    def seal(self, log):
         for path, fd in self.files.items():
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
             size = os.fstat(fd).st_size
@@ -37,7 +67,14 @@ class Shards:
             else:
                 path.unlink()
         self.check()
-        return {"parts": len(self.sizes), "bytes": sum(self.sizes.values())}
+        exports = re.findall(r"TP2 export rank=(\d+) parts=(\d+) export_s=([\d.]+)", log.read_text(errors="replace"))
+        if sorted(r for r, _, _ in exports) != ["0", "1"]:
+            raise ValueError("缺少 TP2 双卡导出计时")
+        expected = {self.root / PART.format(rank=r, part=i) for r, n, _ in exports for i in range(int(n))}
+        if self.sizes.keys() != expected:
+            raise ValueError("TP2 导出分片数量不一致")
+        return {"parts": len(self.sizes), "bytes": sum(self.sizes.values()),
+                "export_s": {rank: float(seconds) for rank, _, seconds in exports}}
 
     def check(self):
         if any(self.root / PART.format(rank=r, part=0) not in self.sizes for r in range(2)):

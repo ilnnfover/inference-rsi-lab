@@ -134,10 +134,13 @@ def run(engine, workloads, ids, devices, threads, shards):
                     shards.check()
                 with shards.exporting() if fill else nullcontext():
                     lab.execute(trial.folder, "R0", trial.plan, source=clean)
+                log = trial.folder / "R0.log"
                 if fill:
-                    stats = shards.seal()
+                    stats = shards.seal(log)
                 if reuse:
                     shards.check()
+                    if "[sharded_state_loader.py:" not in log.read_text(errors="replace"):
+                        raise ValueError("缺少 sharded_state 分片加载证据")
                 check(trial)
                 row = metrics(trial, trials[0])
                 if fill:

@@ -4,12 +4,17 @@ import os
 import time
 from pathlib import Path
 
-from safetensors.torch import save
+import torch
+from safetensors import safe_open
 from vllm.distributed import get_tensor_model_parallel_rank
-from vllm.model_executor.model_loader import DefaultModelLoader, ShardedStateLoader, register_model_loader
+from vllm.model_executor.model_loader import (
+    DefaultModelLoader,
+    ShardedStateLoader,
+    register_model_loader,
+)
 from vllm_ascend.worker.worker import NPUWorker
 
-from tools.tp2_cache import GIB, PART
+from tools.tp2_cache import GIB, PART, write_safetensors
 
 
 def write_part(root, rank, part, tensors):
@@ -18,7 +23,23 @@ def write_part(root, rank, part, tensors):
         target = os.readlink(f"/proc/self/fd/{out.fileno()}")
         if target != f"/memfd:rsi-tp2-{rank}-{part} (deleted)" or os.fstat(out.fileno()).st_size:
             raise ValueError("需要空的匿名 TP2 分片")
-        out.write(save(tensors))
+        views = {
+            name: (
+                {torch.float32: "F32", torch.bfloat16: "BF16"}[t.dtype],
+                t.shape,
+                memoryview(t.reshape(-1).view(torch.uint8).numpy()),
+            )
+            for name, t in tensors.items()
+        }
+        write_safetensors(out.fileno(), views)
+    # Ask the native reader to validate the header and offsets before reuse.
+    with safe_open(path, framework="pt", device="cpu") as saved:
+        if set(saved.keys()) != tensors.keys():
+            raise ValueError("TP2 分片张量名称不一致")
+        for key, tensor in tensors.items():
+            restored = saved.get_tensor(key)
+            if restored.dtype != tensor.dtype or restored.shape != tensor.shape:
+                raise ValueError(f"TP2 分片张量类型或尺寸不一致 {key}")
 
 
 @register_model_loader("rsi_tp2_export")
