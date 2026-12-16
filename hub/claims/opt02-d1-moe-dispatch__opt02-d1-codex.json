@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "claim_id": "opt02-d1-codex",
+  "task_id": "opt02-d1-moe-dispatch",
+  "mode": "solo",
+  "owner": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "approach": "direct-top8-layout",
+  "workspace": "ws-opt02",
+  "devices": "0,1",
+  "status": "active",
+  "claimed_at": "2026-12-16T15:42:14.938810+00:00",
+  "updated_at": "2026-12-16T15:42:14.938810+00:00",
+  "expires_at": "2026-12-17T15:42:14.938810+00:00",
+  "transferred_from": null,
+  "transferred_to": null,
+  "handoff_history": [],
+  "note": ""
+}

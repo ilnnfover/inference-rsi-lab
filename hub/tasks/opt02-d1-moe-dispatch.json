@@ -3,7 +3,7 @@
   "task_id": "opt02-d1-moe-dispatch",
   "title": "D1 单行 MoE Top8 直接分发与专家计数",
   "mode": "solo",
-  "status": "open",
+  "status": "active",
   "phase": "decode",
   "target": "vllm_ascend/ops/fused_moe/token_dispatcher.py",
   "method": "single-token-top8-direct-dispatch",
