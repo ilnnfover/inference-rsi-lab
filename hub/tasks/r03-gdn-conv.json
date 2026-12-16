@@ -3,7 +3,7 @@
   "task_id": "r03-gdn-conv",
   "title": "R03 单 token Decode 直接读取 GDN 投影视图并融合卷积状态更新与 QKV 分发",
   "mode": "solo",
-  "status": "open",
+  "status": "active",
   "phase": "decode",
   "target": "vllm_ascend/ops/gdn.py",
   "method": "fuse-decode-conv-state-qkv",
