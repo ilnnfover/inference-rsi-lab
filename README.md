@@ -140,7 +140,7 @@ run="$PWD/runs/d01"
 python lab.py analyze d01-recovered --raw "$run/raw"
 ```
 
-raw/step_map.json 保存逻辑步、每请求实际已计算的 KV 长度和推测 token 数。分块调度时不同请求可能先后进入 Decode，因此采集窗口内的实际 KV 范围以 alignment.json 的 kv_range 为准。raw/skipped-*.json 记录窗口前跳过的步。测量进程不启用 Profiler，整批输出吞吐仍包含首 token 阶段，诊断 Decode 优先看 TPOT。
+raw/step_map.json 保存逻辑步、每请求实际已计算的 KV 长度和推测 token 数。固定 Decode 窗口逐请求检查相邻步，正常每步 KV 增加 1，使用推测生成时最多再增加该请求上一步的推测 token 数。停滞、回退或跳步会阻止分析。分块调度时不同请求可能先后进入 Decode，因此采集窗口内的实际 KV 范围以 alignment.json 的 kv_range 为准。raw/skipped-*.json 记录窗口前跳过的步。测量进程不启用 Profiler，整批输出吞吐仍包含首 token 阶段，诊断 Decode 优先看 TPOT。
 
 [alignment.py](alignment.py) 将逐卡 step_trace_time.csv 映射到同一逻辑步，核对阶段、实际 batch、token 数、图配置和请求摘要。图配置不能证明实际回放命中。重复、缺失、上下文冲突和未配对的步见 alignment.json。按上下文分组，选两卡共同的 P50、P95、最慢步，少于 20 步标记 small_sample。profile.json 的算子排名覆盖整次采集，不能单凭排名确定关键路径。
 
