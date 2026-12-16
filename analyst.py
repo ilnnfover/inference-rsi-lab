@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -266,6 +267,9 @@ def parse_opportunities(trace, engine=None):
 
 
 def _invoke_msagent(program, prompt_text, run, prefix):
+    # The CLI runs expanduser() on standalone tokens. Historical measurements such
+    # as "~7.5ms/step" can otherwise abort the session before it reaches the model.
+    prompt_text = re.sub(r"(?<!\S)~(?!\d+/)(?=[+-]?\d)", "≈", prompt_text)
     attempt = Path(tempfile.mkdtemp(prefix=prefix, dir=run))
     trace = attempt / "trace.jsonl"
     (attempt / "prompt.txt").write_text(prompt_text)
