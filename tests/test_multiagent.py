@@ -988,6 +988,54 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertIsNone(summary["acceptance_passed"])
         self.assertEqual(summary["workloads"][0]["next"], "needs_full_verify")
 
+    def test_compact_quick_binds_all_graphs_and_rejects_drift(self):
+        from tools import quick_value
+
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        for name in ("gdn", "moe"):
+            self._candidate(name, workload={"input_len": 1024})
+        calls = []
+        drift = False
+
+        def execute(run, arm, plan, **kwargs):
+            calls.append(arm)
+            cfg = plan["engine"]["compilation_config"]
+            self.assertEqual(cfg["cudagraph_capture_sizes"], [1, 512])
+            graph = dict(cfg, max_cudagraph_capture_size=512)
+            save(run / f"{arm}.graph.json", GRAPH if drift else graph)
+            _write_arm(run / "0" / f"{arm}.jsonl")
+            save(run / f"{arm}.command.json", {"exit_code": 0, "devices": "0,1", "process_s": 0.001})
+            save(run / f"{arm}.timing.json", {"engine_init_s": .0005, "warmup_s": .0001, "measurement_s": .0001})
+            save(run / f"{arm}.settings.json", lab.read(run / "arms.json")["B1"] if candidate(arm)
+                 else plan["baseline"])
+
+        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
+        self.enterContext(patch.object(lab, "execute", execute))
+        for shared in (False, True):
+            calls.clear()
+            ids = ["gdn", "moe"] if shared else ["gdn"]
+            folder = quick_submissions.screen(ids, "0,1", shared=shared, fast_start=True, compact_graphs=True)
+            self.assertEqual(calls, ["R0", "00-0-B1", "00-0-B1", "R1"] if shared else ["R0", "00-0-B1"])
+            summary = lab.read(folder / "quick.json")
+            self.assertEqual(summary["compact_graphs"], [1, 512])
+            self.assertEqual(len(summary["graph_sha256"]), len(calls))
+            self.assertIsNone(summary["acceptance_passed"])
+            self.assertEqual(len(quick_value.load_batch(folder)["rows"]), len(ids))
+            graph = folder / next(iter(summary["graph_sha256"]))
+            graph.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "证据已变化"):
+                quick_value.load_batch(folder)
+            (folder / "quick.json").write_text(json.dumps(dict(summary, graph_sha256={})))
+            with self.assertRaisesRegex(ValueError, "摘要不完整"):
+                quick_value.load_batch(folder)
+        calls.clear()
+        drift = True
+        with self.assertRaisesRegex(ValueError, "实测图档位"):
+            quick_submissions.screen(["gdn"], "0,1", fast_start=True, compact_graphs=True)
+        self.assertEqual(calls, ["R0"])
+        self.assertEqual(node.inspect_locks(self.locks), {})
+
     def test_quick_compile_cache_control_and_mismatch(self):
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()

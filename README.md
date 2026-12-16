@@ -447,6 +447,27 @@ python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/
 
 已有可信的本机 `tp2-native` 校准时，上述同补丁双负载还可显式加 `--tp2-reference <校准目录>`。只对完成布局审查的补丁版本复用一次只读 CPU 权重分片，最后一个进程两卡加载结束后立即回收。需要额外主机内存。详见 [TP2 权重复用条件与回退](tools/startup_handoff.md#同一补丁的两次-quick-启动)。
 
+#### 为固定负载精简 Quick 图捕获
+
+只在已提交补丁的纯文本预筛中，给 `tools.quick_submissions --fast-start` 加 `--compact-graphs`。所有候选和首尾基线使用同一份档位。可配合 `--shared-baseline`，不能同时指定 `--tp2-reference`。常规采集、开发 pipeline、正式验证和 L4 均保持引擎默认档位。
+
+```bash
+# 首次评估可先在干净基线上对照默认和精简档位，共两次独立启动
+python -m tools.startup_probe --devices 0,1 --diagnostic compact-graphs \
+  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
+
+# 用同一补丁的两个提交进行预筛
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs \
+  "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
+```
+
+适用于当前 TP2、`FULL_AND_PIECEWISE`、关闭前缀缓存、输入长度为 512 的正整数倍的固定请求。对每个负载保留覆盖批量所需的小档位。多 token 输出时，按 `batch × ceil(batch × input_len / 8192)` 预留分块过程中穿插的 Decode。取整批负载中的最大值，向上对齐到默认档位，并保留原上限 512。例如 B32、输入 1024、输出 64 时预留 4 块，保留至 128 的 19 档和上限 512，共 20 档。若没有可省的档位，启动前终止。
+
+各 Worker 在每个调度步检查 token 数。如果需要已省略的档位，整批终止，去掉 `--compact-graphs` 后重新预筛。每个进程的实测图配置都须符合计划。`quick.json` 的 `compact_graphs` 列出档位，`graph_sha256` 绑定各臂记录。`tools.quick_value` 可离线核对，`--compare` 仍要求图配置相同。
+
+跨档位的启动成本看探测目录 `summary.json` 的 `arms`。两次均按需读权重、保留 AOT、关闭编译缓存，逐请求核对输入和输出。比较 `engine_init_s`、`capture_s` 和 `process_s`，同时检查各负载的主指标 `ratio` 距 1 的偏差。单次固定顺序对照只供诊断，主指标偏移超出负载噪声下限时应回到默认档位复核。
+
 ### 核算 Quick 的成本和漏检风险
 
 新实验在本机 `plan.json` 的 `environment.registry_files` 保存 registry 原文。离线复算先校验摘要。旧记录只有摘要且与当前清单不同时，工具从本地 Git 历史寻找完全匹配的版本。找不到时停止，尤其是未提交的私有工作区清单。正式执行和提交仍按当前工作区校验。

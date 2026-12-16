@@ -14,7 +14,7 @@ from tools import startup
 SHUTDOWN_PROBES = ("shutdown", "shutdown-gc", "shutdown-runtime")
 
 
-def variants(engine, threads, shards=None, diagnostic=None):
+def variants(engine, threads, shards=None, diagnostic=None, *, workloads=None):
     if engine.get("enforce_eager") or engine.get("enable_prefix_caching"):
         raise ValueError("探测需要图编译和关闭前缀缓存")
     if engine.get("safetensors_load_strategy") or engine.get("model_loader_extra_config"):
@@ -37,6 +37,11 @@ def variants(engine, threads, shards=None, diagnostic=None):
             yield "end", "aot", original
         elif diagnostic == "shutdown-runtime":
             yield "runtime", "aot", dict(lazy, worker_cls="tools.exit_worker.RuntimeExitWorker")
+        elif diagnostic == "compact-graphs":
+            from tools.quick_graphs import compact_engine
+
+            yield "start", "aot", lazy
+            yield "compact", "aot", compact_engine(lazy, workloads)
         elif diagnostic == "tp2-cpu":
             yield "start", "aot", lazy
             for name in ("serial", "parallel", "again"):
@@ -143,7 +148,7 @@ def probe(source, devices, threads=0, *, tp2_shards=False, tasks=None, diagnosti
 
 
 def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cpu_reference=None):
-    conditions = list(variants(engine, threads, shards, diagnostic))
+    conditions = list(variants(engine, threads, shards, diagnostic, workloads=workloads))
     env = lab.snapshot({"engine": engine})
     pin = lab.catalog.read("baseline")
     if env["commit"] != pin["development"] or env["host_commit"] != pin["host"]:
@@ -160,6 +165,10 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
     }
     scripts = [Path(__file__), Path(startup.__file__)]
+    if diagnostic == "compact-graphs":
+        from tools import quick_graphs
+
+        scripts.extend([Path(quick_graphs.__file__), Path(__file__).with_name("quick_graph_worker.py")])
     preparation = nullcontext()
     if diagnostic == "tp2-cpu":
         from tools import tp2_pipeline
@@ -245,6 +254,10 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
                         raise ValueError("缺少 sharded_state 分片加载证据")
                 check(trial)
                 row = metrics(trial, trials[0])
+                if diagnostic == "compact-graphs":
+                    graph = lab.read(trial.folder / "R0.graph.json")
+                    quick_graphs.check_resolved(trial.plan["engine"], graph)
+                    row["capture_sizes"] = graph["cudagraph_capture_sizes"]
                 if pipeline is not None:
                     row["arm_wall_s"] = arm_wall
                     row["cgroup_memory"] = memory
@@ -291,7 +304,7 @@ if __name__ == "__main__":
     group.add_argument("--threads", type=int, default=0, help="also test a threaded safetensors loader per rank")
     group.add_argument("--tp2-shards", action="store_true", help="probe sealed, temporary TP2 checkpoints")
     group.add_argument("--cpu-reference", type=Path, help="compare CPU preparation against a tp2-native probe")
-    group.add_argument("--diagnostic", choices=(*SHUTDOWN_PROBES, "subgraphs", "tp2-order", "tp2-native"))
+    group.add_argument("--diagnostic", choices=(*SHUTDOWN_PROBES, "compact-graphs", "subgraphs", "tp2-order", "tp2-native"))
     args = parser.parse_args()
     probe(args.source, args.devices, args.threads, tp2_shards=args.tp2_shards, tasks=args.tasks,
           diagnostic=args.diagnostic, cpu_reference=args.cpu_reference)

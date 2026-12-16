@@ -8,8 +8,8 @@ from pathlib import Path
 
 import lab
 from evidence import positive
+from tools import quick_graphs, startup
 from tools import quick_submissions as quick
-from tools import startup
 
 
 def cost(root, summary, folders, device_ids):
@@ -92,6 +92,31 @@ def load_pair(root, sid):
     return dict(billing, path=str(root), rows=[row])
 
 
+def check_graphs(root, summary, base, groups):
+    engine = base["engine"]
+    compact = ("compact_graphs" in base or "compact_graphs" in summary
+               or engine.get("worker_cls") == quick_graphs.WORKER)
+    if not compact and "graph_sha256" not in summary:
+        return  # Older Quick batches did not bind graph files.
+    if summary.get("shared_baseline"):
+        expected = {"baseline/R0.graph.json", "baseline/R1.graph.json"}
+        expected.update(f"{group.name}/00-0-B1.graph.json" for group in groups)
+    else:
+        expected = {"R0.graph.json", "00-0-B1.graph.json"}
+    if set(summary.get("graph_sha256", {})) != expected:
+        raise ValueError("预筛的图配置摘要不完整")
+    lab.validate_files(root, summary["graph_sha256"])
+    if compact:
+        original = dict(engine, compilation_config={"cudagraph_mode": "FULL_AND_PIECEWISE"})
+        original.pop("worker_cls", None)
+        if (not base.get("compact_graphs") or not summary.get("fast_start")
+                or engine != quick_graphs.compact_engine(original, base["screen_workloads"])
+                or summary.get("compact_graphs") != engine["compilation_config"]["cudagraph_capture_sizes"]):
+            raise ValueError("精简图档位与预筛计划不一致")
+        for name in expected:
+            quick_graphs.check_resolved(engine, lab.read(root / name))
+
+
 def load_batch(root):
     summary = lab.read(root / "quick.json")
     if (summary["scope"] != "quick_screen" or summary["acceptance_passed"] is not None
@@ -108,12 +133,6 @@ def load_batch(root):
                 or batch["reference"] != "baseline" or batch["order"] != ["R0", *names, "R1"]):
             raise ValueError("共享预筛分组或基线顺序异常")
         groups = [root / name for name in names]
-        if "graph_sha256" in summary:
-            expected = {"baseline/R0.graph.json", "baseline/R1.graph.json"}
-            expected.update(f"{name}/00-0-B1.graph.json" for name in names)
-            if set(summary["graph_sha256"]) != expected:
-                raise ValueError("共享预筛的图配置摘要不完整")
-            lab.validate_files(root, summary["graph_sha256"])
         baseline = root / "baseline"
         controls.append(baseline)
         if batch.get("text_check") or batch.get("compile_cache_check"):
@@ -126,6 +145,7 @@ def load_batch(root):
             raise ValueError("基线负载重复")
     else:
         base = lab.read(root / "plan.json")
+    check_graphs(root, summary, base, groups)
     lab._parse_tp2_devices(base["devices"])
     billing = cost(root, summary, controls + groups, base["devices"])
     rows = []
@@ -134,6 +154,7 @@ def load_batch(root):
         env = plan["environment"]
         if (plan["order"] != (["00-0-B1"] if shared else ["R0", "00-0-B1"])
                 or plan["engine"] != base["engine"] or plan["baseline"] != base["baseline"]
+                or plan.get("compact_graphs") != base.get("compact_graphs")
                 or env != dict(base["environment"], source=env["source"])):
             raise ValueError("候选与基线的配置、环境或启动顺序不一致")
         lab.validate_files(folder, {"candidate.patch": plan["patch_sha256"]})
