@@ -259,6 +259,100 @@ class MultiAgentSystem(unittest.TestCase):
         save(run / f"{arm}.graph.json", GRAPH)
         _write_arm(run / f"{arm}.jsonl", tpot=0.9 if candidate(arm) else 1.0, n=plan["rounds"])
 
+    def _single_combination(self):
+        self._use_local_lab()
+        sub = self._candidate("gdn")
+        self._verification(sub, "formal", hit="verified_faster")
+        hub.promote_submission("gdn")
+        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
+
+        def measure(run, arm, plan, *, engine, source=None):
+            self._simulate(run, arm, plan)
+            key = "reference" if source else "B1" if candidate(arm) else "B0"
+            save(run / f"{arm}.settings.json", lab.read(run / "arms.json")[key])
+            save(run / f"{arm}.command.json", {
+                "cmd": [arm], "exit_code": 0, "devices": plan["devices"], "commit": plan["environment"]["commit"],
+                "source_kind": "clean" if source else "candidate", "source": str(source or engine),
+            })
+
+        with patch.object(lab, "execute", measure):
+            lab.combine(["gdn"], "combo")
+        return self.runs / "combo"
+
+    def test_combination_rebuilds_isolated_source_for_two_untimed_profiles(self):
+        from tools import l4_capture
+
+        run = self._single_combination()
+        original, binding, _ = l4_capture.bound_measurement(run)
+        self.assertFalse(Path(original["environment"]["source"]).exists())
+        self.assertEqual(binding["scope"], "combination")
+        self.assertNotIn("verification_of", original)
+        calls = []
+
+        def profile(path, arm, q, *, engine):
+            self.assertEqual(arm, "profile")
+            self.assertEqual(q["original_manifest_sha256"], lab.digest(run / "manifest.json"))
+            self.assertEqual(q["environment"], dict(original["environment"], source=str(engine)))
+            self.assertEqual(q["baseline"], lab.read(run / "arms.json")[path.name])
+            self.assertEqual(lab.git(engine, "diff", "--binary", "HEAD"), (run / "candidate.patch").read_bytes())
+            calls.append((q["activation_arm"], engine))
+            save(path / "profile.settings.json", q["baseline"])
+            save(path / "profile.graph.json", GRAPH)
+            _write_arm(path / "profile-rounds.jsonl", n=1)
+            (path / "raw").mkdir()
+            for i in range(2):
+                save(path / "raw" / f"anchors-{i}.json", {"1": {}})
+
+        def export(path, raw, csv_only, source):
+            self.assertTrue(source.exists())
+            save(path / "alignment.json", {"excluded": [], "unmatched": {}})
+
+        with (patch.object(lab, "execute", profile), patch.object(lab, "align_profile", export),
+              patch.object(l4_capture.alignment, "validate_capture")):
+            l4_capture.capture(run)
+        engine = calls[0][1]
+        self.assertEqual(calls, [("B0", engine), ("B1", engine)])
+        self.assertFalse(engine.exists())
+        self.assertEqual(l4_capture.bound_measurement(run)[:2], (original, binding))
+        self.assertTrue((self.runs / ".l4/combo/captured.json").is_file())
+        self.assertFalse((run / "attribution.json").exists())
+        self.assertEqual(len(hub.list_verifications("gdn")), 1)
+
+    def test_combination_capture_requires_bound_graphs_and_actual_settings(self):
+        from tools import l4_capture
+
+        run = self._single_combination()
+        manifest = lab.read(run / "manifest.json")
+        for name, bad in (("AA0.graph.json", dict(GRAPH, cudagraph_capture_sizes=[8])),
+                          ("00-0-B1.settings.json", lab.read(run / "arms.json")["B0"]),
+                          ("R1.command.json", dict(lab.read(run / "R1.command.json"), source="other")),
+                          ("R0.command.json", dict(lab.read(run / "R0.command.json"), devices="2,3"))):
+            path = run / name
+            data = path.read_bytes()
+            path.write_text(json.dumps(bad))
+            (run / "manifest.json").write_text(json.dumps(dict(manifest, **{name: lab.digest(path)})))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "实测配置"):
+                l4_capture.bound_measurement(run)
+            path.write_bytes(data)
+        del manifest["01-1-B1.graph.json"]
+        (run / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "逐臂证据"):
+            l4_capture.bound_measurement(run)
+
+    def test_combination_capture_rejects_stale_environment_or_different_patch(self):
+        from tools import l4_capture
+
+        run = self._single_combination()
+        with patch.object(lab, "doctor", return_value={"extensions": {}, "different": True}), \
+                patch.object(lab, "execute") as execute, self.assertRaisesRegex(ValueError, "环境不一致"):
+            l4_capture.capture(run)
+        execute.assert_not_called()
+        (run / "candidate.patch").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "组合的补丁"):
+            l4_capture.bound_measurement(run)
+        with self.assertRaisesRegex(ValueError, "原工作区"):
+            l4_capture.relocated({"verification_of": "s"}, "other")
+
     def test_post_measurement_profiles_bound_to_formal_run(self):
         from tools import l4_capture
 

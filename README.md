@@ -991,6 +991,21 @@ python lab.py profile next02 --workspace next01 --phase decode --input-len 1024 
 
 每份证据的 `manifest_sha256` 必须指向本次组合，`flag` 为对应开关。只有组合输出一致、无退化、至少两组 ABBA 得到 `review_signal`、每个开关双卡命中并通过数值检查，才会创建新工作区。使用新编号，已有工作区不会被覆盖。后续 `check` 和 `verify` 也传入相同的 `--workspace`。不传该参数即可回到原基线。未指定 `--share` 的新基线只供本机继续实验，不能以原基线的名义提交。不会修改共享清单、推送引擎或改变服务默认配置。
 
+#### 为单开关组合采集逐卡证据
+
+已独立晋升的单个候选在原始基线上执行 `combine`，至少两组 ABBA 得到 `review_signal` 后，原组合实验者可在同一台机器重建临时工作区。先确认本机代码、模型、注册表和运行环境均与组合计时一致。
+
+```bash
+python -m tools.l4_capture single01
+# 仅限上文 GDN 首块场景，先预览再写入本机
+python -m tools.gdn_prefill_l4 single01
+python -m tools.gdn_prefill_l4 single01 --write
+```
+
+工具按实测补丁重建源码，仅允许临时源码目录变化。执行前复算组合清单、晋升证据、实际开关、设备和每个进程的图配置。B0、B1 在同一个重建目录分开采集，必须匹配本次组合的 R0。两轮采集均不计入 ABBA。此入口不支持自验晋升、私有父版本或多开关组合。
+
+核验逐卡命中和回退后，使用本次组合的 `runs/single01/l4.json` 作为 `advance-baseline` 的证据。组合证据仅留本机，不调用 `attest`，不改变原独立复验记录，也不会自动推进基线。
+
 ### 在下一台服务器继续研发
 
 通过上述验证后，给 `advance-baseline` 增加 `--share` 创建不可覆盖的版本清单。这里只共享补丁引用、来源和摘要。原始证据留在实测机器，重建不会重新测量收益。

@@ -62,12 +62,12 @@ def tokens(row, n):
 
 
 def original(run):
-    p, rec, result = l4_capture.bound_result(run)
+    p, rec, result = l4_capture.bound_measurement(run)
     arms = read(run / "arms.json")
     assert rec["acceptance_passed"] is result["acceptance_passed"] is None
     assert rec["requests"] == result["requests"] == 896 and not result["mismatches"] and p["blocks"] == 2
-    assert read(run / "change.json")["numerical_passed"] is True
-    assert rec["flag"] == read(run / "change.json")["flag"] == F
+    change = rec if "combination" in p else read(run / "change.json")
+    assert change["numerical_passed"] is True and rec["flag"] == change["flag"] == F
     assert p["phase"] == "prefill" and p["order"] == evidence.schedule(2)
     assert (p["batch"], p["input_len"], p["output_len"], p["rounds"], p["blocks"]) == (32, 1024, 1, 7, 2)
     eng, env = p["engine"], p["environment"]
@@ -101,7 +101,7 @@ def original(run):
         if label == "R0":
             ref = outputs
         assert outputs == ref, label
-    return p, arms, rec, result, layers, prompts[0], ref[0]
+    return p, arms, rec, result, layers, prompts[0], ref[0], change["numerical_passed"]
 
 
 def capture(root, arm, p, settings, rec, prompt, reference):
@@ -499,7 +499,10 @@ def rank_arm(root, arm, rank, anchors, step_path, layers):
 def build(run):
     root = run.parent / ".l4" / run.name
     assert read(root / "captured.json") == {k: digest(root / k / "inputs.json") for k in ARMS}
-    p, arms, rec, result, layers, prompt, ref = original(run)
+    p, arms, rec, result, layers, prompt, ref, numerical_passed = original(run)
+    if "combination" in p:
+        # Both plans and command receipts must refer to the same rebuilt tree.
+        p = l4_capture.relocated(p, read(root / "B0/plan.json")["environment"]["source"])
     for arm in ARMS:
         l4_capture.check_graph(run, root / arm)
     captures = {arm: capture(root, arm, p, arms[arm], rec, prompt, ref) for arm in ARMS}
@@ -514,7 +517,7 @@ def build(run):
         "B1_vs_B0": differences(on, off),
     }
     passed = (
-        read(run / "change.json")["numerical_passed"] is True
+        numerical_passed is True
         and not result["mismatches"]
         and not any(mismatches.values())
     )
@@ -524,7 +527,7 @@ def build(run):
     for rank in RANKS:
         final = {
             "run_id": run.name,
-            "submission_id": p["verification_of"],
+            "submission_id": rec["submission_id"] if "combination" in p else p["verification_of"],
             "rank": int(rank),
             "physical_device": p["environment"]["runtime"]["logical_to_physical"][p["devices"].split(",")[int(rank)]],
             "flag": F,
@@ -550,7 +553,7 @@ def build(run):
                 prompt_sha256=prompt,
                 ordered_token_lists_sha256=array_hash(ref),
                 requests_per_arm=len(ref),
-                change_numerical_passed=read(run / "change.json")["numerical_passed"],
+                change_numerical_passed=numerical_passed,
                 **mismatches,
             ),
             "generator_sha256": digest(Path(__file__)),
@@ -588,18 +591,19 @@ def main():
     print(json.dumps(record, indent=2))
     if not opts.write:
         return
+    plan, current, _ = l4_capture.bound_measurement(run)
     if (
-        rec["verifier"] != node.identity(lab.NODE_CFG)
-        or rec["attribution_verdict"] is not None
+        rec != current or plan["node"] != node.identity(lab.NODE_CFG)
+        or ("combination" not in plan and rec["attribution_verdict"] is not None)
         or (run / "attribution.json").exists()
         or any((run / n).exists() or (run / n).is_symlink() for n in files)
     ):
-        raise ValueError("仅原复验者可生成新材料，不能覆盖已有归因")
+        raise ValueError("仅原实验者可生成新材料，不能覆盖已有归因或使用已变化的证据")
     for name, payload in files.items():
         with (run / name).open("xb") as out:
             out.write(payload)
     verdict, hit = evidence.assess_attribution(result, record, rec["manifest_sha256"], F, evidence_dir=run)
-    print("Local check", verdict, hit, "Review the per-rank files before attest.")
+    print("Local check", verdict, hit, "Review each rank before attestation or baseline advancement.")
 
 
 if __name__ == "__main__":
