@@ -50,13 +50,32 @@ class Matrix(unittest.TestCase):
             execute.assert_not_called()
         self.assertFalse((self.root / ".matrix").exists())
 
-    def test_fixed_cases_use_normal_profile_and_separate_runs(self):
-        def execute(folder, arm, plan):
-            self.assertEqual(arm, "profile")
+    def test_fixed_cases_use_normal_profile_and_isolate_measurements(self):
+        def execute(folder, arm, plan, *, source=None):
             self.assertEqual(plan["devices"], "2,3")
-            lab.save(folder / "profile.graph.json", {"cudagraph_mode": "FULL_AND_PIECEWISE"})
-            anchor = dict(phase=plan["phase"], batch=1, tokens=1)
-            lab.save(folder / "alignment.json", {"matched_steps": 1, "pairs": [{"ranks": {"0": {"anchor": anchor}}}]})
+            self.assertEqual(set(lab.node.inspect_locks(self.root / ".locks")), {"2", "3"})
+            lab.save(folder / f"{arm}.graph.json", {"cudagraph_mode": "FULL_AND_PIECEWISE"})
+            n, length = plan["batch"], plan["output_len"]
+            if arm == "profile":
+                anchor = dict(phase=plan["phase"], batch=n, tokens=n)
+                lab.save(folder / "alignment.json", {"matched_steps": 1, "pairs": [{"ranks": {"0": {"anchor": anchor}}}]})
+                out = folder / "profile-rounds.jsonl"
+                rounds = plan["profile_rounds"]
+            else:
+                self.assertEqual(arm, "R0")
+                self.assertEqual(source, self.root / "clean")
+                self.assertEqual(folder.parent, self.root / ".matrix/trial/baseline")
+                out = folder / "R0.jsonl"
+                rounds = plan["rounds"]
+            with out.open("x") as log:
+                for i in range(rounds):
+                    t = 100 if arm == "profile" else i + 1
+                    requests = [dict(ttft_s=.25, e2e_s=t, tokens=[1] * length) for _ in range(n)]
+                    if arm == "profile" and i == 0:
+                        requests[0]["tokens"][0] = 2
+                    print(json.dumps(dict(batch=n, round=i, requests=requests, prompt_sha256=str(i),
+                                          input_tokens_per_s=n*plan["input_len"]/t,
+                                          output_tokens_per_s=n*length/t)), file=log)
 
         with (
             patch.object(lab, "execute", side_effect=execute) as launch,
@@ -65,19 +84,39 @@ class Matrix(unittest.TestCase):
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab.catalog, "audit", return_value=[]),
             patch.object(lab, "git", return_value=b""),
+            patch.object(lab, "reference_source", side_effect=lambda _: contextlib.nullcontext(self.root / "clean")),
         ):
             matrix.main(["trial", "--cases", "P2", "D6", "--devices", "2,3", "--execute", "--csv",
                          "--workspace", "ws-trial"])
-            self.assertEqual(launch.call_count, 2)
+            self.assertEqual([c.args[1] for c in launch.call_args_list], ["profile", "R0"] * 2)
             select.assert_called_with("ws-trial")
+        root = self.root / ".matrix/trial"
         for case in ("P2", "D6"):
-            self.assertEqual(lab.read(self.root / f"trial-{case}/plan.json")["workspace"], "ws-trial")
-        self.assertEqual(lab.read(self.root / "trial-P2/plan.json")["profile_rounds"], 5)
-        decode = lab.read(self.root / "trial-D6/plan.json")
-        self.assertEqual((decode["batch"], decode["input_len"], decode["output_len"]), (200, 512, 128))
-        result = lab.read(self.root / ".matrix/trial/D6.json")
-        self.assertEqual(result["inputs_sha256"], lab.digest(self.root / "trial-D6/inputs.json"))
-        self.assertIsNone(result["acceptance_passed"])
+            run = self.root / f"trial-{case}"
+            self.assertEqual(lab.read(run / "plan.json")["workspace"], "ws-trial")
+            self.assertFalse((run / "R0.jsonl").exists())
+            self.assertFalse(lab.progress.measurement_started(run))
+            result = lab.read(root / f"{case}.json")
+            self.assertEqual(result["inputs_sha256"], lab.digest(run / "inputs.json"))
+            self.assertEqual(result["baseline_inputs_sha256"], lab.digest(root / "baseline" / run.name / "inputs.json"))
+            self.assertIsNone(result["acceptance_passed"])
+            self.assertEqual(result["output_comparison"]["mismatched_request_ids"], [[0, 0]])
+            self.assertEqual(result["baseline"]["elapsed_s"], 28)
+        prefill = lab.read(root / "P2.json")
+        self.assertEqual(prefill["output_comparison"]["compared_requests"], 160)
+        self.assertIsNone(prefill["baseline"]["tpot_s"]["p95"])
+        self.assertEqual(prefill["baseline"]["input_tokens_per_s"], 32 * 1024 / 4)
+        self.assertEqual(result["baseline"]["tpot_s"]["samples"], 1400)
+        self.assertAlmostEqual(result["baseline"]["tpot_s"]["mean"], 3.75 / 127)
+        self.assertEqual(result["baseline"]["output_tokens_per_s"], 200 * 128 / 4)
+        ref = root / "baseline" / run.name
+        plan = lab.read(run / "plan.json")
+        with self.assertRaisesRegex(ValueError, "不完整"):
+            matrix.fixed_observation(run, ref, dict(plan, rounds=8))
+        log = ref / "R0.jsonl"
+        log.write_text(log.read_text().replace('"prompt_sha256": "0"', '"prompt_sha256": "1"'))
+        with self.assertRaisesRegex(ValueError, "不匹配"):
+            matrix.fixed_observation(run, ref, plan)
 
     def test_prefill_coverage_is_bound_to_the_aligned_run(self):
         run = self.root / "trial-P1"
