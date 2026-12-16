@@ -51,12 +51,14 @@ def scenarios(prefix, cases, engine):
     return plans
 
 
-def fixed_args(row, devices, csv):
+def fixed_args(row, devices, csv, workspace=None):
     args = ["profile", row["run"], "--phase", row["phase"], "--batch", str(row["batch"]),
             "--input-len", str(row["input_len"]), "--output-len", str(row["output_len"]),
             "--devices", devices]
     if "decode_steps" in row:
         args.extend(["--decode-steps", str(row["decode_steps"])])
+    if workspace:
+        args.extend(["--workspace", workspace])
     if csv:
         args.append("--csv")
     return args
@@ -74,11 +76,15 @@ def observation(run):
     }
 
 
-def dynamic_case(run, row, engine, devices, csv):
+def dynamic_case(run, row, engine, devices, csv, workspace=None):
     lab._create_run(run)
     with lab.record_failure(run, "dynamic_profile"):
+        if workspace:
+            lab._select_workspace(workspace)
         plan = dict(row, mode="dynamic_profile", devices=devices, engine=engine,
                     baseline=lab.catalog.switches(), node=node.identity(lab.NODE_CFG))
+        if workspace:
+            plan["workspace"] = workspace
         plan["environment"] = lab.snapshot(plan)
         save(run / "plan.json", plan)
         frozen = {"plan.json": digest(run / "plan.json")}
@@ -136,8 +142,6 @@ def main(argv=None):
         return
 
     lab._parse_tp2_devices(args.devices)
-    if args.workspace:
-        lab._select_workspace(args.workspace)
     root = lab.RUNS / ".matrix" / args.prefix
     paths = [(root if row["case"] in DYNAMIC else lab.RUNS) / row["run"] for row in plans]
     for path in [root, *paths]:
@@ -152,9 +156,9 @@ def main(argv=None):
             if lab.engine_config() != engine:
                 raise ValueError("矩阵运行期间引擎配置变化")
             if row["case"] in DYNAMIC:
-                result = dynamic_case(run, row, engine, args.devices, args.csv)
+                result = dynamic_case(run, row, engine, args.devices, args.csv, args.workspace)
             else:
-                lab._main(fixed_args(row, args.devices, args.csv))
+                lab._main(fixed_args(row, args.devices, args.csv, args.workspace))
                 result = observation(run)
             save(root / (row["case"] + ".json"), dict(result, run=row["run"],
                  inputs_sha256=digest(run / "inputs.json"), acceptance_passed=None))

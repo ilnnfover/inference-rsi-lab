@@ -60,13 +60,18 @@ class Matrix(unittest.TestCase):
 
         with (
             patch.object(lab, "execute", side_effect=execute) as launch,
+            patch.object(lab, "_select_workspace") as select,
             patch.object(lab, "handoff"),
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab.catalog, "audit", return_value=[]),
             patch.object(lab, "git", return_value=b""),
         ):
-            matrix.main(["trial", "--cases", "P2", "D6", "--devices", "2,3", "--execute", "--csv"])
+            matrix.main(["trial", "--cases", "P2", "D6", "--devices", "2,3", "--execute", "--csv",
+                         "--workspace", "ws-trial"])
             self.assertEqual(launch.call_count, 2)
+            select.assert_called_with("ws-trial")
+        for case in ("P2", "D6"):
+            self.assertEqual(lab.read(self.root / f"trial-{case}/plan.json")["workspace"], "ws-trial")
         self.assertEqual(lab.read(self.root / "trial-P2/plan.json")["profile_rounds"], 5)
         decode = lab.read(self.root / "trial-D6/plan.json")
         self.assertEqual((decode["batch"], decode["input_len"], decode["output_len"]), (200, 512, 128))
@@ -176,13 +181,17 @@ class Matrix(unittest.TestCase):
 
         with (
             patch.object(lab, "execute", side_effect=launch) as execute,
+            patch.object(lab, "_select_workspace") as select,
             patch.object(lab, "git", return_value=b""),
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab, "reference_source", return_value=contextlib.nullcontext(self.root / "clean")),
         ):
-            matrix.main(["diag", "--cases", "M1", "--execute", "--csv", "--devices", "0,1"])
+            matrix.main(["diag", "--cases", "M1", "--execute", "--csv", "--devices", "0,1",
+                         "--workspace", "ws-dynamic"])
+            select.assert_called_once_with("ws-dynamic")
         self.assertEqual([c.args[1] for c in execute.call_args_list], ["profile", "R0"])
         root = self.root / ".matrix/diag"
+        self.assertEqual(lab.read(root / "diag-M1/plan.json")["workspace"], "ws-dynamic")
         result = lab.read(root / "M1.json")
         self.assertEqual(result["baseline"]["output_tokens_per_s"], 16)
         self.assertEqual(result["phase_counts"], {"prefill": 1})
