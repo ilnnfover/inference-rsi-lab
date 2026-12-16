@@ -20,7 +20,7 @@ class Loop(unittest.TestCase):
         self.a = self.run / "B0.jsonl"
         self.b = self.run / "B1.jsonl"
 
-    def arm(self, path, rate=100, ttft=1, tpot=1, tokens=(1, 2), n=3, prompt="abc"):
+    def arm(self, path, rate=0.5, ttft=1, tpot=1, tokens=(1, 2), n=3, prompt="abc"):
         with path.open("w") as f:
             for i in range(n):
                 req = {"tokens": tokens, "ttft_s": ttft, "e2e_s": ttft + tpot}
@@ -52,7 +52,7 @@ class Loop(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lab.learn(self.run, "tampered")
 
-    def campaign(self, rate=116, ttft=1, tpot=0.85, noise=0):
+    def campaign(self, rate=0.58, ttft=1, tpot=0.85, noise=0):
         self.plan.update(primary="tpot_s", blocks=2, noise_floor=0.01)
         for label in schedule(2):
             if candidate(label):
@@ -116,7 +116,7 @@ class Loop(unittest.TestCase):
         self.assertEqual(len(result["pairs"]), 4)
         self.assertEqual(self.campaign(noise=0.2)["verdict"], "within_noise")
         self.assertEqual(self.campaign(ttft=1.2)["verdict"], "regression")
-        self.assertEqual(self.campaign(rate=102, tpot=0.98)["verdict"], "review_signal")
+        self.assertEqual(self.campaign(rate=0.51, tpot=0.98)["verdict"], "review_signal")
 
     def test_two_blocks_reject_one_reversed_pair_despite_positive_median(self):
         self.campaign()
@@ -187,6 +187,34 @@ class Loop(unittest.TestCase):
             self.arm(self.b, **args)
             with self.subTest(args=args), self.assertRaises(ValueError):
                 compare(self.a, self.b, self.plan)
+
+    def test_round_throughput_uses_batch_wall_time(self):
+        self.arm(self.a)
+        rows = [dict(json.loads(line), elapsed_s=4, input_tokens_per_s=8)
+                for line in self.a.read_text().splitlines()]
+
+        def write(path, **change):
+            path.write_text("".join(json.dumps(dict(r, **change) if i == 1 else r) + "\n"
+                                    for i, r in enumerate(rows)))
+
+        write(self.a)
+        write(self.b)
+        self.assertEqual(compare(self.a, self.b, self.plan)["median"]["output_tokens_per_s"], 1)
+        for change in (dict(output_tokens_per_s=10), dict(input_tokens_per_s=16),
+                       dict(elapsed_s=0), dict(elapsed_s=float("nan")),
+                       dict(elapsed_s=1, output_tokens_per_s=2, input_tokens_per_s=32)):
+            write(self.b, **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare(self.a, self.b, self.plan)
+        self.arm(self.b)
+        with self.assertRaises(ValueError):
+            compare(self.a, self.b, self.plan)
+
+    def test_legacy_throughput_cannot_imply_a_batch_shorter_than_one_request(self):
+        self.arm(self.a, rate=1)
+        self.arm(self.b, rate=10)
+        with self.assertRaisesRegex(ValueError, "整批耗时"):
+            compare(self.a, self.b, self.plan)
 
     def test_stop_on_first_divergence(self):
         self.arm(self.a)

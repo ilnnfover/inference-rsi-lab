@@ -72,6 +72,31 @@ class Capture(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_capture(plan, ranks)
 
+    def test_decode_rejects_gaps_stalls_and_rewinds_on_both_ranks(self):
+        plan = dict(phase="decode", batch=1, input_len=128, decode_steps=3)
+        for starts in ([128, 130, 132], [128, 129, 129], [130, 131, 129]):
+            anchors = {str(i): scheduler_anchor(step(n), "full", {"a": 128})
+                       for i, n in enumerate(starts, 1)}
+            with self.subTest(starts=starts), self.assertRaisesRegex(ValueError, "KV 不连续"):
+                validate_capture(plan, dict.fromkeys(("0", "1"), anchors))
+
+    def test_decode_drafts_only_extend_the_offering_request(self):
+        plan = dict(phase="decode", batch=2, input_len=8, decode_steps=2)
+
+        def anchor(a, b, drafts=0):
+            out = step(a, 1 + drafts, spec=drafts)
+            out.scheduled_cached_reqs = SimpleNamespace(req_ids=["b", "a"], num_computed_tokens=[b, a])
+            out.num_scheduled_tokens["b"] = 1
+            out.total_num_scheduled_tokens += 1
+            return scheduler_anchor(out, "full", {"a": 8, "b": 8})
+
+        first = anchor(10, 8, 2)
+        for end in (11, 12, 13):
+            validate_capture(plan, dict.fromkeys(("0", "1"), {"1": first, "2": anchor(end, 9)}))
+        for second in (anchor(14, 9), anchor(11, 10)):
+            with self.assertRaisesRegex(ValueError, "KV 不连续"):
+                validate_capture(plan, dict.fromkeys(("0", "1"), {"1": first, "2": second}))
+
     def test_prefill_rejects_paired_but_truncated_capture_before_export(self):
         plan = dict(phase="prefill", batch=32, input_len=1024, profile_rounds=5)
         out = step(0, 1024, 1024)

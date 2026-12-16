@@ -43,13 +43,14 @@ def bound_result(run):
 
 def check_source(run, plan, rec, engine):
     if (
-        engine.resolve() == lab.ENGINE.resolve()
+        not engine.is_dir()
+        or engine.resolve() == lab.ENGINE.resolve()
         or lab.snapshot(plan, engine=engine) != plan["environment"]
         or lab.engine_config() != plan["engine"]
         or lab.git(engine, "diff", "--binary", "HEAD") != (run / "candidate.patch").read_bytes()
         or digest(run / "candidate.patch") != rec["patch_sha256"]
     ):
-        raise ValueError("原复验工作区、补丁或环境不一致，请使用 --keep-workspace 保留复验现场")
+        raise ValueError(f"原复验工作区缺失、补丁或环境不一致，请核对 {engine}")
     flag = rec["flag"]
     arms = {"reference": catalog.switches(), "B0": catalog.switches(flag, False), "B1": catalog.switches(flag, True)}
     if plan["baseline"] != arms["reference"] or read(run / "arms.json") != arms:

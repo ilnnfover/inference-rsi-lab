@@ -55,7 +55,7 @@ def measurement(run, *, mismatch=False, faster=False):
                     "round": i,
                     "batch": 1,
                     "prompt_sha256": "private-prompt",
-                    "output_tokens_per_s": 100,
+                    "output_tokens_per_s": 1,
                     "requests": [
                         {
                             "tokens": [1, int(failed)],

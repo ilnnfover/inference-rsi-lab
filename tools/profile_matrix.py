@@ -14,7 +14,7 @@ import alignment
 import dynamic_workload
 import lab
 import node
-from evidence import digest, evidence_files, positive, save, validate_files
+from evidence import batch_timing, digest, evidence_files, positive, save, validate_files, validate_timing_format
 
 
 # (batch, prompt tokens); no automatic down-sizing when a device cannot fit the workload.
@@ -89,14 +89,17 @@ def fixed_observation(run, reference, plan):
     captured = [json.loads(line) for line in (run / "profile-rounds.jsonl").read_text().splitlines()]
     if len(rows) != plan["rounds"] or len(captured) != plan["profile_rounds"]:
         raise ValueError("矩阵基线或采集轮次不完整")
+    validate_timing_format(rows)
     elapsed = 0.0
     latencies = {"ttft_s": [], "e2e_s": [], "tpot_s": []}
     mismatches = []
     for i, row in enumerate(rows):
         if (row["batch"], row["round"], len(row["requests"])) != (batch, i, batch):
             raise ValueError("矩阵基线请求数或轮次错误")
-        window = batch * length / positive(row["output_tokens_per_s"])
-        if not math.isclose(batch * plan["input_len"] / window, positive(row["input_tokens_per_s"])):
+        window, _ = batch_timing(row, plan)
+        # The matrix requires both rates to describe exactly the same batch.
+        if not math.isclose(row["output_tokens_per_s"] * plan["input_len"] / length,
+                            positive(row.get("input_tokens_per_s"))):
             raise ValueError("基线吞吐不一致")
         elapsed += window
         if i < len(captured):
@@ -105,9 +108,11 @@ def fixed_observation(run, reference, plan):
                     or other["prompt_sha256"] != row["prompt_sha256"]):
                 raise ValueError("采集和基线的请求不匹配")
         for j, req in enumerate(row["requests"]):
-            first, end = positive(req["ttft_s"]), positive(req["e2e_s"])
-            if first > end or not isinstance(req["tokens"], list) or len(req["tokens"]) != length:
-                raise ValueError("基线时延或输出长度无效")
+            first, end = req["ttft_s"], positive(req.get("e2e_s"))
+            tokens = req["tokens"]
+            if (not isinstance(tokens, list) or len(tokens) != length
+                    or any(type(t) is not int or t < 0 for t in tokens)):
+                raise ValueError("基线输出 token 无效")
             if i < len(captured) and req["tokens"] != captured[i]["requests"][j]["tokens"]:
                 mismatches.append([i, j])
             latencies["ttft_s"].append(first)

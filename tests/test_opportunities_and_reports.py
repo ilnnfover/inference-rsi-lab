@@ -28,7 +28,7 @@ def _init_git_repo(path, files):
     return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
 
 
-def _write_arm(path, rate=100, ttft=1.0, tpot=1.0, tokens=(1, 2), n=3, prompt="abc"):
+def _write_arm(path, rate=0.5, ttft=1.0, tpot=1.0, tokens=(1, 2), n=3, prompt="abc"):
     with path.open("w") as f:
         for i in range(n):
             row = {
