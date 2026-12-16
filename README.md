@@ -456,15 +456,30 @@ python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/
 python -m tools.startup_probe --devices 0,1 --diagnostic compact-graphs \
   --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
 
+# 单独比较旧版精简档位与当前版本。两次启动均在干净基线上完成
+python -m tools.startup_probe --devices 0,1 --diagnostic compact-graphs --dense-control \
+  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
+
 # 用同一补丁的两个提交进行预筛
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
 python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs \
   "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
 ```
 
-适用于当前 TP2、`FULL_AND_PIECEWISE`、关闭前缀缓存、输入长度为 512 的正整数倍的固定请求。对每个负载保留覆盖批量所需的小档位。多 token 输出时，按 `batch × ceil(batch × input_len / 8192)` 预留分块过程中穿插的 Decode。取整批负载中的最大值，向上对齐到默认档位，并保留原上限 512。例如 B32、输入 1024、输出 64 时预留 4 块，保留至 128 的 19 档和上限 512，共 20 档。若没有可省的档位，启动前终止。
+适用于当前 TP2、`FULL_AND_PIECEWISE`、关闭前缀缓存、输入长度为 512 的正整数倍的固定请求。
+假设同一批请求在恢复调度前全部入队，每步有 8192 个 token 预算。先扣除仍在 Decode 的请求，
+剩余预算按顺序处理输入。每个请求在输入结束时已产生第一个输出，随后最多再占用 `output_len - 1` 步。
+用完预算的整步超过捕获上限。对最后一个仍在处理输入的步骤，保留预测 token 数向上取整到的原始档位。
+再合并所有负载的纯 Decode 档位（覆盖到最大批量）和上限 512。若没有可省的档位，启动前终止。
 
-各 Worker 在每个调度步检查 token 数。如果需要已省略的档位，整批终止，去掉 `--compact-graphs` 后重新预筛。每个进程的实测图配置都须符合计划。`quick.json` 的 `compact_graphs` 列出档位，`graph_sha256` 绑定各臂记录。`tools.quick_value` 可离线核对，`--compare` 仍要求图配置相同。
+例如 B32、输入 1024、输出 64 时，前四步预计累计完成 8、15、23、31 个请求的输入。
+最后一步还需处理 46 个输入 token 和 31 个 Decode token，合计 77，保留原档位 80。
+最终捕获 `1, 2, 4, 8, 16, 24, 32, 80, 512` 共 9 档，旧版为 20 档。
+
+各 Worker 在每个调度步按原始 51 档检查补齐目标，包括中间跳过的档位。如果需要已省略的档位，
+整批终止，去掉 `--compact-graphs` 后重新预筛。每个进程的实测图配置都须符合计划。
+`quick.json` 的 `compact_graphs` 列出档位，`graph_sha256` 绑定各臂记录。
+`tools.quick_value` 根据计划内的脚本摘要复算旧版档位，`--compare` 仍要求两次实测图配置相同。
 
 跨档位的启动成本看探测目录 `summary.json` 的 `arms`。两次均按需读权重、保留 AOT、关闭编译缓存，逐请求核对输入和输出。比较 `engine_init_s`、`capture_s` 和 `process_s`，同时检查各负载的主指标 `ratio` 距 1 的偏差。单次固定顺序对照只供诊断，主指标偏移超出负载噪声下限时应回到默认档位复核。
 

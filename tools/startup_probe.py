@@ -131,7 +131,10 @@ def load_workloads(source, tasks):
     return [lab.hub.canonical_workload(w) for w in original["screen_workloads"]]
 
 
-def probe(source, devices, threads=0, *, tp2_shards=False, tasks=None, diagnostic=None, cpu_reference=None):
+def probe(source, devices, threads=0, *, tp2_shards=False, tasks=None, diagnostic=None, cpu_reference=None,
+          dense_control=False):
+    if dense_control and diagnostic != "compact-graphs":
+        raise ValueError("--dense-control 仅用于 --diagnostic compact-graphs")
     ids = lab._parse_tp2_devices(devices)
     workloads = load_workloads(source, tasks)
     engine = lab.engine_config()
@@ -144,11 +147,16 @@ def probe(source, devices, threads=0, *, tp2_shards=False, tasks=None, diagnosti
 
         with temporary_shards(engine) as shards:
             return run(engine, workloads, ids, devices, threads, shards, diagnostic)
-    return run(engine, workloads, ids, devices, threads, None, diagnostic)
+    return run(engine, workloads, ids, devices, threads, None, diagnostic, dense_control=dense_control)
 
 
-def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cpu_reference=None):
+def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cpu_reference=None, dense_control=False):
     conditions = list(variants(engine, threads, shards, diagnostic, workloads=workloads))
+    if dense_control:
+        from tools.quick_graphs import compact_engine
+
+        _, mode, control = conditions[0]
+        conditions[0] = ("dense", mode, compact_engine(control, workloads, legacy=True))
     env = lab.snapshot({"engine": engine})
     pin = lab.catalog.read("baseline")
     if env["commit"] != pin["development"] or env["host_commit"] != pin["host"]:
@@ -300,6 +308,8 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path, nargs="?", help="Quick plan directory, e.g. a shared batch's baseline/")
     parser.add_argument("--tasks", nargs=2, metavar=("PREFILL", "DECODE"))
     parser.add_argument("--devices", required=True)
+    parser.add_argument("--dense-control", action="store_true",
+                        help="compare compact graphs with the earlier dense Quick grid instead of the full grid")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--threads", type=int, default=0, help="also test a threaded safetensors loader per rank")
     group.add_argument("--tp2-shards", action="store_true", help="probe sealed, temporary TP2 checkpoints")
@@ -307,4 +317,4 @@ if __name__ == "__main__":
     group.add_argument("--diagnostic", choices=(*SHUTDOWN_PROBES, "compact-graphs", "subgraphs", "tp2-order", "tp2-native"))
     args = parser.parse_args()
     probe(args.source, args.devices, args.threads, tp2_shards=args.tp2_shards, tasks=args.tasks,
-          diagnostic=args.diagnostic, cpu_reference=args.cpu_reference)
+          diagnostic=args.diagnostic, cpu_reference=args.cpu_reference, dense_control=args.dense_control)
