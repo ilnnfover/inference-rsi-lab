@@ -49,6 +49,14 @@ class BatchAgentTests(unittest.TestCase):
     def discover(self, publish=True):
         return analyst.discover(self.run, self.engine, publish=publish, hub_root=self.hub)
 
+    def test_numeric_approximations_do_not_become_msagent_home_references(self):
+        prompt = "~7.5-8.5ms/step 29999 30001\n ~2% ~-0.3ms 8~9 ~/a ~user/b ~123/file"
+        attempt, _ = analyst._invoke_msagent("msagent", prompt, self.run, "msagent-")
+        self.assertEqual(
+            (attempt / "prompt.txt").read_text(),
+            "≈7.5-8.5ms/step 29999 30001\n ≈2% ≈-0.3ms 8~9 ~/a ~user/b ~123/file",
+        )
+
     def test_interrupt_with_zero_exit_blocks_both_paths_and_retry_works(self):
         self.log = "Error handling interrupt:"
         self.events = [{"type": "error", "error_type": "TypeError"}, self.complete]

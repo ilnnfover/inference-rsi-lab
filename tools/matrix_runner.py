@@ -190,7 +190,8 @@ def baseline(root, spec, rows):
             raise ValueError("共享 R0 要求各场景实测图配置完整且相同")
         (ref / "profile.graph.json").write_bytes(graphs[0].read_bytes())
         frozen = evidence_files(ref)
-        owner = dict(plan["node"], scope="experiment", stage="matrix_baseline", run=root.name)
+        # lab.execute re-enters the reservation with the R0 directory's basename.
+        owner = dict(plan["node"], scope="experiment", stage="matrix_baseline", run=ref.name, matrix=root.name)
         with node.acquire_devices(lab._parse_tp2_devices(plan["devices"]), owner, lab.NODE_CFG["locks_dir"]):
             check_source(plan)
             with lab.reference_source(plan) as source:
