@@ -158,7 +158,18 @@ class MatrixDiscovery(MatrixFixture):
         from tools import profile_matrix
 
         def execute(run, arm, plan, **kwargs):
-            lab.save(run / f"{arm}.graph.json", {"cudagraph_mode": "FULL_AND_PIECEWISE"})
+            lab.save(run / f"{arm}.graph.json", dict(cudagraph_mode="FULL_AND_PIECEWISE",
+                     cudagraph_capture_sizes=[1, 2, 4], max_cudagraph_capture_size=4))
+            if plan.get("mode") == "matrix_r0":
+                stats = []
+                for i, workload in enumerate(plan["matrix_workloads"]):
+                    execute(run / str(i), "R0", workload)
+                    stats.append(dict(case=workload["case"], rounds=workload.get("rounds", 1)))
+                lab.save(run / "R0.timing.json", dict(workloads=stats))
+                lab.save(run / "R0.settings.json", plan["baseline"])
+                lab.save(run / "R0.command.json", dict(source_kind="clean", devices=plan["devices"],
+                         exit_code=0, commit=self.commit))
+                return
             n = plan["batch"]
             phase = plan["phase"]
             if phase == "dynamic":
@@ -207,7 +218,21 @@ class MatrixDiscovery(MatrixFixture):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             profile_matrix.main(["all12", "--execute", "--csv", "--devices", "0,1"])
-        self.assertEqual([c.args[1] for c in launch.call_args_list], ["profile", "R0"] * 12)
+            self.assertEqual([c.args[1] for c in launch.call_args_list], ["profile", "R0"] * 12)
+            launch.reset_mock()
+            profile_matrix.main(["shared", "--execute", "--csv", "--devices", "0,1", "--reuse-r0"])
+            self.assertEqual([c.args[1] for c in launch.call_args_list], ["profile"] * 12 + ["R0"])
+            self.assertEqual(len(report.build("shared")["cases"]), 12)
+            profile_matrix.main(["shared", "--resume", "--execute"])
+            self.assertEqual(launch.call_count, 13)
+            with self.assertRaises(ValueError):
+                profile_matrix.main(["shared", "--resume", "--devices", "2,3", "--execute"])
+            (self.runs / ".matrix/shared/baseline/shared/0/R0.jsonl").write_text("[]")
+            with self.assertRaises(ValueError):
+                profile_matrix.main(["shared", "--resume", "--execute"])
+            with self.assertRaises(ValueError):
+                report.build("shared")
+            self.assertEqual(launch.call_count, 13)
         data = report.build("all12")
         self.assertEqual(len(data["comparisons"]), 9)
         self.assertEqual(data["cases"]["D7"]["phases"]["decode"]["kv_range"], [4096, 4127])

@@ -111,6 +111,26 @@ def record_graph_config(folder, arm, config):
             raise ValueError(f"{arm} 与 {reference} 的引擎图配置不一致")
 
 
+async def matrix_r0(engine, folder, arm, plan, timing):
+    """One clean process, serial workloads with separate warmups and request namespaces."""
+    from dynamic_workload import run_dynamic
+
+    cases = plan["matrix_workloads"]
+    if (arm != "R0" or not cases or plan["engine"].get("enable_prefix_caching", True)
+            or plan.get("quick") or plan.get("screen_workloads")):
+        raise ValueError("矩阵复用仅允许无前缀缓存的独立 R0")
+    timing.update(warmup_s=0.0, workloads=[])
+    for i, wl in enumerate(cases):
+        if i and not await engine.reset_prefix_cache():
+            raise RuntimeError("上个矩阵负载的 KV 块未释放")
+        stats = dict(case=wl["case"], measurement_s=0.0, rounds=0)
+        measure = run_dynamic if wl["phase"] == "dynamic" else run_workload
+        await measure(engine, folder / str(i), arm, wl, stats, prefix=f"matrix-{i}:")
+        timing["workloads"].append(stats)
+        for key in ("warmup_s", "measurement_s", "rounds"):
+            timing[key] += stats[key]
+
+
 async def run(folder, arm):
     run_start = time.perf_counter()
     plan = json.loads((folder / "plan.json").read_text())
@@ -161,7 +181,9 @@ async def run(folder, arm):
             timing["before_engine_s"] = init_start - run_start
         record_graph_config(folder, arm, engine.vllm_config.compilation_config)
         workloads = plan.get("screen_workloads")
-        if plan.get("mode") == "dynamic_profile":
+        if plan.get("mode") == "matrix_r0":
+            await matrix_r0(engine, folder, arm, plan, timing)
+        elif plan.get("mode") == "dynamic_profile":
             from dynamic_workload import run_dynamic
 
             await run_dynamic(engine, folder, arm, plan, timing)

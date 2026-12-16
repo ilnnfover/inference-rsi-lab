@@ -141,11 +141,13 @@ def snapshot(plan, engine=None, host=None):
     weights = {p.name: [p.stat().st_size, p.stat().st_mtime_ns] for p in model.glob("*.safetensors")}
     if not weights:
         raise ValueError("缺少模型权重")
+    registry = catalog.registry_snapshot()
     return {
         **({"local_parent": NODE_CFG["local_parent"]} if NODE_CFG.get("local_parent") else {}),
         "source": str(engine),
         "runtime": doctor(engine=engine, host=host),
-        "registry": catalog.fingerprint(),
+        "registry": catalog.fingerprint(registry),
+        "registry_files": registry,
         "code": {p.name: digest(p) for p in ROOT.glob("*.py")},
         "commit": git(engine, "rev-parse", "HEAD").decode().strip(),
         "host_commit": git(host, "rev-parse", "HEAD").decode().strip(),
@@ -2138,7 +2140,7 @@ def main():
     return _main(argv)
 
 
-def _main(argv):
+def _main(argv, *, capture_only=False):
     if argv[:1] == ["pipeline"]:
         from tools import pipeline
         return pipeline.main(argv[1:])
@@ -2300,6 +2302,10 @@ def _main(argv):
                     if errors:
                         break
             # Complete successful captures even if a later length or model call failed.
+            if capture_only:
+                if errors:
+                    raise errors[0]
+                return
             for run in captured:
                 with record_failure(run, "profile", errors):
                     complete_profile(run, args.csv)
@@ -2315,10 +2321,10 @@ def _main(argv):
             parser.error("多 token 输出会在批次间进入 Decode，纯 Prefill 采集请使用 --profile-rounds 1")
     if args.kv_lens is not None or args.decode_steps is not None:
         parser.error("KV 长度和 Decode 采集步数仅适用于 profile --phase decode")
-    dispatch(parser, args)
+    dispatch(parser, args, capture_only=capture_only)
 
 
-def dispatch(parser, args):
+def dispatch(parser, args, *, capture_only=False):
     run = RUNS / args.name
     if args.cmd == "learn":
         learn(
@@ -2358,7 +2364,9 @@ def dispatch(parser, args):
         elif args.cmd == "verify":
             verify(run)
         else:
-            start(run, args)
+            start(run, args, capture_only=capture_only)
+        if capture_only:
+            return
         run_analysis_agents(run, args)
 
 
@@ -2378,7 +2386,8 @@ def record_failure(run, stage, errors=None):
         with (run / log).open("a") as out:
             print(
                 json.dumps(
-                    {"time": now(), "stage": stage, "error": str(e), "status": "invalid_experiment"},
+                    {"time": now(), "stage": stage, "error": str(e), "status": "invalid_experiment",
+                     "category": progress.failure_category(e, stage)},
                     ensure_ascii=False,
                 ),
                 file=out,

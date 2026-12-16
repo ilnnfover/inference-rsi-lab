@@ -43,6 +43,17 @@ class LocalProgress(unittest.TestCase):
         hub._write_atomic(self.run / "plan.json", dict(self.plan, environment={"local_parent": "w1"}))
         self.assertEqual(self.status()["command"], "python lab.py local w1 diagnose d1 --workspace w1")
 
+    def test_environment_failure_and_measured_verdict_are_distinct(self):
+        with self.assertRaises(RuntimeError), lab.record_failure(self.run, "verify"):
+            raise RuntimeError("设备不可用")
+        self.assertEqual(lab.read(self.run / "failures.jsonl")["category"], "environment")
+        for verdict, category in (("patch_tokens", "numerical"), ("regression", "performance")):
+            hub._write_atomic(self.run / "result.json", dict(verdict=verdict))
+            hub._write_atomic(self.run / "manifest.json", {
+                name: digest(self.run / name) for name in ("plan.json", "result.json")})
+            self.assertEqual(self.status()["category"], category)
+            self.assertEqual(self.status()["stage"], "done")
+
     def test_resume_and_interrupt(self):
         self.assertEqual(self.status()["stage"], "diagnose")
         self.assertFalse(self.locks.exists())
