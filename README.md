@@ -599,7 +599,7 @@ python -m tools.spawn_probe --devices 0,1 runs/p02 runs/s01-kv1024
 
 #### 在单补丁 Quick 中同时加速基线和候选启动
 
-Linux CPython 3.12 上可给 `--fast-start` 加 `--early-spawn`。适用于通过模型描述复用检查的纯文本 TP2 补丁。可以合并同补丁的多个负载，可配合 `--compact-graphs`，暂不支持 `--shared-baseline` 或 `--tp2-reference`。保持默认 Quick、开发 pipeline 和正式验证的启动方式不变。
+Linux CPython 3.12 上可给 `--fast-start` 加 `--early-spawn`。适用于通过模型描述复用检查的纯文本 TP2 补丁。可以合并同补丁的多个负载，可配合 `--compact-graphs`。CPU 充足时还可加 `--overlap-model-info` 并行检查基线模型描述。暂不支持 `--shared-baseline` 或 `--tp2-reference`。保持默认 Quick、开发 pipeline 和正式验证的启动方式不变。
 
 ```bash
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
@@ -611,7 +611,7 @@ python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs --
 
 `quick.json` 的 `early_spawn.arms` 分别列出两臂成功交接的进程、回退状态和日志摘要。任一臂未完成三个交接时，`early_spawn.complete` 为 false，仍按实际占卡时间计费。首次评估可去掉 `--early-spawn` 跑一轮相同负载，再用 `python -m tools.quick_value --compare <普通批次目录> <提前导入批次目录>` 复核。两臂共六次交接必须全部命中，两个批次的 R0 模型描述及缓存状态须相同，候选均命中模型描述缓存。探测开销包含在进程总耗时和整轮等待中。
 
-**仅用于探索。** 初版只加速候选，一次对照中 Decode TPOT 相差 1.20%，超过负载的 1% 噪声阈值，补丁相对基线的收益方向也改变了。即使两臂改用相同的启动方式，也应核对 `pairs` 中的同臂漂移和 `early_spawn.signals` 中各补丁收益是否跨过噪声阈值。完整且 token 一致的探索结果保留收益数值，标为 `recheck_standard_spawn`。决定是否进入正式复验时，使用去掉 `--early-spawn` 的标准预筛结果。工具不会自动追加启动。
+**仅用于探索。** 一次双侧提前导入对照中，基线和候选的 Decode TPOT 分别变化了 1.05% 和 1.72%，都超过该负载的 1% 噪声阈值。请核对 `pairs` 中的同臂漂移和 `early_spawn.signals` 中各补丁收益是否跨过噪声阈值。完整且 token 一致的探索结果保留收益数值，标为 `recheck_standard_spawn`。决定是否进入正式复验时，使用去掉 `--early-spawn` 的标准预筛结果。`pipeline confirm --quick-batch` 对这类探索结果返回 `blocked`，抽检也不会绕过该限制。工具不会自动追加启动。
 
 若只跑一次就要决定是否复验，直接使用普通预筛。反复调试时，`--compare` 输出的 `early_spawn.recheck_cost` 会按实测等待时间和卡分钟分别估算成本。假设额外一次普通预筛与本轮对照等价，只有「额外普通预筛次数 ÷ 探索轮数」低于 `break_even_recheck_fraction` 才能节省相应成本。值为 null 表示即使不追加普通预筛，提前导入也更慢或更贵。这项估算不包含正式复验。
 

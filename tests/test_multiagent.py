@@ -52,11 +52,13 @@ def _write_arm(path, rate=0.5, ttft=1.0, tpot=1.0, tokens=(1, 2), n=3, prompt="a
             print(json.dumps(row), file=f)
 
 
-def _write_quick_arm(run, arm, plan, *, drift=False):
+def _write_quick_arm(run, arm, plan, *, drift=False, cmd=None, tpot=1.0):
     graph = dict(plan["engine"]["compilation_config"], max_cudagraph_capture_size=512)
     save(run / f"{arm}.graph.json", GRAPH if drift else graph)
-    _write_arm(run / "0" / f"{arm}.jsonl")
-    save(run / f"{arm}.command.json", {"exit_code": 0, "devices": "0,1", "process_s": .001, "run": run.name})
+    _write_arm(run / "0" / f"{arm}.jsonl", tpot=tpot)
+    save(run / f"{arm}.command.json", {"exit_code": 0, "devices": "0,1", "process_s": .001,
+                                       "run": run.name, "cmd": cmd or [], "commit": plan["environment"]["commit"],
+                                       "source_kind": "candidate" if candidate(arm) else "clean"})
     save(run / f"{arm}.timing.json", {"engine_init_s": .0005, "warmup_s": .0001, "measurement_s": .0001})
     settings = lab.read(run / "arms.json")["B1"] if candidate(arm) else plan["baseline"]
     save(run / f"{arm}.settings.json", settings)
@@ -1127,26 +1129,21 @@ class MultiAgentSystem(unittest.TestCase):
         with patch.object(os, "writev", return_value=1), self.assertRaisesRegex(OSError, "未完整写入"):
             write_safetensors(fd, tensors)
 
-    def test_early_spawn_is_local_to_one_pair_and_replayed_from_logs(self):
-        from tools import quick_value
-
-        self._use_local_lab()
-        Path(self.node_cfg["runtime_env"]).touch()
-        self._candidate("gdn")
-        launches = []
-        fallback = None
+    def _spawn_screen(self, *, early=True, overlap=False, fallback=None, tpot=1.0):
+        import worker
 
         def execute(run, arm, plan, **kwargs):
             cmd = ["bash", "launch.sh", str(run), arm]
             is_b1 = candidate(arm)
-            log = "Loaded model info for class vllm.model_executor.models.qwen3_5.Qwen3_5MoeForConditionalGeneration"
-            log += " from cache\n" if is_b1 else "\n"
+            seed = run / "R0.modelinfo.json"
             if not is_b1:
-                (run / "R0.modelinfo.json").write_text("same")
+                save(seed, {"hash": "abc", "modelinfo": {"architecture": worker.MODEL_CLASS}})
+            log = "Quick model info wait 0.2 s\n" if overlap and not is_b1 else ""
+            log += f"Loaded model info for class vllm.model_executor.models.qwen3_5.{worker.MODEL_CLASS}"
+            log += " from cache\n" if is_b1 or overlap else "\n"
             action = "seeded" if is_b1 else "captured"
-            log += f"Quick model info {action} {digest(run / 'R0.modelinfo.json')}\n"
+            log += f"Quick model info {action} {digest(seed)}\n"
             if plan.get("early_spawn"):
-                launches.append(arm)
                 cmd.append("--quick-spawn")
                 log += "RSI spawn prepared EngineCore\n(EngineCore pid=1) RSI spawn prepared VllmWorker-0\n"
                 if fallback == arm:
@@ -1154,23 +1151,39 @@ class MultiAgentSystem(unittest.TestCase):
                 else:
                     log += "RSI spawn prepared VllmWorker-1\n"
             (run / f"{arm}.log").write_text(log)
-            _write_arm(run / "0" / f"{arm}.jsonl")
-            save(run / f"{arm}.command.json", {"exit_code": 0, "devices": "0,1", "process_s": .001, "cmd": cmd})
-            save(run / f"{arm}.timing.json", {"engine_init_s": .0005, "warmup_s": .0001, "measurement_s": .0001})
-            save(run / f"{arm}.settings.json", lab.read(run / "arms.json")["B1"] if is_b1 else plan["baseline"])
+            _write_quick_arm(run, arm, plan, cmd=cmd, tpot=tpot if is_b1 else 1.)
 
-        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
-        self.enterContext(patch.object(lab, "execute", execute))
+        with patch.object(lab, "execute", execute):
+            return quick_submissions.screen(["gdn"], "0,1", fast_start=True, early_spawn=early,
+                                            overlap_model_info=overlap, compact_graphs=True)
+
+    def test_early_spawn_rejects_ineligible_plans_before_start(self):
+        self._confirmation_candidate()
+        launch = self.enterContext(patch.object(lab, "execute"))
         for options in ({}, {"fast_start": True, "shared": True}, {"fast_start": True, "tp2_reference": self.runs}):
             with self.assertRaisesRegex(ValueError, "early-spawn"):
                 quick_submissions.screen(["gdn"], "0,1", early_spawn=True, **options)
         with (patch.object(quick_submissions, "can_reuse_model_info", return_value=False),
               self.assertRaisesRegex(ValueError, "可复用模型描述")):
             quick_submissions.screen(["gdn"], "0,1", early_spawn=True, fast_start=True)
-        base = quick_submissions.screen(["gdn"], "0,1", fast_start=True)
-        self.assertEqual(launches, [])
-        run = quick_submissions.screen(["gdn"], "0,1", fast_start=True, early_spawn=True)
-        self.assertEqual(launches, ["R0", "00-0-B1"])
+        launch.assert_not_called()
+
+    def test_early_spawn_cannot_admit_or_defer_confirmation(self):
+        self._confirmation_candidate()
+        for tpot in (.975, 1.02):
+            run = self._spawn_screen(overlap=True, tpot=tpot)
+            for audit in (False, True):
+                plan = pipeline.confirmation_plan("gdn", [run], "0,1", audit=audit)
+                self.assertEqual(plan["observations"][0]["next"], "recheck_standard_spawn")
+                self.assertEqual((plan["recommendation"], plan["planned_starts"]), ("blocked", 0))
+
+    def test_early_spawn_is_local_to_one_pair_and_replayed_from_logs(self):
+        from tools import quick_value
+
+        self._confirmation_candidate()
+        base = self._spawn_screen(early=False, overlap=True)
+        self.assertNotIn("early_spawn", lab.read(base / "quick.json"))
+        run = self._spawn_screen(overlap=True)
         status = lab.read(run / "quick.json")["early_spawn"]
         self.assertTrue(status["complete"])
         self.assertEqual(set(status["arms"]), {"R0", "00-0-B1"})
@@ -1194,6 +1207,13 @@ class MultiAgentSystem(unittest.TestCase):
         signal = compared["early_spawn"]["signals"][0]
         self.assertEqual(signal["above_noise"], [False, True])
         self.assertTrue(signal["crossed_threshold"])
+
+    def test_early_spawn_rejects_edited_evidence(self):
+        from tools import quick_value
+
+        self._confirmation_candidate()
+        base = self._spawn_screen(early=False)
+        run = self._spawn_screen()
         marked = {kind: (run / kind).read_text() for kind in ("plan.json", "quick.json")}
         for kind, original in marked.items():
             metadata = json.loads(original)
@@ -1225,8 +1245,14 @@ class MultiAgentSystem(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "日志"):
                 quick_value.load_batch(run)
             path.write_text(original)
+
+    def test_early_spawn_fallback_is_billed_but_not_comparable(self):
+        from tools import quick_value
+
+        self._confirmation_candidate()
+        base = self._spawn_screen(early=False)
         for fallback in ("R0", "00-0-B1"):
-            run = quick_submissions.screen(["gdn"], "0,1", fast_start=True, early_spawn=True)
+            run = self._spawn_screen(fallback=fallback)
             self.assertFalse(lab.read(run / "quick.json")["early_spawn"]["complete"])
             self.assertEqual(quick_value.load_batch(run)["starts"], 2)
             with self.assertRaisesRegex(ValueError, "未全部命中"):
