@@ -8,7 +8,22 @@ DEFAULT = [1, 2, 4, *range(8, 256, 8), *range(256, 513, 16)]
 WORKER = "tools.quick_graph_worker.CompactGraphWorker"
 
 
-def compact_engine(engine, workloads):
+def _last_prompt_step(batch, length, output):
+    """Pack a fixed, pre-enqueued batch into 8192-token steps, including ongoing decodes."""
+    prompts = batch * length
+    consumed = 0
+    completed = [0]
+    while True:
+        # A prompt's last token already produces its first output token.
+        decoding = completed[-1] - completed[max(0, len(completed) - output)]
+        available = 8192 - decoding
+        if prompts - consumed <= available:
+            return prompts - consumed + decoding
+        consumed += available
+        completed.append(consumed // length)
+
+
+def compact_engine(engine, workloads, *, legacy=False):
     config = engine.get("compilation_config")
     if (config != {"cudagraph_mode": "FULL_AND_PIECEWISE"}
             or engine.get("tensor_parallel_size") != 2 or engine.get("max_num_seqs") != 1024
@@ -18,19 +33,28 @@ def compact_engine(engine, workloads):
             or engine.get("performance_mode") or not workloads):
         raise ValueError("精简图档位仅支持默认 TP2 配置的固定纯文本 Quick")
     limit = 1
+    tails = set()
     for wl in workloads:
-        batch, length = wl["batch"], wl["input_len"]
-        if (wl["phase"] not in ("prefill", "decode") or type(batch) is not int or batch < 1
-                or type(length) is not int or length < 512 or length % 512):
+        batch, length, output = wl["batch"], wl["input_len"], wl["output_len"]
+        if (wl["phase"] not in ("prefill", "decode") or type(batch) is not int or not 1 <= batch <= 1024
+                or type(length) is not int or not 512 <= length <= engine["max_model_len"] or length % 512
+                or type(output) is not int or output < 1):
             raise ValueError("精简图档位需要固定负载且输入长度为 512 的正整数倍")
-        # Reserve room for decode tokens interleaved with chunked prompt
-        # processing. The worker checks the actual schedule on every step.
-        chunks = (batch * length + 8191) // 8192 if wl["output_len"] > 1 else 1
-        limit = max(limit, batch * chunks)
+        if legacy:
+            # Reconstruct archived plans that reserved a dense grid through batch × chunks.
+            chunks = (batch * length + 8191) // 8192 if output > 1 else 1
+            limit = max(limit, batch * chunks)
+            continue
+        # All full prompt steps exceed the capture ceiling. Keep every pure decode
+        # bucket and the original padding target of each workload's final prompt step.
+        limit = max(limit, batch)
+        tail = _last_prompt_step(batch, length, output)
+        if tail <= DEFAULT[-1]:
+            tails.add(DEFAULT[bisect_left(DEFAULT, tail)])
     end = bisect_left(DEFAULT, limit)
-    if end >= len(DEFAULT) - 2:
+    sizes = sorted(set(DEFAULT[:end + 1]) | tails | {DEFAULT[-1]})
+    if len(sizes) >= len(DEFAULT):
         raise ValueError("负载需要完整图档位，请移除 --compact-graphs")
-    sizes = DEFAULT[:end + 1] + [DEFAULT[-1]]
     return dict(engine, worker_cls=WORKER, compilation_config=dict(config, cudagraph_capture_sizes=sizes))
 
 
@@ -42,5 +66,5 @@ def check_resolved(engine, graph):
 
 
 def check_step(tokens, sizes):
-    if sizes[-2] < tokens <= DEFAULT[-2]:
+    if 0 < tokens <= DEFAULT[-1] and DEFAULT[bisect_left(DEFAULT, tokens)] not in sizes:
         raise ValueError(f"实际调度 {tokens} 个 token 需要已省略的图档位，请移除 --compact-graphs")

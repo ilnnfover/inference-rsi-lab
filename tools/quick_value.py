@@ -11,6 +11,10 @@ from evidence import positive
 from tools import quick_graphs, startup
 from tools import quick_submissions as quick
 
+# Archived Quick plans recorded the planner digest before sparse padding targets
+# were introduced. Select their original grid by provenance, never by the output.
+DENSE_GRAPH_PLANNER = "8510e903a3a08a5907115c29b0296e589ca98e9aabca6644988a350ae2baa967"
+
 
 def cost(root, summary, folders, device_ids):
     """Charge the whole device reservation once, including optional control launches."""
@@ -109,8 +113,9 @@ def check_graphs(root, summary, base, groups):
     if compact:
         original = dict(engine, compilation_config={"cudagraph_mode": "FULL_AND_PIECEWISE"})
         original.pop("worker_cls", None)
+        dense = base.get("compact_graphs", {}).get("quick_graphs.py") == DENSE_GRAPH_PLANNER
         if (not base.get("compact_graphs") or not summary.get("fast_start")
-                or engine != quick_graphs.compact_engine(original, base["screen_workloads"])
+                or engine != quick_graphs.compact_engine(original, base["screen_workloads"], legacy=dense)
                 or summary.get("compact_graphs") != engine["compilation_config"]["cudagraph_capture_sizes"]):
             raise ValueError("精简图档位与预筛计划不一致")
         for name in expected:
