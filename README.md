@@ -165,7 +165,7 @@ python -m tools.profile_matrix dynamic01 --cases M1 M2 --devices 0,1 --csv --exe
 | M1 | 16 | 128 至 4096 | 上限 8 至 128 | 先提交 8 个请求，收到首个 token 后再提交 8 个 |
 | M2 | 32 | 128 至 2048 | 上限 8 至 128 | 共 96 个请求，每完成一个就补入下一个，直至排空 |
 
-省去 `--cases` 并加 `--execute` 会顺序运行全部 12 项，共启动 14 个引擎进程。可选 `--workspace <id>` 选择独立工作区，`--csv` 跳过 MCP。先检查高并发场景的显存与 KV 容量。遇到失败保留已完成的场景，停止后续启动，在 `runs/.matrix/<前缀>/failures.jsonl` 查看失败编号。排查后用新前缀和 `--cases` 选取待跑项。请求无法同时进入目标 Decode 窗口时不缩批或降低步数。
+省去 `--cases` 并加 `--execute` 会顺序运行全部 12 项，每项各启动采集和计时两个进程，共 24 个引擎进程。可选 `--workspace <id>` 选择独立工作区，`--csv` 跳过 MCP。先检查高并发场景的显存与 KV 容量。遇到失败保留已完成的场景，停止后续启动，在 `runs/.matrix/<前缀>/failures.jsonl` 查看失败编号。排查后用新前缀和 `--cases` 选取待跑项。请求无法同时进入目标 Decode 窗口时不缩批或降低步数。
 
 在 `runs/.matrix/<前缀>/` 查看 `matrix.json` 和逐项摘要（如 `D6.json`）。`scheduled_batches` 和 `scheduled_tokens` 来自两卡对齐后的实际调度，可能与提交量不同。P、D 复用 `lab.py profile`，完整数据在 `runs/<前缀>-<编号>/`，如 `runs/fixed01-D3/`。可按下文单独执行诊断、查重和验证。D 系列矩阵输出 128 个 token，普通 `lab.py profile` 仍默认输出 64 个。
 
@@ -174,6 +174,30 @@ M 系列在矩阵目录下单独归档，使用固定种子的合成输入、不
 在 M 系列摘要的 `baseline` 查看实际峰值在途请求数、输出吞吐和 TTFT、TPOT、请求总时延的均值及 P95、P99。吞吐按首个提交至最后一个完成的墙钟时间计算，单 token 输出不计入 TPOT。分位数须结合样本数解读。逐请求数据见 `R0.requests.json`。
 
 `output_comparison` 列出采集与 R0 各自生成的 token 总数，以及输出哈希、长度或结束原因有差异的请求编号。存在差异时，不能将采集轨迹直接归因到 R0 的逐请求耗时。M 系列仅用于进程内诊断，不进入单开关晋升或 HTTP 服务验收。各场景分别报告，不汇总为一个加速比。
+
+### 统一基线、跨场景报告和机会发现
+
+先用小矩阵验证流程。以下命令中的 `sweep01` 是同一次采集的前缀。首次执行采集后，后续命令可单独运行，无需重复占卡。
+
+```bash
+python -m tools.profile_matrix sweep01 --cases D3 D7 M1 --devices 0,1 --csv --execute
+python -m tools.matrix_report sweep01
+python -m tools.matrix_discover sweep01
+# 确认所选模型服务可处理本机采集摘要、代码索引及历史记录后再执行
+python -m tools.matrix_discover sweep01 --per-case 3 --max 5 --execute
+```
+
+**计时口径。** 每个场景都独立启动 profiler 和干净源码的无插桩 R0，跳过预热。配置、设备、引擎提交和实际图档位须一致。P、D 的 R0 在 `runs/.matrix/<前缀>/baseline/<实验编号>/`，独立于原实验的 `check`、`verify`。固定请求默认测 7 轮，按请求等权汇总 TTFT、TPOT、E2E，吞吐用总 token 数除以各批计时窗口之和。多请求固定批次从恢复调度开始计时，排除预先入队时间。仅比对采集与计时共有的输入轮次，差异编号为从 0 开始的 [轮次, 批内序号]。M 系列仍按一轮动态到达计时，差异编号为请求 ID。时延及吞吐均取自 R0。
+
+**离线报告。** `matrix_report` 在矩阵目录新建 `report-*/REPORT.md` 和 `report.json`。它校验所用证据的清单和摘要，从原始计时记录复算指标。旧采集可以没有 `inventory.json` 或 `prefill_coverage.json`。一旦清单记录了这些文件，缺失或内容变化都会中止报告生成。缺失场景单列，未记录独立基线的旧固定场景仅展示采集信息。Prefill 轨迹输入总量与计划不符时保留计时、标出缺口，并跳过该场景的机会发现。未完成任何场景、证据变化或跨场景基线不一致会停止。
+
+- 对比 P1→P2、P2→P3、D1→D2→D3→D4、D5→D6、D3→D7、D3→M1 和 D4→M2。只比较同一矩阵内实际完成的组合。报告列出右侧与左侧的指标比值，JSON 还包含相同阶段逐卡中位耗时差（右减左，μs）。动态对照涉及多项变量，不能据此宣称加速。
+- 逐阶段查看双卡计算、未重叠通信、空闲与 Stage 差，核对 KV 范围、推测 token、各卡累计耗时前五的算子及实际调度量。无校时时步耗时用两卡 Stage 较大值。只有两卡每步都检出 40 次形状一致的目标 BF16 投影时才计算投影填充占比，证据不足时 `projection` 为空。此处不推断实际图回放命中。
+- 报告保留均值、P95、P99 和样本数。少量请求的分位数只供排查，跨批量、跨输入长度的比值不代表候选开关的 A/B 收益。
+
+**本地机会发现。** `matrix_discover` 默认预览可分析的场景、缺口和最大调用次数，不写文件、不调用模型。加 `--execute` 会生成独立报告，先让 msAgent 逐场景检查证据，再归并根因和排序。完整矩阵最多调用 13 次，全部缺证据时跳过归并。沿用手动执行审批。分析期间请保持引擎工作区干净，并停留在采集时的提交。工具在逐场景调用前后和保存最终排序前复核工作区，并检查候选源码路径是否属于采集提交。每次最多申请 1–5 条单场景候选，`--max` 控制最终优先展示的条数。
+
+在新报告目录的 `opportunities.json` 查看优先候选、排序理由、对应工况、源码、正确性风险、否证条件和关联 Hub 记录。`deferred` 保留其余根因，`missing` 记录证据缺口。按源码、方法和假设合并相同项，模型归并必须完整覆盖候选且不得重复或虚构引用。关联 Hub 项仅按路径和方法提示复查。中断或返回无效时检查 `failures.jsonl` 和会话子目录，重试会另建目录。不会改写原实验、发布共享机会或触发验收。复核后再按下文执行单项查重与验证。
 
 ## 3. 先查重，再实施
 
@@ -196,6 +220,68 @@ cat runs/d01/lesson.md
 ```
 
 verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。失败记录见 failures.jsonl。已开始计时的编号不可重跑。
+
+### 从研发补丁到独立复验
+
+在原实验完成 `check`、实现和数值测试后，保留引擎工作区的未提交补丁。以下命令直接读取
+`runs/d01` 里的诊断和计划，自动选择原工作区及设备。可以在实现前用 `plan` 预览。
+
+```bash
+python lab.py pipeline plan d01
+python lab.py pipeline screen d01
+python lab.py pipeline report d01
+python lab.py pipeline verify d01
+```
+
+| 阶段 | 运行内容 | 如何使用结果 |
+|---|---|---|
+| `plan` | 只读预览形状、选择原因、容量限制和 Quick 启动数 | 默认保留原实验，再选最多两个同阶段对照 |
+| `screen` | 复用 `verify` 的候选检查，按覆盖情况回放算子，再运行多负载 Quick | 比较各场景的主指标、逐请求 token 和基线稳定性 |
+| `report` | 从双卡回放记录、启动计时和逐臂 JSONL 复算，整批卡分钟只计一次 | 有正式结果时，按清单摘要关联该实验的提交、独立复验和 L4 归因 |
+| `verify` | 校验原采集、补丁、开关和运行环境，按原实验计划重新启动全部对照 | 一组 ABBA 共 8 次引擎启动。沿用原判定、证据和提交规则 |
+| `confirm` | 调用 `verify-submission`，使用已提交的补丁和任务复验配置 | 默认两组 ABBA 共 12 次引擎启动，归因仍需逐卡证据 |
+
+自动矩阵使用 P1–P3、D1–D7 的固定形状。注意力优先对比相同批量下的初始 KV，
+MoE 和集合通信优先看高并发，GDN 和归一化会结合阶段选择小批量或 Prefill 分块对照。
+原实验保留输出长度、轮数、主指标和噪声阈值。新增对照沿用该实验的指标和轮数。
+自动跳过已覆盖或超出容量的形状。显式指定不兼容的场景会报错。M1/M2 仍由动态采集单独检查。
+
+```bash
+# 只预筛原实验
+python lab.py pipeline screen d01 --limit 1
+# 在原实验外指定对照，快速启动只影响本次 Quick
+python lab.py pipeline screen d01 --cases D3 D7 --fast-start
+# 两个工作区内的不同补丁共享首尾基线
+python lab.py pipeline plan d01 d02
+python lab.py pipeline screen d01 d02
+```
+
+单补丁用 R0 和 B1 两次启动覆盖全部场景。N 个不同候选共享 R0 和 R1，共 N+2 次启动。
+批内要求阶段、基线、引擎配置、设备和采集环境一致。各臂按相同顺序执行所有场景的去重并集，
+`selected_as` 标出每个候选的原实验和所选对照。额外场景同样检查退化。
+`--fast-start` 启用纯文本、按需读取权重、关闭编译缓存，并在满足条件时复用本轮模型描述。
+图捕获沿用引擎默认档位，核对采集时保存的 `profile.graph.json`。缺少该证据或执行代码已变化时需重新采集。
+
+算子回放当前覆盖 BF16 TP2 的 `qwen35_mm_allreduce_fused`。缺少匹配的双卡轨迹时记录原因并进入
+Quick，也可用 `--skip-replay` 跳过。已启动的回放若遇到执行、数值、命中或回退检查失败会停止本批。
+回放耗时只供诊断，Quick 逐场景给出相对 R0 的收益，均保留 `acceptance_passed: null`。
+
+- `verify` 表示原场景收益超过噪声下限，各对照未出现超阈值退化。
+- `defer` 表示原场景信号偏弱，`review_tradeoff` 表示其他场景有退化。两者均可用
+  `python lab.py pipeline verify d01 --audit` 抽检，防止漏掉有效候选。
+- `blocked` 表示 token 分歧、顺序不一致或共享基线漂移。请排查并重筛。图配置不一致或证据缺失也会停止流程。
+
+预筛单独保存在 `runs/.pipeline/trial-*/`，可重复执行。默认查看最近一次尝试，失败时保留日志。
+`report` 和 `verify` 可用 `--trial trial-xxxx` 指定历史批次。正式验证只计原实验，其他形状的收益需另建实验验证。
+预筛不会自动提交候选、认领复验或修改默认开关。正式验证后按任务提交，由独立验证者在同步后的仓库运行复验。
+
+```bash
+python lab.py submit d01 --task "$task_id"
+# 在验证节点上显式认领。离线调试时用 --local-only 取代 --claim
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim
+# 对符合条件的复验准备逐卡 L4 证据后执行
+python lab.py attest v01 --evidence runs/v01/l4.json
+```
 
 ### 在预筛前回放 MM-AllReduce 子图
 

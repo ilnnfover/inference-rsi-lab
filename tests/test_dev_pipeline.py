@@ -1,0 +1,292 @@
+"""Run the development pipeline offline, including the real JSONL and verdict readers."""
+
+import json
+from contextlib import nullcontext
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import lab
+import node
+from evidence import candidate, digest, evidence_files, save
+from tools import operator_replay as replay, pipeline
+
+
+GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 4],
+             max_cudagraph_capture_size=4)
+
+
+class Pipeline(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = self.root / "env.sh"
+        env.touch()
+        self.cfg = dict(lab.NODE_CFG, runtime_env=str(env), locks_dir=self.root / "locks",
+                        workspaces_dir=self.root / "ws", local_parent=None)
+        self.clean = self.root / "clean"
+        self.calls = []
+        self.patches = {self.clean: b""}
+        self.speed, self.drift, self.mismatch = 0.9, 1, False
+        self.control_speed, self.graph = None, GRAPH
+        self.enterContext(patch.multiple(
+            lab, RUNS=self.root, NODE_CFG=self.cfg, snapshot=self.snapshot, execute=self.execute,
+            git=self.git, reference_source=lambda *a, **kw: nullcontext(self.clean)))
+        self.enterContext(patch.object(lab.catalog, "review", side_effect=self.review))
+
+    def snapshot(self, plan, engine=None):
+        return dict(commit="dev", host_commit="host", source=str(engine or lab.ENGINE))
+
+    def git(self, engine, *args):
+        if "--name-only" in args:
+            return b"vllm_ascend/ops/a.py\0"
+        self.assertEqual(args, ("diff", "--binary", "HEAD"))
+        return self.patches[engine]
+
+    def review(self, engine, diag, change, phase):
+        return dict(flag=change["flag"], target=diag["target"].removeprefix("vllm_ascend/"),
+                    method=diag["method"].casefold())
+
+    def create(self, name="one", target="norm", phase="decode", flag=None, **overrides):
+        run = self.root / name
+        run.mkdir()
+        engine = node.workspace_engine(name, self.cfg)
+        flag = flag or f"qwen35_{name}"
+        config = engine / "vllm_ascend/ascend_config.py"
+        config.parent.mkdir(parents=True)
+        config.write_text(f"{flag}: bool = False\n")
+        self.patches[engine] = f"patch-{name}".encode()
+        prefill = phase == "prefill"
+        plan = dict(mode="live", phase=phase, workspace=name, devices="0,1", engine=lab.engine_config(),
+                    environment=self.snapshot(None, engine), node=dict(node_id="node", agent_id="test"),
+                    baseline=lab.catalog.switches(), order=lab.schedule(1), batch=1, input_len=1024,
+                    output_len=1 if prefill else 128, decode_steps=None if prefill else 32,
+                    rounds=3, blocks=1, noise_floor=.01, primary="ttft_s" if prefill else "tpot_s")
+        plan.update(overrides)
+        save(run / "plan.json", plan)
+        save(run / "profile.graph.json", GRAPH)
+        save(run / "alignment.json", dict(status="anchored", groups=[dict(context=[phase])]))
+        save(run / "inputs.json", evidence_files(run))
+        save(run / "diagnosis.json", dict(target=f"vllm_ascend/ops/{target}.py", method="Fuse"))
+        save(run / "change.json", dict(change="implemented", test="unit", action="new",
+                                       numerical_passed=True, flag=flag))
+        with pipeline.workspace(name):
+            save(run / "review.json", lab.proposal(run))
+        return run
+
+    def execute(self, folder, arm, plan, *, source=None, engine=None):
+        self.assertTrue(node._HELD_LOCKS)
+        self.calls.append((arm, source or engine or lab.ENGINE, plan))
+        if arm in ("R0", "R1"):
+            self.assertEqual(source, self.clean)
+            settings = plan["baseline"]
+        else:
+            settings = lab.read(folder / "arms.json")["B1" if candidate(arm) else "B0"]
+        save(folder / f"{arm}.settings.json", settings)
+        save(folder / f"{arm}.graph.json", self.graph if candidate(arm) else GRAPH)
+        save(folder / f"{arm}.command.json", dict(exit_code=0, devices=plan["devices"], process_s=.00003))
+        save(folder / f"{arm}.timing.json", dict(engine_init_s=.00001, warmup_s=.00001, measurement_s=.00001))
+        for i, wl in enumerate(plan.get("screen_workloads", [plan])):
+            dest = folder / str(i) if plan.get("quick") else folder
+            length = wl["output_len"]
+            speed = self.speed if candidate(arm) else self.drift if arm == "R1" else 1
+            if i and candidate(arm) and self.control_speed:
+                speed = self.control_speed
+            token = int(self.mismatch and candidate(arm))
+            req = dict(tokens=[token] * length, ttft_s=speed, e2e_s=length * speed)
+            elapsed = req["e2e_s"] + .01 * speed
+            with (dest / f"{arm}.jsonl").open("x") as f:
+                for n in range(wl["rounds"]):
+                    print(json.dumps(dict(round=n, batch=wl["batch"], requests=[req] * wl["batch"],
+                                          elapsed_s=elapsed, output_tokens_per_s=wl["batch"] * length / elapsed,
+                                          input_tokens_per_s=wl["batch"] * wl["input_len"] / elapsed,
+                                          prompt_sha256="input")), file=f)
+
+    def test_matrix_and_cli(self):
+        self.create()
+        self.create("attn", "attention")
+        self.create("linear", "linear", flag=replay.FLAG, batch=32, output_len=64)
+        self.create("prefill", "gdn", phase="prefill", input_len=4096)
+        with patch.object(lab, "_print_json") as output:
+            lab._main(["pipeline", "plan", "one", "attn", "linear"])
+        plan = output.call_args.args[0]
+        one, attn, linear = plan["candidates"]
+        self.assertEqual([w["case"] for w in one["workloads"]], ["source", "D2", "D4"])
+        self.assertEqual([w["case"] for w in attn["workloads"]], ["source", "D3", "D7"])
+        self.assertEqual([w["case"] for w in linear["workloads"]], ["source", "D5", "D6"])
+        self.assertTrue(linear["replay_supported"])
+        self.assertEqual(linear["workloads"][0]["output_len"], 64)
+        self.assertEqual(len(plan["workloads"]), 8)
+        self.assertEqual(plan["quick_starts"], 5)
+        pre = pipeline.plan_batch(["prefill"])["candidates"][0]
+        self.assertEqual([w["case"] for w in pre["workloads"]], ["source", "P2", "P3"])
+        self.assertFalse(self.calls)
+        self.assertFalse((self.root / ".pipeline").exists())
+
+    def test_reject_incompatible_or_dynamic(self):
+        self.create()
+        self.create("other", devices="2,3")
+        self.create("pre", phase="prefill")
+        for args in (["one", "other"], ["pre", "one"], ["one", "one"], ["../one"]):
+            with self.assertRaises(ValueError):
+                pipeline.plan_batch(args)
+        for opts in (dict(limit=0), dict(cases=["M1"]), dict(cases=["P1"]), dict(cases=["D7", "D7"])):
+            with self.assertRaises(ValueError):
+                pipeline.plan_batch(["one"], **opts)
+        self.create("small", "linear", engine=dict(lab.engine_config(), max_num_seqs=32))
+        entry = pipeline.plan_batch(["small"])["candidates"][0]
+        self.assertEqual(set(entry["skipped"]), {"D5", "D6"})
+        with self.assertRaises(ValueError):
+            pipeline.plan_batch(["small"], cases=["D6"])
+
+    def test_single_then_fresh_formal(self):
+        run = self.create()
+        before = evidence_files(run)
+        trial = pipeline.screen(pipeline.plan_batch(["one"], fast_start=True))
+        self.assertEqual(before, evidence_files(run))
+        self.assertEqual([a for a, *_ in self.calls], ["R0", pipeline.B1])
+        self.assertFalse(self.calls[1][2]["quick_compile_cache"])
+        result = pipeline.report("one", trial.name)
+        self.assertEqual(result["quick"]["starts"], 2)
+        self.assertIsNone(result["acceptance_passed"])
+        self.assertEqual(result["candidates"][0]["recommendation"], "verify")
+        self.assertEqual(result["candidates"][0]["replay"]["reason"], "unsupported")
+        verdict = pipeline.verify("one")
+        self.assertEqual(verdict["verdict"], "review_signal")
+        self.assertEqual([a for a, *_ in self.calls[2:]], lab.schedule(1))
+        self.assertFalse(any("quick" in p or "quick_compile_cache" in p or "language_model_only" in p["engine"]
+                             for _, _, p in self.calls[2:]))
+        sub = dict(submission_id="real", dev_result=dict(manifest_sha256=digest(run / "manifest.json")))
+        sub["patch_sha256"] = digest(run / "candidate.patch")
+        record = dict(submission_id="real", independent=True, verdict="review_signal",
+                      patch_sha256=sub["patch_sha256"], attribution_verdict="verified_faster")
+        with (patch.object(lab.hub, "list_submissions", return_value=[sub]),
+              patch.object(lab.hub, "load_submission", return_value=(sub, None)),
+              patch.object(lab.hub, "list_verifications", return_value=[record])):
+            formal = pipeline.report("one")["formal"]
+            self.assertEqual(formal["submissions"], ["real"])
+            self.assertEqual(formal["confirmations"][0]["attribution_verdict"], "verified_faster")
+
+    def test_shared_reference_and_drift(self):
+        self.create()
+        self.create("two", batch=8)
+        self.drift = 1.05
+        batch = pipeline.plan_batch(["one", "two"])
+        self.assertEqual(len(batch["workloads"]), 3)
+        pipeline.screen(batch)
+        self.assertEqual([a for a, *_ in self.calls], ["R0", pipeline.B1, pipeline.B1, "R1"])
+        self.assertEqual([p for _, p, _ in self.calls[1:3]], [node.workspace_engine(w, self.cfg)
+                                                              for w in ("one", "two")])
+        result = pipeline.report("two")
+        self.assertEqual(result["quick"]["starts"], 4)
+        self.assertEqual(result["total_card_minutes"], result["quick"]["card_minutes"])
+        for row in result["candidates"]:
+            self.assertEqual(row["recommendation"], "blocked")
+            self.assertEqual(row["cases"][0]["next"], "unstable_reference")
+        with self.assertRaisesRegex(ValueError, "不可比"):
+            pipeline.verify("one", audit=True)
+
+    def test_mismatch_blocks_even_audit(self):
+        self.create()
+        self.mismatch = True
+        pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        case = pipeline.report("one")["candidates"][0]["cases"][0]
+        self.assertIsNone(case["gain_vs_R0"])
+        self.assertEqual(case["next"], "inspect_tokens")
+        with self.assertRaisesRegex(ValueError, "不可比"):
+            pipeline.verify("one", audit=True)
+
+    def test_weak_signal_can_be_audited(self):
+        self.create()
+        self.speed = .995
+        pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        with self.assertRaisesRegex(ValueError, "defer"):
+            pipeline.verify("one")
+        self.assertEqual(pipeline.verify("one", audit=True)["verdict"], "within_noise")
+
+    def test_guard_regression_does_not_disappear_into_an_average(self):
+        self.create()
+        self.control_speed = 1.03
+        pipeline.screen(pipeline.plan_batch(["one"], cases=["D2"]))
+        row = pipeline.report("one")["candidates"][0]
+        self.assertEqual(row["recommendation"], "review_tradeoff")
+        self.assertGreater(row["cases"][0]["gain_vs_R0"], 0)
+        self.assertLess(row["cases"][1]["gain_vs_R0"], 0)
+        with self.assertRaisesRegex(ValueError, "review_tradeoff"):
+            pipeline.verify("one")
+
+    def test_resolved_graph_shift_invalidates_screen(self):
+        run = self.create()
+        self.graph = dict(GRAPH, cudagraph_capture_sizes=[1, 4])
+        with self.assertRaisesRegex(ValueError, "图配置"):
+            pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        self.assertFalse(lab.progress.measurement_started(run))
+        with self.assertRaisesRegex(ValueError, "未完成"):
+            pipeline.verify("one", audit=True)
+
+    def test_changed_candidate_or_raw_results(self):
+        run = self.create()
+        folder = pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        self.patches[node.workspace_engine("one", self.cfg)] = b"other"
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            pipeline.verify("one")
+        self.assertFalse(lab.progress.measurement_started(run))
+        (folder / "candidate-0/0/R0.jsonl").write_text("")
+        with self.assertRaisesRegex(ValueError, "证据已变化"):
+            pipeline.report("one")
+
+    def test_latest_failed_screen_never_reuses_success(self):
+        run = self.create()
+        folder = pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        change = run / "change.json"
+        change.write_text(json.dumps(dict(lab.read(change), numerical_passed=False)))
+        with self.assertRaisesRegex(ValueError, "数值"):
+            pipeline.screen(pipeline.plan_batch(["one"]))
+        with self.assertRaisesRegex(ValueError, "未完成"):
+            pipeline.report("one")
+        self.assertEqual(pipeline.report("one", folder.name)["trial"], folder.name)
+        with self.assertRaisesRegex(ValueError, "数值"):
+            pipeline.verify("one", folder.name)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_replay_absent_then_measured(self):
+        self.create(target="linear", flag=replay.FLAG)
+        pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        self.assertIn("kernel_details", pipeline.report("one")["candidates"][0]["replay"]["reason"])
+
+        def launch(folder, trial):
+            sample = dict(rows=4, hit=True, fallback=True, graph_replayed=True, max_abs_error=0,
+                          x_stride=[2048, 1], weight_stride=[2048, 1],
+                          samples_us=dict(baseline=[10] * 8, candidate=[11] * 8))
+            for rank in (0, 1):
+                save(folder / f"rank-{rank}.json", dict(rank=rank, results=[sample]))
+
+        with (patch.object(replay, "extract", return_value={"steps": [{"rows": 4}]}),
+              patch.object(replay, "launch", launch)):
+            pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        result = pipeline.report("one")
+        row = result["candidates"][0]
+        self.assertLess(row["replay"]["gain_by_rows"]["4"], 0)
+        self.assertEqual(row["recommendation"], "verify")
+        self.assertGreater(result["total_card_minutes"], result["quick"]["card_minutes"])
+
+    def test_started_replay_failure_stops_quick_and_preserves_evidence(self):
+        run = self.create(target="linear", flag=replay.FLAG)
+        with (patch.object(replay, "extract", return_value={"steps": [{"rows": 4}]}),
+              patch.object(replay, "launch", side_effect=RuntimeError("failed")),
+              self.assertRaisesRegex(RuntimeError, "failed")):
+            pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        self.assertFalse(self.calls)
+        self.assertFalse(lab.progress.measurement_started(run))
+        trial, = (self.root / ".pipeline").iterdir()
+        self.assertTrue((trial / "candidate-0/replay/cost.json").is_file())
+        self.assertTrue((trial / "failures.jsonl").is_file())
+
+    def test_confirm_requires_submission_and_reuses_existing_dispatch(self):
+        with patch.object(lab, "_dispatch_hub") as dispatch:
+            lab._main(["pipeline", "confirm", "sub", "--local-only", "--devices", "2,3"])
+            dispatch.assert_called_once_with(["verify-submission", "sub", "--local-only", "--devices", "2,3"])
+            with patch.dict(self.cfg, local_parent="private"), self.assertRaisesRegex(ValueError, "local-only"):
+                lab._main(["pipeline", "confirm", "sub", "--claim"])

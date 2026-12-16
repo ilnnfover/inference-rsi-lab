@@ -109,7 +109,8 @@ def extract(profile, sub):
             raise ValueError("调度 token 与实际执行行数不符")
         observed.append({"logical_step": key, "scheduled": tokens, "rows": m, "calls": count})
     lab.validate_files(profile, files)
-    return {"submission_id": sub["submission_id"], "binding_sha256": sub["binding_sha256"],
+    identity = {"submission_id": sub["submission_id"]} if "submission_id" in sub else {"run": sub["run"]}
+    return {**identity, "binding_sha256": sub["binding_sha256"],
             "workload_sha256": sub["workload_sha256"],
             "phase": plan["phase"], "profile": profile.name, "sources": files, "steps": observed}
 
@@ -176,7 +177,6 @@ def shadow(traces, subs, results):
 def launch(folder, trial):
     env = lab.runtime_env(trial.plan, trial.engine)
     env.update(trial.plan["baseline"]["env"])
-    env["RSI_REPLAY_CACHE"] = str(trial.engine.parent / "replay-cache")
     script = """
         set -eo pipefail
         source "$RSI_RUNTIME_ENV"
@@ -187,6 +187,7 @@ def launch(folder, trial):
         exec python -B "$1" "$2" "$3"
     """
     with ExitStack() as stack:
+        env["RSI_REPLAY_CACHE"] = stack.enter_context(tempfile.TemporaryDirectory(prefix="replay-cache-"))
         processes = []
         try:
             for rank in (0, 1):
@@ -211,9 +212,40 @@ def launch(folder, trial):
                 p.wait()
 
 
+def replay_plan(traces, devices, patch_sha256, extract_only=False):
+    shapes = sorted({step["rows"] for t in traces for step in t["steps"]})
+    return {"scope": "operator_replay", "acceptance_passed": None, "extract_only": extract_only,
+            "devices": devices, "traces": traces, "shapes": shapes, "seed": 42, "rounds": 8, "repeats": 20,
+            "input": "synthetic_contiguous_bf16_nd", "trace_stride": None, "patch_sha256": patch_sha256,
+            "worker_sha256": lab.digest(WORKER), "driver_sha256": lab.digest(Path(__file__))}
+
+
+def measure(folder, trial, plan, owner):
+    """Keep the source, plan and worker fixed for both local and submitted patches."""
+    frozen = lab.evidence_files(folder)
+
+    def check():
+        trial.check()
+        lab.validate_files(folder, frozen)
+        if lab.digest(WORKER) != plan["worker_sha256"] or lab.digest(Path(__file__)) != plan["driver_sha256"]:
+            raise ValueError("回放脚本变化")
+
+    ids = lab._parse_tp2_devices(plan["devices"])
+    with lab.node.acquire_devices(ids, owner, lab.NODE_CFG["locks_dir"]):
+        locked = time.monotonic()
+        try:
+            check()
+            launch(folder, trial)
+            check()
+        finally:
+            occupied = time.monotonic() - locked
+            lab.save(folder / "cost.json", {"locked_s": occupied, "card_minutes": occupied / 30})
+    return occupied
+
+
 def run(cases, devices, *, extract_only=False):
     start = time.monotonic()
-    ids = lab._parse_tp2_devices(devices)
+    lab._parse_tp2_devices(devices)
     cfg = lab.NODE_CFG
     profiles = {sid: Path(p).resolve() for sid, p in cases}
     groups, pin = quick.load_groups([sid for sid, _ in cases], shared=False)
@@ -226,11 +258,7 @@ def run(cases, devices, *, extract_only=False):
     print(folder, flush=True)
     with lab.record_failure(folder, "operator-replay"):
         traces = [extract(profiles[s["submission_id"]], s) for s in subs]
-        shapes = sorted({step["rows"] for t in traces for step in t["steps"]})
-        plan = {"scope": "operator_replay", "acceptance_passed": None, "extract_only": extract_only,
-                "devices": devices, "traces": traces, "shapes": shapes, "seed": 42, "rounds": 8, "repeats": 20,
-                "input": "synthetic_contiguous_bf16_nd", "trace_stride": None, "patch_sha256": subs[0]["patch_sha256"],
-                "worker_sha256": lab.digest(WORKER), "driver_sha256": lab.digest(Path(__file__))}
+        plan = replay_plan(traces, devices, subs[0]["patch_sha256"], extract_only)
         lab.save(folder / "replay.json", plan)
         if extract_only:
             return folder
@@ -242,24 +270,8 @@ def run(cases, devices, *, extract_only=False):
                       "baseline": lab.catalog.switches(), "screen_script_sha256": lab.digest(Path(quick.__file__)),
                       "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"]))}
             trial = quick.prepare(folder / "source", common, engine, subs, path, shared=True)
-            frozen = lab.evidence_files(folder)
-
-            def check():
-                trial.check()
-                lab.validate_files(folder, frozen)
-                if lab.digest(WORKER) != plan["worker_sha256"] or lab.digest(Path(__file__)) != plan["driver_sha256"]:
-                    raise ValueError("回放脚本变化")
-
-            check()
             owner = dict(lab.node.identity(cfg), run=folder.name, stage="operator-replay", scope="experiment")
-            with lab.node.acquire_devices(ids, owner, cfg["locks_dir"]):
-                locked = time.monotonic()
-                try:
-                    launch(folder, trial)
-                finally:
-                    occupied = time.monotonic() - locked
-                    lab.save(folder / "cost.json", {"locked_s": occupied, "card_minutes": occupied / 30})
-            check()
+            occupied = measure(folder, trial, plan, owner)
         results = summarize(plan, [lab.read(folder / f"rank-{r}.json") for r in (0, 1)])
         comparisons = shadow(traces, subs, results)
         counts = Counter(row["comparison"] for row in comparisons)
