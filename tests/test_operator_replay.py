@@ -124,10 +124,33 @@ class TraceTests(unittest.TestCase):
         )
         self.assertFalse((folder / "summary.json").exists())
 
+    def test_platform_sizes_require_frozen_profile_graph(self):
+        config = self.plan["engine"]["compilation_config"]
+        config.pop("cudagraph_capture_sizes")
+        for rank, anchor in self.anchors.items():
+            anchor["tokens"] = 129
+            self.kernels(rank, rows=136)
+        graph = self.profile / "profile.graph.json"
+        self.save()
+        lab.save(graph, dict(config, cudagraph_capture_sizes=[128, 136, 144]))
+        with self.assertRaisesRegex(ValueError, "图档位"):
+            replay.extract(self.profile, self.sub)
+        self.save()
+        result = replay.extract(self.profile, self.sub)
+        self.assertEqual(result["steps"][0]["rows"], 136)
+        self.assertIn(graph.name, result["sources"])
+        graph.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            replay.extract(self.profile, self.sub)
+
     def test_decode_requires_full_window(self):
         self.plan.update(phase="decode", decode_steps=1, output_len=64, primary="tpot_s")
+        config = {"cudagraph_mode": "FULL_DECODE_ONLY"}
+        self.plan["engine"]["compilation_config"] = config
+        lab.save(self.profile / "profile.graph.json", dict(config, cudagraph_capture_sizes=[8, 16, 32]))
         for rank, anchor in self.anchors.items():
             anchor.update(
+                graph=config["cudagraph_mode"],
                 phase="decode",
                 tokens=32,
                 batch=32,

@@ -95,6 +95,22 @@ def model_info_cache(folder, arm, plan):
         print("Quick model info captured", hashlib.sha256(data).hexdigest())
 
 
+def record_graph_config(folder, arm, config):
+    """Save the engine's resolved graph settings before warmup, outside timed rounds."""
+    graph = {
+        "cudagraph_mode": str(config.cudagraph_mode),
+        "cudagraph_capture_sizes": list(config.cudagraph_capture_sizes),
+        "max_cudagraph_capture_size": config.max_cudagraph_capture_size,
+    }
+    with (folder / f"{arm}.graph.json").open("x") as out:
+        json.dump(graph, out)
+    # Independent verification starts with R0 and has no local profile.
+    for reference in ("profile", "R0"):
+        path = folder / f"{reference}.graph.json"
+        if arm != reference and path.exists() and graph != json.loads(path.read_text()):
+            raise ValueError(f"{arm} 与 {reference} 的引擎图配置不一致")
+
+
 async def run(folder, arm):
     run_start = time.perf_counter()
     plan = json.loads((folder / "plan.json").read_text())
@@ -143,8 +159,13 @@ async def run(folder, arm):
             engine = AsyncLLM.from_engine_args(args)
             timing = {"engine_init_s": time.perf_counter() - init_start, "measurement_s": 0.0, "rounds": 0}
             timing["before_engine_s"] = init_start - run_start
+        record_graph_config(folder, arm, engine.vllm_config.compilation_config)
         workloads = plan.get("screen_workloads")
-        if workloads is None:
+        if plan.get("mode") == "dynamic_profile":
+            from dynamic_workload import run_dynamic
+
+            await run_dynamic(engine, folder, arm, plan, timing)
+        elif workloads is None:
             await run_workload(engine, folder, arm, plan, timing)
         else:
             allowed = ("R0", "R1") if plan.get("shared_reference") else ("R0", "00-0-B1")

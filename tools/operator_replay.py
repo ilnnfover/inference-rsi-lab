@@ -60,6 +60,8 @@ def extract(profile, sub):
     if paths.keys() != {"0", "1"}:
         raise ValueError("缺少两卡 kernel_details.csv，请转整机验证")
     files = {k: manifest[k] for k in ("plan.json", "alignment.json", *paths.values())}
+    if "profile.graph.json" in manifest:
+        files["profile.graph.json"] = manifest["profile.graph.json"]
     files["inputs.json"] = manifest_sha
     lab.validate_files(profile, files)
     plan = lab.read(profile / "plan.json")
@@ -71,6 +73,11 @@ def extract(profile, sub):
             or lab.hub.workload_sha256(plan) != sub["workload_sha256"]):
         raise ValueError("采集基线或负载与提交不符")
     aligned = lab.read(profile / "alignment.json")
+    graph = (lab.read(profile / "profile.graph.json") if "profile.graph.json" in files
+             else plan["engine"]["compilation_config"])
+    sizes = graph.get("cudagraph_capture_sizes")
+    if not isinstance(sizes, list) or not sizes or any(type(s) is not int or s <= 0 for s in sizes):
+        raise ValueError("缺少有效的采集图档位，需重新采集")
     pairs = aligned["pairs"]
     if (aligned["status"] != "anchored" or not pairs or aligned["matched_steps"] != len(pairs)
             or aligned["excluded"] or any(aligned["unmatched"].values())):
@@ -83,12 +90,11 @@ def extract(profile, sub):
             for field in ("start_us", "end_us"):
                 anchor.pop(field, None)
         if (a != b or a["logical_step"] != pair["logical_step"] or not a["request_hash"]
-                or a["graph"] != plan["engine"]["compilation_config"]["cudagraph_mode"]):
+                or a["graph"] != graph["cudagraph_mode"]):
             raise ValueError("双卡调度上下文不一致")
     left, right = (trace_counts(profile / paths[r], r, steps[r]) for r in ("0", "1"))
     if left != right or len(left) != len(pairs) or any(len(v) != len(pairs) for v in steps.values()):
         raise ValueError("MM-AllReduce 形状、调用次数或逻辑步不匹配，请转整机验证")
-    sizes = plan["engine"]["compilation_config"]["cudagraph_capture_sizes"]
     observed = []
     for pair in pairs:
         key = pair["logical_step"]
