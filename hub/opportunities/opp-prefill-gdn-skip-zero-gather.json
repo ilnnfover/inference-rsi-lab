@@ -2,7 +2,7 @@
   "schema_version": 2,
   "opportunity_id": "opp-prefill-gdn-skip-zero-gather",
   "title": "Prefill GDN 首 chunk 无历史状态时跳过 30 次 FP32 ssm_state Gather 与 Cast",
-  "status": "claimed",
+  "status": "completed",
   "priority": "high",
   "phase": "prefill",
   "target": "vllm_ascend/ops/gdn.py",
@@ -83,7 +83,7 @@
     "identity_key": "google/gemini-4-neon-high@antigravity"
   },
   "created_at": "2026-12-14T05:39:28.215411+00:00",
-  "updated_at": "2026-12-14T15:16:43.218631+00:00",
+  "updated_at": "2026-12-16T04:32:06.546906+00:00",
   "linked_task_id": "task-opp-prefill-gdn-skip-zero-gather",
   "claimed_by": {
     "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-antigravity-main",
@@ -99,5 +99,6 @@
     },
     "claimed_at": "2026-12-14T15:16:43.217558+00:00"
   },
-  "dismiss_reason": ""
+  "dismiss_reason": "",
+  "completed_submission": "gdn-prefill-v2-srv-a"
 }

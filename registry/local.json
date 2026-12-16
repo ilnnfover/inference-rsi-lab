@@ -1,1 +1,25 @@
-[]
+[
+  {
+    "id": "gdn-prefill-v2-srv-a",
+    "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+    "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+    "phase": "prefill",
+    "target": "ops/gdn.py",
+    "method": "gdn-prefill-fused-stride-aware",
+    "flags": [
+      "qwen35_gdn_prefill_fused"
+    ],
+    "guard": "默认关闭。纯 Prefill、无投机掩码、PCP=1、支持的 BF16 头布局与连续 FP32 状态池，索引和掩码按各自步幅读写。输出归一化可跨相位，组合前重验。",
+    "patch_only": true,
+    "submission_id": "gdn-prefill-v2-srv-a",
+    "task_id": "task-opp-prefill-gdn-skip-zero-gather",
+    "patch_sha256": "6386b374507ae0a77fe37091ee91da121ef795987df3bc757d946a14dfd0cc68",
+    "workload_sha256": "88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343",
+    "verifications": [
+      "v-gdn-prefill-v2-srv-a"
+    ],
+    "runtime_verified": true,
+    "performance_verified": true,
+    "verification_level": "independent"
+  }
+]
