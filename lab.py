@@ -1981,6 +1981,8 @@ def _dispatch_hub(argv):
         _print_json(checkout_baseline(args.version, args.workspace))
     elif args.cmd == "verify-submission":
         ver_cfg = dict(NODE_CFG)
+        if args.agent:
+            ver_cfg["agent_id"] = args.agent
         if args.model_provider:
             ver_cfg["model_provider"] = args.model_provider
         if args.model_name:

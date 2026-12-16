@@ -248,10 +248,14 @@ class MultiAgentSystem(unittest.TestCase):
 
         self._use_local_lab()
         self._candidate("gdn")
-        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
+        self.enterContext(patch.object(lab, "doctor", lambda **kw: {"node": node.identity(lab.NODE_CFG), "extensions": {}}))
         with patch.object(lab, "execute", self._simulate):
-            v = lab.verify_submission("gdn", agent="other", run_name="review", keep_workspace=True)
+            lab._dispatch_hub(["verify-submission", "gdn", "--run", "review", "--agent", "other",
+                               "--keep-workspace", "--local-only"])
         run = self.runs / "review"
+        v = lab.read(self.hub_root / "verifications/gdn__review.json")
+        recorded = lab.read(run / "plan.json")
+        self.assertEqual(recorded["environment"]["runtime"]["node"], recorded["node"])
         with self.assertRaisesRegex(ValueError, "原独立复验者"):
             l4_capture.capture(run)
         self.enterContext(patch.dict(lab.NODE_CFG, agent_id="other"))

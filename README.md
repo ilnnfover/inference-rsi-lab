@@ -358,7 +358,7 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 
 ### 归因与复盘
 
-**独立复验后的双卡归因。** 执行 `verify-submission` 时加 `--keep-workspace`。在得出正式正向信号后、修改脚本或登记晋升前，由同一复验者在原机器执行以下步骤。
+**独立复验后的双卡归因。** 执行 `verify-submission` 时加 `--keep-workspace`。在得出正式正向信号后、修改脚本或登记晋升前，由同一复验者在原机器执行以下步骤。如果原命令用 `--agent` 或模型参数覆盖本机身份，采集和写入时用 `RSI_AGENT_ID`、`RSI_MODEL_PROVIDER`、`RSI_MODEL_NAME`、`RSI_AGENT_HARNESS` 指定相同身份。
 
 ```bash
 python -m tools.l4_capture <复验编号>
