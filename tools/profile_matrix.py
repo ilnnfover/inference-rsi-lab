@@ -3,15 +3,18 @@
 import argparse
 from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
+import statistics
 
 import alignment
 import dynamic_workload
 import lab
 import node
-from evidence import digest, evidence_files, save, validate_files
+from evidence import digest, evidence_files, positive, save, validate_files
 
 
 # (batch, prompt tokens); no automatic down-sizing when a device cannot fit the workload.
@@ -76,6 +79,86 @@ def observation(run):
     }
 
 
+def fixed_observation(run, reference, plan):
+    """Pool request latency, and divide total work by the sum of timed batch windows."""
+    batch, length = plan["batch"], plan["output_len"]
+    rows = [json.loads(line) for line in (reference / "R0.jsonl").read_text().splitlines()]
+    captured = [json.loads(line) for line in (run / "profile-rounds.jsonl").read_text().splitlines()]
+    if len(rows) != plan["rounds"] or len(captured) != plan["profile_rounds"]:
+        raise ValueError("矩阵基线或采集轮次不完整")
+    elapsed = 0.0
+    latencies = {"ttft_s": [], "e2e_s": [], "tpot_s": []}
+    mismatches = []
+    for i, row in enumerate(rows):
+        if (row["batch"], row["round"], len(row["requests"])) != (batch, i, batch):
+            raise ValueError("矩阵基线请求数或轮次错误")
+        window = batch * length / positive(row["output_tokens_per_s"])
+        if not math.isclose(batch * plan["input_len"] / window, positive(row["input_tokens_per_s"])):
+            raise ValueError("基线吞吐不一致")
+        elapsed += window
+        if i < len(captured):
+            other = captured[i]
+            if (other["round"] != i or len(other["requests"]) != batch or not row["prompt_sha256"]
+                    or other["prompt_sha256"] != row["prompt_sha256"]):
+                raise ValueError("采集和基线的请求不匹配")
+        for j, req in enumerate(row["requests"]):
+            first, end = positive(req["ttft_s"]), positive(req["e2e_s"])
+            if first > end or not isinstance(req["tokens"], list) or len(req["tokens"]) != length:
+                raise ValueError("基线时延或输出长度无效")
+            if i < len(captured) and req["tokens"] != captured[i]["requests"][j]["tokens"]:
+                mismatches.append([i, j])
+            latencies["ttft_s"].append(first)
+            latencies["e2e_s"].append(end)
+            if length > 1:
+                latencies["tpot_s"].append(positive(end - first) / (length - 1))
+    count = batch * len(rows)
+    baseline = {
+        "rounds": len(rows), "requests": count, "elapsed_s": elapsed,
+        "input_tokens_per_s": count * plan["input_len"] / elapsed,
+        "output_tokens_per_s": count * length / elapsed,
+    }
+    for key, values in latencies.items():
+        baseline[key] = {
+            "samples": len(values), "mean": statistics.mean(values) if values else None,
+            "p95": alignment.percentile(values, .95) if values else None,
+            "p99": alignment.percentile(values, .99) if values else None,
+        }
+    result = observation(run)
+    result.update(baseline=baseline, output_comparison={
+        "compared_requests": len(captured) * batch, "mismatched_request_ids": mismatches,
+    })
+    return result
+
+
+def fixed_baseline(root, run):
+    # A later verify owns the R0 filenames in the original run.
+    plan = lab.read(run / "plan.json")
+    inputs = lab.read(run / "inputs.json")
+    frozen = {k: inputs[k] for k in ("plan.json", "profile.graph.json", "profile-rounds.jsonl", "alignment.json")}
+    validate_files(run, frozen)
+    ref = root / "baseline" / run.name
+    lab._create_run(ref)
+    for name in ("plan.json", "profile.graph.json"):
+        shutil.copyfile(run / name, ref / name)
+    owner = dict(plan["node"], scope="experiment", stage="matrix_baseline", run=run.name)
+    with node.acquire_devices(lab._parse_tp2_devices(plan["devices"]), owner, lab.NODE_CFG["locks_dir"]):
+        def check():
+            validate_files(run, frozen)
+            validate_files(ref, {name: frozen[name] for name in ("plan.json", "profile.graph.json")})
+            if lab.git(lab.ENGINE, "status", "--porcelain").strip() or lab.snapshot(plan) != plan["environment"]:
+                raise ValueError("矩阵基线要求干净源码和相同采集环境")
+
+        check()
+        with lab.reference_source(plan) as source:
+            lab.execute(ref, "R0", plan, source=source)
+        check()
+    validate_files(ref, {"R0.graph.json": frozen["profile.graph.json"]})
+    result = fixed_observation(run, ref, plan)
+    save(ref / "inputs.json", evidence_files(ref))
+    result["baseline_inputs_sha256"] = digest(ref / "inputs.json")
+    return result
+
+
 def dynamic_observation(run, row):
     result = observation(run)
     profile = lab.read(run / "profile.requests.json")
@@ -94,6 +177,10 @@ def dynamic_observation(run, row):
         "R0_tokens": sum(r["output_len"] for r in baseline),
     }
     result["baseline"] = dynamic_workload.summary(baseline)
+    result["baseline"]["rounds"] = 1
+    result["baseline"]["input_tokens_per_s"] = sum(
+        r["input_len"] for r in baseline
+    ) / positive(result["baseline"]["elapsed_s"])
     result["coverage"] = {
         "mixed_observed": bool(result["phase_counts"].get("mixed")),
         "target_batch_observed": row["batch"] in result["scheduled_batches"],
@@ -179,7 +266,7 @@ def main(argv=None):
                 result = dynamic_case(run, row, engine, args.devices, args.csv, args.workspace)
             else:
                 lab._main(fixed_args(row, args.devices, args.csv, args.workspace))
-                result = observation(run)
+                result = fixed_baseline(root, run)
             save(root / (row["case"] + ".json"), dict(result, run=row["run"],
                  inputs_sha256=digest(run / "inputs.json"), acceptance_passed=None))
 
