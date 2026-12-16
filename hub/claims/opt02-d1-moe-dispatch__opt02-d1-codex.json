@@ -16,12 +16,12 @@
   "approach": "direct-top8-layout",
   "workspace": "ws-opt02",
   "devices": "0,1",
-  "status": "active",
+  "status": "submitted",
   "claimed_at": "2026-12-16T15:42:14.938810+00:00",
-  "updated_at": "2026-12-16T15:42:14.938810+00:00",
+  "updated_at": "2026-12-16T17:11:53.985731+00:00",
   "expires_at": "2026-12-17T15:42:14.938810+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "submission=opt02-d1-moe-sparse-gmm"
 }

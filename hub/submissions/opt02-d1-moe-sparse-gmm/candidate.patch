@@ -1,0 +1,503 @@
+diff --git a/tests/e2e/nightly/single_node/ops/singlecard_ops/test_moe_decode_dispatch.py b/tests/e2e/nightly/single_node/ops/singlecard_ops/test_moe_decode_dispatch.py
+new file mode 100644
+index 0000000..57f720c
+--- /dev/null
++++ b/tests/e2e/nightly/single_node/ops/singlecard_ops/test_moe_decode_dispatch.py
+@@ -0,0 +1,99 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Replay the same graph with different expert sets and compare the full local MoE chain."""
++
++import statistics
++import time
++
++import pytest
++import torch
++import torch_npu
++
++from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
++from vllm_ascend.ops.triton.moe_decode_dispatch import moe_decode_dispatch
++from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
++
++
++def _elapsed_us(graph, repeats=100):
++    torch.npu.synchronize()
++    start = time.perf_counter_ns()
++    for _ in range(repeats):
++        graph.replay()
++    torch.npu.synchronize()
++    return (time.perf_counter_ns() - start) / (1000 * repeats)
++
++
++@pytest.mark.skipif(
++    not get_current_hardware_profile().supports(HardwareCapability.MOE_SPARSE_GROUP_LIST),
++    reason="Requires sparse BF16 GMM on this device",
++)
++@torch.inference_mode()
++def test_single_row_dispatch_graph():
++    init_device_properties_triton()
++    generator = torch.Generator().manual_seed(42)
++    x = torch.randn((1, 2048), generator=generator, dtype=torch.bfloat16).npu()
++    ids = torch.arange(8, dtype=torch.int32, device="npu").view(1, 8)
++    probs = torch.randn((1, 8), generator=generator).softmax(-1).to(x)
++    w1 = x.new_empty((256, 2048, 512)).normal_(0, 0.02)
++    w2 = x.new_empty((256, 256, 2048)).normal_(0, 0.02)
++
++    def chain(sparse):
++        if sparse:
++            expanded, inverse, groups = moe_decode_dispatch(x, ids)
++        else:
++            expanded, inverse, groups, _ = torch_npu.npu_moe_init_routing_v2(
++                x,
++                ids,
++                active_num=8,
++                expert_num=256,
++                expert_tokens_num_type=1,
++                expert_tokens_num_flag=True,
++                active_expert_range=[0, 256],
++                quant_mode=-1,
++            )
++
++        def matmul(rows, weight):
++            return torch_npu.npu_grouped_matmul(
++                x=[rows],
++                weight=[weight],
++                split_item=2,
++                group_type=0,
++                group_list=groups,
++                group_list_type=2 if sparse else 1,
++            )[0]
++
++        gate_up = matmul(expanded, w1)
++        down = matmul(torch_npu.npu_swiglu(gate_up), w2)
++        combined = torch_npu.npu_moe_token_unpermute(down, sorted_indices=inverse.abs(), probs=probs)
++        return groups, expanded, inverse, gate_up, down, combined
++
++    graphs, outputs = [], []
++    for sparse in (False, True):
++        for _ in range(3):
++            chain(sparse)
++        graph = torch.npu.NPUGraph()
++        with torch.npu.graph(graph):
++            outputs.append(chain(sparse))
++        graphs.append(graph)
++
++    routes = [[0] * 8, [255] * 8, [9, 2, 2, 0, 2, 1, 2, 9], [255, 1, 0, 42, 127, 2, 3, 254]]
++    routes += [torch.randperm(256, generator=generator)[:8].tolist() for _ in range(24)]
++    for route in routes:
++        ids.copy_(torch.tensor([route], dtype=torch.int32))
++        x.copy_(torch.randn(x.shape, generator=generator, dtype=x.dtype))
++        for graph in graphs:
++            graph.replay()
++        reference, actual = outputs
++        counts = reference[0].cpu()
++        pairs = torch.stack((torch.arange(256), counts), dim=1)
++        expected = pairs[torch.argsort(-(counts > 0).int(), stable=True)]
++        torch.testing.assert_close(actual[0].cpu(), expected, rtol=0, atol=0)
++        for a, b in zip(reference[1:], actual[1:]):
++            torch.testing.assert_close(a.cpu(), b.cpu(), rtol=0, atol=0)
++
++    # Benchmark dispatch + both GMMs + unpermute, including the cost of building the table.
++    timings = [[], []]
++    for trial in range(10):
++        for index in range(2) if trial % 2 == 0 else reversed(range(2)):
++            timings[index].append(_elapsed_us(graphs[index]))
++    native, direct = map(statistics.median, timings)
++    assert direct < native, f"full chain median {direct:.2f} us vs {native:.2f} us"
+diff --git a/tests/ut/device/test_hardware_profile.py b/tests/ut/device/test_hardware_profile.py
+index f3779be..0e73c9a 100644
+--- a/tests/ut/device/test_hardware_profile.py
++++ b/tests/ut/device/test_hardware_profile.py
+@@ -45,7 +45,8 @@ _STANDARD_CAPABILITIES = frozenset(
+ )
+ 
+ _EXPECTED_CAPABILITIES = {
+-    AscendDeviceType.A2: _STANDARD_CAPABILITIES | {HardwareCapability.NPU_TOP_K_TOP_P},
++    AscendDeviceType.A2: _STANDARD_CAPABILITIES
++    | {HardwareCapability.NPU_TOP_K_TOP_P, HardwareCapability.MOE_SPARSE_GROUP_LIST},
+     AscendDeviceType.A3: _STANDARD_CAPABILITIES
+     | {
+         HardwareCapability.CANN_MEGAMOE,
+diff --git a/tests/ut/ops/test_moe_decode_dispatch.py b/tests/ut/ops/test_moe_decode_dispatch.py
+new file mode 100644
+index 0000000..62d62f1
+--- /dev/null
++++ b/tests/ut/ops/test_moe_decode_dispatch.py
+@@ -0,0 +1,141 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The single-row dispatch must leave unsupported routing modes unchanged."""
++
++from dataclasses import replace
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++from vllm_ascend.ops.fused_moe import token_dispatcher as dispatcher
++from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
++from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
++from vllm_ascend.quantization.quant_type import QuantType
++
++
++@pytest.fixture
++def configs(monkeypatch):
++    cfg = SimpleNamespace(
++        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text")),
++        parallel_config=SimpleNamespace(tensor_parallel_size=2, enable_expert_parallel=False),
++        lora_config=None,
++    )
++    ascend = SimpleNamespace(
++        qwen35_moe_decode_dispatch=True,
++        eplb_config=SimpleNamespace(dynamic_eplb=False),
++        enable_force_eplb=False,
++    )
++    monkeypatch.setattr(dispatcher, "HAS_TRITON", True)
++    monkeypatch.setattr(dispatcher, "get_ascend_config", lambda: ascend)
++    monkeypatch.setattr(dispatcher, "get_current_vllm_config_or_none", lambda: cfg)
++    monkeypatch.setattr(dispatcher, "get_current_hardware_profile", lambda: Mock(supports=lambda cap: True))
++    monkeypatch.delenv("VLLM_HUST_GMM_ROUTE_TRACE_DIR", raising=False)
++    return cfg, ascend
++
++
++def make_dispatcher(top_k=8, experts=256, local=256):
++    return dispatcher.TokenDispatcherWithAllGather(top_k=top_k, num_experts=experts, num_local_experts=local)
++
++
++def tensor(shape, dtype, device="npu", contiguous=True):
++    return SimpleNamespace(
++        shape=torch.Size(shape),
++        dtype=dtype,
++        device=SimpleNamespace(type=device),
++        is_contiguous=lambda: contiguous,
++    )
++
++
++def inputs():
++    return dispatcher.MoETokenDispatchInput(
++        hidden_states=tensor((1, 2048), torch.bfloat16),
++        topk_ids=tensor((1, 8), torch.int32),
++        topk_weights=torch.rand(1, 8),
++        routing=MoeRouterInput(None, 0, None, False),
++        quant=MoEQuantParams(),
++    )
++
++
++def test_static_dispatch_guards(configs, monkeypatch):
++    config, ascend = configs
++    assert make_dispatcher().use_decode_dispatch
++    assert not make_dispatcher(top_k=4).use_decode_dispatch
++    assert not make_dispatcher(experts=128).use_decode_dispatch
++    assert not make_dispatcher(local=128).use_decode_dispatch
++    for obj, key, value in [
++        (ascend, "qwen35_moe_decode_dispatch", False),
++        (ascend.eplb_config, "dynamic_eplb", True),
++        (ascend, "enable_force_eplb", True),
++        (config, "lora_config", object()),
++        (config.model_config.hf_text_config, "model_type", "other"),
++        (config.parallel_config, "enable_expert_parallel", True),
++        (config.parallel_config, "tensor_parallel_size", 1),
++        (dispatcher, "HAS_TRITON", False),
++        (dispatcher, "get_current_vllm_config_or_none", lambda: None),
++        (dispatcher, "get_current_hardware_profile", lambda: Mock(supports=lambda cap: False)),
++    ]:
++        with monkeypatch.context() as m:
++            m.setattr(obj, key, value)
++            assert not make_dispatcher().use_decode_dispatch, key
++
++
++def test_dynamic_dispatch_guards(configs, monkeypatch):
++    d, data = make_dispatcher(), inputs()
++    assert d._can_dispatch_single_row(data)
++    for x in [
++        tensor((2, 2048), torch.bfloat16),
++        tensor((1, 4096), torch.bfloat16),
++        tensor((1, 2048), torch.float16),
++        tensor((1, 2048), torch.bfloat16, device="cpu"),
++        tensor((1, 2048), torch.bfloat16, contiguous=False),
++    ]:
++        assert not d._can_dispatch_single_row(replace(data, hidden_states=x))
++    for ids in [
++        tensor((1, 4), torch.int32),
++        tensor((1, 8), torch.int64),
++        tensor((1, 8), torch.int32, device="cpu"),
++        tensor((1, 8), torch.int32, contiguous=False),
++    ]:
++        assert not d._can_dispatch_single_row(replace(data, topk_ids=ids))
++    for key, value in [
++        ("physical_expert_count", 256),
++        ("expert_map", torch.arange(256)),
++        ("log2phy", torch.arange(256)),
++        ("global_redundant_expert_num", 1),
++        ("pertoken_scale", torch.ones(1)),
++        ("apply_router_weight_on_input", True),
++    ]:
++        routing = replace(data.routing, **{key: value})
++        assert not d._can_dispatch_single_row(replace(data, routing=routing)), key
++    assert not d._can_dispatch_single_row(replace(data, quant=MoEQuantParams(quant_type=QuantType.W8A8)))
++    d.set_lora_context(object())
++    assert not d._can_dispatch_single_row(data)
++    d.set_lora_context(None)
++    monkeypatch.setenv("VLLM_HUST_GMM_ROUTE_TRACE_DIR", "trace")
++    assert not d._can_dispatch_single_row(data)
++
++
++def test_sparse_and_original_outputs(configs, monkeypatch):
++    d, data = make_dispatcher(), inputs()
++    rows, inverse = torch.zeros(8, 2048), torch.arange(8, dtype=torch.int32)
++    counts = torch.zeros(256, dtype=torch.int64)
++    pairs = torch.stack((torch.arange(256), counts), dim=1)
++    fast = Mock(return_value=(rows, inverse, pairs))
++    original = Mock(return_value=(rows, inverse, counts, None))
++    monkeypatch.setattr(dispatcher.moe_decode_dispatch, "moe_decode_dispatch", fast)
++    monkeypatch.setattr(dispatcher.DeviceOperator, "npu_moe_init_routing", original)
++    output = d.token_dispatch(data)
++    fast.assert_called_once_with(data.hidden_states, data.topk_ids)
++    original.assert_not_called()
++    assert output.group_list_type == 2 and output.group_list is pairs
++    assert output.combine_metadata.expanded_row_idx is inverse
++    assert output.combine_metadata.topk_weights is data.topk_weights
++    assert output.dynamic_scale is None
++    for request in (replace(data, hidden_states=tensor((8, 2048), torch.bfloat16)), data):
++        if request is data:
++            d.use_decode_dispatch = False
++        output = d.token_dispatch(request)
++        assert output.group_list_type == 1 and output.group_list is counts
++    assert original.call_count == 2
++    assert fast.call_count == 1
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 31b032c..b550d43 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -389,6 +389,7 @@ class AscendConfig:
+     enable_prefill_mc2: bool = False
+     multistream_overlap_shared_expert: bool = False
+     qwen35_gdn_decode_preprocess: bool = False
++    qwen35_moe_decode_dispatch: bool = False
+     enable_kv_nz: bool = False
+     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
+     enable_reduce_sample: bool = False
+diff --git a/vllm_ascend/device/hardware_profile.py b/vllm_ascend/device/hardware_profile.py
+index ffa4c2a..6dc6447 100644
+--- a/vllm_ascend/device/hardware_profile.py
++++ b/vllm_ascend/device/hardware_profile.py
+@@ -44,6 +44,7 @@ class HardwareCapability(Enum):
+     MC2_HIERARCHY_COMM = auto()
+     MOE_DISPATCH_EXTRA_ARGS = auto()
+     MOE_DISPATCH_SHARED_EXPERT_ARGS = auto()
++    MOE_SPARSE_GROUP_LIST = auto()
+     NPUGRAPH_EX = auto()
+     NPU_TOP_K_TOP_P = auto()
+     PAGED_ATTENTION = auto()
+@@ -166,7 +167,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
+             weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
+             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
+             quantization_backend_family=QuantizationBackendFamily.STANDARD,
+-            capabilities=_STANDARD_CAPABILITIES | {HardwareCapability.NPU_TOP_K_TOP_P},
++            capabilities=_STANDARD_CAPABILITIES
++            | {HardwareCapability.NPU_TOP_K_TOP_P, HardwareCapability.MOE_SPARSE_GROUP_LIST},
+         ),
+         AscendDeviceType.A3: HardwareProfile(
+             _device_type=AscendDeviceType.A3,
+diff --git a/vllm_ascend/ops/fused_moe/token_dispatcher.py b/vllm_ascend/ops/fused_moe/token_dispatcher.py
+index 6194b67..60ac90b 100644
+--- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
++++ b/vllm_ascend/ops/fused_moe/token_dispatcher.py
+@@ -20,13 +20,15 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++import os
+ from abc import ABC, abstractmethod
+ from typing import Generic
+ 
+ import torch
+ import torch_npu
+-from vllm.config import get_current_vllm_config
++from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+ from vllm.distributed.parallel_state import get_ep_group
++from vllm.triton_utils import HAS_TRITON
+ 
+ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
+@@ -49,11 +51,13 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
+     TMoECombineMetadata,
+ )
+ from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
++from vllm_ascend.ops.triton import moe_decode_dispatch
+ from vllm_ascend.quantization.quant_type import QuantType
+ from vllm_ascend.utils import should_skip_allreduce_across_dp_group
+ 
+ EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
+ EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
++EXPERT_TOKEN_NUMS_TYPE_SPARSE = 2
+ 
+ 
+ def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
+@@ -341,6 +345,53 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
+         self.num_experts_local = (
+             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
+         )
++        self.use_decode_dispatch = self._enable_decode_dispatch()
++
++    def _enable_decode_dispatch(self) -> bool:
++        if (
++            self.top_k != moe_decode_dispatch.TOP_K
++            or self.num_experts_local != moe_decode_dispatch.NUM_EXPERTS
++            or self.num_experts != self.num_experts_local
++            or not HAS_TRITON
++        ):
++            return False
++        config = get_current_vllm_config_or_none()
++        if config is None or config.model_config is None:
++            return False
++        ascend = get_ascend_config()
++        return (
++            ascend.qwen35_moe_decode_dispatch
++            and config.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
++            and config.parallel_config.tensor_parallel_size == 2
++            and not config.parallel_config.enable_expert_parallel
++            and config.lora_config is None
++            and not ascend.eplb_config.dynamic_eplb
++            and not ascend.enable_force_eplb
++            and get_current_hardware_profile().supports(HardwareCapability.MOE_SPARSE_GROUP_LIST)
++        )
++
++    def _can_dispatch_single_row(self, inputs: MoETokenDispatchInput) -> bool:
++        x, ids, routing = inputs.hidden_states, inputs.topk_ids, inputs.routing
++        return (
++            x.shape == (1, moe_decode_dispatch.HIDDEN_SIZE)
++            and x.dtype == torch.bfloat16
++            and x.device.type == "npu"
++            and x.is_contiguous()
++            and ids.shape == (1, moe_decode_dispatch.TOP_K)
++            and ids.dtype == torch.int32
++            and ids.device == x.device
++            and ids.is_contiguous()
++            and inputs.quant.quant_type == QuantType.NONE
++            and routing.pertoken_scale is None
++            and routing.expert_map is None
++            and routing.log2phy is None
++            and routing.physical_expert_count is None
++            and routing.global_redundant_expert_num == 0
++            and not routing.apply_router_weight_on_input
++            and self.lora_context is None
++            # The optional tracer records a dense per-expert count vector.
++            and not os.environ.get("VLLM_HUST_GMM_ROUTE_TRACE_DIR")
++        )
+ 
+     def token_dispatch(
+         self,
+@@ -408,20 +459,26 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
+             first_expert_idx = 0
+             last_expert_idx = self.num_experts_local
+             global_num_experts = self.num_experts_local
+-        sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
+-            hidden_states,
+-            topk_ids,
+-            scale=dynamic_scale,
+-            active_num=num_tokens * self.top_k,
+-            expert_num=global_num_experts,
+-            expert_tokens_num_type=1,
+-            expert_tokens_num_flag=True,
+-            active_expert_range=[first_expert_idx, last_expert_idx],
+-            quant_mode=quant_mode,
+-            act_quant_type=act_quant_type,
+-        )
+-        expert_tokens = expert_tokens.to(torch.int64)
+-        group_list_type = 1  # `count` mode
++        if self.use_decode_dispatch and self._can_dispatch_single_row(token_dispatch_input):
++            sorted_hidden_states, expanded_row_idx, expert_tokens = moe_decode_dispatch.moe_decode_dispatch(
++                hidden_states, topk_ids
++            )
++            group_list_type = EXPERT_TOKEN_NUMS_TYPE_SPARSE
++        else:
++            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
++                hidden_states,
++                topk_ids,
++                scale=dynamic_scale,
++                active_num=num_tokens * self.top_k,
++                expert_num=global_num_experts,
++                expert_tokens_num_type=1,
++                expert_tokens_num_flag=True,
++                active_expert_range=[first_expert_idx, last_expert_idx],
++                quant_mode=quant_mode,
++                act_quant_type=act_quant_type,
++            )
++            expert_tokens = expert_tokens.to(torch.int64)
++            group_list_type = EXPERT_TOKEN_NUMS_TYPE_COUNT
+ 
+         return MoETokenDispatchOutput(
+             hidden_states=sorted_hidden_states,
+diff --git a/vllm_ascend/ops/triton/moe_decode_dispatch.py b/vllm_ascend/ops/triton/moe_decode_dispatch.py
+new file mode 100644
+index 0000000..da5c505
+--- /dev/null
++++ b/vllm_ascend/ops/triton/moe_decode_dispatch.py
+@@ -0,0 +1,67 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Single-row BF16 MoE dispatch for the local Qwen3.5 expert table."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++TOP_K = 8
++NUM_EXPERTS = 256
++HIDDEN_SIZE = 2048
++
++
++@triton.jit
++def _moe_decode_dispatch(
++    hidden,
++    expert_ids,
++    expanded,
++    inverse,
++    groups,
++    K: tl.constexpr,
++    WIDTH: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    # Every routed row holds the same activation, irrespective of the expert order.
++    pid = tl.program_id(0)
++    column = tl.arange(0, WIDTH)
++    tl.store(expanded + pid * WIDTH + column, tl.load(hidden + column))
++
++    slot = tl.arange(0, K)
++    ids = tl.load(expert_ids + slot)
++    smaller = ids[None, :] < ids[:, None]
++    tied_before = (ids[None, :] == ids[:, None]) & (slot[None, :] < slot[:, None])
++    preceding = tl.sum(tied_before.to(tl.int32), axis=1)
++    if pid == 0:
++        # Unpermute consumes the sorted position of each original slot.
++        tl.store(inverse + slot, tl.sum(smaller.to(tl.int32), axis=1) + preceding)
++
++    # Use one leader per expert so repeated IDs form one group of the right size.
++    leader = preceding == 0
++    rank = tl.sum((smaller & leader[None, :]).to(tl.int32), axis=1)
++    active = tl.sum(leader.to(tl.int32), axis=0)
++    row = pid * BLOCK + tl.arange(0, BLOCK)
++    selected = row[:, None] == rank[None, :]
++    count = tl.sum(selected.to(tl.int32), axis=1)
++    occupied_id = tl.sum(tl.where(selected & leader[None, :], ids[None, :], 0), axis=1)
++
++    # Type 2 requires both the nonempty prefix and the empty suffix in ID order.
++    # Expert e has e - rank(e) empty predecessors. Invert that relation to
++    # select the j-th empty expert without a sort, scatter or host readback.
++    j = row - active
++    skipped = (ids - rank)[None, :] <= j[:, None]
++    empty_id = j + tl.sum((skipped & leader[None, :]).to(tl.int32), axis=1)
++    group_id = tl.where(row < active, occupied_id, empty_id)
++    pairs = tl.reshape(tl.join(group_id, count), (BLOCK * 2,))
++    tl.store(groups + pid * BLOCK * 2 + tl.arange(0, BLOCK * 2), pairs.to(tl.int64))
++
++
++def moe_decode_dispatch(
++    hidden_states: torch.Tensor, topk_ids: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Return repeated activations, inverse permutation and ordered (expert, size) pairs."""
++    expanded = hidden_states.new_empty((TOP_K, HIDDEN_SIZE))
++    inverse = topk_ids.new_empty((TOP_K,))
++    groups = topk_ids.new_empty((NUM_EXPERTS, 2), dtype=torch.int64)
++    _moe_decode_dispatch[(TOP_K,)](
++        hidden_states, topk_ids, expanded, inverse, groups, TOP_K, HIDDEN_SIZE, NUM_EXPERTS // TOP_K
++    )
++    return expanded, inverse, groups
