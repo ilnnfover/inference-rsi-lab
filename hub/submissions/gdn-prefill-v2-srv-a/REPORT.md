@@ -13,7 +13,7 @@
 | Baseline / Host | `432430529560` / `f18cf803c5f6` |
 | Dev Verdict | `review_signal` |
 | Independent Verifications | 0 条独立复验（共 0 条） |
-| Code Reviews | 0 条代码审查 |
+| Code Reviews | 1 条代码审查 |
 
 ## 0. 分阶段贡献者（真实模型身份）
 
@@ -76,7 +76,9 @@
 
 ### 4.3 代码审查记录（Code Reviews）
 
-- 暂无独立代码审查记录，可通过 `python lab.py review add` 提交。
+| Review ID | 审查者身份 | 独立 | 结论 | 风险 | 守卫 | 摘要 |
+|---|---|---|---|---|---|---|
+| `srv-a-codex-gdn-review` | `openai/gpt-6@codex` | `True` | `approve` | `medium` | `pass` | 独立核对补丁 6386b374507a、开发报告及本地数值记录。R02 双列索引反例已有直接回归，未发现阻止 BF16 TP2、32×1024→1 正式复验的问题。范围不含在线服务或 MOD 验收。 |
 
 ## 5. 可迁移经验与局限（Takeaways & Limitations）
 
@@ -95,6 +97,6 @@ python lab.py report verify gdn-prefill-v2-srv-a
 - `workload_sha256`: `88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343`
 - `submission_binding_sha256`: `a5ce1ac8eedbe4fedcb4417fb7b48cfb193a3cdc11de513374cb95200ec2dfe1`
 - `report_binding_sha256`: `934c73b5625af032401c6bda87ed8b791730255b86ac05519e7a89737cd05c42`
-- `live_binding_sha256`: `2fe06c8ffea8bc917ecf258e60ff7a7514d9fe09a49ff117d778e5a0ac684721`
+- `live_binding_sha256`: `15a5ad0c422e7a7273674a1828dac3efecada176cd9f97c97cff1930d2227da2`
 
 > **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。

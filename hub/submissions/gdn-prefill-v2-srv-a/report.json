@@ -263,7 +263,24 @@
     "requests": 896
   },
   "independent_verifications": [],
-  "code_reviews": [],
+  "code_reviews": [
+    {
+      "review_id": "srv-a-codex-gdn-review",
+      "reviewer": "srv-a/codex-gdn-review",
+      "reviewer_identity": "openai/gpt-6@codex",
+      "independent": true,
+      "reviewed_at": "2026-12-16T03:21:10.648040+00:00",
+      "verdict": "approve",
+      "correctness_risk": "medium",
+      "guard_check": "pass",
+      "summary": "独立核对补丁 6386b374507a、开发报告及本地数值记录。R02 双列索引反例已有直接回归，未发现阻止 BF16 TP2、32×1024→1 正式复验的问题。范围不含在线服务或 MOD 验收。",
+      "findings": [
+        "逐行检查 gather 与 scatter 对 req × idx_stride 的寻址及独立 mask_stride，确认全空分支和默认关闭配置。比对回归补丁的运行时代码与提交一致。两张卡各 86 项有限值检查逐元素相同，含 none_reserved1_no_draft 每卡 10 项。",
+        "校验 regression.json 与关联文件摘要，重比 TP2 两轮共 8 条请求的 128 个输出 token 全部一致。L0 六项通过，其中 preprocess 单项仅 0.995×。开发 TTFT 改善 3.45%，噪声 1.50%，仍需独立交错复验与逐卡核实算子命中。"
+      ],
+      "review_binding_sha256": "3997d782c1d7a08f903d2fcbc4f0c689ef3f59e26ef073c1ecdc21e932c6d333"
+    }
+  ],
   "takeaways": "首块计时无法排除状态污染。对列切片显式传入步幅，覆盖 offset、负槽位、混合历史目标和空状态，按整池和下一轮读回判定。后续候选从新复验的 --keep-workspace 现场采集逐卡开关对照。",
   "limitations": "未配置 msAgent 所需模型密钥，采用 msprof-mcp 和两卡调度锚点、CSV 核序列复核。主测只覆盖首块。公共输出归一化也可能在混批和 Decode 下生效，未主张这些场景的收益。服务、组合和 MOD 均未验收。",
   "integrity": {
@@ -305,5 +322,6 @@
   },
   "acceptance_passed": null,
   "report_binding_sha256": "934c73b5625af032401c6bda87ed8b791730255b86ac05519e7a89737cd05c42",
-  "live_binding_sha256": "2fe06c8ffea8bc917ecf258e60ff7a7514d9fe09a49ff117d778e5a0ac684721"
+  "live_binding_sha256": "15a5ad0c422e7a7273674a1828dac3efecada176cd9f97c97cff1930d2227da2",
+  "refreshed_at": "2026-12-16T03:21:10.651325+00:00"
 }

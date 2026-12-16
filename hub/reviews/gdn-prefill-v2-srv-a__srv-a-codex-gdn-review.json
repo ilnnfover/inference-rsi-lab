@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "review_id": "srv-a-codex-gdn-review",
+  "submission_id": "gdn-prefill-v2-srv-a",
+  "task_id": "task-opp-prefill-gdn-skip-zero-gather",
+  "patch_sha256": "6386b374507ae0a77fe37091ee91da121ef795987df3bc757d946a14dfd0cc68",
+  "reviewer": {
+    "node_id": "srv-a",
+    "agent_id": "codex-gdn-review",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "independent": true,
+  "reviewed_at": "2026-12-16T03:21:10.648040+00:00",
+  "verdict": "approve",
+  "summary": "独立核对补丁 6386b374507a、开发报告及本地数值记录。R02 双列索引反例已有直接回归，未发现阻止 BF16 TP2、32×1024→1 正式复验的问题。范围不含在线服务或 MOD 验收。",
+  "findings": [
+    "逐行检查 gather 与 scatter 对 req × idx_stride 的寻址及独立 mask_stride，确认全空分支和默认关闭配置。比对回归补丁的运行时代码与提交一致。两张卡各 86 项有限值检查逐元素相同，含 none_reserved1_no_draft 每卡 10 项。",
+    "校验 regression.json 与关联文件摘要，重比 TP2 两轮共 8 条请求的 128 个输出 token 全部一致。L0 六项通过，其中 preprocess 单项仅 0.995×。开发 TTFT 改善 3.45%，噪声 1.50%，仍需独立交错复验与逐卡核实算子命中。"
+  ],
+  "correctness_risk": "medium",
+  "guard_check": "pass",
+  "review_binding_sha256": "3997d782c1d7a08f903d2fcbc4f0c689ef3f59e26ef073c1ecdc21e932c6d333"
+}
