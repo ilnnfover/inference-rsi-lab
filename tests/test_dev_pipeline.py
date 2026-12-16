@@ -96,10 +96,13 @@ class Pipeline(unittest.TestCase):
                 speed = self.control_speed
             token = int(self.mismatch and candidate(arm))
             req = dict(tokens=[token] * length, ttft_s=speed, e2e_s=length * speed)
+            elapsed = req["e2e_s"] + .01 * speed
             with (dest / f"{arm}.jsonl").open("x") as f:
                 for n in range(wl["rounds"]):
                     print(json.dumps(dict(round=n, batch=wl["batch"], requests=[req] * wl["batch"],
-                                          output_tokens_per_s=100 / speed, prompt_sha256="input")), file=f)
+                                          elapsed_s=elapsed, output_tokens_per_s=wl["batch"] * length / elapsed,
+                                          input_tokens_per_s=wl["batch"] * wl["input_len"] / elapsed,
+                                          prompt_sha256="input")), file=f)
 
     def test_matrix_and_cli(self):
         self.create()
