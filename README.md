@@ -148,7 +148,7 @@ raw/step_map.json 保存逻辑步、每请求实际已计算的 KV 长度和推�
 
 ### 按场景采集双卡性能
 
-用 [profile_matrix](tools/profile_matrix.py) 比较同一引擎在不同批量、上下文和到达方式下的行为。只给前缀时打印全部计划，不创建目录、不占卡。正式运行沿用上文的环境、设备映射和干净基线要求。每次执行使用新前缀。
+用 [profile_matrix](tools/profile_matrix.py) 比较同一引擎在不同批量、上下文和到达方式下的行为。只给前缀时打印全部计划，不创建目录、不占卡。正式运行沿用上文的环境、设备映射和干净基线要求。新建矩阵时使用新前缀，恢复时沿用原前缀。
 
 ```bash
 python -m tools.profile_matrix preview
@@ -165,7 +165,19 @@ python -m tools.profile_matrix dynamic01 --cases M1 M2 --devices 0,1 --csv --exe
 | M1 | 16 | 128 至 4096 | 上限 8 至 128 | 先提交 8 个请求，收到首个 token 后再提交 8 个 |
 | M2 | 32 | 128 至 2048 | 上限 8 至 128 | 共 96 个请求，每完成一个就补入下一个，直至排空 |
 
-省去 `--cases` 并加 `--execute` 会顺序运行全部 12 项，每项各启动采集和计时两个进程，共 24 个引擎进程。可选 `--workspace <id>` 选择独立工作区，`--csv` 跳过 MCP。先检查高并发场景的显存与 KV 容量。遇到失败保留已完成的场景，停止后续启动，在 `runs/.matrix/<前缀>/failures.jsonl` 查看失败编号。排查后用新前缀和 `--cases` 选取待跑项。请求无法同时进入目标 Decode 窗口时不缩批或降低步数。
+默认每项独立启动采集和无插桩 R0 计时，全部 12 项需要 24 次引擎启动。加 `--reuse-r0` 后，先独立采集各项，再用一个新的干净 R0 进程按原顺序计时，完整矩阵共 13 次启动。每项使用独立的请求编号和预热，切换时检查 KV 是否释放。要求关闭前缀缓存，各项的设备、基线、环境和实际图配置必须一致。跨场景仍可能受缓存和执行顺序影响。此选项仅用于诊断，正式验证保持独立进程。
+
+```bash
+python -m tools.profile_matrix shared01 --reuse-r0 --devices 0,1 --csv --execute
+# 中断后先核对原计划，再恢复
+python -m tools.profile_matrix shared01 --resume
+python -m tools.profile_matrix shared01 --resume --execute
+python -m tools.matrix_report shared01
+```
+
+- 可选 `--workspace <id>` 选择独立工作区，`--csv` 跳过 MCP。先检查高并发场景的显存与 KV 容量。请求无法进入目标 Decode 窗口时不缩批或减少步数。
+- 新矩阵在 `progress/` 保存采集、分析和 R0 的完成记录。恢复时按原计划检查设备、工作区、代码和文件摘要，跳过已完成的采集。导出或分析失败后从保留的原始采集重新分析。共享 R0 在 `baseline/shared/<序号>/` 按场景写数据，完整进程成功后才提交结果。中途失败的计时移到 `interrupted-*/`，整次重测。旧矩阵仍可生成离线报告。
+- 在 `runs/.matrix/<前缀>/failures.jsonl` 查看失败场景、操作和初步分类。单实验的 `lab.py next` 区分环境失败、数值分歧和性能结论。分类只用于排查。正式 ABBA 计时中断后仍用新编号重测，禁止拼接。
 
 在 `runs/.matrix/<前缀>/` 查看 `matrix.json` 和逐项摘要（如 `D6.json`）。`scheduled_batches` 和 `scheduled_tokens` 来自两卡对齐后的实际调度，可能与提交量不同。P、D 复用 `lab.py profile`，完整数据在 `runs/<前缀>-<编号>/`，如 `runs/fixed01-D3/`。可按下文单独执行诊断、查重和验证。D 系列矩阵输出 128 个 token，普通 `lab.py profile` 仍默认输出 64 个。
 
@@ -301,6 +313,37 @@ python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim 
 python lab.py attest v01 --evidence runs/v01/l4.json
 ```
 
+### 单步算子回放
+
+`tools.subgraph_replay` 从固定 BF16 TP2 采集提取一个双卡对齐步，默认只读。用 `--step` 指定从 1 开始的步序号，省略 `--op` 时要求五项均有完整证据。缺少逐请求分块的旧 Prefill 采集、推测解码、无法核对的形状或缺失的算子调用都会停止回放。
+
+```bash
+python -m tools.subgraph_replay runs/fixed01-D3 --op gdn attention --step 1
+python -m tools.subgraph_replay runs/fixed01-P1 --op gdn moe_router rmsnorm rope attention --execute
+python -m tools.subgraph_replay runs/fixed01-D3 --op rmsnorm --candidate ./candidate.py --execute
+```
+
+| 选项 | 回放内容和限制 |
+|---|---|
+| `gdn` | Prefill 的 ChunkGatedDeltaRule 或 Decode 的 RecurrentGatedDeltaRule。按请求重新构造长度和索引，校验输出及完整状态。每次调用前还原 Decode 状态，拒绝填充行。 |
+| `moe_router` | FP32、256 专家、Top-8，返回权重和整数专家编号。 |
+| `rmsnorm` | BF16 AddRmsNormBias，返回归一化输出、逆均方根及残差和。 |
+| `rope` | 仅回放查询的 64 维旋转部分。从同一步 Attention 提取 8 个 256 维查询头，按固定模型的 0.25 比例取旋转宽度。未覆盖完整融合内核和真实位置。 |
+| `attention` | TND FusedInferAttentionScore，按实际上下文构造连续 K/V 或紧凑的分页 KV 表，拒绝填充行。 |
+
+双卡执行需要采集时的干净引擎和宿主提交、相同模型配置及可用设备锁。两个 rank 分别用固定种子生成连续合成张量，无需加载模型权重。原始形状、类型、格式和可用的 stride 保存在 `replay.json`，缺失的 stride 记为 `null`。未重建实际权重、张量值、缓存布局、通信和整图调度。
+
+只执行基线时检查输出有限且可重复。可选的 `--candidate` 会在本机执行 Python 代码，仅使用可信文件。按 [参考实现](tools/subgraph_replay_worker.py) 的参数和返回元组实现 `run(case, inputs)`。例如下列同实现对照可验证 RMSNorm 接口。
+
+```python
+import torch_npu
+
+def run(case, inputs):
+    return torch_npu.npu_add_rms_norm(inputs["x"], inputs["residual"], inputs["gamma"], epsilon=1e-6)
+```
+
+预热后交替顺序计时 8 轮，比较完整输出，整数要求精确一致。计时包含 Python 调用和设备同步，数值检查在计时外。结果在 `runs/.operator-replay/subgraph-*/`，按每个实现两卡中较慢的中位时间报告微秒数。仅用于定位和筛选，`acceptance_passed` 始终为空。提交、Quick 交接与独立复验仍走原流程。
+
 ### 在预筛前回放 MM-AllReduce 子图
 
 用同一补丁的历史提交和本机双卡采集做影子评估。每个 `--case` 指定一个提交编号和一份对应的 live 采集目录，允许单独测一个阶段。下例中的采集只保存在采集机器上，换机时需提供与提交基线和负载哈希一致的本机数据。
@@ -405,6 +448,8 @@ python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/
 已有可信的本机 `tp2-native` 校准时，上述同补丁双负载还可显式加 `--tp2-reference <校准目录>`。只对完成布局审查的补丁版本复用一次只读 CPU 权重分片，最后一个进程两卡加载结束后立即回收。需要额外主机内存。详见 [TP2 权重复用条件与回退](tools/startup_handoff.md#同一补丁的两次-quick-启动)。
 
 ### 核算 Quick 的成本和漏检风险
+
+新实验在本机 `plan.json` 的 `environment.registry_files` 保存 registry 原文。离线复算先校验摘要。旧记录只有摘要且与当前清单不同时，工具从本地 Git 历史寻找完全匹配的版本。找不到时停止，尤其是未提交的私有工作区清单。正式执行和提交仍按当前工作区校验。
 
 在完成预筛的机器上，可用 `tools.quick_value` 只读复算一批或多批结果。参数是 `tools.quick_submissions` 生成的批次目录。对单负载 `lab.py verify --quick` 的结果，用 `--pair 目录 后续提交编号` 绑定同一补丁、开关和负载。命令只读取本地文件和仓库证据。
 

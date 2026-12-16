@@ -47,7 +47,7 @@ def trace_counts(path, rank, steps):
     return counts
 
 
-def extract(profile, sub):
+def profile_inputs(profile):
     manifest_sha = lab.digest(profile / "inputs.json")
     manifest = lab.read(profile / "inputs.json")
     paths = {}
@@ -65,13 +65,6 @@ def extract(profile, sub):
     files["inputs.json"] = manifest_sha
     lab.validate_files(profile, files)
     plan = lab.read(profile / "plan.json")
-    env = plan["environment"]
-    if (plan.get("mode") != "live" or plan["engine"] != lab.engine_config()
-            or plan["engine"]["dtype"] != "bfloat16" or plan["engine"]["tensor_parallel_size"] != 2
-            or plan["baseline"] != lab.catalog.switches()
-            or env["commit"] != sub["base_commit"] or env["host_commit"] != sub["host_commit"]
-            or lab.hub.workload_sha256(plan) != sub["workload_sha256"]):
-        raise ValueError("采集基线或负载与提交不符")
     aligned = lab.read(profile / "alignment.json")
     graph = (lab.read(profile / "profile.graph.json") if "profile.graph.json" in files
              else plan["engine"]["compilation_config"])
@@ -92,6 +85,19 @@ def extract(profile, sub):
         if (a != b or a["logical_step"] != pair["logical_step"] or not a["request_hash"]
                 or a["graph"] != graph["cudagraph_mode"]):
             raise ValueError("双卡调度上下文不一致")
+    return files, paths, plan, graph, steps, pairs
+
+
+def extract(profile, sub):
+    files, paths, plan, graph, steps, pairs = profile_inputs(profile)
+    sizes = graph["cudagraph_capture_sizes"]
+    env = plan["environment"]
+    if (plan.get("mode") != "live" or plan["engine"] != lab.engine_config()
+            or plan["engine"]["dtype"] != "bfloat16" or plan["engine"]["tensor_parallel_size"] != 2
+            or plan["baseline"] != lab.catalog.switches()
+            or env["commit"] != sub["base_commit"] or env["host_commit"] != sub["host_commit"]
+            or lab.hub.workload_sha256(plan) != sub["workload_sha256"]):
+        raise ValueError("采集基线或负载与提交不符")
     left, right = (trace_counts(profile / paths[r], r, steps[r]) for r in ("0", "1"))
     if left != right or len(left) != len(pairs) or any(len(v) != len(pairs) for v in steps.values()):
         raise ValueError("MM-AllReduce 形状、调用次数或逻辑步不匹配，请转整机验证")
@@ -174,7 +180,7 @@ def shadow(traces, subs, results):
     return rows
 
 
-def launch(folder, trial):
+def launch(folder, trial, *, worker=WORKER):
     env = lab.runtime_env(trial.plan, trial.engine)
     env.update(trial.plan["baseline"]["env"])
     script = """
@@ -193,7 +199,7 @@ def launch(folder, trial):
             for rank in (0, 1):
                 log = stack.enter_context((folder / f"rank-{rank}.log").open("xb"))
                 processes.append(subprocess.Popen(
-                    ["bash", "-c", script, "replay", str(WORKER), str(folder), str(rank)], env=env,
+                    ["bash", "-c", script, "replay", str(worker), str(folder), str(rank)], env=env,
                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                 ))
             deadline = time.monotonic() + 240

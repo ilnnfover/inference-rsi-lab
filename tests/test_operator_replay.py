@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import lab
 from tools import operator_replay as replay
+from tools import subgraph_replay as subgraphs
 
 
 class TraceTests(unittest.TestCase):
@@ -74,6 +75,51 @@ class TraceTests(unittest.TestCase):
         ):
             mocker.start()
             self.addCleanup(mocker.stop)
+
+    def test_subgraph_prefill_preserves_state_context_and_rejects_rank_drift(self):
+        self.plan["engine"]["model"] = "qwen"
+        self.plan["environment"]["model_files"] = {"config.json": "model"}
+        kwargs = {"Type": "ChunkGatedDeltaRule",
+                  "Input Shapes": "6144,8,128;6144,8,128;6144,16,128;6144,16;6,16,128,128;6;6144,16",
+                  "Input Data Types": "DT_BF16;" * 5 + "INT32;FLOAT",
+                  "Input Formats": "NCL;NCL;NCL;ND;NCHW;ND;ND",
+                  "Output Shapes": "6144,16,128;6,16,128,128", "Output Data Types": "DT_BF16;DT_BF16"}
+        for rank in ("0", "1"):
+            self.kernels(rank, count=30, **kwargs)
+        self.save()
+        case, = subgraphs.extract(self.profile, ["gdn"], 1)["cases"]
+        self.assertEqual(case["state_rows"], 6)
+        self.assertEqual(case["lengths"], [1024] * 6)
+        self.assertEqual(case["rows"], 6144)
+        with self.assertRaises(ValueError):
+            subgraphs.extract(self.profile, ["gdn"], 2)
+        with self.assertRaises(ValueError):
+            subgraphs.extract(self.profile, ["moe_router"], 1)
+        self.kernels("1", count=29, **kwargs)
+        self.save()
+        with self.assertRaisesRegex(ValueError, "调用次数"):
+            subgraphs.extract(self.profile, ["gdn"], 1)
+        kwargs["Input Data Types"] = "FLOAT;" * 5 + "INT32;FLOAT"
+        self.kernels("1", count=30, **kwargs)
+        self.save()
+        with self.assertRaisesRegex(ValueError, "双卡"):
+            subgraphs.extract(self.profile, ["gdn"], 1)
+        self.kernels("0", count=30, **kwargs)
+        self.save()
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            subgraphs.extract(self.profile, ["gdn"], 1)
+
+    def test_subgraph_report_requires_parity_and_complete_finite_rounds(self):
+        plan = dict(cases=[dict(op="gdn")], candidate_sha256="sha", rounds=2)
+        reports = [dict(rank=i, results=[dict(op="gdn", reference=[4, 4], candidate=[2, 2], validated=True)])
+                   for i in (0, 1)]
+        report = subgraphs.summarize(plan, reports)
+        self.assertEqual(report["results"][0]["speedup"], 2)
+        self.assertIsNone(report["acceptance_passed"])
+        for change in (dict(validated=False), dict(candidate=[1]), dict(reference=[1, float("nan")])):
+            row = dict(reports[1]["results"][0], **change)
+            with self.assertRaises(ValueError):
+                subgraphs.summarize(plan, [reports[0], dict(rank=1, results=[row])])
 
     def kernels(self, rank, rows=8192, count=40, **overrides):
         path = self.profile / f"raw/dp0_tp{rank}_ep0_rank{rank}_session/kernel_details.csv"
