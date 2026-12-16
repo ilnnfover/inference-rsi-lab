@@ -12,7 +12,7 @@ from pathlib import Path
 
 import lab
 from evidence import matching_graphs
-from tools import quick_graphs
+from tools import quick_graphs, startup
 
 
 def group_key(sub):
@@ -237,7 +237,12 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None):
     launch(baseline, "R0")
     seed = baseline.folder / "R0.modelinfo.json"
     seed_sha = None
-    if baseline.plan.get("reuse_model_info") and seed.is_file():
+    overlap = baseline.plan.get("overlap_model_info")
+    if overlap:
+        status = startup.parse_log(baseline.folder / "R0.log")
+        if not seed.is_file() or not status["model_info_hit"] or status["model_info_wait_s"] is None:
+            raise ValueError("缺少 R0 并行检查或模型描述命中记录")
+    if (overlap or baseline.plan.get("reuse_model_info")) and seed.is_file():
         seed_sha = lab.digest(seed)
         frozen[seed.relative_to(folder).as_posix()] = seed_sha
         lab.validate_files(folder, frozen)
@@ -274,8 +279,11 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None):
 
 
 def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reuse_model_info=False,
-           compile_cache=None, lazy_weights=False, fast_start=False, tp2_reference=None, compact_graphs=False):
+           compile_cache=None, lazy_weights=False, fast_start=False, tp2_reference=None, compact_graphs=False,
+           overlap_model_info=False):
     started = time.monotonic()
+    if overlap_model_info and (not fast_start or tp2_reference is not None):
+        raise ValueError("--overlap-model-info 仅用于 --fast-start，不能与 --tp2-reference 组合")
     if compact_graphs and (not fast_start or tp2_reference is not None):
         raise ValueError("--compact-graphs 仅用于 --fast-start，不能与 --tp2-reference 组合")
     if tp2_reference is not None and (shared or not fast_start):
@@ -314,6 +322,8 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         common["engine"] = quick_graphs.compact_engine(common["engine"], workloads)
         common["compact_graphs"] = {name: lab.digest(Path(__file__).with_name(name))
                                     for name in ("quick_graphs.py", "quick_graph_worker.py")}
+    if overlap_model_info:
+        common["overlap_model_info"] = True
     if reuse_model_info:
         common["reuse_model_info"] = True
     if compile_cache:
@@ -375,6 +385,8 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         summary["graph_sha256"] = graphs
     if compact_graphs:
         summary["compact_graphs"] = common["engine"]["compilation_config"]["cudagraph_capture_sizes"]
+    if overlap_model_info:
+        summary["overlap_model_info"] = True
     if reuse_model_info:
         summary["model_info_eligible"] = [g.folder.name for g in groups if g.plan["reuse_model_info"]]
     if compile_cache:
@@ -405,6 +417,8 @@ if __name__ == "__main__":
                         help="warm text-only Quick: lazy weights, eligible model info reuse, AOT without disk cache")
     parser.add_argument("--compact-graphs", action="store_true",
                         help="capture fewer graph sizes for fixed text --fast-start workloads")
+    parser.add_argument("--overlap-model-info", action="store_true",
+                        help="inspect the clean R0 model in parallel with --fast-start frontend imports")
     parser.add_argument("--tp2-reference", type=Path, help="local tp2-native trial for a reviewed --fast-start pair")
     parser.add_argument("--reuse-model-info", action="store_true", help="seed eligible engines with clean R0 model info")
     parser.add_argument("--lazy-weights", action="store_true", help="skip automatic safetensors prefetch on warm storage")
@@ -420,7 +434,7 @@ if __name__ == "__main__":
     if args.list:
         if (args.submissions or args.devices or args.text_only or args.check_text_only
                 or args.shared_baseline or args.reuse_model_info or args.compile_cache or args.lazy_weights
-                or args.fast_start or args.tp2_reference or args.compact_graphs):
+                or args.fast_start or args.tp2_reference or args.compact_graphs or args.overlap_model_info):
             parser.error("--list 仅列出待预筛分组")
         print(json.dumps(pending_groups(), indent=2))
     elif args.fast_start and (args.check_text_only or args.compile_cache == "check"):
@@ -433,4 +447,5 @@ if __name__ == "__main__":
         screen(args.submissions, args.devices, shared=args.shared_baseline,
                text_only=args.text_only, check_text=args.check_text_only, reuse_model_info=args.reuse_model_info,
                compile_cache=args.compile_cache, lazy_weights=args.lazy_weights, fast_start=args.fast_start,
-               tp2_reference=args.tp2_reference, compact_graphs=args.compact_graphs)
+               tp2_reference=args.tp2_reference, compact_graphs=args.compact_graphs,
+               overlap_model_info=args.overlap_model_info)

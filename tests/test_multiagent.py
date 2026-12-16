@@ -52,6 +52,16 @@ def _write_arm(path, rate=0.5, ttft=1.0, tpot=1.0, tokens=(1, 2), n=3, prompt="a
             print(json.dumps(row), file=f)
 
 
+def _write_quick_arm(run, arm, plan, *, drift=False):
+    graph = dict(plan["engine"]["compilation_config"], max_cudagraph_capture_size=512)
+    save(run / f"{arm}.graph.json", GRAPH if drift else graph)
+    _write_arm(run / "0" / f"{arm}.jsonl")
+    save(run / f"{arm}.command.json", {"exit_code": 0, "devices": "0,1", "process_s": .001, "run": run.name})
+    save(run / f"{arm}.timing.json", {"engine_init_s": .0005, "warmup_s": .0001, "measurement_s": .0001})
+    settings = lab.read(run / "arms.json")["B1"] if candidate(arm) else plan["baseline"]
+    save(run / f"{arm}.settings.json", settings)
+
+
 class MultiAgentSystem(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1157,13 +1167,7 @@ class MultiAgentSystem(unittest.TestCase):
             calls.append(arm)
             cfg = plan["engine"]["compilation_config"]
             self.assertEqual(cfg["cudagraph_capture_sizes"], [1, 512])
-            graph = dict(cfg, max_cudagraph_capture_size=512)
-            save(run / f"{arm}.graph.json", GRAPH if drift else graph)
-            _write_arm(run / "0" / f"{arm}.jsonl")
-            save(run / f"{arm}.command.json", {"exit_code": 0, "devices": "0,1", "process_s": 0.001})
-            save(run / f"{arm}.timing.json", {"engine_init_s": .0005, "warmup_s": .0001, "measurement_s": .0001})
-            save(run / f"{arm}.settings.json", lab.read(run / "arms.json")["B1"] if candidate(arm)
-                 else plan["baseline"])
+            _write_quick_arm(run, arm, plan, drift=drift)
 
         self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
         self.enterContext(patch.object(lab, "execute", execute))
@@ -1188,6 +1192,57 @@ class MultiAgentSystem(unittest.TestCase):
         drift = True
         with self.assertRaisesRegex(ValueError, "实测图档位"):
             quick_submissions.screen(["gdn"], "0,1", fast_start=True, compact_graphs=True)
+        self.assertEqual(calls, ["R0"])
+        self.assertEqual(node.inspect_locks(self.locks), {})
+
+    def test_overlapping_inspection_requires_r0_hit_and_same_metadata_for_comparison(self):
+        import worker
+        from tools import quick_value
+
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        self._candidate("gdn", workload={"input_len": 1024})
+        self._candidate("moe", workload={"input_len": 1024})
+        calls = []
+        miss = False
+
+        def execute(run, arm, plan, **kwargs):
+            calls.append(arm)
+            _write_quick_arm(run, arm, plan)
+            if arm == "R0":
+                seed = run / "R0.modelinfo.json"
+                save(seed, {"hash": "abc", "modelinfo": {"architecture": worker.MODEL_CLASS}})
+                hit = plan.get("overlap_model_info") and not miss
+                (run / "R0.log").write_text(
+                    ("Quick model info wait 0.2 s\n" if hit else "") +
+                    f"Loaded model info for class vllm.model_executor.models.qwen3_5.{worker.MODEL_CLASS}" +
+                    (" from cache" if hit else "") + f"\nQuick model info captured {digest(seed)}\n"
+                )
+
+        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
+        self.enterContext(patch.object(lab, "execute", execute))
+        serial, overlap = [quick_submissions.screen(["gdn"], "0,1", fast_start=True, compact_graphs=True,
+                                                    overlap_model_info=enable) for enable in (False, True)]
+        self.assertEqual(calls, ["R0", "00-0-B1"] * 2)
+        self.assertIsNone(quick_value.compare_iterations(serial, overlap)["acceptance_passed"])
+        seed = overlap / "R0.modelinfo.json"
+        old_digest = digest(seed)
+        seed.write_text(json.dumps(dict(lab.read(seed), hash="other")))
+        with self.assertRaisesRegex(ValueError, "启动记录不符"):
+            quick_value.load_batch(overlap)
+        log = overlap / "R0.log"
+        log.write_text(log.read_text().replace(old_digest, digest(seed)))
+        with self.assertRaisesRegex(ValueError, "模型描述不同"):
+            quick_value.compare_iterations(serial, overlap)
+        calls.clear()
+        shared = quick_submissions.screen(["gdn", "moe"], "0,1", shared=True, fast_start=True,
+                                          compact_graphs=True, overlap_model_info=True)
+        self.assertEqual(calls, ["R0", "00-0-B1", "00-0-B1", "R1"])
+        self.assertEqual(len(quick_value.load_batch(shared)["rows"]), 2)
+        miss = True
+        calls.clear()
+        with self.assertRaisesRegex(ValueError, "命中记录"):
+            quick_submissions.screen(["gdn"], "0,1", fast_start=True, overlap_model_info=True)
         self.assertEqual(calls, ["R0"])
         self.assertEqual(node.inspect_locks(self.locks), {})
 

@@ -1,12 +1,14 @@
 """Replay completed Quick submission batches to measure costs and model screening tradeoffs."""
 
 import argparse
+import hashlib
 import json
 import math
 from collections import defaultdict
 from pathlib import Path
 
 import lab
+import worker
 from evidence import positive
 from tools import quick_graphs, startup
 from tools import quick_submissions as quick
@@ -122,6 +124,19 @@ def check_graphs(root, summary, base, groups):
             quick_graphs.check_resolved(engine, lab.read(root / name))
 
 
+def inspection_digest(folder, overlap):
+    """Check the actual R0 registry path and the record exported after initialization."""
+    log = folder / "R0.log"
+    status = startup.parse_log(log)
+    if status["model_info_hit"] is not overlap or (status["model_info_wait_s"] is not None) != overlap:
+        raise ValueError("R0 模型描述命中情况与计划不符")
+    digest = hashlib.sha256(worker.read_model_info(folder / "R0.modelinfo.json")).hexdigest()
+    with log.open(errors="replace") as lines:
+        if not any(line.strip() == f"Quick model info captured {digest}" for line in lines):
+            raise ValueError("R0 模型描述与启动记录不符")
+    return digest
+
+
 def load_batch(root):
     summary = lab.read(root / "quick.json")
     if (summary["scope"] != "quick_screen" or summary["acceptance_passed"] is not None
@@ -150,6 +165,12 @@ def load_batch(root):
             raise ValueError("基线负载重复")
     else:
         base = lab.read(root / "plan.json")
+    if "overlap_model_info" in base or "overlap_model_info" in summary:
+        if (base.get("overlap_model_info") is not True or summary.get("overlap_model_info") is not True
+                or not summary.get("fast_start") or not base["engine"].get("language_model_only")
+                or base.get("quick_compile_cache") is not False):
+            raise ValueError("并行检查模型描述与快速预筛配置不符")
+        inspection_digest(baseline if shared else root, True)
     check_graphs(root, summary, base, groups)
     lab._parse_tp2_devices(base["devices"])
     billing = cost(root, summary, controls + groups, base["devices"])
@@ -160,6 +181,7 @@ def load_batch(root):
         if (plan["order"] != (["00-0-B1"] if shared else ["R0", "00-0-B1"])
                 or plan["engine"] != base["engine"] or plan["baseline"] != base["baseline"]
                 or plan.get("compact_graphs") != base.get("compact_graphs")
+                or plan.get("overlap_model_info") != base.get("overlap_model_info")
                 or env != dict(base["environment"], source=env["source"])):
             raise ValueError("候选与基线的配置、环境或启动顺序不一致")
         lab.validate_files(folder, {"candidate.patch": plan["patch_sha256"]})
@@ -243,6 +265,11 @@ def compare_iterations(before, after):
             signature.pop(key, None)
         iterations.append((signature, batch, elapsed))
     (plan, base, old), (other, trial, new) = iterations
+    if plan.get("overlap_model_info") or other.get("overlap_model_info"):
+        first_digest = inspection_digest(before, plan.pop("overlap_model_info", False))
+        second_digest = inspection_digest(after, other.pop("overlap_model_info", False))
+        if first_digest != second_digest:
+            raise ValueError("两次预筛的 R0 模型描述不同")
     if plan != other or base["batch_id"] == trial["batch_id"]:
         raise ValueError("请提供同环境、同负载与同补丁的两次独立执行")
     pairs = []

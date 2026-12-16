@@ -8,10 +8,12 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import lab
+from tools import quick_graphs, startup
 from tools import quick_submissions as quick
-from tools import startup
 
 SHUTDOWN_PROBES = ("shutdown", "shutdown-gc", "shutdown-runtime")
+INSPECTION_PROBES = ("overlap-model-info", "overlap-model-info-reverse")
+GRAPH_PROBES = ("compact-graphs", *INSPECTION_PROBES)
 
 
 def variants(engine, threads, shards=None, diagnostic=None, *, workloads=None):
@@ -38,10 +40,13 @@ def variants(engine, threads, shards=None, diagnostic=None, *, workloads=None):
         elif diagnostic == "shutdown-runtime":
             yield "runtime", "aot", dict(lazy, worker_cls="tools.exit_worker.RuntimeExitWorker")
         elif diagnostic == "compact-graphs":
-            from tools.quick_graphs import compact_engine
-
             yield "start", "aot", lazy
-            yield "compact", "aot", compact_engine(lazy, workloads)
+            yield "compact", "aot", quick_graphs.compact_engine(lazy, workloads)
+        elif diagnostic in INSPECTION_PROBES:
+            compact = quick_graphs.compact_engine(lazy, workloads)
+            order = ("overlap", "serial") if diagnostic.endswith("-reverse") else ("serial", "overlap")
+            for name in order:
+                yield name, "aot", compact
         elif diagnostic == "tp2-cpu":
             yield "start", "aot", lazy
             for name in ("serial", "parallel", "again"):
@@ -109,6 +114,17 @@ def metrics(trial, first):
     return dict(arm, variant=trial.folder.name, compile_and_first_run_s=combined, workloads=pairs)
 
 
+def check_inspection(trial, first, row):
+    overlap = trial.plan.get("overlap_model_info", False)
+    if (row["model_info_hit"] is not overlap or (row["model_info_wait_s"] is not None) != overlap
+            or row["before_engine_s"] is None):
+        raise ValueError("模型描述检查与计划不符或缺少启动计时")
+    digest = lab.digest(trial.folder / "R0.modelinfo.json")
+    if digest != lab.digest(first.folder / "R0.modelinfo.json"):
+        raise ValueError("并行检查生成的模型描述与串行基线不一致")
+    row.update(model_info_sha256=digest, frontend_to_ready_s=row["before_engine_s"] + row["engine_init_s"])
+
+
 def load_workloads(source, tasks):
     """Inherit only canonical workloads, never settings or code, from another node."""
     if bool(source) == bool(tasks):
@@ -173,9 +189,7 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
     }
     scripts = [Path(__file__), Path(startup.__file__)]
-    if diagnostic == "compact-graphs":
-        from tools import quick_graphs
-
+    if diagnostic in GRAPH_PROBES:
         scripts.extend([Path(quick_graphs.__file__), Path(__file__).with_name("quick_graph_worker.py")])
     preparation = nullcontext()
     if diagnostic == "tp2-cpu":
@@ -213,12 +227,14 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
     rows = []
     owner = dict(common["node"], run=folder.name, sweep=folder.name, stage="startup-probe", scope="experiment")
     with lab.record_failure(folder, "startup-probe"), lab.reference_source({"environment": env}) as clean:
-        trials = [
-            quick.reference(folder / name, dict(common, engine=config) if diagnostic == "subgraphs"
-                            else dict(common, engine=config, startup_compiler=mode),
-                            clean, workloads, ["R0"])
-            for name, mode, config in conditions
-        ]
+        trials = []
+        for name, mode, config in conditions:
+            settings = dict(common, engine=config)
+            if diagnostic != "subgraphs":
+                settings["startup_compiler"] = mode
+            if diagnostic in INSPECTION_PROBES:
+                settings.update(reuse_model_info=True, overlap_model_info=name == "overlap")
+            trials.append(quick.reference(folder / name, settings, clean, workloads, ["R0"]))
         frozen = lab.evidence_files(folder)
 
         def check(trial):
@@ -262,10 +278,12 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
                         raise ValueError("缺少 sharded_state 分片加载证据")
                 check(trial)
                 row = metrics(trial, trials[0])
-                if diagnostic == "compact-graphs":
+                if diagnostic in GRAPH_PROBES:
                     graph = lab.read(trial.folder / "R0.graph.json")
                     quick_graphs.check_resolved(trial.plan["engine"], graph)
                     row["capture_sizes"] = graph["cudagraph_capture_sizes"]
+                if diagnostic in INSPECTION_PROBES:
+                    check_inspection(trial, trials[0], row)
                 if pipeline is not None:
                     row["arm_wall_s"] = arm_wall
                     row["cgroup_memory"] = memory
@@ -314,7 +332,7 @@ if __name__ == "__main__":
     group.add_argument("--threads", type=int, default=0, help="also test a threaded safetensors loader per rank")
     group.add_argument("--tp2-shards", action="store_true", help="probe sealed, temporary TP2 checkpoints")
     group.add_argument("--cpu-reference", type=Path, help="compare CPU preparation against a tp2-native probe")
-    group.add_argument("--diagnostic", choices=(*SHUTDOWN_PROBES, "compact-graphs", "subgraphs", "tp2-order", "tp2-native"))
+    group.add_argument("--diagnostic", choices=(*SHUTDOWN_PROBES, *GRAPH_PROBES, "subgraphs", "tp2-order", "tp2-native"))
     args = parser.parse_args()
     probe(args.source, args.devices, args.threads, tp2_shards=args.tp2_shards, tasks=args.tasks,
           diagnostic=args.diagnostic, cpu_reference=args.cpu_reference, dense_control=args.dense_control)

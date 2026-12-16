@@ -141,6 +141,17 @@ class CompactGraphs(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "compact-graphs"):
                 quick_submissions.screen([], "0,1", compact_graphs=True, **options)
 
+    def test_inspection_probe_changes_only_order_on_reverse(self):
+        def variants(name):
+            return list(startup_probe.variants(lab.engine_config(), 0, diagnostic=name,
+                                               workloads=[self.prefill, self.decode]))
+
+        forward = variants("overlap-model-info")
+        self.assertEqual([arm[0] for arm in forward], ["serial", "overlap"])
+        self.assertEqual(forward[0][1:], forward[1][1:])
+        self.assertEqual(forward[0][1:], variants("compact-graphs")[1][1:])
+        self.assertEqual(variants("overlap-model-info-reverse"), forward[::-1])
+
     def test_probe_pairs_fresh_engines_and_requires_the_resolved_grid(self):
         first, second = startup_probe.variants(
             lab.engine_config(), 0, diagnostic="compact-graphs", workloads=[self.prefill, self.decode])
