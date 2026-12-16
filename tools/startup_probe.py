@@ -11,9 +11,11 @@ import lab
 from tools import quick_graphs, startup
 from tools import quick_submissions as quick
 
+GC_PROBES = ("compile-gc", "compile-gc-reverse")
 SHUTDOWN_PROBES = ("shutdown", "shutdown-gc", "shutdown-runtime")
 INSPECTION_PROBES = ("overlap-model-info", "overlap-model-info-reverse")
 GRAPH_PROBES = ("compact-graphs", *INSPECTION_PROBES)
+GRAPH_PROBES += GC_PROBES
 
 
 def variants(engine, threads, shards=None, diagnostic=None, *, workloads=None):
@@ -39,6 +41,12 @@ def variants(engine, threads, shards=None, diagnostic=None, *, workloads=None):
             yield "end", "aot", original
         elif diagnostic == "shutdown-runtime":
             yield "runtime", "aot", dict(lazy, worker_cls="tools.exit_worker.RuntimeExitWorker")
+        elif diagnostic in GC_PROBES:
+            compact = quick_graphs.compact_engine(lazy, workloads)
+            order = ("tuned", "default") if diagnostic.endswith("-reverse") else ("default", "tuned")
+            for name in order:
+                worker = "TunedWorker" if name == "tuned" else "ProfileWorker"
+                yield name, "aot", dict(compact, worker_cls=f"tools.compile_gc_worker.{worker}")
         elif diagnostic == "compact-graphs":
             yield "start", "aot", lazy
             yield "compact", "aot", quick_graphs.compact_engine(lazy, workloads)
@@ -191,6 +199,10 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
     scripts = [Path(__file__), Path(startup.__file__)]
     if diagnostic in GRAPH_PROBES:
         scripts.extend([Path(quick_graphs.__file__), Path(__file__).with_name("quick_graph_worker.py")])
+    if diagnostic in GC_PROBES:
+        from tools import compile_gc
+
+        scripts.extend([Path(compile_gc.__file__), Path(__file__).with_name("compile_gc_worker.py")])
     preparation = nullcontext()
     if diagnostic == "tp2-cpu":
         from tools import tp2_pipeline
@@ -284,6 +296,9 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
                     row["capture_sizes"] = graph["cudagraph_capture_sizes"]
                 if diagnostic in INSPECTION_PROBES:
                     check_inspection(trial, trials[0], row)
+                if diagnostic in GC_PROBES:
+                    row["compile_gc"] = compile_gc.read_profiles(log, trial.folder.name == "tuned")
+                    row["frontend_to_ready_s"] = row["before_engine_s"] + row["engine_init_s"]
                 if pipeline is not None:
                     row["arm_wall_s"] = arm_wall
                     row["cgroup_memory"] = memory
@@ -315,6 +330,8 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
             elapsed = time.monotonic() - started
     summary = {"scope": "startup_probe", "acceptance_passed": None,
                "wall_s": elapsed, "card_minutes": elapsed / 30, "arms": rows}
+    if diagnostic in GC_PROBES:
+        summary["compile_gc"] = compile_gc.compare(folder, rows, workloads)
     if "cpu_runtime" in common:
         summary["cpu_runtime"] = common["cpu_runtime"]
     lab.save(folder / "summary.json", summary)

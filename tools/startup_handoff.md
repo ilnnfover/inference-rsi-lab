@@ -48,6 +48,31 @@ python -m tools.startup_probe "${workloads[@]}" --diagnostic subgraphs
 
 先启动正常基线，再启动插桩基线。两次都启用 AOT 和进程内独立的编译缓存目录，记录删除前的 `R0.inventory.json`。对比 `trace/subgraphs.json` 的真实后端调用、取键次数和命中次数。摘要覆盖算子、参数、输入形状、步幅、共享存储分组和部分编译选项。它们不涵盖全部动态约束、对象状态和内核绑定，不能作为复用键。需要 B0、B1 补丁对照时另见 [编译探针](cache_probe.md)。
 
+### 编译阶段的 Python 垃圾回收
+
+在两个干净的 TP2 进程上对照默认回收阈值和调高年轻代阈值的效果。两组使用同一套
+固定纯文本负载、按需加载、AOT 和精简图档位，关闭编译缓存。每次命令包含两次启动。
+
+```bash
+python -m tools.startup_probe "${workloads[@]}" --diagnostic compile-gc
+# 如需检查顺序效应，下一批先调高阈值再测默认值
+python -m tools.startup_probe "${workloads[@]}" --diagnostic compile-gc-reverse
+```
+
+只在 Worker 的 `determine_available_memory` 内把第一个回收阈值提高到 32768。
+保留宿主显式回收和其余代的设置，退出该阶段时恢复，即使内存测量失败也会清理回调。
+如原进程已禁用回收、初始阈值不低于目标、缺少任一 rank 或未恢复原值，对照无效。
+此选项仅供启动诊断，不影响 Quick、正式复验或服务。
+
+- `summary.json` 的 `arms[].compile_gc` 按卡记录原始和实际阈值、各代回收次数、
+  回收对象数、累计时间、返回的 KV 可用字节数和此时 Worker 的进程峰值 RSS。
+  RSS 包含之前的导入与权重加载，不能解读为本阶段增加的内存。
+- `compile_gc.saved` 按默认组减调高阈值组给出各阶段的秒数。首次内存测量包含编译及
+  显式回收。不要将嵌套阶段或两卡并行时间相加。优先检查从导入到就绪和整进程的差值。
+- `compile_gc.ranks` 的内存差值使用调高阈值组减默认组。`compile_gc.workloads`
+  总是按调高阈值组除以默认组复算主指标，每个负载独立检查噪声下限。
+  输出不一致立即停止。即使回收时间减少，也须复核 KV 容量、内存压力和请求指标。
+
 ## 主机 TP2 分片
 
 ### 直接从原始权重生成 CPU 分片
