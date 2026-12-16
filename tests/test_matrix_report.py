@@ -20,7 +20,7 @@ class MatrixFixture(unittest.TestCase):
         self.plans = profile_matrix.scenarios("sample", ["P1", "P2", "D3"], engine)
         save(self.root / "matrix.json", dict(engine=engine, devices="0,1", plans=self.plans))
 
-    def collect(self, index, seconds, *, old=False, commit="clean", graph="default", observed=None):
+    def collect(self, index, seconds, *, old=False, commit="clean", graph="default", observed=None, extra_files=None):
         row = self.plans[index]
         run = self.runs / row["run"]
         run.mkdir()
@@ -50,12 +50,30 @@ class MatrixFixture(unittest.TestCase):
             (run / "profile-rounds.jsonl").write_text(rounds[0])
             save(ref / "inputs.json", evidence_files(ref))
             record["baseline_inputs_sha256"] = digest(ref / "inputs.json")
+        for name, data in (extra_files or {}).items():
+            save(run / name, data)
         save(run / "inputs.json", evidence_files(run))
         save(self.root / (row["case"] + ".json"), dict(record, inputs_sha256=digest(run / "inputs.json")))
         return run
 
 
 class MatrixReport(MatrixFixture):
+    def test_optional_evidence_must_match_the_capture_manifest(self):
+        extras = {"inventory.json": [], "prefill_coverage.json": {"completed_requests": 1}}
+        run = self.collect(0, 1, extra_files=extras)
+        self.assertIsNone(report.build("sample")["cases"]["P1"]["analysis_blocker"])
+        for name in extras:
+            with self.subTest(name=name):
+                (run / name).rename(self.runs / name)
+                with self.assertRaisesRegex(ValueError, name):
+                    report.build("sample")
+                (self.runs / name).rename(run / name)
+        legacy = self.collect(1, 2, old=True)
+        self.assertIsNone(report.build("sample")["cases"]["P2"]["baseline"])
+        save(legacy / "inventory.json", [])
+        with self.assertRaisesRegex(ValueError, "清单缺项"):
+            report.build("sample")
+
     def test_partial_matrix_reads_original_measurements_and_reports_ratios(self):
         self.collect(0, 1)
         self.collect(1, 2)

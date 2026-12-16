@@ -80,12 +80,15 @@ def projection_padding(run, manifest, pairs):
     return {"steps": rows, "padded_rows": extra, "executed_rows": total, "fraction": extra / total}
 
 
-def bound_files(folder, sha, names):
+def bound_files(folder, sha, names, *, optional=()):
     validate_files(folder, {"inputs.json": sha})
     files = lab.read(folder / "inputs.json")
-    if not set(names) <= files.keys():
+    # Legacy captures may omit these files. Once recorded, they must still exist.
+    required = set(names)
+    required.update(name for name in optional if name in files or (folder / name).exists())
+    if not required <= files.keys():
         raise ValueError(f"{folder.name} 证据清单缺项")
-    validate_files(folder, {name: files[name] for name in names})
+    validate_files(folder, {name: files[name] for name in required})
     return files
 
 
@@ -101,8 +104,8 @@ def case_report(root, spec, row):
         files += ["raw/anchors-0.json", "profile.requests.json", "R0.requests.json", "R0.graph.json"]
     elif "baseline_inputs_sha256" in record:
         files += ["profile-rounds.jsonl"]
-    files.extend(name for name in ("inventory.json", "prefill_coverage.json") if (run / name).exists())
-    manifest = bound_files(run, record["inputs_sha256"], files)
+    manifest = bound_files(run, record["inputs_sha256"], files,
+                           optional=("inventory.json", "prefill_coverage.json"))
     plan = lab.read(run / "plan.json")
     workload = {k: v for k, v in row.items() if k not in ("case", "run")}
     if (any(plan.get(k) != v for k, v in workload.items()) or plan["engine"] != spec["engine"]
