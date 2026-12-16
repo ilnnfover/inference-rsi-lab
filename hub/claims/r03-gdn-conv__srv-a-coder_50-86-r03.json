@@ -16,12 +16,12 @@
   "approach": "fuse-decode-conv-state-qkv",
   "workspace": "r03-gdn-conv",
   "devices": "0,1",
-  "status": "active",
+  "status": "released",
   "claimed_at": "2026-12-16T00:53:20.981561+00:00",
-  "updated_at": "2026-12-16T00:53:20.981561+00:00",
+  "updated_at": "2026-12-16T01:10:39.642210+00:00",
   "expires_at": "2026-12-17T00:53:20.981561+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "R03 本机在原生卷积与 CPU 参考的尾部空槽 0 写回发生首差，已停测。候选未执行，无 TP2 结论。见 hub/notes/deadend-gdn-decode-conv-null-slot-r03.json。下次新编号先确定静态图 padding 边界和精确回退。"
 }
