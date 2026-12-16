@@ -40,6 +40,26 @@ def validate_files(root, expected):
             raise ValueError(f"采集输入或证据已变化 {name}")
 
 
+def matching_graphs(reference, *others):
+    """Compare resolved settings across engine processes in separate directories."""
+    expected = None
+    for path in (reference, *others):
+        if path.is_symlink() or not path.is_file():
+            return False
+        graph = json.loads(path.read_text())
+        if not isinstance(graph, dict) or (expected is not None and graph != expected):
+            return False
+        mode = graph.get("cudagraph_mode")
+        sizes = graph.get("cudagraph_capture_sizes")
+        limit = graph.get("max_cudagraph_capture_size")
+        if (not isinstance(mode, str) or not mode or not isinstance(sizes, list)
+                or any(type(n) is not int or n < 1 for n in sizes)
+                or type(limit) is not int or limit < 0):
+            return False
+        expected = graph
+    return True
+
+
 def save(path, data):
     with path.open("x") as f:
         json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)

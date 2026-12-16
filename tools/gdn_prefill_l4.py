@@ -500,6 +500,8 @@ def build(run):
     root = run.parent / ".l4" / run.name
     assert read(root / "captured.json") == {k: digest(root / k / "inputs.json") for k in ARMS}
     p, arms, rec, result, layers, prompt, ref = original(run)
+    for arm in ARMS:
+        l4_capture.check_graph(run, root / arm)
     captures = {arm: capture(root, arm, p, arms[arm], rec, prompt, ref) for arm in ARMS}
 
     def differences(left, right):

@@ -67,13 +67,16 @@ def fixed_args(row, devices, csv, workspace=None):
 def observation(run):
     aligned = lab.read(run / "alignment.json")
     steps = [pair["ranks"]["0"]["anchor"] for pair in aligned["pairs"]]
-    return {
+    result = {
         "matched_steps": aligned["matched_steps"],
         "phase_counts": dict(Counter(s["phase"] for s in steps)),
         "scheduled_batches": sorted({s["batch"] for s in steps}),
         "scheduled_tokens": sorted({s["tokens"] for s in steps}),
         "graph": lab.read(run / "profile.graph.json"),
     }
+    if (run / "prefill_coverage.json").is_file():
+        result["coverage"] = lab.read(run / "prefill_coverage.json")
+    return result
 
 
 def dynamic_observation(run, row):

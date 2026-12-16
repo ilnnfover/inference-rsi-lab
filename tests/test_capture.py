@@ -72,6 +72,62 @@ class Capture(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_capture(plan, ranks)
 
+    def test_prefill_rejects_paired_but_truncated_capture_before_export(self):
+        plan = dict(phase="prefill", batch=32, input_len=1024, profile_rounds=5)
+        out = step(0, 1024, 1024)
+        out.scheduled_new_reqs = [
+            SimpleNamespace(req_id=str(i), prompt_len=1024, num_computed_tokens=0) for i in range(8)
+        ]
+        out.num_scheduled_tokens = {str(i): 1024 for i in range(8)}
+        out.total_num_scheduled_tokens = 8192
+        with tempfile.TemporaryDirectory() as temp, patch.object(lab.subprocess, "run") as launch:
+            run = Path(temp)
+            raw = run / "raw"
+            raw.mkdir()
+            lab.save(run / "plan.json", plan)
+            for rank in ("0", "1"):
+                lab.save(raw / f"anchors-{rank}.json", {"1": scheduler_anchor(out, "full")})
+            with self.assertRaisesRegex(ValueError, "8/160.*8192/163840"):
+                lab.align_profile(run, raw, True, None)
+            launch.assert_not_called()
+            self.assertFalse((run / "alignment.json").exists())
+            self.assertFalse((run / "inputs.json").exists())
+
+    def test_prefill_continues_across_empty_steps_and_checks_each_chunk(self):
+        plan = dict(phase="prefill", batch=1, input_len=8, profile_rounds=5)
+        window = ProfileWindow(plan)
+        for i in range(5):
+            rid = f"request-{i}"
+            for output in (step(0, 3, 8, rid=rid), step(3, 5, rid=rid)):
+                self.assertEqual(window.select(scheduler_anchor(output, "full", window.prompt_lengths)), "record")
+            self.assertEqual(window.select({"batch": 0}), "skip" if i < 4 else "stop")
+        steps = window.anchors
+        ranks = dict.fromkeys(("0", "1"), steps)
+        self.assertEqual(validate_capture(plan, ranks), {
+            "planned_rounds": 5, "completed_rounds": 5, "planned_requests": 5,
+            "completed_requests": 5, "planned_tokens": 40, "captured_tokens": 40,
+        })
+        # Equal token totals can hide a replayed chunk, a gap, or a different request.
+        for changes in ({"kv_lengths": [2]}, {"kv_lengths": [4]}, {"prefill_chunks": [["other", 5]]},
+                        {"tokens": 6}, {"prompt_lengths": [9]}, {"prefill_chunks": []}):
+            with self.subTest(changes=changes), patch.dict(steps["2"], changes), self.assertRaises(ValueError):
+                validate_capture(plan, ranks)
+        with self.assertRaisesRegex(ValueError, "双卡"):
+            validate_capture(plan, {"0": steps, "1": {**steps, "2": dict(steps["2"], tokens=4)}})
+        # L4 captures a single batch, even if the original experiment requested five.
+        first = {"1": steps["1"], "2": steps["2"]}
+        coverage = validate_capture(dict(plan, profile_rounds=1), dict.fromkeys(("0", "1"), first))
+        self.assertEqual(coverage["completed_rounds"], 1)
+
+    def test_multi_token_prefill_stops_before_decode(self):
+        args = ["profile", "multi", "--phase", "prefill", "--output-len", "8"]
+        with patch.object(lab, "dispatch") as dispatch:
+            lab._main(args)
+            self.assertEqual(dispatch.call_args.args[1].profile_rounds, 1)
+            with self.assertRaises(SystemExit):
+                lab._main([*args, "--profile-rounds", "2"])
+            dispatch.assert_called_once()
+
     def test_paired_capture_to_msagent(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

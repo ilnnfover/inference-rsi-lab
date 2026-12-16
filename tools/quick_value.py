@@ -105,6 +105,12 @@ def load_batch(root):
                 or batch["reference"] != "baseline" or batch["order"] != ["R0", *names, "R1"]):
             raise ValueError("共享预筛分组或基线顺序异常")
         groups = [root / name for name in names]
+        if "graph_sha256" in summary:
+            expected = {"baseline/R0.graph.json", "baseline/R1.graph.json"}
+            expected.update(f"{name}/00-0-B1.graph.json" for name in names)
+            if set(summary["graph_sha256"]) != expected:
+                raise ValueError("共享预筛的图配置摘要不完整")
+            lab.validate_files(root, summary["graph_sha256"])
         baseline = root / "baseline"
         controls.append(baseline)
         if batch.get("text_check") or batch.get("compile_cache_check"):
