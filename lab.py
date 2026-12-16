@@ -262,7 +262,7 @@ def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
                 "exit_code": proc.returncode,
                 "process_s": elapsed,
                 "source": str(source),
-                "source_kind": "clean" if is_ref or arm == "profile" else "candidate",
+                "source_kind": "clean" if is_ref or (arm == "profile" and not plan.get("capture_for")) else "candidate",
                 "commit": plan.get("environment", {}).get("commit"),
                 "devices": plan["devices"],
             },
@@ -270,13 +270,13 @@ def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
         proc.check_returncode()
 
 
-def handoff(run, raw, csv_only):
+def align_profile(run, raw, csv_only, engine):
     if raw == run / "raw":
         anchors = {str(i): read(raw / f"anchors-{i}.json") for i in range(2)}
         plan = read(run / "plan.json")
         validate_capture(plan, anchors)
         if len(list(raw.rglob("op_statistic.csv"))) < 2:
-            env = runtime_env(plan, ENGINE)
+            env = runtime_env(plan, engine)
             env.update(plan["baseline"]["env"])
             with (run / "export.log").open("x") as log:
                 subprocess.run(
@@ -296,6 +296,10 @@ def handoff(run, raw, csv_only):
         alignment = read(run / "alignment.json")
         if alignment["status"] != "anchored" or alignment["matched_steps"] != len(anchors["0"]):
             raise ValueError("双卡采集未完整映射到逻辑步")
+
+
+def handoff(run, raw, csv_only):
+    align_profile(run, raw, csv_only, ENGINE)
     analyst.prepare(run, ENGINE)
 
 
@@ -1977,6 +1981,8 @@ def _dispatch_hub(argv):
         _print_json(checkout_baseline(args.version, args.workspace))
     elif args.cmd == "verify-submission":
         ver_cfg = dict(NODE_CFG)
+        if args.agent:
+            ver_cfg["agent_id"] = args.agent
         if args.model_provider:
             ver_cfg["model_provider"] = args.model_provider
         if args.model_name:
