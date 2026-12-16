@@ -1,20 +1,57 @@
 """Pinned upstream inventory, candidate review and single-variable arm construction."""
 
 import hashlib
+import io
 import json
 import re
 import subprocess
+import zipfile
+from functools import lru_cache
 from pathlib import Path
 
 REGISTRY = Path(__file__).resolve().parent / "registry"
 
 
-def read(name):
+def read(name, registry=None):
+    if registry is not None:
+        return json.loads(registry[name + ".json"])
     return json.loads((REGISTRY / (name + ".json")).read_text())
 
 
-def fingerprint():
-    return hashlib.sha256(b"".join(p.read_bytes() for p in sorted(REGISTRY.glob("*.json")))).hexdigest()
+def registry_snapshot():
+    return {p.name: p.read_bytes().decode("utf-8") for p in REGISTRY.glob("*.json")}
+
+
+def fingerprint(files=None):
+    files = registry_snapshot() if files is None else files
+    return hashlib.sha256(b"".join(files[k].encode("utf-8") for k in sorted(files))).hexdigest()
+
+
+@lru_cache(maxsize=16)
+def _historical_registry(expected):
+    """Read committed snapshots without checking out a different revision."""
+    git = ["git", "-C", str(Path(__file__).parent)]
+    revisions = subprocess.check_output([*git, "log", "--format=%H", "--", "registry"]).splitlines()
+    for revision in revisions:
+        data = subprocess.check_output([*git, "archive", "--format=zip", revision, "registry/"])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            files = {Path(p).name: archive.read(p).decode("utf-8") for p in archive.namelist()
+                     if Path(p).parent == Path("registry") and p.endswith(".json")}
+        if fingerprint(files) == expected:
+            return files
+    raise ValueError("本地历史缺少与采集摘要匹配的 registry")
+
+
+def offline_registry(environment):
+    expected = environment.get("registry")
+    if "registry_files" in environment:
+        files = environment["registry_files"]
+        if not isinstance(files, dict) or fingerprint(files) != expected:
+            raise ValueError("registry 快照与采集摘要不一致")
+        return files
+    if expected and expected != fingerprint():
+        return _historical_registry(expected)
+    return None
 
 
 def promotions():
@@ -27,8 +64,8 @@ def promotions():
     return rows
 
 
-def inventory():
-    return [dict(item, source=src) for src in ("upstream", "local", "rejected") for item in read(src)]
+def inventory(registry=None):
+    return [dict(item, source=src) for src in ("upstream", "local", "rejected") for item in read(src, registry)]
 
 
 def audit(engine, host):
@@ -161,12 +198,12 @@ def review(engine, diagnosis, change, phase, *, verification_patch_sha256=None):
     }
 
 
-def switches(flag=None, active=False):
+def switches(flag=None, active=False, *, registry=None):
     # Clear inherited HUST toggles in the runner before applying these settings.
     flags = {flag} if isinstance(flag, str) else set(flag or [])
     config, env = {}, {}
-    enabled = read("baseline")["enabled"]
-    for item in inventory():
+    enabled = read("baseline", registry)["enabled"]
+    for item in inventory(registry):
         if item["source"] == "rejected" or not item["flags"]:
             continue
         if item.get("patch_only") and flags.isdisjoint(item["flags"]):

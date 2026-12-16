@@ -7,11 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import alignment
 import dynamic_workload
 import lab
+import worker
 from tools import profile_matrix as matrix
 
 
@@ -50,6 +51,51 @@ class Matrix(unittest.TestCase):
             execute.assert_not_called()
         self.assertFalse((self.root / ".matrix").exists())
 
+    def test_shared_process_checks_kv_before_switching_to_dynamic(self):
+        engine = SimpleNamespace(reset_prefix_cache=AsyncMock(return_value=False))
+        plan = dict(engine=lab.engine_config(), matrix_workloads=[
+            dict(case="D1", phase="decode"), dict(case="M1", phase="dynamic")])
+        async def measure(engine, folder, arm, row, stats, prefix):
+            stats.update(measurement_s=1, warmup_s=1, rounds=1)
+
+        with (patch.object(worker, "run_workload", side_effect=measure) as fixed,
+              patch.object(dynamic_workload, "run_dynamic", side_effect=measure) as dynamic):
+            timing = dict(measurement_s=0, rounds=0)
+            with self.assertRaisesRegex(RuntimeError, "KV"):
+                asyncio.run(worker.matrix_r0(engine, self.root, "R0", plan, timing))
+            dynamic.assert_not_called()
+            engine.reset_prefix_cache.return_value = True
+            timing = dict(measurement_s=0, rounds=0)
+            asyncio.run(worker.matrix_r0(engine, self.root, "R0", plan, timing))
+            self.assertEqual(timing["warmup_s"], 2)
+            self.assertEqual(fixed.call_args.kwargs["prefix"], "matrix-0:")
+            self.assertEqual(dynamic.call_args.kwargs["prefix"], "matrix-1:")
+            with self.assertRaises(ValueError):
+                asyncio.run(worker.matrix_r0(engine, self.root, "B1", plan, timing))
+
+    def test_retry_archives_partial_exports_and_rejects_changed_capture(self):
+        from tools import matrix_runner
+
+        run = self.root / "retry-P1"
+        run.mkdir()
+        lab.save(run / "plan.json", {})
+        for rank in ("0", "1"):
+            raw = run / "raw" / rank
+            raw.mkdir(parents=True)
+            (raw / "input").write_text(rank)
+        captured = lab.evidence_files(run)
+        for rank in ("0", "1"):
+            (run / "raw" / rank / "partial.csv").write_text(rank)
+        with patch.object(matrix_runner, "check_source"):
+            matrix_runner.restore_capture(self.root, run, captured)
+            self.assertEqual(lab.evidence_files(run), captured)
+            saved, = self.root.glob("interrupted-*")
+            for rank in ("0", "1"):
+                self.assertEqual((saved / run.name / "raw" / rank / "partial.csv").read_text(), rank)
+            (run / "raw/0/input").write_text("changed")
+            with self.assertRaises(ValueError):
+                matrix_runner.restore_capture(self.root, run, captured)
+
     def test_fixed_cases_use_normal_profile_and_isolate_measurements(self):
         def execute(folder, arm, plan, *, source=None):
             self.assertEqual(plan["devices"], "2,3")
@@ -80,15 +126,23 @@ class Matrix(unittest.TestCase):
         with (
             patch.object(lab, "execute", side_effect=execute) as launch,
             patch.object(lab, "_select_workspace") as select,
-            patch.object(lab, "handoff"),
+            patch.object(lab, "handoff", side_effect=[None, RuntimeError("export"), None]),
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab.catalog, "audit", return_value=[]),
             patch.object(lab, "git", return_value=b""),
             patch.object(lab, "reference_source", side_effect=lambda _: contextlib.nullcontext(self.root / "clean")),
         ):
-            matrix.main(["trial", "--cases", "P2", "D6", "--devices", "2,3", "--execute", "--csv",
-                         "--workspace", "ws-trial"])
-            self.assertEqual([c.args[1] for c in launch.call_args_list], ["profile", "R0"] * 2)
+            with self.assertRaisesRegex(RuntimeError, "export"):
+                matrix.main(["trial", "--cases", "P2", "D6", "--devices", "2,3", "--execute", "--csv",
+                             "--workspace", "ws-trial"])
+            self.assertEqual(lab.read(self.root / ".matrix/trial/failures.jsonl")["category"], "analysis")
+            launch.side_effect = RuntimeError("设备不可用")
+            with self.assertRaisesRegex(RuntimeError, "设备"):
+                matrix.main(["trial", "--execute", "--resume"])
+            launch.side_effect = execute
+            matrix.main(["trial", "--execute", "--resume"])
+            self.assertEqual([c.args[1] for c in launch.call_args_list], ["profile", "R0", "profile", "R0", "R0"])
+            self.assertEqual(len(list((self.root / ".matrix/trial").glob("interrupted-*/trial-D6"))), 1)
             select.assert_called_with("ws-trial")
         root = self.root / ".matrix/trial"
         for case in ("P2", "D6"):

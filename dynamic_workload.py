@@ -44,7 +44,7 @@ def summary(rows):
     return result
 
 
-async def run_dynamic(engine, folder, arm, plan, timing):
+async def run_dynamic(engine, folder, arm, plan, timing, prefix=""):
     from vllm import SamplingParams
 
     if arm not in ("profile", "R0"):
@@ -61,7 +61,7 @@ async def run_dynamic(engine, folder, arm, plan, timing):
         params = SamplingParams(temperature=0, max_tokens=budget, ignore_eos=False, detokenize=False)
         start = time.perf_counter()
         first = None
-        async for out in engine.generate({"prompt_token_ids": prompt}, params, ident):
+        async for out in engine.generate({"prompt_token_ids": prompt}, params, prefix + ident):
             if first is None and out.outputs and out.outputs[0].token_ids:
                 first = time.perf_counter()
                 if notify:

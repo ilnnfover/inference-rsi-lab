@@ -10,7 +10,7 @@ import tempfile
 import alignment
 import hub
 import lab
-from evidence import digest, save, validate_files
+from evidence import digest, matching_graphs, save, validate_files
 from tools import operator_replay, profile_matrix as matrix
 
 # These are observations on different workloads, never speedups of a patch.
@@ -99,9 +99,14 @@ def case_report(root, spec, row):
     record = lab.read(root / f"{case}.json")
     if record["run"] != run.name:
         raise ValueError("场景编号与矩阵不一致")
+    if "runner_version" in spec and record["inputs_sha256"] != lab.read(root / "progress" / case / "ready.json"):
+        raise ValueError("采集摘要与恢复记录不一致")
     files = ["plan.json", "profile.graph.json", "alignment.json", "profile.json"]
+    shared = spec.get("reuse_r0", False)
     if dynamic:
-        files += ["raw/anchors-0.json", "profile.requests.json", "R0.requests.json", "R0.graph.json"]
+        files += ["raw/anchors-0.json", "profile.requests.json"]
+        if not shared:
+            files += ["R0.requests.json", "R0.graph.json"]
     elif "baseline_inputs_sha256" in record:
         files += ["profile-rounds.jsonl"]
     manifest = bound_files(run, record["inputs_sha256"], files,
@@ -115,7 +120,26 @@ def case_report(root, spec, row):
     pairs = aligned["pairs"]
     if not pairs or aligned["status"] != "anchored" or len(pairs) != aligned["matched_steps"]:
         raise ValueError(f"{case} 缺少完整双卡对齐")
-    if dynamic:
+    if shared:
+        ref = root / "baseline/shared"
+        index = spec["plans"].index(row)
+        if record.get("r0_index") != index:
+            raise ValueError("共享 R0 场景顺序不符")
+        name = "R0.requests.json" if dynamic else "R0.jsonl"
+        sha = record["baseline_inputs_sha256"]
+        bound_files(ref, sha, ["plan.json", "profile.graph.json", "R0.graph.json", f"{index}/{name}",
+                               "R0.command.json", "R0.timing.json", "R0.settings.json"])
+        if sha != lab.read(root / "progress/shared-r0.json") or not matching_graphs(
+                run / "profile.graph.json", ref / "profile.graph.json", ref / "R0.graph.json"):
+            raise ValueError("共享 R0 证据或图配置不一致")
+        from tools.matrix_runner import run_path, shared_plan
+        plans = [lab.read(run_path(root, r) / "plan.json") for r in spec["plans"]]
+        if lab.read(ref / "plan.json") != shared_plan(spec["plans"], plans):
+            raise ValueError("共享 R0 与采集计划不一致")
+        target = ref / str(index)
+        result = matrix.dynamic_observation(run, row, target) if dynamic else matrix.fixed_observation(run, target, plan)
+        result.update(r0_index=index, baseline_inputs_sha256=sha)
+    elif dynamic:
         ref = run
         result = matrix.dynamic_observation(run, row)
     elif "baseline_inputs_sha256" in record:
@@ -191,6 +215,8 @@ def build(prefix):
         raise ValueError("矩阵编号无效")
     root = lab.RUNS / ".matrix" / prefix
     spec = lab.read(root / "matrix.json")
+    if "runner_version" in spec:
+        validate_files(root, {"matrix.json": lab.read(root / "matrix.sha256.json")})
     plans = matrix.scenarios(prefix, [row["case"] for row in spec["plans"]], spec["engine"])
     if plans != spec["plans"]:
         raise ValueError("场景规格或目录与矩阵不一致")
@@ -208,6 +234,7 @@ def build(prefix):
         raise ValueError("场景间采集环境、基线或图档位不一致，禁止混合比较")
     return {
         "prefix": prefix, "matrix_sha256": digest(root / "matrix.json"),
+        "reuse_r0": spec.get("reuse_r0", False),
         "environment_sha256": identities.pop(), "scope": "in_process_diagnostic",
         "acceptance_passed": None, "missing_cases": missing, "cases": cases,
         "comparisons": contrasts(cases),
@@ -226,6 +253,8 @@ def markdown(report):
         "|场景|请求数|输入吞吐|输出吞吐|TTFT|TPOT（有效数）|E2E|采集与 R0 输出差异数|",
         "|---|---:|---:|---:|---|---|---|---:|",
     ]
+    if report.get("reuse_r0"):
+        lines.insert(3, "全部场景顺序复用一个 R0 引擎。每场景重新预热，可能存在缓存及执行顺序影响。")
     for name, case in report["cases"].items():
         b = case["baseline"]
         if not b:

@@ -24,6 +24,30 @@ def arm(path, seconds, token=1):
                               for i in range(3)))
 
 
+class RegistryTests(unittest.TestCase):
+    def test_offline_registry_does_not_replace_live_switches(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        files = lab.catalog.registry_snapshot()
+        enabled = lab.catalog.switches("qwen35_replay_test", True)
+        base = lab.catalog.switches()
+        write(root / "arms.json", dict(reference=base, B1=enabled))
+        write(root / "00-0-B1.settings.json", enabled)
+        live = root / "registry"
+        shutil.copytree(lab.catalog.REGISTRY, live)
+        write(live / "local.json", [dict(id="new", flags=["qwen35_new_switch"])])
+        env = dict(registry_files=files, registry=lab.catalog.fingerprint(files))
+        with patch.object(lab.catalog, "REGISTRY", live):
+            value.check_switches(root, "qwen35_replay_test", base, offline_env=env)
+            with self.assertRaises(ValueError):
+                value.check_switches(root, "qwen35_replay_test", base)
+            with patch.object(lab.catalog, "_historical_registry", return_value=files) as lookup:
+                value.check_switches(root, "qwen35_replay_test", base, offline_env=dict(registry=env["registry"]))
+                lookup.assert_called_once_with(env["registry"])
+            files["baseline.json"] += " "
+            with self.assertRaisesRegex(ValueError, "摘要"):
+                value.check_switches(root, "qwen35_replay_test", base, offline_env=env)
+
+
 class BatchTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

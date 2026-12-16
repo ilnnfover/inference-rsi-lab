@@ -4,17 +4,14 @@ import argparse
 from collections import Counter
 import json
 import math
-import os
-from pathlib import Path
 import re
-import shutil
 import statistics
 
 import alignment
 import dynamic_workload
 import lab
 import node
-from evidence import batch_timing, digest, evidence_files, positive, save, validate_files, validate_timing_format
+from evidence import batch_timing, digest, positive, save, validate_files, validate_timing_format
 
 
 # (batch, prompt tokens); no automatic down-sizing when a device cannot fit the workload.
@@ -138,39 +135,10 @@ def fixed_observation(run, reference, plan):
     return result
 
 
-def fixed_baseline(root, run):
-    # A later verify owns the R0 filenames in the original run.
-    plan = lab.read(run / "plan.json")
-    inputs = lab.read(run / "inputs.json")
-    frozen = {k: inputs[k] for k in ("plan.json", "profile.graph.json", "profile-rounds.jsonl", "alignment.json")}
-    validate_files(run, frozen)
-    ref = root / "baseline" / run.name
-    lab._create_run(ref)
-    for name in ("plan.json", "profile.graph.json"):
-        shutil.copyfile(run / name, ref / name)
-    owner = dict(plan["node"], scope="experiment", stage="matrix_baseline", run=run.name)
-    with node.acquire_devices(lab._parse_tp2_devices(plan["devices"]), owner, lab.NODE_CFG["locks_dir"]):
-        def check():
-            validate_files(run, frozen)
-            validate_files(ref, {name: frozen[name] for name in ("plan.json", "profile.graph.json")})
-            if lab.git(lab.ENGINE, "status", "--porcelain").strip() or lab.snapshot(plan) != plan["environment"]:
-                raise ValueError("矩阵基线要求干净源码和相同采集环境")
-
-        check()
-        with lab.reference_source(plan) as source:
-            lab.execute(ref, "R0", plan, source=source)
-        check()
-    validate_files(ref, {"R0.graph.json": frozen["profile.graph.json"]})
-    result = fixed_observation(run, ref, plan)
-    save(ref / "inputs.json", evidence_files(ref))
-    result["baseline_inputs_sha256"] = digest(ref / "inputs.json")
-    return result
-
-
-def dynamic_observation(run, row):
+def dynamic_observation(run, row, reference=None):
     result = observation(run)
     profile = lab.read(run / "profile.requests.json")
-    baseline = lab.read(run / "R0.requests.json")
+    baseline = lab.read((reference or run) / "R0.requests.json")
     mismatches = []
     for req, a, b in zip(row["requests"], profile, baseline, strict=True):
         if not (req.items() <= a.items() and req.items() <= b.items()):
@@ -197,7 +165,7 @@ def dynamic_observation(run, row):
     return result
 
 
-def dynamic_case(run, row, engine, devices, csv, workspace=None):
+def dynamic_capture(run, row, engine, devices, workspace=None, *, reuse_r0=False):
     lab._create_run(run)
     with lab.record_failure(run, "dynamic_profile"):
         if workspace:
@@ -224,31 +192,32 @@ def dynamic_case(run, row, engine, devices, csv, workspace=None):
             alignment.validate_capture(plan, anchors)
             frozen["profile.graph.json"] = digest(run / "profile.graph.json")
             check()
-            # Never report request latency from the instrumented engine.
-            with lab.reference_source(plan) as source:
-                lab.execute(run, "R0", plan, source=source)
-            check()
-        lab.align_profile(run, run / "raw", csv, lab.ENGINE)
-        result = dynamic_observation(run, row)
-        save(run / "summary.json", result)
-        save(run / "inputs.json", evidence_files(run))
-        return result
+            if not reuse_r0:
+                with lab.reference_source(plan) as source:
+                    lab.execute(run, "R0", plan, source=source)
+                check()
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix")
-    parser.add_argument("--cases", nargs="+", choices=[*FIXED, *DYNAMIC], default=[*FIXED, *DYNAMIC])
-    parser.add_argument("--devices", default=os.getenv("ASCEND_RT_VISIBLE_DEVICES", "0,1"))
+    parser.add_argument("--cases", nargs="+", choices=[*FIXED, *DYNAMIC], default=None)
+    parser.add_argument("--devices", default=None)
     parser.add_argument("--workspace")
     parser.add_argument("--csv", action="store_true", help="跳过 MCP")
     parser.add_argument("--execute", action="store_true", help="执行采集，默认只预览")
+    parser.add_argument("--reuse-r0", action="store_true", help="采集各场景后用一个干净的 R0 顺序计时")
+    parser.add_argument("--resume", action="store_true", help="按原矩阵和已校验证据恢复，执行仍需 --execute")
     args = parser.parse_args(argv)
-    engine = lab.engine_config()
-    plans = scenarios(args.prefix, args.cases, engine)
+    from tools import matrix_runner
+
+    spec = matrix_runner.specification(args)
+    plans = spec["plans"]
     if not args.execute:
         for row in plans:
             preview = dict(row)
+            if spec["reuse_r0"]:
+                preview.update(reuse_r0=True, planned_engine_starts=len(plans) + 1)
             if "requests" in preview:
                 requests = preview.pop("requests")
                 preview.update(request_count=len(requests), lengths=sorted({r["input_len"] for r in requests}),
@@ -256,27 +225,7 @@ def main(argv=None):
             print(json.dumps(preview))
         return
 
-    lab._parse_tp2_devices(args.devices)
-    root = lab.RUNS / ".matrix" / args.prefix
-    paths = [(root if row["case"] in DYNAMIC else lab.RUNS) / row["run"] for row in plans]
-    for path in [root, *paths]:
-        if path.exists():
-            raise ValueError(f"编号已存在，请更换前缀 {path}")
-    root.mkdir(parents=True)
-    save(root / "matrix.json", dict(engine=engine, plans=plans, devices=args.devices,
-                                    workspace=args.workspace, runner_sha256=digest(Path(__file__))))
-    for row, run in zip(plans, paths, strict=True):
-        print(row["case"], run, flush=True)
-        with lab.record_failure(root, row["case"]):
-            if lab.engine_config() != engine:
-                raise ValueError("矩阵运行期间引擎配置变化")
-            if row["case"] in DYNAMIC:
-                result = dynamic_case(run, row, engine, args.devices, args.csv, args.workspace)
-            else:
-                lab._main(fixed_args(row, args.devices, args.csv, args.workspace))
-                result = fixed_baseline(root, run)
-            save(root / (row["case"] + ".json"), dict(result, run=row["run"],
-                 inputs_sha256=digest(run / "inputs.json"), acceptance_passed=None))
+    matrix_runner.execute(args.prefix, spec, resume=args.resume)
 
 
 if __name__ == "__main__":

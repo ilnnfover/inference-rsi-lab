@@ -61,9 +61,12 @@ def check_submission(sub, wl, plan):
         raise ValueError("Quick 提交、补丁或负载不匹配")
 
 
-def check_switches(root, flag, baseline):
+def check_switches(root, flag, baseline, *, offline_env=None):
     arms = lab.read(root / "arms.json")
-    enabled = lab.catalog.switches(flag, True)
+    registry = lab.catalog.offline_registry(offline_env) if offline_env else None
+    if registry is not None and baseline != lab.catalog.switches(registry=registry):
+        raise ValueError("Quick 基线与原始 registry 不匹配")
+    enabled = lab.catalog.switches(flag, True, registry=registry)
     if (arms["reference"] != baseline or arms["B1"] != enabled
             or lab.read(root / "00-0-B1.settings.json") != enabled):
         raise ValueError("Quick 开关不匹配")
@@ -78,7 +81,7 @@ def load_pair(root, sid):
         raise ValueError("需要完整的单负载 Quick 对照")
     lab._parse_tp2_devices(plan["devices"])
     sub, _ = lab.hub.load_submission(sid)
-    check_switches(root, sub["flag"], plan["baseline"])
+    check_switches(root, sub["flag"], plan["baseline"], offline_env=plan["environment"])
     check_submission(sub, plan, dict(plan, flag=sub["flag"], patch_sha256=lab.digest(root / "candidate.patch")))
     billing = cost(root, dict(summary, engine_starts=2), [root], plan["devices"])
     pair = quick.compare_files(root / "R0.jsonl", root / "00-0-B1.jsonl", plan)
@@ -134,7 +137,7 @@ def load_batch(root):
                 or env != dict(base["environment"], source=env["source"])):
             raise ValueError("候选与基线的配置、环境或启动顺序不一致")
         lab.validate_files(folder, {"candidate.patch": plan["patch_sha256"]})
-        check_switches(folder, plan["flag"], plan["baseline"])
+        check_switches(folder, plan["flag"], plan["baseline"], offline_env=env)
         for i, wl in enumerate(plan["screen_workloads"]):
             if refs is not None:
                 ref = refs[lab.hub.workload_sha256(wl)]

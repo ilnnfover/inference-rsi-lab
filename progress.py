@@ -20,6 +20,22 @@ def _read(path):
     return data
 
 
+def failure_category(error, stage):
+    """Advisory only. Never turn a failed execution into a measured verdict."""
+    message = str(error).lower()
+    if isinstance(error, KeyboardInterrupt):
+        return "interrupted"
+    if any(x in message for x in ("数值", "token", "输出", "nan", "nonfinite")):
+        return "numerical"
+    if any(x in message for x in ("证据", "清单", "摘要", "不一致", "变化")):
+        return "integrity"
+    if isinstance(error, OSError) or any(x in message for x in ("环境", "设备", "oom", "hbm", "锁", "npu 不可用")):
+        return "environment"
+    if stage in ("analysis", "publish"):
+        return "analysis"
+    return "execution"
+
+
 def _last_error(run):
     path = run / "failures.jsonl"
     last = {}
@@ -128,7 +144,10 @@ def _next(run, locks_dir, verifications):
         result = _read(run / "result.json")
         verdict = result["verdict"]
         if verdict != "review_signal":
-            return step("done", f"已判定 {verdict}，可生成本地复盘草稿", ["learn", run.name, "--draft"])
+            item = step("done", f"已判定 {verdict}，可生成本地复盘草稿", ["learn", run.name, "--draft"])
+            item["category"] = "numerical" if result.get("mismatches") or verdict in (
+                "reject_tokens", "patch_tokens", "unstable_reference", "unstable_baseline") else "performance"
+            return item
         record = verifications.get((plan.get("verification_of"), run.name), {})
         if record and record["manifest_sha256"] != digest(run / "manifest.json"):
             return step("inspect", "复验记录与本地证据不一致")
@@ -193,7 +212,12 @@ def next_runs(root, name, locks_dir, records):
         if not any((run / f).is_file() for f in ("plan.json", "ask-msagent.md", "failures.jsonl")):
             continue
         try:
-            rows.append(_next(run, locks_dir, verifications))
+            item = _next(run, locks_dir, verifications)
+            if item["stage"] in ("retry", "interrupted", "inspect"):
+                category = _last_error(run).get("category")
+                if category:
+                    item["category"] = category
+            rows.append(item)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             rows.append({"run": run.name, "stage": "inspect", "reason": str(exc),
                          "needs_npu": False, "command": None})
