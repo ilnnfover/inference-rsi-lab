@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "note_id": "opt01-d4-d5-decode-scaling",
+  "kind": "bottleneck",
+  "phase": "decode",
+  "target": "vllm_ascend/ops/vocab_parallel_embedding.py",
+  "task_id": "",
+  "run_id": "opt01-D5",
+  "title": "D5 词表 AllGather 传输 31.78 MB，B32 的试验结果无法覆盖 B128",
+  "body": "Qwen3.5-35B-A3B，910B2 TP2 BF16，43243052 / f18cf803。D4 为 32×1024→128，D5 为 128×512→128。各 32 个连续步、每卡恰有一次 MatMulV2([N,2048],[124160,2048]) 后相邻的 AllGather 和 [2,N,124160] 转置。实测 D4 每卡 HCCS 传输 7.95 MB、两卡通信中位数 435/440 μs，D5 为 31.78 MB、1696/1700 μs，D5 的 HCCS 传输中位数约 1633 μs。已有 task-opp-decode-reduce-sample-lmhead 的旧记录只覆盖 32×1024→64 且中断。只有在确认贪心、无词表补齐及映射一致、并列最大值规则、logits 消费者与图回退后，才适合用 D5 预筛。两场景的并发和输入长度同时变化，不能由比例推断节省量。另测 GMM1 的 aic_mte2_ratio 中位数约 0.83/0.91，但未采 group_list，不能确认活跃专家数变化。",
+  "tags": [
+    "allgather",
+    "decode",
+    "gmm",
+    "logits",
+    "opt01"
+  ],
+  "evidence_refs": [
+    "report_sha256=3926d6f89ffa10083776f1ac6e938837a79d8ca94cb38f8c41f9e6e805666980",
+    "discovery_sha256=7bcf778451988eb3a093077e4b0e2a312eebdbf40ea73472be7a10f0deb4643e",
+    "opt01-D4-lmhead.json#sha256=c109debca8eabb2cffdd7ed8a5f20e73708d678e4f7c3e62ce9fc1b841750b27",
+    "opt01-D5-lmhead.json#sha256=40022ab9ebf9d9efe2f0c715dca7763d5c804a1b8f1bee8a373603907a9fac5a",
+    "gmm_counters.json#sha256=a52a9c067a21e178e148d2ba2272c41047ea0613a0aebf341c1d7d85862873c0"
+  ],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-16T14:47:24.376668+00:00"
+}

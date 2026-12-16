@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "note_id": "opt01-p2-last-allreduce",
+  "kind": "bottleneck",
+  "phase": "prefill",
+  "target": "vllm_ascend/distributed/device_communicators/npu_communicator.py",
+  "task_id": "",
+  "run_id": "opt01-P2",
+  "title": "P2 最慢步的额外时间集中在第 81 次 AllReduce 及对端 Add 下发之前",
+  "body": "Qwen3.5-35B-A3B，910B2 TP2 BF16，43243052 / f18cf803。P2 为 5 轮 32×1024→1，双卡对齐 20 步，每步 8192 token。msAgent 提出到达偏差假设后，按卡用 kernel_details.csv、communication.json 与 TASK/CANN_API 关联复查。第 12 步卡 0 最后一次 AllReduce 为 18.712 ms，其余 19 步同序号中位数 1.848 ms，HCCS 传输 1.759 ms 与平时 1.760 ms 接近。卡 1 该次通信前同流 Mul 结束至 Add 开始间隔 16.208 ms，其中 16.070 ms 发生在匹配的 Add launch API 开始前，常态两核间隔 0.02 μs。符合到达偏差假设，缺跨卡校时，单次异常不可解释成稳定收益。各轮首步也有约 4–5 ms 额外空闲。复查主机提交线程和批次边界，先排除采集干扰，再评估通信策略。",
+  "tags": [
+    "allreduce",
+    "collective",
+    "launch",
+    "opt01",
+    "prefill"
+  ],
+  "evidence_refs": [
+    "report_sha256=3926d6f89ffa10083776f1ac6e938837a79d8ca94cb38f8c41f9e6e805666980",
+    "discovery_sha256=7bcf778451988eb3a093077e4b0e2a312eebdbf40ea73472be7a10f0deb4643e",
+    "opt01-P2-late-AR.json#sha256=0d454f44c2ed5b1418e4ba99e0e5d4da26148cbdf34da8a3525bff46c3dc988c",
+    "opt01-P2-segments.json#sha256=f9ea9bfd061d987ba70418e26c988d9dfe34ef0f8b9b1cb74ff3f88e4129e7c4"
+  ],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-16T14:47:23.917125+00:00"
+}
