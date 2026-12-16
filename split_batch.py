@@ -639,6 +639,8 @@ def add_parser(sub):
             parser.add_argument("--rank-dir", type=Path, help="逐卡文件基目录，默认实验目录")
             if group is commands:
                 parser.add_argument("--host-pr", type=int, help="联网核对并关联宿主 PR 编号")
+            else:
+                parser.add_argument("--signoff", help="明确以当前 GitHub 数字 ID+用户名的公开 noreply 地址签署提交")
             if action == "accept":
                 parser.add_argument("--venv", type=Path, required=True, help="Split-Batch 独立测试虚拟环境")
                 parser.add_argument("--serving-run", type=Path, help="可选，复核已有的正式服务采集目录")
@@ -658,7 +660,7 @@ def dispatch(args, config, runs, validate_result, engine):
     if args.cmd == "host":
         run = runs / node.sanitize_id(args.run)
         record = research_record(run, validate_result, args.rank_dir)
-        return delivery.deliver(engine, run, record, CACHE, args.action, confirm)
+        return delivery.deliver(engine, run, record, CACHE, args.action, confirm, signoff=args.signoff)
     if config.get("local_parent") and getattr(args, "host_pr", None) is not None:
         raise ValueError("本机父工作区不关联公开宿主 PR")
     root, commit = checkout(config, sync=args.action == "sync")
