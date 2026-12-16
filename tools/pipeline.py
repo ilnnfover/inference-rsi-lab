@@ -1,8 +1,9 @@
 """Local development pipeline. Screening never produces a submission or a formal verdict."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -13,7 +14,7 @@ import lab
 import node
 from evidence import digest, evidence_files, matching_graphs, save, validate_files
 from tools import operator_replay as replay, pipeline_matrix as matrix
-from tools import quick_submissions as quick, quick_value
+from tools import quick_graphs, quick_submissions as quick, quick_value
 
 B1 = "00-0-B1"
 
@@ -229,8 +230,12 @@ def screen(batch):
     folder, sequence = _register_attempt(root, names)
     batch = dict(batch, attempt=sequence)
     print(folder, flush=True)
-    with lab.record_failure(folder, "pipeline-screen"):
+    with lab.record_failure(folder, "pipeline-screen"), ExitStack() as stack:
         save(folder / "runs.json", names)
+        for entry in entries:
+            if entry["workspace"]:
+                engine = node.workspace_engine(entry["workspace"], lab.NODE_CFG)
+                stack.enter_context(node.workspace_guard(engine, lab.NODE_CFG))
         groups = [prepare_local(folder / f"candidate-{i}", entry, batch, folder.name)
                   for i, entry in enumerate(entries)]
         if len({(g.plan["flag"], g.plan["patch_sha256"]) for g in groups}) != len(groups):
@@ -442,6 +447,82 @@ def verify(name, trial=None, *, audit=False):
         return lab.validate_result(run)
 
 
+def _confirmation_row(root, sid, devices):
+    """Recompute the specified submission only after validating its whole Quick batch."""
+    if not (root / "quick.json").is_file():
+        raise ValueError("请指定已完成的提交预筛批次目录")
+    frozen = evidence_files(root)
+    batch = quick_value.load_batch(root)
+    summary = lab.read(root / "quick.json")
+    shared = summary.get("shared_baseline", False)
+    plan = lab.read((root / "baseline" if shared else root) / "plan.json")
+    rows = [row for row in batch["rows"] if row["submission_id"] == sid]
+    if len(rows) != 1:
+        raise ValueError(f"预筛批次 {root.name} 未包含提交 {sid}")
+    row = rows[0]
+    saved = next(w for w in summary["workloads"] if w["submission_id"] == sid)
+    if saved["next"] != row["next"] or saved["gain_vs_R0"] != row["gain"]:
+        raise ValueError("预筛摘要与逐请求复算结果不一致")
+
+    # Reconstruct only supported Quick overrides. Never forward them to the formal run.
+    engine = lab.engine_config()
+    if summary.get("text_only"):
+        engine["language_model_only"] = True
+    if summary.get("safetensors_load_strategy") == "lazy":
+        engine["safetensors_load_strategy"] = "lazy"
+    if "compact_graphs" in plan:
+        validate_files(Path(quick.__file__).parent, plan["compact_graphs"])
+        engine = quick_graphs.compact_engine(engine, plan["screen_workloads"])
+    if summary.get("tp2_shards", {}).get("used"):
+        quick_value.check_tp2_pair(root, plan, summary)
+        engine["worker_cls"] = plan["engine"]["worker_cls"]
+    if (plan["devices"] != devices or plan["engine"] != engine or plan["baseline"] != catalog.switches()
+            or plan.get("screen_script_sha256") != digest(Path(quick.__file__))
+            or plan.get("runtime_env_sha256") != digest(Path(lab.NODE_CFG["runtime_env"]))):
+        raise ValueError("预筛设备、引擎、基线或脚本与当前配置不一致")
+    # The temporary checkout was removed after screening. Everything else must still match.
+    current = lab.snapshot(plan)
+    if current != dict(plan["environment"], source=current["source"]):
+        raise ValueError("预筛环境已变化，请重新预筛")
+    for path in root.rglob("*.command.json"):
+        command = lab.read(path)
+        kind = "candidate" if path.name == f"{B1}.command.json" else "clean"
+        if command.get("source_kind") != kind or command.get("commit") != current["commit"]:
+            raise ValueError(f"预筛源码或基线提交不匹配 {path.name}")
+    if not shared and not matching_graphs(root / "R0.graph.json", root / f"{B1}.graph.json"):
+        row = dict(row, next="incomparable_graph", gain=None)
+    validate_files(root, frozen)
+    return dict(row, trial=root.name, batch_id=batch["batch_id"], batch_starts=batch["starts"],
+                batch_card_minutes=batch["card_minutes"])
+
+
+def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
+    """Decide before creating a lease, run, workspace or device reservation."""
+    lab._parse_tp2_devices(devices)
+    sub, _, task, _, workload, *_ = lab._preflight_verification(sid, run_name=run_name)
+    evidence = hub.evaluate_submission(sub, hub.list_verifications(sid), task)
+    rows = [_confirmation_row(path.resolve(), sid, devices) for path in batches]
+    if not rows or len({row["batch_id"] for row in rows}) != len(rows):
+        raise ValueError("请提供非空且启动记录不重复的预筛批次")
+    # A single positive observation keeps the candidate in contention. Never average
+    # different launches or use a higher screening floor to hide a smaller formal target.
+    if evidence["failures"] or any(row["next"] != "needs_full_verify" for row in rows):
+        action = "blocked"
+    elif all(row["gain"] <= min(row["noise_floor"], workload["noise_floor"]) + 1e-12 for row in rows):
+        action = "defer"
+    else:
+        action = "confirm"
+    starts = len(lab.schedule(workload["blocks"]))
+    admitted = action == "confirm" or (audit and action == "defer")
+    return {
+        "scope": "confirmation_plan", "acceptance_passed": None, "submission_id": sid, "devices": devices,
+        "flag": sub["flag"], "patch_sha256": sub["patch_sha256"], "formal_workload": workload,
+        "screen_workload_sha256": sub["workload_sha256"], "observations": rows,
+        "failures": evidence["failures"], "recommendation": action, "audit": audit,
+        "formal_starts": starts, "planned_starts": starts if admitted else 0,
+    }
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="lab.py pipeline", description="研发候选分级验证")
     stages = parser.add_subparsers(dest="stage", required=True)
@@ -465,14 +546,39 @@ def main(argv):
     cmd.add_argument("--run")
     cmd.add_argument("--workspace")
     cmd.add_argument("--keep-workspace", action="store_true", help="保留复验工作区供 L4 归因")
+    cmd.add_argument("--quick-batch", type=Path, action="append", help="复算本机提交预筛目录，可重复指定")
+    cmd.add_argument("--audit", action="store_true", help="抽检预筛建议暂缓的提交，仍须完整复验")
     lease = cmd.add_mutually_exclusive_group(required=True)
+    lease.add_argument("--preview", action="store_true", help="只读复算预筛并预览正式复验启动预算")
     lease.add_argument("--claim", action="store_true", help="通过 Git 认领复验")
     lease.add_argument("--local-only", action="store_true", help="离线复验，手动同步")
     args = parser.parse_args(argv)
     if args.stage == "confirm":
         if lab.NODE_CFG.get("local_parent") and args.claim:
             raise ValueError("本机父工作区仅支持 --local-only")
-        return lab._dispatch_hub(["verify-submission", *argv[1:]])
+        if not args.quick_batch:
+            if args.preview or args.audit:
+                parser.error("--preview 和 --audit 需要指定 --quick-batch")
+            return lab._dispatch_hub(["verify-submission", *argv[1:]])
+        devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
+        with workspace(args.workspace):
+            plan = confirmation_plan(args.submission_id, args.quick_batch, devices,
+                                     run_name=args.run, audit=args.audit)
+        if args.preview:
+            return lab._print_json(plan)
+        if plan["recommendation"] == "blocked":
+            raise ValueError("预筛不可比或已有失败证据，请用 --preview 排查")
+        if not plan["planned_starts"]:
+            raise ValueError("预筛收益未超过噪声下限，暂缓正式复验，抽检请加 --audit")
+        command = ["verify-submission", args.submission_id, "--claim" if args.claim else "--local-only",
+                   "--devices", devices]
+        if args.run:
+            command.extend(["--run", args.run])
+        if args.workspace:
+            command.extend(["--workspace", args.workspace])
+        if args.keep_workspace:
+            command.append("--keep-workspace")
+        return lab._dispatch_hub(command)
     if args.stage in ("plan", "screen"):
         batch = plan_batch(args.runs, cases=args.cases, limit=args.limit,
                            fast_start=args.fast_start, skip_replay=args.skip_replay)
