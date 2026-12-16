@@ -67,6 +67,8 @@ class ArmSet:
         return self.plan["screen_workloads"]
 
     def check(self):
+        if "early_spawn" in self.plan:
+            lab.validate_files(Path(__file__).parent, self.plan["early_spawn"])
         if "compact_graphs" in self.plan:
             lab.validate_files(Path(__file__).parent, self.plan["compact_graphs"])
         if (
@@ -117,6 +119,8 @@ def prepare(folder, common, engine, subs, path, shared):
     switches = lab.catalog.switches(flag, True)
     if plan.get("reuse_model_info"):
         plan["reuse_model_info"] = can_reuse_model_info(engine, plan["baseline"], switches)
+    if plan.get("early_spawn") and not plan.get("reuse_model_info"):
+        raise ValueError("--early-spawn 需要环境开关不变且可复用模型描述的补丁")
     (folder / "candidate.patch").write_bytes(patch)
     lab.save(folder / "plan.json", plan)
     lab.save(folder / "arms.json", {"reference": plan["baseline"], "B1": switches})
@@ -179,7 +183,10 @@ def results(folder, plan, references=None):
         elif not matched:
             row["next"] = "incomparable_order"
         else:
-            row.update(gain_vs_R0=lab.gain(key, pair["median"][key]), next="needs_full_verify")
+            # Only the candidate changed how its workers started. Keep the
+            # directional signal, but don't use it to admit or defer confirmation.
+            action = "recheck_standard_spawn" if "early_spawn" in plan else "needs_full_verify"
+            row.update(gain_vs_R0=lab.gain(key, pair["median"][key]), next=action)
         prefix_matched = matched and completed
         rows.append(row)
     return rows
@@ -199,7 +206,18 @@ def compare_control(control, baseline, variant):
     return {"workloads": rows, "costs": costs, "tokens_match": all(not r["mismatches"] for r in rows)}
 
 
-def measure(folder, groups, baseline, control, clean, shared, pair=None):
+def spawn_status(folder):
+    from tools import spawn_entry, startup
+
+    log = folder / "00-0-B1.log"
+    lines = startup.ANSI.sub("", log.read_text(errors="replace")).splitlines()
+    used = sorted(line.split()[-1] for line in lines if "RSI spawn prepared " in line)
+    fallback = any("RSI spawn fallback " in line for line in lines)
+    complete = not fallback and used == sorted(spawn_entry.TARGETS)
+    return {"prepared": used, "fallback": fallback, "complete": complete, "log_sha256": lab.digest(log)}
+
+
+def measure(folder, groups, baseline, control, clean, shared, pair=None, *, spawn_dir=None):
     """All plans are frozen before locking. Bind each new result before the next launch."""
     frozen = lab.evidence_files(folder)
 
@@ -214,7 +232,8 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None):
         print(f"{lab.now()} {trial.folder.name} {arm}", flush=True)
         with pair.launch(trial, arm) if pair is not None else nullcontext():
             lab.execute(trial.folder, arm, trial.plan, source=clean if is_ref else None,
-                        engine=groups[0].engine if is_ref else trial.engine)
+                        engine=groups[0].engine if is_ref else trial.engine,
+                        **({"spawn_dir": spawn_dir} if spawn_dir is not None else {}))
         trial.check()
         lab.validate_files(folder, frozen)
         if "compact_graphs" in trial.plan:
@@ -273,13 +292,15 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None):
     return rows, wall, graphs
 
 
-def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reuse_model_info=False,
+def screen(ids, devices, *, shared=False, early_spawn=False, text_only=False, check_text=False, reuse_model_info=False,
            compile_cache=None, lazy_weights=False, fast_start=False, tp2_reference=None, compact_graphs=False):
     started = time.monotonic()
     if compact_graphs and (not fast_start or tp2_reference is not None):
         raise ValueError("--compact-graphs 仅用于 --fast-start，不能与 --tp2-reference 组合")
     if tp2_reference is not None and (shared or not fast_start):
         raise ValueError("--tp2-reference 仅用于单补丁 --fast-start")
+    if early_spawn and (shared or not fast_start or tp2_reference is not None):
+        raise ValueError("--early-spawn 仅用于单补丁 --fast-start，不能与 --tp2-reference 组合")
     if fast_start:
         if check_text or compile_cache == "check":
             raise ValueError("--fast-start 不能与单项启动对照混用")
@@ -311,6 +332,9 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         "screen_script_sha256": lab.digest(Path(__file__)),
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
     }
+    if early_spawn:
+        common["early_spawn"] = {name: lab.digest(Path(__file__).with_name(name))
+                                 for name in ("spawn_entry.py", "early_spawn.py", "import_workers.py")}
     if compact_graphs:
         workloads = [s["workload"] for subs, _ in batches for s in subs]
         common["engine"] = quick_graphs.compact_engine(common["engine"], workloads)
@@ -363,8 +387,14 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         owner = dict(common["node"], run=folder.name, sweep=folder.name, stage="quick-submissions", scope="experiment")
         with lab.node.acquire_devices(device_ids, owner, cfg["locks_dir"]):
             start = time.monotonic()
-            with pair if pair is not None else nullcontext():
-                rows, wall, graphs = measure(folder, groups, baseline, control, clean, shared, pair)
+            # Only this pair can supply settings for speculative imports.
+            # Never load a previous trial's environment or persist it in evidence.
+            with (
+                pair if pair is not None else nullcontext(),
+                tempfile.TemporaryDirectory(prefix="quick-spawn-") if early_spawn else nullcontext() as scratch,
+            ):
+                rows, wall, graphs = measure(folder, groups, baseline, control, clean, shared, pair,
+                                             spawn_dir=scratch)
             occupied = time.monotonic() - start
     summary = {
         "scope": "quick_screen", "acceptance_passed": None, "workloads": rows,
@@ -386,6 +416,8 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         summary["safetensors_load_strategy"] = "lazy"
     if fast_start:
         summary["fast_start"] = True
+    if early_spawn:
+        summary["early_spawn"] = spawn_status(folder)
     if tp2_reference is not None:
         summary["tp2_shards"] = dict(common["tp2_shards"], used=False)
         if pair is not None:
@@ -404,6 +436,8 @@ if __name__ == "__main__":
     parser.add_argument("--devices", help="two logical NPU IDs, e.g. 0,1")
     parser.add_argument("--list", action="store_true", help="list pending groups without using NPUs")
     parser.add_argument("--shared-baseline", action="store_true", help="share clean R0/R1 across patch groups")
+    parser.add_argument("--early-spawn", action="store_true",
+                        help="pre-import the candidate core and two TP workers during --fast-start frontend imports")
     parser.add_argument("--fast-start", action="store_true",
                         help="warm text-only Quick: lazy weights, eligible model info reuse, AOT without disk cache")
     parser.add_argument("--compact-graphs", action="store_true",
@@ -421,7 +455,7 @@ if __name__ == "__main__":
     mode.add_argument("--check-text-only", action="store_true", help="compare default and text-only R0 before screening")
     args = parser.parse_args()
     if args.list:
-        if (args.submissions or args.devices or args.text_only or args.check_text_only
+        if (args.submissions or args.devices or args.text_only or args.check_text_only or args.early_spawn
                 or args.shared_baseline or args.reuse_model_info or args.compile_cache or args.lazy_weights
                 or args.fast_start or args.tp2_reference or args.compact_graphs):
             parser.error("--list 仅列出待预筛分组")
@@ -433,7 +467,7 @@ if __name__ == "__main__":
     elif not args.submissions or not args.devices:
         parser.error("预筛需要提交编号和 --devices")
     else:
-        screen(args.submissions, args.devices, shared=args.shared_baseline,
+        screen(args.submissions, args.devices, shared=args.shared_baseline, early_spawn=args.early_spawn,
                text_only=args.text_only, check_text=args.check_text_only, reuse_model_info=args.reuse_model_info,
                compile_cache=args.compile_cache, lazy_weights=args.lazy_weights, fast_start=args.fast_start,
                tp2_reference=args.tp2_reference, compact_graphs=args.compact_graphs)

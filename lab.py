@@ -211,7 +211,7 @@ def runtime_env(plan, source):
     return env
 
 
-def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
+def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None, spawn_dir=None):
     devices = _parse_tp2_devices(plan["devices"])
     active_engine = Path(engine) if engine else ENGINE
     is_ref = arm in ("R0", "R1")
@@ -227,6 +227,11 @@ def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
     save(run / f"{arm}.settings.json", settings)
     env.update(settings["env"])
     cmd = ["bash", str(ROOT / "launch.sh"), str(run), arm]
+    if spawn_dir is not None:
+        if (not plan.get("early_spawn") or not plan.get("quick") or plan.get("mode") != "live"
+                or probe_cache is not None or arm not in ("R0", "00-0-B1")):
+            raise ValueError("提前导入仅限 Quick 双臂预筛")
+        cmd.extend(["--quick-spawn", str(spawn_dir)])
     if probe_cache is not None:
         if not plan.get("cache_probe") or arm not in plan["order"] or is_ref or arm == "profile":
             raise ValueError("缓存复用仅限独立探测")

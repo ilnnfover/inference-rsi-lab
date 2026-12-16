@@ -20,7 +20,11 @@ if [[ "$2" != export ]]; then
         trap 'rm -rf "$arm_cache"' EXIT
         export VLLM_CACHE_ROOT="$arm_cache"
     fi
-    python -u "$root/worker.py" "$1" "$2"
+    if [[ $# == 4 && "$3" == --quick-spawn ]]; then
+        python -u "$root/tools/spawn_entry.py" "$1" "$2" quick "$4"
+    else
+        python -u "$root/worker.py" "$1" "$2"
+    fi
     exit $?
 fi
 # Export both ranks synchronously outside the daemon workers before handoff.

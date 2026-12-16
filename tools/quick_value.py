@@ -92,6 +92,25 @@ def load_pair(root, sid):
     return dict(billing, path=str(root), rows=[row])
 
 
+def check_spawn(root, summary, plan):
+    """A fallback still costs two starts, but is not a preloading measurement."""
+    scripts = plan.get("early_spawn")
+    if (summary.get("shared_baseline") or not summary.get("fast_start")
+            or not isinstance(scripts, dict) or set(scripts) != {"spawn_entry.py", "early_spawn.py", "import_workers.py"}
+            or not plan.get("reuse_model_info") or plan.get("quick_compile_cache") is not False
+            or plan["order"] != ["R0", "00-0-B1"] or "tp2_shards" in plan
+            or summary.get("early_spawn") != quick.spawn_status(root)):
+        raise ValueError("提前导入的计划、日志或摘要不一致")
+    scratch = []
+    for arm in plan["order"]:
+        cmd = lab.read(root / f"{arm}.command.json").get("cmd", [])
+        if len(cmd) != 6 or cmd[3:5] != [arm, "--quick-spawn"] or not cmd[5]:
+            raise ValueError("缺少提前导入启动命令")
+        scratch.append(cmd[5])
+    if scratch[0] != scratch[1]:
+        raise ValueError("提前导入未使用同一轮的基线")
+
+
 def check_graphs(root, summary, base, groups):
     engine = base["engine"]
     compact = ("compact_graphs" in base or "compact_graphs" in summary
@@ -146,6 +165,8 @@ def load_batch(root):
     else:
         base = lab.read(root / "plan.json")
     check_graphs(root, summary, base, groups)
+    if "early_spawn" in base or "early_spawn" in summary:
+        check_spawn(root, summary, base)
     lab._parse_tp2_devices(base["devices"])
     billing = cost(root, summary, controls + groups, base["devices"])
     rows = []
@@ -208,6 +229,34 @@ def check_tp2_pair(root, plan, summary):
         raise ValueError("缺少双卡张量校验或末轮回收计时")
 
 
+def check_spawn_comparison(before, after):
+    """Keep the preloading comparison isolated from model cache or engine changes."""
+    records = []
+    for root in (before, after):
+        plan = lab.read(root / "plan.json")
+        summary = lab.read(root / "quick.json")
+        if "early_spawn" in plan:
+            lab.validate_files(Path(__file__).parent, plan["early_spawn"])
+            if not summary["early_spawn"]["complete"]:
+                raise ValueError("提前导入未全部命中，不能用于耗时对照")
+        elif any("--quick-spawn" in lab.read(root / f"{arm}.command.json")["cmd"] for arm in plan["order"]):
+            raise ValueError("对照组含提前导入启动命令")
+        if (not summary.get("fast_start") or not plan.get("reuse_model_info")
+                or plan.get("quick_compile_cache") is not False or "tp2_shards" in plan
+                or not plan["engine"].get("language_model_only")
+                or plan["engine"].get("safetensors_load_strategy") != "lazy"
+                or startup.parse_log(root / "00-0-B1.log")["model_info_hit"] is not True):
+            raise ValueError("提前导入对照要求两轮都是模型描述命中的快速预筛")
+        digest = lab.digest(root / "R0.modelinfo.json")
+        for arm, action in (("R0", "captured"), ("00-0-B1", "seeded")):
+            with (root / f"{arm}.log").open(errors="replace") as lines:
+                if not any(line.strip() == f"Quick model info {action} {digest}" for line in lines):
+                    raise ValueError("模型描述或缓存记录与该臂日志不一致")
+        records.append((digest, startup.parse_log(root / "R0.log")["model_info_hit"]))
+    if records[0] != records[1] or records[0][1] is None:
+        raise ValueError("两轮 R0 模型描述或缓存命中状态不同")
+
+
 def compare_iterations(before, after):
     """Compare two full two-arm screens, without assuming equal output from equal shapes."""
     iterations = []
@@ -218,7 +267,8 @@ def compare_iterations(before, after):
                 or plan["order"] != ["R0", "00-0-B1"]):
             raise ValueError("需要同一补丁的两次完整双臂预筛")
         batch = load_batch(root)
-        if any(row["next"] != "needs_full_verify" for row in batch["rows"]):
+        expected = "recheck_standard_spawn" if "early_spawn" in plan else "needs_full_verify"
+        if any(row["next"] != expected for row in batch["rows"]):
             raise ValueError("预筛轮次不完整或 token 不一致")
         elapsed = positive(summary["time_to_result_s"])
         if elapsed < summary["total_wall_s"]:
@@ -237,6 +287,10 @@ def compare_iterations(before, after):
         for key in ("sweep", "reuse_model_info", "quick_compile_cache"):
             signature.pop(key, None)
         iterations.append((signature, batch, elapsed))
+    if any("early_spawn" in signature for signature, _, _ in iterations):
+        check_spawn_comparison(before, after)
+        for signature, _, _ in iterations:
+            signature.pop("early_spawn", None)
     (plan, base, old), (other, trial, new) = iterations
     if plan != other or base["batch_id"] == trial["batch_id"]:
         raise ValueError("请提供同环境、同负载与同补丁的两次独立执行")

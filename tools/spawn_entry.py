@@ -1,4 +1,4 @@
-"""Entrypoint for the isolated TP2 startup probe. No hooks in the regular worker."""
+"""Entrypoint for the TP2 startup probe and explicit two-arm Quick preloading."""
 
 import asyncio
 import atexit
@@ -40,19 +40,29 @@ def changes(before, after):
 
 
 @contextmanager
-def record(folder, targets=TARGETS):
+def record(folder, targets=TARGETS, *, strict=True):
     before = dict(os.environ)
     original = context.SpawnProcess._Popen
 
+    def observe(proc):
+        for module, target in targets[proc.name]:
+            if matches(proc, {"module": module, "target": target}):
+                break
+        else:
+            raise ValueError(f"unexpected spawn target: {proc.name}")
+        data = {"module": module, "target": target, "env": changes(before, os.environ)}
+        with (folder / f"{proc.name}.env.json").open("x") as out:
+            json.dump(data, out)
+
     def launch(proc):
         if proc.name in targets:
-            for module, target in targets[proc.name]:
-                if matches(proc, {"module": module, "target": target}):
-                    break
-            else:
-                raise ValueError(f"unexpected spawn target: {proc.name}")
-            with (folder / f"{proc.name}.env.json").open("x") as out:
-                json.dump({"module": module, "target": target, "env": changes(before, os.environ)}, out)
+            try:
+                observe(proc)
+            except (ValueError, OSError):
+                if strict:
+                    raise
+                (folder / "disabled").touch()
+                print(f"RSI spawn fallback {proc.name} recording unavailable", flush=True)
         return original(proc)
 
     context.SpawnProcess._Popen = staticmethod(launch)
@@ -75,11 +85,42 @@ def specs(folder, targets=TARGETS):
     return {CORE: dict(spec(CORE), children={rank: spec(rank) for rank in RANKS})}
 
 
-if __name__ == "__mp_main__" and sys.argv[-1] == "record" and current_process().name == CORE:
+def quick_context(folder, arm, scratch):
+    import worker
+
+    plan = json.loads((folder / "plan.json").read_text())
+    worker.check_quick_arm(plan, arm)
+    if (plan.get("mode") != "live" or not plan.get("early_spawn") or not plan.get("reuse_model_info")
+            or plan["order"] != ["R0", "00-0-B1"] or plan.get("quick_compile_cache") is not False
+            or not plan["engine"].get("language_model_only") or plan["engine"].get("tensor_parallel_size") != 2
+            or plan["engine"].get("safetensors_load_strategy") != "lazy" or "tp2_shards" in plan):
+        raise ValueError("提前导入需要可复用模型描述的 TP2 Quick 双臂预筛")
+    # Apply the same per-process settings before recording or projecting
+    # changes. worker.run repeats this idempotently before importing vLLM.
+    worker.configure_compile_cache(plan, arm)
+    if (sys.platform != "linux" or sys.implementation.name != "cpython"
+            or sys.version_info[:2] != (3, 12)):
+        print("RSI spawn fallback EngineCore unsupported runtime", flush=True)
+        return prepared({})
+    if arm == "R0":
+        return record(scratch, strict=False)
+    try:
+        if (scratch / "disabled").exists():
+            raise ValueError("incomplete recording")
+        return prepared(specs(scratch))
+    except (OSError, ValueError):
+        print("RSI spawn fallback EngineCore recording unavailable", flush=True)
+        return prepared({})
+
+
+if __name__ == "__mp_main__" and current_process().name == CORE:
     # CPython runs this after preparing sys.argv, before loading the
     # target module. Measure the core -> worker delta independently.
     observer = ExitStack()
-    observer.enter_context(record(Path(sys.argv[1])))
+    if sys.argv[-1] == "record":
+        observer.enter_context(record(Path(sys.argv[1])))
+    elif len(sys.argv) == 5 and sys.argv[2:4] == ["R0", "quick"]:
+        observer.enter_context(record(Path(sys.argv[4]), strict=False))
     atexit.register(observer.close)
 
 
@@ -87,8 +128,13 @@ if __name__ == "__main__":
     import worker
 
     folder, arm, mode = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-    if mode not in ("record", "early", "serial"):
+    if mode == "quick":
+        launch_context = quick_context(folder, arm, Path(sys.argv[4]))
+    elif mode == "record":
+        launch_context = record(folder)
+    elif mode in ("early", "serial"):
+        launch_context = prepared(specs(folder.parent / "0-record") if mode == "early" else {})
+    else:
         raise ValueError("unexpected launch mode")
-    with (record(folder) if mode == "record" else
-          prepared(specs(folder.parent / "0-record") if mode == "early" else {})):
+    with launch_context:
         asyncio.run(worker.run(folder, arm))

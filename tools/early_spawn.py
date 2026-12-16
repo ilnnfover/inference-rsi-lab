@@ -1,4 +1,4 @@
-"""One-use, pre-imported spawn interpreters for the standalone Linux TP2 probe.
+"""One-use, pre-imported spawn interpreters for the Linux TP2 probe and opt-in Quick.
 
 The normal SpawnProcess.start() still supplies the real target, arguments,
 multiprocessing preparation data, resource tracker and all live descriptors.
@@ -158,7 +158,7 @@ def matches(proc, spec):
 
 @contextmanager
 def prepared(specs, *, timeout=90):
-    """Scope the hook to this one probe process and the named spawn targets."""
+    """Scope the hook to this process and the named spawn targets."""
     if not specs:
         yield
         return

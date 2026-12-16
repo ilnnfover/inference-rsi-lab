@@ -120,6 +120,68 @@ class EarlySpawnTests(unittest.TestCase):
         normal.assert_not_called()
 
 
+class QuickSpawnTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.scratch = self.root / "private"
+        self.scratch.mkdir()
+        self.plan = {
+            "mode": "live", "quick": True, "early_spawn": {"spawn_entry.py": "sha"},
+            "quick_compile_cache": False, "reuse_model_info": True, "order": ["R0", "00-0-B1"],
+            "screen_workloads": [{"phase": "decode"}],
+            "engine": {"tensor_parallel_size": 2, "language_model_only": True,
+                       "safetensors_load_strategy": "lazy"},
+        }
+        self.enterContext(patch.dict(os.environ, clear=True))
+        self.enterContext(patch.object(sys, "version_info", (3, 12)))
+
+    def launch(self, arm, **changes):
+        (self.root / "plan.json").write_text(json.dumps(dict(self.plan, **changes)))
+        return entry.quick_context(self.root, arm, self.scratch)
+
+    def test_reject_outside_eligible_pair_before_import(self):
+        with patch.object(entry, "prepared") as prepare:
+            for change in ({"quick": False}, {"mode": "verify"}, {"order": ["00-0-B1"]},
+                           {"early_spawn": False}, {"tp2_shards": {}}, {"quick_compile_cache": True},
+                           {"reuse_model_info": False}, {"engine": dict(self.plan["engine"], tensor_parallel_size=1)}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    self.launch("00-0-B1", **change)
+            with self.assertRaises(ValueError):
+                self.launch("profile")
+            prepare.assert_not_called()
+
+    def test_quick_uses_current_pair_and_applies_compile_policy_before_import(self):
+        with patch.object(mp.context.SpawnProcess, "_Popen") as launch, self.launch("R0"):
+            for name, targets in entry.TARGETS.items():
+                module, target = targets[0]
+                fn = SimpleNamespace(__module__=module, __qualname__=target)
+                mp.context.SpawnProcess._Popen(SimpleNamespace(name=name, _target=fn))
+            self.assertEqual(launch.call_count, 3)
+        os.environ.clear()
+        with patch.object(entry, "prepared") as prepare:
+            self.launch("00-0-B1")
+            self.assertEqual(os.environ["VLLM_DISABLE_COMPILE_CACHE"], "1")
+            self.assertEqual(os.environ["VLLM_USE_AOT_COMPILE"], "1")
+            prepare.assert_called_once_with(entry.specs(self.scratch))
+        self.assertFalse(list(self.root.glob("*.env.json")))
+
+    def test_incomplete_or_unexpected_record_falls_back_without_replaying(self):
+        with redirect_stdout(io.StringIO()) as out, patch.object(early, "_Slot") as slot:
+            with self.launch("00-0-B1"):
+                pass
+            with patch.object(mp.context.SpawnProcess, "_Popen") as launch, self.launch("R0"):
+                os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "5,6"
+                module, target = entry.TARGETS[entry.CORE][0]
+                fn = SimpleNamespace(__module__=module, __qualname__=target)
+                mp.context.SpawnProcess._Popen(SimpleNamespace(name=entry.CORE, _target=fn))
+                launch.assert_called_once()
+            self.assertEqual(list(self.scratch.iterdir()), [self.scratch / "disabled"])
+            with self.launch("00-0-B1"):
+                pass
+            slot.assert_not_called()
+        self.assertEqual(out.getvalue().count("RSI spawn fallback"), 3)
+
+
 class ProbeTests(unittest.TestCase):
     def test_record_and_replay_the_actual_core_entrypoint(self):
         cores = [

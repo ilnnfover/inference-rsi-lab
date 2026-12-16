@@ -962,6 +962,80 @@ class MultiAgentSystem(unittest.TestCase):
         with patch.object(os, "writev", return_value=1), self.assertRaisesRegex(OSError, "未完整写入"):
             write_safetensors(fd, tensors)
 
+    def test_early_spawn_is_local_to_one_pair_and_replayed_from_logs(self):
+        from tools import quick_value
+
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        self._candidate("gdn")
+        paths = []
+        fallback = False
+
+        def execute(run, arm, plan, *, spawn_dir=None, **kwargs):
+            cmd = ["bash", "launch.sh", str(run), arm]
+            is_b1 = candidate(arm)
+            log = "Loaded model info for class vllm.model_executor.models.qwen3_5.Qwen3_5MoeForConditionalGeneration"
+            log += " from cache\n" if is_b1 else "\n"
+            if not is_b1:
+                (run / "R0.modelinfo.json").write_text("same")
+            action = "seeded" if is_b1 else "captured"
+            log += f"Quick model info {action} {digest(run / 'R0.modelinfo.json')}\n"
+            if spawn_dir:
+                self.assertTrue(Path(spawn_dir).is_dir())
+                paths.append(Path(spawn_dir))
+                cmd.extend(["--quick-spawn", str(spawn_dir)])
+                if is_b1:
+                    log += "RSI spawn prepared EngineCore\n(EngineCore pid=1) RSI spawn prepared VllmWorker-0\n"
+                    log += "RSI spawn fallback VllmWorker-1 timeout\n" if fallback else "RSI spawn prepared VllmWorker-1\n"
+            (run / f"{arm}.log").write_text(log)
+            _write_arm(run / "0" / f"{arm}.jsonl")
+            save(run / f"{arm}.command.json", {"exit_code": 0, "devices": "0,1", "process_s": .001, "cmd": cmd})
+            save(run / f"{arm}.timing.json", {"engine_init_s": .0005, "warmup_s": .0001, "measurement_s": .0001})
+            save(run / f"{arm}.settings.json", lab.read(run / "arms.json")["B1"] if is_b1 else plan["baseline"])
+
+        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
+        self.enterContext(patch.object(lab, "execute", execute))
+        for options in ({}, {"fast_start": True, "shared": True}, {"fast_start": True, "tp2_reference": self.runs}):
+            with self.assertRaisesRegex(ValueError, "early-spawn"):
+                quick_submissions.screen(["gdn"], "0,1", early_spawn=True, **options)
+        with (patch.object(quick_submissions, "can_reuse_model_info", return_value=False),
+              self.assertRaisesRegex(ValueError, "可复用模型描述")):
+            quick_submissions.screen(["gdn"], "0,1", early_spawn=True, fast_start=True)
+        base = quick_submissions.screen(["gdn"], "0,1", fast_start=True)
+        self.assertEqual(paths, [])
+        run = quick_submissions.screen(["gdn"], "0,1", fast_start=True, early_spawn=True)
+        self.assertEqual(paths, [paths[0], paths[0]])
+        self.assertFalse(paths[0].exists())
+        self.assertEqual(lab.read(run / "quick.json")["workloads"][0]["next"], "recheck_standard_spawn")
+        self.assertEqual(quick_value.load_batch(run)["rows"][0]["next"], "recheck_standard_spawn")
+        scenarios = quick_value.analyze([run])["scenarios"]
+        self.assertEqual(scenarios["not_above_noise_floor"]["potentially_avoided"], 0)
+        self.assertIsNone(quick_value.compare_iterations(base, run)["acceptance_passed"])
+        command_path = run / "00-0-B1.command.json"
+        command = lab.read(command_path)
+        command_path.write_text(json.dumps(dict(command, cmd=command["cmd"][:-1] + ["unrelated"])))
+        with self.assertRaisesRegex(ValueError, "同一轮"):
+            quick_value.load_batch(run)
+        command_path.write_text(json.dumps(command))
+        baseline_log = base / "00-0-B1.log"
+        cached = baseline_log.read_text()
+        baseline_log.write_text(cached.replace(" from cache", ""))
+        with self.assertRaisesRegex(ValueError, "模型描述命中"):
+            quick_value.compare_iterations(base, run)
+        baseline_log.write_text(cached)
+        (run / "R0.modelinfo.json").write_text("different")
+        with self.assertRaisesRegex(ValueError, "模型描述或缓存"):
+            quick_value.compare_iterations(base, run)
+        (run / "00-0-B1.log").write_text("edited")
+        with self.assertRaisesRegex(ValueError, "日志"):
+            quick_value.load_batch(run)
+        fallback = True
+        run = quick_submissions.screen(["gdn"], "0,1", fast_start=True, early_spawn=True)
+        self.assertNotEqual(paths[0], paths[-1])
+        self.assertEqual(quick_value.load_batch(run)["starts"], 2)
+        with self.assertRaisesRegex(ValueError, "未全部命中"):
+            quick_value.compare_iterations(base, run)
+
     def test_fast_start_keeps_both_arms_and_reports_wait_time(self):
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()
