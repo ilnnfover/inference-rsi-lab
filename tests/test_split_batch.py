@@ -168,6 +168,19 @@ class SplitBatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "预览"):
                 self.archive("check")
 
+    def test_operator_registration_requires_both_fingerprints(self):
+        path = self.repo / f"ops/{OP}/evidence.json"
+        path.write_text(json.dumps(dict(operator_name=OP, research_source={
+            "patch_sha256": "a" * 64, "manifest_sha256": "b" * 64,
+        })))
+        sb.git(self.repo, "add", ".")
+        sb.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "register")
+        self.assertEqual(sb._registrations(self.repo, self.commit, "a" * 64, {"b" * 64}), [])
+        self.assertEqual(sb._registrations(self.repo, "HEAD", "a" * 64, {"c" * 64}), [])
+        self.assertEqual(sb._registrations(self.repo, "HEAD", "d" * 64, {"b" * 64}), [])
+        row, = sb._registrations(self.repo, "HEAD", "a" * 64, {"b" * 64})
+        self.assertEqual(row["operator"], OP)
+
     def test_lookup_linked_candidate_without_operator_registration(self):
         save(self.repo / sb.HISTORY / "linked.json", {
             "operator": None, "candidate": "qwen35_new", "workload": {"phase": "decode"},
