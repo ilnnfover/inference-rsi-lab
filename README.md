@@ -468,6 +468,28 @@ python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs \
 
 跨档位的启动成本看探测目录 `summary.json` 的 `arms`。两次均按需读权重、保留 AOT、关闭编译缓存，逐请求核对输入和输出。比较 `engine_init_s`、`capture_s` 和 `process_s`，同时检查各负载的主指标 `ratio` 距 1 的偏差。单次固定顺序对照只供诊断，主指标偏移超出负载噪声下限时应回到默认档位复核。
 
+#### 并行检查 R0 的模型描述
+
+在已提交补丁的 `--fast-start` 预筛中加 `--overlap-model-info`，让干净基线 R0 在导入前端的同时启动独立解释器，检查本轮 Qwen3.5 模型类。适合 CPU 有空余的节点。支持单补丁和 `--shared-baseline`，可单独启用或配合 `--compact-graphs`，不能与 `--tp2-reference` 同用。候选和 R1 沿用原有的模型描述复用条件。
+
+```bash
+# 对照两次干净 R0，两组都使用精简图档位，分别串行和并行检查
+python -m tools.startup_probe --devices 0,1 --diagnostic overlap-model-info \
+  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
+
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs --overlap-model-info \
+  "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
+```
+
+每次 R0 重新生成模型描述。子进程使用固定宿主的注册表接口，退出后仅将校验过的 JSON 复制到本轮空缓存，vLLM 再按模块摘要检查。子进程失败、输出无效或未命中时在启动候选前中止。去掉 `--overlap-model-info` 恢复串行检查。更新宿主或插件后先重跑对照。
+
+升级时注意 `worker.py` 属于环境指纹。继续已开始的计时实验时请使用原脚本版本。若要在新版使用独立的 `--tp2-reference` 路径，需重新做 [本机原生校准](tools/startup_handoff.md#直接从原始权重生成-cpu-分片)。
+
+探测会核对两组模型描述的 SHA256、图配置、输入和输出。在 `summary.json` 比较 `frontend_to_ready_s`，它包含前端导入、等待子进程结束和引擎初始化。单看 `engine_init_s` 会漏掉前两项。`model_info_wait_s` 是前端导入后剩余的等待时间，已计入 `before_engine_s`。整进程开销看 `process_s`。用 `tools.quick_value --compare` 比较两次单补丁预筛时，涉及该选项的两组 R0 均须保存与日志一致的相同模型描述，并使用相同图配置。
+
+需检查顺序影响时，把上面的诊断参数改为 `--diagnostic overlap-model-info-reverse`，先并行再串行。每组的 `ratio` 都以该组首次启动为分母。跨组比较时请按相同方向重新配对原始请求。若主指标变化超过负载的噪声下限，保留串行检查进行复核。
+
 ### 核算 Quick 的成本和漏检风险
 
 新实验在本机 `plan.json` 的 `environment.registry_files` 保存 registry 原文。离线复算先校验摘要。旧记录只有摘要且与当前清单不同时，工具从本地 Git 历史寻找完全匹配的版本。找不到时停止，尤其是未提交的私有工作区清单。正式执行和提交仍按当前工作区校验。
