@@ -268,14 +268,11 @@ def run(cases, devices, *, extract_only=False):
         lab.save(folder / "replay.json", plan)
         if extract_only:
             return folder
-        workspaces = Path(cfg["workspaces_dir"])
-        workspaces.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="replay-", dir=workspaces) as ws:
-            engine = lab.node.prepare_workspace(Path(ws).name, pin, cfg=cfg, seed_repo=lab.ENGINE)
+        with lab.node.temporary_workspace("replay-", pin, cfg=cfg, seed_repo=lab.ENGINE) as ws:
             common = {"mode": "operator_replay", "devices": devices, "engine": lab.engine_config(),
                       "baseline": lab.catalog.switches(), "screen_script_sha256": lab.digest(Path(quick.__file__)),
                       "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"]))}
-            trial = quick.prepare(folder / "source", common, engine, subs, path, shared=True)
+            trial = quick.prepare(folder / "source", common, ws.engine, subs, path, shared=True)
             owner = dict(lab.node.identity(cfg), run=folder.name, stage="operator-replay", scope="experiment")
             occupied = measure(folder, trial, plan, owner)
         results = summarize(plan, [lab.read(folder / f"rank-{r}.json") for r in (0, 1)])

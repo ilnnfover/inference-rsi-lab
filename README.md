@@ -795,6 +795,10 @@ python lab.py doctor --workspace ws-decode
 
 在多卡机器上，不同 Agent 使用各自 `--workspace` 和 `--devices`（取 `npu-smi info -m` 的逻辑号）即可并行运行，互不覆盖源码且自动防止抢卡。
 
+实验使用工作区时，框架会对 `workspaces/<id>` 目录加共享锁。配对验证从干净对照到最后一轮 ABBA 持续持锁，批量 Quick 也会保护等待测量的候选。其他工作区可继续使用。此时 `workspace remove --force` 和 `workspace create --replace` 会立即报忙，请在实验结束后重试。`--force` 只跳过未提交改动检查。
+
+若临时工作区仍有其他读者，自动清理会打印保留路径。读者退出后可用 `python lab.py workspace remove <id> --force` 清理。锁随进程退出释放，只有遵守同一锁协议的命令才受保护。请勿直接用 `rm`、旧版脚本或外部清理任务改动运行中的工作区。
+
 ### 模式 A / B / C 常用命令
 
 - `solo` 任务的 `profile` 和 `submit` 要求当前节点与 Agent 持有有效认领。若认领时指定了 `--agent`，采集、提交和释放时请用同一标识。可用 `--claim-id` 核对编号。转交后先同步远端状态。无任务采集和独立复验不需要开发者的锁。

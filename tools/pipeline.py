@@ -1,6 +1,6 @@
 """Local development pipeline. Screening never produces a submission or a formal verdict."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 from pathlib import Path
@@ -229,8 +229,12 @@ def screen(batch):
     folder, sequence = _register_attempt(root, names)
     batch = dict(batch, attempt=sequence)
     print(folder, flush=True)
-    with lab.record_failure(folder, "pipeline-screen"):
+    with lab.record_failure(folder, "pipeline-screen"), ExitStack() as stack:
         save(folder / "runs.json", names)
+        for entry in entries:
+            if entry["workspace"]:
+                engine = node.workspace_engine(entry["workspace"], lab.NODE_CFG)
+                stack.enter_context(node.workspace_guard(engine, lab.NODE_CFG))
         groups = [prepare_local(folder / f"candidate-{i}", entry, batch, folder.name)
                   for i, entry in enumerate(entries)]
         if len({(g.plan["flag"], g.plan["patch_sha256"]) for g in groups}) != len(groups):

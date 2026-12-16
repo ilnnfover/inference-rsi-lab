@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -441,6 +442,9 @@ class MultiAgentSystem(unittest.TestCase):
         self._candidate("gdn", workload={"blocks": 2})
 
         def neutral(run, arm, plan, **kwargs):
+            # Includes clean R0/R1 and every later candidate arm, even with execute stubbed.
+            with self.assertRaises(node.WorkspaceBusy):
+                node.remove_workspace(plan["workspace"], self.node_cfg, force=True)
             save(run / f"{arm}.graph.json", GRAPH)
             _write_arm(run / f"{arm}.jsonl", n=plan["rounds"])
 
@@ -674,6 +678,11 @@ class MultiAgentSystem(unittest.TestCase):
 
         def execute(run, arm, plan, *, source, engine):
             name = run.name
+            workspaces = list(self.workspaces.glob("screen-*"))
+            self.assertEqual(len(workspaces), 2)
+            for pending in workspaces:
+                with self.assertRaises(node.WorkspaceBusy):
+                    node.remove_workspace(pending.name, self.node_cfg, force=True)
             save(run / f"{arm}.graph.json", GRAPH)
             self.assertEqual(source is not None, arm in ("R0", "R1"))
             self.assertEqual(plan["engine"].get("language_model_only", False), name != "default")
@@ -1956,6 +1965,99 @@ class MultiAgentSystem(unittest.TestCase):
         with patch.object(sys, "argv", ["lab.py", "inventory", "--workspace", "next"]):
             lab.main()
             self.assertEqual(catalog.switches(), lab.read(run / "arms.json")["B1"])
+
+    def test_workspace_guard_across_cli_processes(self):
+        self._use_local_lab()
+        pin = catalog.read("baseline")
+        engine = node.prepare_workspace("active", pin, cfg=self.node_cfg, seed_repo=self.seed_engine)
+        marker = engine / "edit"
+        marker.touch()
+        env = dict(os.environ, RSI_WORKSPACES_DIR=str(self.workspaces),
+                   RSI_LOCKS_DIR=str(self.root / "other-locks"), GIT_ALLOW_PROTOCOL="file")
+        with node.workspace_guard(engine, self.node_cfg):
+            with node.workspace_guard(engine, self.node_cfg):
+                self.assertEqual(node.prepare_workspace("active", pin, cfg=self.node_cfg), engine)
+                other = node.prepare_workspace("idle", pin, cfg=self.node_cfg, seed_repo=self.seed_engine)
+                node.remove_workspace("idle", self.node_cfg)
+                self.assertFalse(other.exists())
+            for action, flag in (("remove", "--force"), ("create", "--replace")):
+                child = subprocess.run(
+                    [sys.executable, "lab.py", "workspace", action, "active", flag],
+                    cwd=lab.ROOT, env=env, capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertNotEqual(child.returncode, 0)
+                self.assertIn("工作区 active 正在使用", child.stderr)
+                self.assertTrue(marker.is_file())
+        with self.assertRaisesRegex(ValueError, "未提交改动"):
+            node.remove_workspace("active", self.node_cfg)
+        node.prepare_workspace("active", pin, cfg=self.node_cfg, seed_repo=self.seed_engine, replace=True)
+        self.assertFalse(marker.exists())
+        node.remove_workspace("active", self.node_cfg, force=True)
+        self.assertFalse(engine.parent.exists())
+
+    def test_temporary_workspace_defers_cleanup_for_another_reader(self):
+        self._use_local_lab()
+        pin = catalog.read("baseline")
+        with ExitStack() as reader:
+            with (
+                self.assertRaisesRegex(ValueError, "original failure"),
+                node.temporary_workspace("screen-", pin, cfg=self.node_cfg, seed_repo=self.seed_engine) as ws,
+            ):
+                reader.enter_context(node.workspace_guard(ws.engine, self.node_cfg))
+                raise ValueError("original failure")
+            self.assertTrue((ws.engine / ".git").is_dir())
+        node.remove_workspace(ws.engine.parent.name, self.node_cfg)
+
+    def test_temporary_cleanup_never_removes_recreated_directory(self):
+        self._use_local_lab()
+        pin = catalog.read("baseline")
+        with node.temporary_workspace("verify-", pin, cfg=self.node_cfg, seed_repo=self.seed_engine) as ws:
+            directory = ws.engine.parent
+            directory.rename(self.workspaces / "old")
+            directory.mkdir()
+            marker = directory / "important"
+            marker.touch()
+        self.assertTrue(marker.exists())
+        with self.assertRaisesRegex(ValueError, "必须为空"), node.new_checkout(
+            directory, pin, cfg=self.node_cfg, seed_repo=self.seed_engine
+        ):
+            self.fail("not an empty directory")
+        self.assertTrue(marker.exists())
+
+    def test_workspace_guard_detects_recreated_directory(self):
+        engine = node.workspace_engine("active", self.node_cfg)
+        engine.mkdir(parents=True)
+        flock = node.fcntl.flock
+
+        def swap(fd, mode):
+            engine.parent.rename(self.workspaces / "previous")
+            engine.mkdir(parents=True)
+            flock(fd, mode)
+
+        with patch.object(node.fcntl, "flock", side_effect=swap), self.assertRaises(node.WorkspaceBusy):
+            node.remove_workspace("active", self.node_cfg, force=True)
+        self.assertTrue(engine.exists())
+
+    def test_workspace_guard_writer_and_crash_recovery(self):
+        engine = node.workspace_engine("active", self.node_cfg)
+        engine.mkdir(parents=True)
+        with (
+            node._workspace_lock(engine.parent, exclusive=True),
+            self.assertRaises(node.WorkspaceBusy),
+            node.workspace_guard(engine, self.node_cfg),
+        ):
+            self.fail("measurement started during replacement")
+        env = dict(os.environ, RSI_WORKSPACES_DIR=str(self.workspaces))
+        script = (
+            "import os, node\n"
+            "cfg = node.load_config()\n"
+            "with node.workspace_guard(node.workspace_engine('active', cfg), cfg): os._exit(23)"
+        )
+        child = subprocess.run(
+            [sys.executable, "-c", script], cwd=lab.ROOT, env=env, timeout=10, check=False,
+        )
+        self.assertEqual(child.returncode, 23)
+        node.remove_workspace("active", self.node_cfg, force=True)
 
     def test_experiment_level_reentrant_npu_lock(self):
         loaded = node.load_config(self.root / "node.local.json")

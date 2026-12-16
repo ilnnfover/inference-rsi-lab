@@ -185,7 +185,10 @@ def dynamic_capture(run, row, engine, devices, workspace=None, *, reuse_r0=False
                 raise ValueError("动态采集需保持干净基线和相同运行环境")
 
         owner = dict(plan["node"], scope="experiment", stage="dynamic_profile", run=run.name)
-        with node.acquire_devices(lab._parse_tp2_devices(devices), owner, lab.NODE_CFG["locks_dir"]):
+        with (
+            node.workspace_guard(lab.ENGINE, lab.NODE_CFG),
+            node.acquire_devices(lab._parse_tp2_devices(devices), owner, lab.NODE_CFG["locks_dir"]),
+        ):
             check()
             lab.execute(run, "profile", plan)
             anchors = {r: lab.read(run / "raw" / f"anchors-{r}.json") for r in ("0", "1")}
