@@ -1403,6 +1403,62 @@ class MultiAgentSystem(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "交付范围"):
             build()
 
+    def test_delivery_audit_distinguishes_publication_and_activation(self):
+        import base64
+        import hashlib
+
+        run = self._delivery_run(independent=True)
+        with patch.object(delivery, "github", side_effect=AssertionError), patch.object(lab, "_print_json") as out:
+            lab._dispatch_hub(["delivery", "status", "fusion"])
+            info = out.call_args.args[0]
+            self.assertFalse(info["promoted"])
+            self.assertIsNone(info["split_batch"])
+            self.assertIsNone(info["acceptance_passed"])
+            with self.assertRaisesRegex(ValueError, "host-pr"):
+                split_batch.delivery_status({}, self.seed_engine, "fusion", evidence_pr=1)
+            with self.assertRaisesRegex(ValueError, "算子 ID"):
+                split_batch.operator_handoff(self.seed_engine, run, lab.validate_result, "../oops", 1)
+        hub.promote_submission("fusion")
+        record = split_batch.research_record(run, lab.validate_result)
+        proposal, _, _ = delivery.prepare(self.seed_engine, run, record)
+        host = dict(head={"sha": "a" * 40}, base={"ref": delivery.BASE}, number=42,
+                    state="open", merged=False, draft=True)
+        commit = {"tree": {"sha": proposal["tree"]}, "parents": [{"sha": self.base_commit}]}
+        with patch.object(delivery, "host_api", side_effect=[host, commit]):
+            info = split_batch.operator_handoff(self.seed_engine, run, lab.validate_result, "fusion", 42)
+        bundle = lab.read(Path(info["preview"]))
+        self.assertIn("operator_service", bundle["unassessed_by_lab"])
+        self.assertEqual(bundle["research"], record)
+        self.assertNotIn("private", json.dumps(bundle))
+        pr = dict(host, head={"sha": "b" * 40}, base={"ref": "main"}, number=43)
+        payload = json.dumps(dict(record, host_pr=bundle["host_pr"])).encode()
+        sha = hashlib.sha256(payload).hexdigest()
+        files = [{"filename": f"{split_batch.HISTORY}/rsi-{record['candidate']}-{sha[:24]}.json"}]
+        blob = {"content": base64.b64encode(payload).decode()}
+
+        def audit():
+            with patch.object(delivery, "host_api", side_effect=[host, commit]), patch.object(
+                split_batch, "api", side_effect=[pr, files, blob]
+            ):
+                return split_batch.delivery_status({}, self.seed_engine, "fusion", 42, 43)
+
+        info = audit()
+        self.assertEqual(info["evidence_pr"]["sha256"], sha)
+        self.assertTrue(info["host_pr"]["draft"])
+        self.assertIn("review_host_pr", info["next_actions"])
+        self.assertTrue(info["promoted"])
+        self.assertTrue(info["patch_only"])
+        self.assertFalse(info["enabled"])
+        host.update(state="closed", merged=True)
+        self.assertEqual(audit()["host_pr"]["state"], "merged")
+        self.assertIn("review_baseline", audit()["next_actions"])
+        host["head"]["sha"] = "c" * 40
+        with self.assertRaisesRegex(ValueError, "证据 PR"):
+            audit()
+        commit["parents"] = []
+        with self.assertRaisesRegex(ValueError, "宿主 PR"):
+            audit()
+
     def test_link_verifies_exact_promoted_tree(self):
         run = self._delivery_run(independent=True)
         hub.promote_submission("fusion")

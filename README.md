@@ -454,6 +454,21 @@ python lab.py evidence pr own01 --host-pr "$HOST_PR" --confirm-public-sha256 <�
 
 **验收边界。** 按 [算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 保留形状、负载、版本和逐卡命中范围。Lab 仅提交研发记录，不生成缺失的 L0 微基准、服务数值护栏或服务收益。正式算子交付需在 Split-Batch 核验实现归属，补齐 `ops/<operator>/` 的 README、REPORT、基准入口和证据，核对索引并更新指纹。单项服务测量按需执行，组合需重做数值与逐项归因、主测、动态压力和跨相位配对。[MOD 验收](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/mod-acceptance-standard.md) 另按冻结协议完成五数据集和四项目标，未判定时 `acceptance_passed` 保持空值。
 
+### 交付回查和算子建档交接
+
+```bash
+python lab.py delivery status <提交编号>
+python lab.py delivery handoff <复验编号> --host-pr <宿主PR号> --operator <拟用算子ID>
+python lab.py evidence sync
+python lab.py delivery status <提交编号> --host-pr <宿主PR号> --evidence-pr <证据PR号>
+```
+
+第一条可离线执行，显示当前晋升判定、已登记状态、历史复验清单和冻结基线。配置证据仓后按本地 `origin/main` 回查。提供 PR 号才联网，读取目标分支、状态、宿主唯一父提交和代码树，并核对研发 JSON 的内容摘要、补丁、复验清单、宿主链接与头提交。PR 已合并、内容已进入本地快照、已映射和基线启用分别显示。未检查的项目保持空值。PR 状态不代表 CI 通过。
+
+在正式复验节点用 `handoff` 复核宿主 PR，生成本机 `.evidence/handoff/` 下的建档输入。按目标规范逐项复核，实测后填写数值护栏与命中，保留失败和未测项。将交接材料中的 `research_source` 写入算子 `evidence.json`，便于按补丁及复验清单精确回查 `registrations`，即使尚未在 Lab 映射也能识别。交接材料不写目标仓库。Lab 的 `mapped_operators` 按开关映射，可能包含其他版本的结果。
+
+两个 PR 合入后核实实际合并代码、目标算子归属和读取开关的位置。再按研发基线实际包含的源码调整登记、开关别名和证据映射，运行 `inventory`、`evidence lookup`、`explore`。回查不会修改基线、自动启用或判定服务与 MOD 验收。
+
 ### 查看单机 Agent 能力统计
 
 运行 `python lab.py capabilities` 即可查看本机历史实验，无需先创建任务或执行 `submit`。用 `--agent <id>` 精确筛选 Agent，或用 `--model <名称>` 筛选模型。命令读取本机 `runs_dir`（可用 `RSI_RUNS_DIR` 指定），按实验计划保存的身份归属，旧记录可回退到运行时快照中的身份。填写了观测的诊断优先计给 `diagnosis.meta.json` 中的作者，缺少该文件时计给实验所属 Agent。
