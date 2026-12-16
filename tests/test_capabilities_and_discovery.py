@@ -551,19 +551,21 @@ class CapabilitiesAndDiscovery(unittest.TestCase):
                 "files": {"candidate.patch": sub["patch_sha256"], "manifest.json": "a" * 64, "result.json": "b" * 64},
                 "arm_jsonl": {"R0.jsonl": "c" * 64},
             }
-            hub.record_verification(
+            verification = hub.record_verification(
                 sub,
                 verify_id="ver-cap-1",
                 run_id="s2-ver-cap",
                 verifier=reviewer_ident,
                 plan=plan,
-                result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.09}, "sign_test_p": 0.03125, "mismatches": []},
+                result={"verdict": "review_signal", "primary": "tpot_s", "gains": {"tpot_s": 0.09},
+                        "block_gains": [0.09] * 5, "sign_test_p": 0.03125, "mismatches": []},
                 manifest_sha256="a" * 64,
                 result_sha256="b" * 64,
                 evidence_digests=ev,
                 hub_root=self.hub_root,
             )
-            hub.attach_attribution("sub-cap-1", "s2-ver-cap", "verified_faster", "d" * 64, hub_root=self.hub_root)
+            hub.attach_attribution("sub-cap-1", "s2-ver-cap", "verified_faster", "d" * 64,
+                                   hub_root=self.hub_root, expected=verification)
             hub.promote_submission("sub-cap-1", registry_dir=self.registry, hub_root=self.hub_root, require_l4=True)
 
             # 5. Report full-field cryptographic integrity catches ANY tampered field!

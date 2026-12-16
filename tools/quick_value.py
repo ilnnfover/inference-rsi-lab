@@ -145,6 +145,39 @@ def load_batch(root):
     return dict(billing, path=str(root), rows=rows)
 
 
+def check_tp2_pair(root, plan, summary):
+    """Only normalize the reviewed worker after confirming both arms used sealed shards."""
+    from tools import tp2_pipeline, tp2_quick
+
+    config = plan.get("tp2_shards", {})
+    run = summary.get("tp2_shards", {})
+    engine = plan["engine"]
+    env = plan["environment"]
+    sub = {"flag": plan["flag"], "patch_sha256": plan["patch_sha256"],
+           "base_commit": env["commit"], "host_commit": env["host_commit"]}
+    if (not summary.get("fast_start") or not config.get("digests") or run.get("used") is not True
+            or any(run.get(k) != v for k, v in config.items())
+            or not tp2_quick.compatible(sub, plan["baseline"], lab.read(root / "arms.json")["B1"])
+            or engine.get("worker_cls") != "tools.tp2_ready.PreparedWorker"
+            or not engine.get("language_model_only") or engine.get("safetensors_load_strategy") != "lazy"
+            or plan.get("quick_compile_cache") is not False):
+        raise ValueError("缺少可比较的 TP2 分片预筛，不能计入回退或未审核的补丁")
+    for arm, stage in (("R0", "parallel"), ("00-0-B1", "again")):
+        receipt = lab.read(root / f"{arm}.preparation.json")
+        record = run["arms"][stage]
+        log = root / f"{arm}.log"
+        if (receipt != {k: v for k, v in record.items() if k != "cgroup_memory"}
+                or record.get("fallback") or record["wait_s"] != tp2_pipeline.gates(log)
+                or "[sharded_state_loader.py:" not in log.read_text(errors="replace")):
+            raise ValueError("TP2 分片准备和加载证据不一致")
+    first = run["arms"]["parallel"]
+    checks = first["checks"]
+    if (len(checks) != 2 or any(c["differences"] or c["checked"] != c["native"] or c["checked"] <= 0 for c in checks)
+            or any(startup.seconds(run["arms"]["again"].get(key)) is None
+                   for key in ("release_s", "release_tail_s", "release_lead_s"))):
+        raise ValueError("缺少双卡张量校验或末轮回收计时")
+
+
 def compare_iterations(before, after):
     """Compare two full two-arm screens, without assuming equal output from equal shapes."""
     iterations = []
@@ -160,11 +193,15 @@ def compare_iterations(before, after):
         elapsed = positive(summary["time_to_result_s"])
         if elapsed < summary["total_wall_s"]:
             raise ValueError("结果时间短于占卡时间")
-        # The temporary checkout and trial ID always change. Only the four
-        # startup options may differ in otherwise comparable plans.
+        # Never discard a custom worker or the Quick script fingerprint
+        # solely because two runs reported equal outputs.
         signature = dict(plan)
         signature["environment"] = dict(plan["environment"], source=None)
         signature["engine"] = dict(plan["engine"])
+        if "tp2_shards" in plan or "tp2_shards" in summary:
+            check_tp2_pair(root, plan, summary)
+            signature.pop("tp2_shards")
+            signature["engine"].pop("worker_cls")
         for key in ("language_model_only", "safetensors_load_strategy"):
             signature["engine"].pop(key, None)
         for key in ("sweep", "reuse_model_info", "quick_compile_cache"):

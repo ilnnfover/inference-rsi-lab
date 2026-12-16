@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-gdn-decode-conv-null-slot-r03",
+  "kind": "dead_end",
+  "phase": "decode",
+  "target": "vllm_ascend/ops/gdn.py",
+  "task_id": "r03-gdn-conv",
+  "run_id": "r03-gdn-conv-b32-kv1024",
+  "title": "R03 二维 Decode 卷积的空行仍写槽 0，跳过空行与全缓存对拍相冲突",
+  "body": "432430529560 / f18cf803c5f6，910B2 逻辑 0，局部合成输入、层 0 的 TP2 分片权重。原生 npu_causal_conv1d_custom，run_mode=1，BF16 x=[7,4096]、行距 6144，state=[12,3,4096]，槽 [3,1,5,-1,7,11,0]，pad_slot_id=-1，query_start_loc=[0,1,2,3,4,5,6,6]。先验证步幅 2 偏移 1 的索引视图值，原生对照另传同值连续 int32。原生与跳过空行的 CPU 参考在占位槽 0 有 12279/12288 个元素不同，其余槽及两端保护行全同。快照独立重建旧第 1、2 行和 x[6] 写入槽 0 后全缓存逐位相同。op_host/causal_conv1d_tiling_validation.h:95,184 与 op_kernel/causal_conv1d.h:87,859,925 符合此行为，二维行数等于起止表长减一时每行 len=1，槽 0 与 -1 不同。原拟 Triton 融合以起止差为一才写，静态上无法满足此例的整份缓存一致条件。原生参考首差即停，未发射候选核，没有候选步幅、图重放、token 或收益结论。槽 0 是宿主占位块，不推断有效请求损坏。接力需先核实真实图桶 padding 和空槽契约，不能把本例外推至无填充 B32。多行共用 0 时避免并发写；无法保证等价的图桶应在选路处保留原生整条路径。",
+  "tags": [
+    "conv",
+    "decode",
+    "gdn",
+    "padding",
+    "r03",
+    "state"
+  ],
+  "evidence_refs": [
+    "srv-a:runs/lead/r03/FIRST.json sha256=016cb0d7cb66e6a320bea79dc5f599c3d4ddec8f2250a949d709db72c2395d1e",
+    "srv-a:runs/lead/r03/counterexample.pt sha256=8a9e7c10d0b91865e5adb647de819dbc4781e17533711b03d3a2a1dd0de6d41f",
+    "srv-a:runs/lead/r03/offline.json sha256=c55b434a044da760007142af5db8bfd6b4687cb1d248aea60fb0606ab259d4e0",
+    "local-only patch sha256=617468c5f1c8db9a739caf5c75764fadb413758c65a78084e0e5928164b4657c"
+  ],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "coder_50-86",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6.3-astra",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6.3-astra@codex"
+  },
+  "created_at": "2026-12-16T01:10:39.438744+00:00"
+}

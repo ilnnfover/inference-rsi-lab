@@ -23,11 +23,13 @@ import report as report_mod
 import split_batch
 from alignment import validate_capture
 from evidence import (
+    SCREEN_BLOCKS,
     analyze,
     assess_attribution,
     baseline_check,
     candidate,
     compare,
+    confirmation_signal,
     digest,
     evaluate,
     evidence_files,
@@ -65,6 +67,7 @@ HUB_COMMANDS = {
     "explore",
     "evidence",
     "host",
+    "delivery",
     "sync",
 }
 
@@ -259,7 +262,7 @@ def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
                 "exit_code": proc.returncode,
                 "process_s": elapsed,
                 "source": str(source),
-                "source_kind": "clean" if is_ref or arm == "profile" else "candidate",
+                "source_kind": "clean" if is_ref or (arm == "profile" and not plan.get("capture_for")) else "candidate",
                 "commit": plan.get("environment", {}).get("commit"),
                 "devices": plan["devices"],
             },
@@ -267,13 +270,13 @@ def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
         proc.check_returncode()
 
 
-def handoff(run, raw, csv_only):
+def align_profile(run, raw, csv_only, engine):
     if raw == run / "raw":
         anchors = {str(i): read(raw / f"anchors-{i}.json") for i in range(2)}
         plan = read(run / "plan.json")
         validate_capture(plan, anchors)
         if len(list(raw.rglob("op_statistic.csv"))) < 2:
-            env = runtime_env(plan, ENGINE)
+            env = runtime_env(plan, engine)
             env.update(plan["baseline"]["env"])
             with (run / "export.log").open("x") as log:
                 subprocess.run(
@@ -293,6 +296,10 @@ def handoff(run, raw, csv_only):
         alignment = read(run / "alignment.json")
         if alignment["status"] != "anchored" or alignment["matched_steps"] != len(anchors["0"]):
             raise ValueError("双卡采集未完整映射到逻辑步")
+
+
+def handoff(run, raw, csv_only):
+    align_profile(run, raw, csv_only, ENGINE)
     analyst.prepare(run, ENGINE)
 
 
@@ -623,7 +630,7 @@ def _combination(ids, hub_root, *, local_only=False):
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("需要至少一个提交，且不得重复")
     pin = catalog.read("baseline")
-    local = {x["id"]: x for x in catalog.read("local")}
+    local = catalog.promotions()
     parts, patches, used = [], [], set()
     workload = None
     for sid in ids:
@@ -718,7 +725,7 @@ def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub
             or plan["baseline"] != catalog.switches() or plan["order"] != schedule(plan["blocks"])
             or plan["environment"]["registry"] != catalog.fingerprint()
             or arms != {"reference": catalog.switches(), "B0": catalog.switches(flags), "B1": catalog.switches(flags, True)}
-            or result["verdict"] != "review_signal" or result["sign_test_p"] > 0.05):
+            or not confirmation_signal(result, plan["blocks"])):
         raise ValueError("组合未通过验证或基线已变化")
     records = {}
     for file in evidence:
@@ -799,10 +806,10 @@ def _install_layer(engine, entry, overlay, hub_root):
     local, upstream = catalog.read("local"), catalog.read("upstream")
     for part in parts:
         pin["enabled"].append(part["owner"])
-        if part["owner"] == part["id"]:
-            next(x for x in local if x["id"] == part["id"])["patch_only"] = False
+        if not any(x["id"] == part["owner"] for x in upstream):
+            next(x for x in local if x["id"] == part["owner"])["patch_only"] = False
         else:
-            local = [x for x in local if x["id"] != part["id"]]
+            local = [x for x in local if part["flag"] not in x["flags"]]
             keys = next(x for x in upstream if x["id"] == part["owner"])["flags"]
             keys.insert(0, keys.pop(keys.index(part["flag"])))
     for name, data in (("baseline", pin), ("local", local), ("upstream", upstream),
@@ -1007,7 +1014,7 @@ def verify_submission(
         already_promoted = any(
             item.get("submission_id") == sub["submission_id"]
             and item.get("patch_sha256") == sub["patch_sha256"]
-            for item in catalog.read("local")
+            for item in catalog.promotions().values()
         )
         if already_promoted:
             review = dict(sub["review"], reverify_promoted=True)
@@ -1169,14 +1176,17 @@ def attest(run, file, *, hub_root=None):
     if "flags" in change:
         raise ValueError("组合归因请使用 advance-baseline --evidence")
     verdict = _attribution_verdict(run, file, result, record, change["flag"])
-    save(run / "attribution.json", {"verdict": verdict, "evidence": record, "acceptance_passed": None})
+    path = run / "attribution.json"
+    payload = {"verdict": verdict, "evidence": record, "acceptance_passed": None}
+    if path.is_symlink() or (path.exists() and read(path) != payload):
+        raise ValueError("已有不同的本机归因，拒绝覆盖")
+    if not path.exists():
+        save(path, payload)
     if plan.get("verification_of"):
         hub.attach_attribution(
-            plan["verification_of"],
-            run.name,
-            verdict,
-            digest(run / "attribution.json"),
-            hub_root=hub_root,
+            plan["verification_of"], run.name, verdict, digest(path), hub_root=hub_root,
+            expected={"manifest_sha256": digest(run / "manifest.json"), "result_sha256": digest(run / "result.json"),
+                      "patch_sha256": digest(run / "candidate.patch"), "verifier": plan["node"]},
         )
     print(verdict)
 
@@ -1452,9 +1462,9 @@ def _dispatch_hub(argv):
     p_tc.add_argument("--decode-steps", type=int)
     p_tc.add_argument("--primary", choices=["ttft_s", "tpot_s", "input_tokens_per_s", "output_tokens_per_s"])
     p_tc.add_argument("--rounds", type=int)
-    p_tc.add_argument("--blocks", type=int)
+    p_tc.add_argument("--blocks", type=int, help="初筛 ABBA 组数（默认 1）")
     p_tc.add_argument("--noise-floor", type=float)
-    p_tc.add_argument("--confirm-blocks", type=int)
+    p_tc.add_argument("--confirm-blocks", type=int, help="复验 ABBA 组数（至少 2）")
     p_tc.add_argument("--confirm-rounds", type=int)
     p_tc.add_argument("--confirm-noise-floor", type=float)
     p_tc.add_argument("--lock-workload", action="store_true", help="即使为 solo 任务也锁定 Workload")
@@ -1515,6 +1525,10 @@ def _dispatch_hub(argv):
     p_tcmp = task_sub.add_parser("compare", help="模式B/C：横向对比某任务的全部提交与独立验证结果")
     p_tcmp.add_argument("task_id")
 
+    counter = task_sub.add_parser("counterexample", help="确认同一补丁的数值反例，阻止晋升与宿主交付")
+    counter.add_argument("submission_id")
+    counter.add_argument("--note", required=True)
+
     p_tpro = task_sub.add_parser("promote", help="将通过独立验证的胜出提交晋升至 registry/local.json")
     p_tpro.add_argument("submission_id")
     p_tpro.add_argument("--allow-self", action="store_true")
@@ -1567,7 +1581,7 @@ def _dispatch_hub(argv):
     p_vs.add_argument("--run", dest="run_name")
     p_vs.add_argument("--devices")
     p_vs.add_argument("--workspace")
-    p_vs.add_argument("--blocks", type=int)
+    p_vs.add_argument("--blocks", type=int, help="复验 ABBA 组数（至少 2，锁定任务沿用预设）")
     p_vs.add_argument("--rounds", type=int)
     leases = p_vs.add_mutually_exclusive_group()
     leases.add_argument("--claim", action="store_true", help="通过 Git 认领复验（默认）")
@@ -1911,6 +1925,8 @@ def _dispatch_hub(argv):
             _print_json(hub.detect_claim_conflicts())
         elif args.action == "compare":
             _print_json(hub.compare_task(args.task_id))
+        elif args.action == "counterexample":
+            _print_json(hub.record_counterexample(args.submission_id, args.note))
         elif args.action == "promote":
             _print_json(
                 hub.promote_submission(
@@ -1965,6 +1981,8 @@ def _dispatch_hub(argv):
         _print_json(checkout_baseline(args.version, args.workspace))
     elif args.cmd == "verify-submission":
         ver_cfg = dict(NODE_CFG)
+        if args.agent:
+            ver_cfg["agent_id"] = args.agent
         if args.model_provider:
             ver_cfg["model_provider"] = args.model_provider
         if args.model_name:
@@ -2054,7 +2072,7 @@ def _dispatch_hub(argv):
         if NODE_CFG.get("evidence_dir"):
             data["split_batch"] = split_batch.lookup(*split_batch.checkout(NODE_CFG), **filters)
         _print_json(data)
-    elif args.cmd in ("evidence", "host"):
+    elif args.cmd in ("evidence", "host", "delivery"):
         _print_json(split_batch.dispatch(args, NODE_CFG, RUNS, validate_result, ENGINE))
     elif args.cmd == "sync":
         if not args.no_fetch:
@@ -2127,7 +2145,7 @@ def _main(argv):
         "--kv-lens", type=int, nargs="+", help="Decode 初始 KV 长度，默认 128 1024 4096，各自独立编号"
     )
     parser.add_argument("--decode-steps", type=int, help="单批连续 Decode 采集步数，默认 min(32, output_len-1)")
-    parser.add_argument("--blocks", type=int, default=2, help="ABBA 重复组数")
+    parser.add_argument("--blocks", type=int, default=SCREEN_BLOCKS, help="开发初筛 ABBA 组数（默认 1）")
     parser.add_argument("--noise-floor", type=float, default=0.01)
     parser.add_argument(
         "--primary", choices=["ttft_s", "tpot_s", "input_tokens_per_s", "output_tokens_per_s"]

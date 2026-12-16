@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+import catalog
 import delivery
 import hub
 import node
@@ -150,7 +151,9 @@ def attribution(run, result, flag, rank_dir):
         files.add((file.stat().st_dev, file.stat().st_ino))
     if len(files) != 2:
         raise ValueError("需要两个独立的逐卡文件")
-    verdict, hit = assess_attribution(result, record, digest(run / "manifest.json"), flag, evidence_dir=base)
+    verdict, hit = assess_attribution(
+        result, record, digest(run / "manifest.json"), flag, evidence_dir=base, saved_verdict=saved["verdict"]
+    )
     if verdict != saved["verdict"]:
         raise ValueError("归因复算不一致")
     ranks = {}
@@ -423,7 +426,203 @@ def archive(
     return info
 
 
+def _pull(api_call, number, branch):
+    if number < 1:
+        raise ValueError("需要正整数 PR 编号")
+    pr = api_call(f"pulls/{number}")
+    if pr["number"] != number or pr["base"]["ref"] != branch:
+        raise ValueError("PR 编号或目标分支不匹配")
+    return {
+        "number": number,
+        "head": pr["head"]["sha"],
+        "state": "merged" if pr["merged"] else pr["state"],
+        "draft": pr["draft"],
+    }
+
+
+def _evidence_pull(number, host, candidate, manifests):
+    """Match the exact reviewed research payload, even before the PR is merged."""
+    import base64
+
+    pr = _pull(api, number, BRANCH)
+    files = api(f"pulls/{number}/files")
+    paths = [f["filename"] for f in files if f["filename"].startswith(HISTORY + "/rsi-")]
+    if len(paths) != 1 or not re.fullmatch(r"rsi-[\w.-]+\.json", paths[0].removeprefix(HISTORY + "/")):
+        raise ValueError("证据 PR 缺少唯一的研发记录")
+    path = paths[0]
+    blob = api(f"contents/{path}?ref={pr['head']}")
+    payload = base64.b64decode(blob["content"])
+    row = json.loads(payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    if (
+        path != f"{HISTORY}/rsi-{row['candidate']}-{sha[:24]}.json"
+        or row.get("schema") != "rsi-research/v2"
+        or row.get("scope") != "in_process_diagnostic"
+        or row.get("acceptance_passed") is not None
+        or row["manifest_sha256"] not in manifests
+        or row["provenance"]["patch_sha256"] != candidate["patch_sha256"]
+        or row["host_pr"]["head"] != host["head"]
+        or row["host_pr"]["tree"] != host["tree"]
+        or row["host_pr"]["flag"] != candidate["flag"]
+        or row["host_pr"]["url"] != f"https://github.com/{delivery.HOST}/pull/{host['number']}"
+    ):
+        raise ValueError("证据 PR 与复验或宿主 PR 不匹配")
+    # Only the original machine can attest to having reviewed this exact local payload.
+    preview = CACHE / sha / Path(path).name
+    checked = preview.is_file() and not preview.is_symlink() and preview.read_bytes() == payload
+    return dict(pr, path=path, sha256=sha, matches_local_preview=checked)
+
+
+def _registrations(root, commit, patch_sha, manifests):
+    """Find proposed operators by provenance before adding an upstream flag mapping."""
+    entries = json.loads(git(root, "show", f"{commit}:DELIVERY_INDEX.json"))
+    rows = []
+    for item in entries["operators"]:
+        name = item["id"]
+        path = item["evidence"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or path != f"ops/{name}/evidence.json":
+            raise ValueError(f"算子证据路径无效 {name}")
+        proof = json.loads(git(root, "show", f"{commit}:{path}"))
+        source = proof.get("research_source") or {}
+        if (source.get("patch_sha256") == patch_sha and source.get("manifest_sha256") in manifests
+                and proof.get("operator_name") == name):
+            rows.append({"operator": name, "gate_env": item["gate_env"],
+                         "serving_status": item["serving_status"], "source": f"{URL}/blob/{commit}/{path}"})
+    return rows
+
+
+def delivery_status(config, engine, submission_id, host_pr=None, evidence_pr=None):
+    """Keep historical measurements, today's gate and the two remotes distinct."""
+    sub, patch = hub.load_submission(submission_id)
+    task = hub.get_task(sub["task_id"])
+    records = hub.list_verifications(submission_id)
+    result = hub.evaluate_submission(sub, records, task, allow_self=True)
+    manifests = {v["manifest_sha256"] for v in result["confirmed"]}
+    pin = catalog.read("baseline")
+    entry = catalog.promotions().get(submission_id)
+    status = {
+        "submission_id": submission_id,
+        "patch_sha256": sub["patch_sha256"],
+        "stage": result["stage"],
+        "failures": result["failures"],
+        "confirmed_manifests": sorted(manifests),
+        "promoted": bool(entry and task.get("promoted_submission") == submission_id),
+        "patch_only": entry and entry["patch_only"],
+        "baseline": pin["development"],
+        "enabled": any(i["id"] in pin["enabled"] and sub["flag"] in i["flags"] for i in catalog.inventory()),
+        "host_pr": None,
+        "evidence_pr": None,
+        "split_batch": None,
+        "acceptance_passed": None,
+    }
+    if evidence_pr is not None and host_pr is None:
+        raise ValueError("回查证据 PR 需要同时指定 --host-pr")
+    if host_pr is not None:
+        host = _pull(delivery.host_api, host_pr, delivery.BASE)
+        tree, _ = delivery.code_tree(engine, sub["base_commit"], patch.read_bytes(), sub["flag"], sub["target"])
+        commit = delivery.host_api(f"git/commits/{host['head']}")
+        if commit["tree"]["sha"] != tree or [p["sha"] for p in commit["parents"]] != [sub["base_commit"]]:
+            raise ValueError("宿主 PR 代码树或父提交不匹配")
+        status["host_pr"] = dict(host, tree=tree)
+        if evidence_pr is not None:
+            status["evidence_pr"] = _evidence_pull(evidence_pr, status["host_pr"], sub, manifests)
+    if config.get("evidence_dir"):
+        root, commit = checkout(config)
+        info = lookup(root, commit, sub["flag"])
+        archived = []
+        for item in info["history"]:
+            if item.get("manifest_sha256") not in manifests:
+                continue
+            linked = item.get("host_pr") or {}
+            if host_pr is not None and linked.get("head") != status["host_pr"]["head"]:
+                continue
+            archived.append(item["source"])
+        evidence = status["evidence_pr"]
+        if evidence:
+            path = evidence["path"]
+            present = git(root, "ls-tree", "--name-only", commit, "--", path)
+            evidence["in_snapshot"] = bool(present) and hashlib.sha256(
+                git(root, "show", f"{commit}:{path}").encode()
+            ).hexdigest() == evidence["sha256"]
+        status["split_batch"] = {
+            "commit": commit,
+            "archived": archived,
+            "mapped_operators": info["operators"],
+            "registrations": _registrations(root, commit, sub["patch_sha256"], manifests) if manifests else [],
+        }
+    status["next_actions"] = _delivery_actions(status)
+    return status
+
+
+def _delivery_actions(status):
+    if status["failures"] or status["stage"] == "inspect":
+        return ["inspect_failures"]
+    if not status["promoted"]:
+        return [status["stage"]]
+    actions = []
+    for name in ("host_pr", "evidence_pr"):
+        pr = status[name]
+        if not pr:
+            actions.append(f"check_{name}")
+        elif pr["state"] != "merged":
+            actions.append(f"review_{name}" if pr["state"] == "open" else f"inspect_closed_{name}")
+    snapshot = status["split_batch"]
+    if not snapshot or not snapshot["archived"]:
+        actions.append("sync_and_check_archive")
+    if snapshot and not snapshot["registrations"]:
+        actions.append("check_operator_registration")
+    if snapshot and snapshot["registrations"] and not snapshot["mapped_operators"]:
+        actions.append("review_operator_mapping")
+    if status["patch_only"] and status["host_pr"] and status["host_pr"]["state"] == "merged":
+        actions.append("review_baseline")
+    return actions
+
+
+def operator_handoff(engine, run, validate_result, operator, number, rank_dir=None):
+    """Produce inputs for an operator owner, without publishing or assigning service labels."""
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", operator):
+        raise ValueError("需要小写算子 ID")
+    record = research_record(run, validate_result, rank_dir)
+    if record["operator"] not in (None, operator):
+        raise ValueError("算子与已登记映射不匹配")
+    link = delivery.link(engine, run, record, number)
+    bundle = {
+        "proposed_operator": operator,
+        "host_pr": link,
+        "research": record,
+        "research_source": {
+            "patch_sha256": record["provenance"]["patch_sha256"],
+            "manifest_sha256": record["manifest_sha256"],
+            "host_head": link["head"],
+        },
+        "required_files": [f"ops/{operator}/{name}" for name in
+                           ("README.md", "REPORT.md", "bench_l0.py", "evidence.json", "checksum.sha256")],
+        "review": ["DELIVERY_INDEX.json", "service_route", "registry/upstream.json", "registry/evidence.json"],
+        "unassessed_by_lab": ["operator_microbenchmark", "operator_service", "combination", "mod"],
+    }
+    path = CACHE / "handoff" / hub.canonical_sha256(bundle) / "handoff.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        save(path, bundle)
+    if path.is_symlink() or json.loads(path.read_bytes()) != bundle:
+        raise ValueError("交接材料已改变")
+    return {"preview": str(path), "sha256": digest(path), "operator": operator}
+
+
 def add_parser(sub):
+    audit = sub.add_parser("delivery", help="回查双仓库交付与准备本机交接").add_subparsers(
+        dest="action", required=True
+    )
+    status = audit.add_parser("status", help="按提交编号核对，传入 PR 编号时只读访问 GitHub")
+    status.add_argument("submission_id")
+    status.add_argument("--host-pr", type=int)
+    status.add_argument("--evidence-pr", type=int)
+    handoff = audit.add_parser("handoff", help="根据正式复验和宿主 PR 生成本机建档材料")
+    handoff.add_argument("run")
+    handoff.add_argument("--rank-dir", type=Path)
+    handoff.add_argument("--host-pr", type=int, required=True)
+    handoff.add_argument("--operator", required=True)
+
     commands = sub.add_parser("evidence", help="Split-Batch 研发证据").add_subparsers(
         dest="action", required=True
     )
@@ -440,6 +639,8 @@ def add_parser(sub):
             parser.add_argument("--rank-dir", type=Path, help="逐卡文件基目录，默认实验目录")
             if group is commands:
                 parser.add_argument("--host-pr", type=int, help="联网核对并关联宿主 PR 编号")
+            else:
+                parser.add_argument("--signoff", help="明确以当前 GitHub 数字 ID+用户名的公开 noreply 地址签署提交")
             if action == "accept":
                 parser.add_argument("--venv", type=Path, required=True, help="Split-Batch 独立测试虚拟环境")
                 parser.add_argument("--serving-run", type=Path, help="可选，复核已有的正式服务采集目录")
@@ -449,10 +650,17 @@ def add_parser(sub):
 
 def dispatch(args, config, runs, validate_result, engine):
     confirm = getattr(args, "confirm_public_sha256", None)
+    if args.cmd == "delivery":
+        if config.get("local_parent"):
+            raise ValueError("私有基线不能关联公开交付")
+        if args.action == "status":
+            return delivery_status(config, engine, args.submission_id, args.host_pr, args.evidence_pr)
+        run = runs / node.sanitize_id(args.run)
+        return operator_handoff(engine, run, validate_result, args.operator, args.host_pr, args.rank_dir)
     if args.cmd == "host":
         run = runs / node.sanitize_id(args.run)
         record = research_record(run, validate_result, args.rank_dir)
-        return delivery.deliver(engine, run, record, CACHE, args.action, confirm)
+        return delivery.deliver(engine, run, record, CACHE, args.action, confirm, signoff=args.signoff)
     if config.get("local_parent") and getattr(args, "host_pr", None) is not None:
         raise ValueError("本机父工作区不关联公开宿主 PR")
     root, commit = checkout(config, sync=args.action == "sync")

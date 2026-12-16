@@ -6,6 +6,7 @@ import math
 import os
 import re
 import statistics
+import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
@@ -77,6 +78,28 @@ def check_copy(source, local):
             raise ValueError(f"副本校验失败 {name}")
         total += b.stat().st_size
     return total
+
+
+def residency(folder):
+    """Estimate cached checkpoint bytes without reading weights or retaining file names."""
+    paths = sorted(folder.glob("*.safetensors"))
+    try:
+        if not paths:
+            raise ValueError("empty checkpoint")
+        output = subprocess.run(["fincore", "--bytes", "--noheadings", "-o", "RES,SIZE", "--", *paths],
+                                check=True, capture_output=True, text=True, timeout=30).stdout
+        rows = [tuple(map(int, line.split())) for line in output.splitlines()]
+        page = os.sysconf("SC_PAGE_SIZE")
+        total = resident = 0
+        for path, (cached, size) in zip(paths, rows, strict=True):
+            if size != path.stat().st_size or size <= 0 or not 0 <= cached < size + page:
+                raise ValueError("invalid fincore counters")
+            # The final page can extend past EOF.
+            total += size
+            resident += min(cached, size)
+        return {"bytes": total, "resident_bytes": resident, "fraction": resident / total}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"fraction": None, "error": type(exc).__name__}
 
 
 def pcie_nvme(device):
@@ -213,7 +236,7 @@ def task_plan(task_id, devices):
     return dict(plan, environment=env)
 
 
-def probe(run, local, copy_s, pairs, copy_occupied="unknown", *, task=None, devices=None):
+def probe(run, local, copy_s, pairs, copy_occupied="unknown", *, task=None, devices=None, page_cache=False):
     if pairs < 3 or (copy_s is not None and (copy_s < 0 or not math.isfinite(copy_s))):
         raise ValueError("至少三对启动，复制秒数应为非负有限数")
     if (run is None) == (task is None) or bool(task) != bool(devices):
@@ -228,9 +251,19 @@ def probe(run, local, copy_s, pairs, copy_occupied="unknown", *, task=None, devi
     layout = preflight(source, local)
     if layout["issues"]:
         raise ValueError(f"NFS4 与 NVMe 对照条件不满足 {layout['issues']}")
+    samples = {}
+
+    def sample(label):
+        if page_cache:
+            then = time.monotonic()
+            samples[label] = {"source": residency(source), "local": residency(local),
+                              "sample_s": time.monotonic() - then}
+
+    sample("before_hash")
     start = time.monotonic()
     size = check_copy(source, local)
     verify_s = time.monotonic() - start
+    sample("after_hash")
     plans = {"source": plan, "local": dict(plan, engine=dict(plan["engine"], model=str(local)))}
     for kind, variant in plans.items():
         env = lab.snapshot(variant)
@@ -274,9 +307,12 @@ def probe(run, local, copy_s, pairs, copy_occupied="unknown", *, task=None, devi
                 if row["status"] != "complete":
                     raise ValueError(f"计时不完整 {folder.name}")
                 rows.append(dict(row, storage=kind, pair=i))
+    sample("after_runs")
     result = {**cost, "bytes": size, "rows": rows, "stage_stats": stage_stats(rows),
               "storage_check": dict(layout, hashes_checked=True),
               **costs(rows, None if copy_s is None else copy_s + verify_s)}
+    if samples:
+        result["page_cache"] = samples
     lab.save(output / "storage.json", result)
     print(json.dumps(result, indent=2))
 
@@ -294,6 +330,7 @@ if __name__ == "__main__":
     parser.add_argument("--copy-occupied", choices=("yes", "no", "unknown"), default="unknown",
                         help="whether the manual copy held both devices")
     parser.add_argument("--pairs", type=int, default=3)
+    parser.add_argument("--page-cache", action="store_true", help="sample weight residency with fincore outside locks")
     parser.add_argument("--workspace")
     args = parser.parse_args()
     if bool(args.task) != bool(args.devices) or (args.task and args.run):
@@ -301,6 +338,8 @@ if __name__ == "__main__":
     if args.workspace:
         lab._select_workspace(args.workspace)
     if args.preflight:
+        if args.page_cache:
+            parser.error("--page-cache 仅用于实机对照")
         if args.task:
             engine = task_plan(args.task, args.devices)["engine"]
         else:
@@ -313,4 +352,4 @@ if __name__ == "__main__":
         if not (args.run or args.task) or (args.copy_s is None and not args.existing_copy):
             parser.error("实机对照需指定负载来源和 --copy-s 或 --existing-copy")
         probe(args.run.resolve(strict=True) if args.run else None, args.local, args.copy_s, args.pairs,
-              args.copy_occupied, task=args.task, devices=args.devices)
+              args.copy_occupied, task=args.task, devices=args.devices, page_cache=args.page_cache)

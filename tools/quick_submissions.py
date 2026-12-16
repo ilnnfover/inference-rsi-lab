@@ -6,7 +6,7 @@ import re
 import shutil
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -189,7 +189,7 @@ def compare_control(control, baseline, variant):
     return {"workloads": rows, "costs": costs, "tokens_match": all(not r["mismatches"] for r in rows)}
 
 
-def measure(folder, groups, baseline, control, clean, shared):
+def measure(folder, groups, baseline, control, clean, shared, pair=None):
     """All plans are frozen before locking. Bind each new result before the next launch."""
     frozen = lab.evidence_files(folder)
 
@@ -202,10 +202,14 @@ def measure(folder, groups, baseline, control, clean, shared):
             if seed.exists() and seed.relative_to(folder).as_posix() not in frozen:
                 raise ValueError("模型描述并非来自本轮干净基线")
         print(f"{lab.now()} {trial.folder.name} {arm}", flush=True)
-        lab.execute(trial.folder, arm, trial.plan, source=clean if is_ref else None,
-                    engine=groups[0].engine if is_ref else trial.engine)
+        with pair.launch(trial, arm) if pair is not None else nullcontext():
+            lab.execute(trial.folder, arm, trial.plan, source=clean if is_ref else None,
+                        engine=groups[0].engine if is_ref else trial.engine)
         trial.check()
         lab.validate_files(folder, frozen)
+        if pair is not None:
+            receipt = trial.folder / f"{arm}.preparation.json"
+            frozen[receipt.relative_to(folder).as_posix()] = lab.digest(receipt)
         for index, wl in enumerate(trial.workloads):
             out = trial.folder / str(index) / f"{arm}.jsonl"
             if arm == "R0":
@@ -253,8 +257,10 @@ def measure(folder, groups, baseline, control, clean, shared):
 
 
 def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reuse_model_info=False,
-           compile_cache=None, lazy_weights=False, fast_start=False):
+           compile_cache=None, lazy_weights=False, fast_start=False, tp2_reference=None):
     started = time.monotonic()
+    if tp2_reference is not None and (shared or not fast_start):
+        raise ValueError("--tp2-reference 仅用于单补丁 --fast-start")
     if fast_start:
         if check_text or compile_cache == "check":
             raise ValueError("--fast-start 不能与单项启动对照混用")
@@ -291,6 +297,13 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
     if compile_cache:
         common["quick_compile_cache"] = False
     with lab.record_failure(folder, "quick-submissions"), ExitStack() as stack:
+        pair = None
+        if tp2_reference is not None:
+            from tools import tp2_quick
+
+            pair = tp2_quick.select(tp2_reference, common, batches[0][0])
+            if pair is None:
+                print("TP2 native fallback:", common["tp2_shards"]["fallback"], flush=True)
         groups = []
         for index, (subs, path) in enumerate(batches):
             workspace = stack.enter_context(tempfile.TemporaryDirectory(prefix="screen-", dir=workspaces))
@@ -326,7 +339,8 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         owner = dict(common["node"], run=folder.name, sweep=folder.name, stage="quick-submissions", scope="experiment")
         with lab.node.acquire_devices(device_ids, owner, cfg["locks_dir"]):
             start = time.monotonic()
-            rows, wall = measure(folder, groups, baseline, control, clean, shared)
+            with pair if pair is not None else nullcontext():
+                rows, wall = measure(folder, groups, baseline, control, clean, shared, pair)
             occupied = time.monotonic() - start
     summary = {
         "scope": "quick_screen", "acceptance_passed": None, "workloads": rows,
@@ -344,6 +358,10 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         summary["safetensors_load_strategy"] = "lazy"
     if fast_start:
         summary["fast_start"] = True
+    if tp2_reference is not None:
+        summary["tp2_shards"] = dict(common["tp2_shards"], used=False)
+        if pair is not None:
+            summary["tp2_shards"].update(used=not pair.results["parallel"].get("fallback"), arms=pair.results)
     # Also count submission validation, workspace setup, lock wait and cleanup.
     # total_wall_s remains device occupancy for compatibility with cost reports.
     summary["time_to_result_s"] = time.monotonic() - started
@@ -360,6 +378,7 @@ if __name__ == "__main__":
     parser.add_argument("--shared-baseline", action="store_true", help="share clean R0/R1 across patch groups")
     parser.add_argument("--fast-start", action="store_true",
                         help="warm text-only Quick: lazy weights, eligible model info reuse, AOT without disk cache")
+    parser.add_argument("--tp2-reference", type=Path, help="local tp2-native trial for a reviewed --fast-start pair")
     parser.add_argument("--reuse-model-info", action="store_true", help="seed eligible engines with clean R0 model info")
     parser.add_argument("--lazy-weights", action="store_true", help="skip automatic safetensors prefetch on warm storage")
     cache = parser.add_mutually_exclusive_group()
@@ -374,7 +393,7 @@ if __name__ == "__main__":
     if args.list:
         if (args.submissions or args.devices or args.text_only or args.check_text_only
                 or args.shared_baseline or args.reuse_model_info or args.compile_cache or args.lazy_weights
-                or args.fast_start):
+                or args.fast_start or args.tp2_reference):
             parser.error("--list 仅列出待预筛分组")
         print(json.dumps(pending_groups(), indent=2))
     elif args.fast_start and (args.check_text_only or args.compile_cache == "check"):
@@ -386,4 +405,5 @@ if __name__ == "__main__":
     else:
         screen(args.submissions, args.devices, shared=args.shared_baseline,
                text_only=args.text_only, check_text=args.check_text_only, reuse_model_info=args.reuse_model_info,
-               compile_cache=args.compile_cache, lazy_weights=args.lazy_weights, fast_start=args.fast_start)
+               compile_cache=args.compile_cache, lazy_weights=args.lazy_weights, fast_start=args.fast_start,
+               tp2_reference=args.tp2_reference)

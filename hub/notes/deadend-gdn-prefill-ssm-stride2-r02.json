@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-gdn-prefill-ssm-stride2-r02",
+  "kind": "dead_end",
+  "phase": "prefill",
+  "target": "vllm_ascend/ops/gdn.py",
+  "task_id": "task-opp-prefill-gdn-skip-zero-gather",
+  "run_id": "r02-gdn-correctness-5086",
+  "title": "R02 实测 qwen35_gdn_prefill_fused 在步幅 2 的 Prefill 状态索引上读写错槽",
+  "body": "原补丁 76783d252e8b，基线 432430529560、宿主 f18cf803c5f6。910B2 逻辑 0 单层 eager 局部对拍，使用合成投影和带槽标记的预置状态，真实 MambaManager、BlockTable、GDN builder、LBHNC 分配器和 NPU 核。none 模式预留 1 个推测槽，本步无草稿，3 个 Prefill、0 Decode，spec_sequence_masks=None，查询 [64,128,64]，历史长度 [64,64,0]。有效表 [[3,4],[1,2],[5,6]] 的首列 int32 步幅为 2。关闭时按 [3,1,5] 读写，符合独立参考。开启时第二行初态匹配槽 4 而非槽 1，262144 个 BF16 元素不同，首值 0.0625 变为 0.15625，首差即停。同一调用的快照按候选自己的末态重建，整份缓存逐字节匹配 [3,4,1] 写回，槽 4 被改写，5 漏写。gdn_prefill_fused.py 第 186、240 行均按 idx_ptr + req 取槽。该边界不能放行。R1 32×1024→1 未配置推测，首块 [8,1] 不触发该步幅问题。两卡有效单列局部读写和续读通过。本轮没有新增 TP2 token 结果，未评估服务。",
+  "tags": [
+    "correctness",
+    "gdn",
+    "prefill",
+    "ssm",
+    "stride"
+  ],
+  "evidence_refs": [
+    "hub/submissions/coder-user-hust-lss-auto-88767b8df-nljjg-r-gdn-prefill-01/candidate.patch",
+    "hub/reviews/coder-user-hust-lss-auto-88767b8df-nljjg-r-gdn-prefill-01__srv-a-coder_50-86.json",
+    "patch_sha256=76783d252e8b799cd3b7f54a16d307de765c926c70c0fc5cb06953072998c4ac",
+    "srv-a:runs/lead/r2/FIRST.json sha256=d2e5ae9ea7ec867be4faf2c1da9b9626f6bd02ad7da74583545cc5491fbb6cc6",
+    "srv-a:runs/lead/r2/multicolumn.pt sha256=60c524a32eec1a73c5f321c1e06f3987b41a04e65a8edffc28416b7c840ea1a4",
+    "srv-a:runs/lead/r2/offline.json sha256=f6fbaa38901338433c2388fc1db54bc2eb5c306c8681a74ecd2c3318d91d0c4e"
+  ],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "coder_50-86",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6.3-astra",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6.3-astra@codex"
+  },
+  "created_at": "2026-12-16T00:42:06.853741+00:00"
+}

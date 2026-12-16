@@ -1,0 +1,21 @@
+{
+  "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "patch_sha256": "76783d252e8b799cd3b7f54a16d307de765c926c70c0fc5cb06953072998c4ac",
+  "submission_id": "coder-user-hust-lss-auto-88767b8df-nljjg-r-gdn-prefill-01",
+  "task_id": "task-opp-prefill-gdn-skip-zero-gather",
+  "note_id": "deadend-gdn-prefill-ssm-stride2-r02",
+  "note_sha256": "095b9443401272af64a7beb8920ba63abf30c8d7170bc7879845dfe730f599c9",
+  "run_id": "r02-gdn-correctness-5086",
+  "confirmed_by": {
+    "node_id": "srv-a",
+    "agent_id": "codex-gdn-v2",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "confirmed_at": "2026-12-16T01:55:46.400899+00:00"
+}

@@ -24,7 +24,7 @@ def measurement(run, *, mismatch=False, faster=False):
         "phase": "decode",
         "batch": 1,
         "rounds": 3,
-        "blocks": 5,
+        "blocks": 2,
         "noise_floor": 0.01,
         "primary": "tpot_s",
         "input_len": 32,
@@ -33,7 +33,7 @@ def measurement(run, *, mismatch=False, faster=False):
         "environment": {"commit": "1" * 40, "host_commit": "2" * 40, "source": "/private-machine"},
         "node": {"agent_id": "private-agent"},
         "baseline": catalog.switches(),
-        "order": schedule(5),
+        "order": schedule(2),
     }
     save(run / "plan.json", plan)
     save(
@@ -167,6 +167,19 @@ class SplitBatch(unittest.TestCase):
             preview.write_text("edited")
             with self.assertRaisesRegex(ValueError, "预览"):
                 self.archive("check")
+
+    def test_operator_registration_requires_both_fingerprints(self):
+        path = self.repo / f"ops/{OP}/evidence.json"
+        path.write_text(json.dumps(dict(operator_name=OP, research_source={
+            "patch_sha256": "a" * 64, "manifest_sha256": "b" * 64,
+        })))
+        sb.git(self.repo, "add", ".")
+        sb.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "register")
+        self.assertEqual(sb._registrations(self.repo, self.commit, "a" * 64, {"b" * 64}), [])
+        self.assertEqual(sb._registrations(self.repo, "HEAD", "a" * 64, {"c" * 64}), [])
+        self.assertEqual(sb._registrations(self.repo, "HEAD", "d" * 64, {"b" * 64}), [])
+        row, = sb._registrations(self.repo, "HEAD", "a" * 64, {"b" * 64})
+        self.assertEqual(row["operator"], OP)
 
     def test_lookup_linked_candidate_without_operator_registration(self):
         save(self.repo / sb.HISTORY / "linked.json", {
@@ -363,6 +376,11 @@ class SplitBatch(unittest.TestCase):
         record = sb.research_record(self.run, lab.validate_result)
         self.assertEqual(record["verdict"], "verified_faster")
         self.assertNotIn("private", str(record))
+        # A saved decision made with the old significance gate must not be upgraded.
+        (self.run / "attribution.json").write_text(
+            json.dumps({"evidence": proof, "verdict": "needs_retest"})
+        )
+        self.assertEqual(sb.research_record(self.run, lab.validate_result)["verdict"], "needs_retest")
         path.write_text("changed")
         with self.assertRaisesRegex(ValueError, "无效归因"):
             sb.research_record(self.run, lab.validate_result)

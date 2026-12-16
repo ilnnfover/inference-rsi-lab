@@ -8,5 +8,6 @@
   {"id":"moe-epilogue","phase":"both","target":"ops/fused_moe/shared_experts.py","method":"shared-gate-mul","flags":["VLLM_HUST_MOE_EPILOGUE"],"guard":"需 expert_gate，核对实际行数和回退，默认上限 32"},
   {"id":"split-qkv-rope","phase":"both","target":"patch/worker/patch_qwen3_5.py","method":"split-qkv-norm-rope","flags":["VLLM_HUST_SPLIT_QKV_ROPE_FUSED"],"guard":"核对 1D 文本 positions 和 MRoPE 路径"},
   {"id":"conv-update","phase":"decode","target":"ops/causal_conv1d.py","method":"vectorize-update","flags":[],"guard":"单 token 向量化，源码内分派","symbol":"is_single_token_decode"},
-  {"id":"gmm-route-trace","phase":"both","target":"ops/fused_moe/route_trace.py","method":"route-diagnostics","flags":[],"guard":"仅诊断，不能当作优化开关","symbol":"VLLM_HUST_GMM_ROUTE_TRACE_DIR"}
+  {"id":"gmm-route-trace","phase":"both","target":"ops/fused_moe/route_trace.py","method":"route-diagnostics","flags":[],"guard":"仅诊断，不能当作优化开关","symbol":"VLLM_HUST_GMM_ROUTE_TRACE_DIR"},
+  {"id":"lmhead-reduce-sample","phase":"decode","target":"ops/vocab_parallel_embedding.py","method":"enable-reduce-sample-tp-argmax","flags":["enable_reduce_sample"],"guard":"TP>1、非 fine-grained lmhead TP、非 PD producer；Greedy/argmax 分片无 padding 且按 TP rank 连续分片；核对 tie、logprobs/随机采样、FULL_AND_PIECEWISE 图兼容与回退"}
 ]

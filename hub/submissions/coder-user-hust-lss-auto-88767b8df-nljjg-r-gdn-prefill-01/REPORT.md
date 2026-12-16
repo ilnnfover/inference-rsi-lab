@@ -12,8 +12,8 @@
 | Workload | batch=32, in=1024, out=1, decode_steps=None, rounds=7, blocks=2 |
 | Baseline / Host | `432430529560` / `f18cf803c5f6` |
 | Dev Verdict | `review_signal` |
-| Independent Verifications | 0 条独立复验（共 0 条） |
-| Code Reviews | 0 条代码审查 |
+| Independent Verifications | 1 条独立复验（共 1 条） |
+| Code Reviews | 1 条代码审查 |
 
 ## 0. 分阶段贡献者（真实模型身份）
 
@@ -67,11 +67,15 @@
 
 ### 4.2 独立验证记录（Mode C / 跨机复验）
 
-- 暂无独立验证记录。其他服务器可执行下方命令直接复验。
+| Verify ID | 验证者身份 | 独立 | 硬件 | Verdict | 主指标增益 | p 值 | L4 归因 |
+|---|---|---|---|---|---|---|---|
+| `v-srv-a-coder_50-86-coder-user-hust-lss-auto-88-110888b3560132ba` | `openai/gpt-6.3-astra@codex` | `True` | `Ascend910B2` | `review_signal` | `+3.79%` | `0.25` | `verified_faster` |
 
 ### 4.3 代码审查记录（Code Reviews）
 
-- 暂无独立代码审查记录，可通过 `python lab.py review add` 提交。
+| Review ID | 审查者身份 | 独立 | 结论 | 风险 | 守卫 | 摘要 |
+|---|---|---|---|---|---|---|
+| `srv-a-coder_50-86` | `openai/gpt-6.3-astra@codex` | `True` | `comment` | `medium` | `warn` | 独立审查 76783d252e8b。Qwen3.5-35B-A3B BF16 TP2、无前缀缓存、非推测、32×1024→1 的 Prefill 未发现阻断正式复验的明确错误。本机 910B2 的 cpu.max 为 4000000/100000，历史 4 核和 16 核 Decode 噪声不直接套用。保留默认关闭，跨阶段与续块仍有覆盖缺口。 |
 
 ## 5. 可迁移经验与局限（Takeaways & Limitations）
 
@@ -90,6 +94,6 @@ python lab.py report verify coder-user-hust-lss-auto-88767b8df-nljjg-r-gdn-prefi
 - `workload_sha256`: `88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343`
 - `submission_binding_sha256`: `792a98b78392f004b84354844d6a3dae66e5152e898882874b77b1bb962e691e`
 - `report_binding_sha256`: `25accf8f459df32b6093c9ef6577354ef48d87443a924c87adb7878f53975b61`
-- `live_binding_sha256`: `63f7dcb97c33724b846ee9b9b5e78256ae268032ae28358d72b802f1a13d5236`
+- `live_binding_sha256`: `44fc7200eca8534ca6b657414dc394db896c3feb30d5d71f3086c2e78683ec00`
 
 > **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。

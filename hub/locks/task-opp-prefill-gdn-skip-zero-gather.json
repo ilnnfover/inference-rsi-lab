@@ -1,0 +1,17 @@
+{
+  "schema_version": 2,
+  "task_id": "task-opp-prefill-gdn-skip-zero-gather",
+  "claim_id": "srv-a-codex-gdn-v2",
+  "owner": {
+    "node_id": "srv-a",
+    "agent_id": "codex-gdn-v2",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "claimed_at": "2026-12-16T01:53:15.419260+00:00",
+  "expires_at": "2026-12-17T01:53:15.419260+00:00"
+}

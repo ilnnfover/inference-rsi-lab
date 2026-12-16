@@ -2,7 +2,7 @@
   "schema_version": 2,
   "opportunity_id": "opp-decode-reduce-sample-lmhead",
   "title": "Decode 开启 enable_reduce_sample 消除 lm_head 15.8MB hcom_allGather_",
-  "status": "open",
+  "status": "claimed",
   "priority": "high",
   "phase": "decode",
   "target": "vllm_ascend/ops/vocab_parallel_embedding.py",
@@ -84,8 +84,21 @@
     "identity_key": "google/gemini-4-neon-high@antigravity"
   },
   "created_at": "2026-12-15T01:41:56.873173+00:00",
-  "updated_at": "2026-12-15T01:41:56.873173+00:00",
-  "linked_task_id": null,
-  "claimed_by": null,
+  "updated_at": "2026-12-15T17:54:00.782078+00:00",
+  "linked_task_id": "task-opp-decode-reduce-sample-lmhead",
+  "claimed_by": {
+    "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-coder_50-auto",
+    "owner": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "coder_50-auto",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "deepseek",
+      "model_name": "deepseek-v4.1-flash",
+      "agent_harness": "codebuddy",
+      "model_declared": true,
+      "identity_key": "deepseek/deepseek-v4.1-flash@codebuddy"
+    },
+    "claimed_at": "2026-12-15T17:54:00.780854+00:00"
+  },
   "dismiss_reason": ""
 }

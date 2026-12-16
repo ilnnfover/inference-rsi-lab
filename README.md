@@ -54,13 +54,13 @@ python lab.py diagnose offline01
 
 ### 新实验
 
-按 [环境说明](../优化环境说明书.md) 选择空闲设备，使用 `npu-smi info -m` 的 Chip Logic ID 设置 ASCEND_RT_VISIBLE_DEVICES。doctor 和 plan.json 中的 logical_to_physical 保存逻辑号与物理设备的映射。从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，每个长度五组 ABBA 共需 24 个独立计时进程（含四次对照），另有一个采集进程。
+按 [环境说明](../优化环境说明书.md) 选择空闲设备，使用 `npu-smi info -m` 的 Chip Logic ID 设置 ASCEND_RT_VISIBLE_DEVICES。doctor 和 plan.json 中的 logical_to_physical 保存逻辑号与物理设备的映射。从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，每个长度默认一组 ABBA 初筛，共 8 个计时进程（含四次对照），另有一个采集进程。
 
 ```bash
 npu-smi info
 npu-smi info -m
 export ASCEND_RT_VISIBLE_DEVICES=0,1
-python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-steps 32 --rounds 7 --blocks 5 --primary tpot_s --msagent
+python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-steps 32 --rounds 7 --blocks 1 --primary tpot_s --msagent
 ```
 
 [配置](qwen35.json) 固定 BF16、TP2、图模式、种子和调度上限。Prefill 输入 1024、输出 1，采集批次由 `--profile-rounds` 指定，默认 5。Decode 输出 64，`--kv-lens` 指定不同的初始 prompt 长度。每个进程先预热一轮。
@@ -209,6 +209,8 @@ python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/
 
 `--compare` 只接受两个完整的、未共享基线的双臂批次。它从原始记录重新验证两轮的环境、提交、负载、请求和 token，按 R0 对 R0、候选对候选核对各自的主指标，任何输入或输出分歧都会终止比较。预筛不产生正式验收结论。
 
+已有可信的本机 `tp2-native` 校准时，上述同补丁双负载还可显式加 `--tp2-reference <校准目录>`。只对完成布局审查的补丁版本复用一次只读 CPU 权重分片，最后一个进程两卡加载结束后立即回收。需要额外主机内存。详见 [TP2 权重复用条件与回退](tools/startup_handoff.md#同一补丁的两次-quick-启动)。
+
 ### 核算 Quick 的成本和漏检风险
 
 在完成预筛的机器上，可用 `tools.quick_value` 只读复算一批或多批结果。参数是 `tools.quick_submissions` 生成的批次目录。对单负载 `lab.py verify --quick` 的结果，用 `--pair 目录 后续提交编号` 绑定同一补丁、开关和负载。命令只读取本地文件和仓库证据。
@@ -347,10 +349,10 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 
 ### 开关收益筛选
 
-1. `--blocks` 默认 2 组，ABBA 使用两种波动带中较大的一项。Prefill 默认主指标 TTFT，可改为 input_tokens_per_s。Decode 默认 TPOT，可改为 output_tokens_per_s。
+1. `--blocks` 默认 1 组，ABBA 使用两种波动带中较大的一项。Prefill 默认主指标 TTFT，可改为 input_tokens_per_s。Decode 默认 TPOT，可改为 output_tokens_per_s。
 2. 吞吐按整批计算，时延逐请求等权平均，单 token 输出不计算 TPOT。
 3. 每对相邻异臂先算逐轮 B1/B0 倍率中位数，再取跨对中位数。任一指标退化超过自身波动带记 regression。主指标在带内记 within_noise。主指标改善超出波动带但各对方向不一致记 needs_retest。各对方向一致且无超限退化记 review_signal，允许其他指标持平。
-4. 每个 ABBA 组取正反两对主指标增益均值，超过该指标波动带记一次胜出。单侧精确符号检验以组为单位，假设各组独立。默认两组只适合筛选，五组全胜可达到 p=0.03125。实验前选定组数，不按结果追加组数或更换主指标。
+4. 每个 ABBA 组取正反两对主指标增益均值，超过该指标波动带记一次胜出。单侧精确符号检验以组为单位，假设各组独立。两组全胜时 p=0.25。保留 `sign_test_p` 供诊断，归因与晋升不以 p 值为门槛，不能据此宣称统计显著。实验前选定组数，不按结果追加组数或更换主指标。
 
 ### 证据完整性
 
@@ -358,14 +360,29 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 
 ### 归因与复盘
 
-另做带插桩的双卡归因，保留原始命中记录、形状、调用次数、耗时和回退。按 [证据格式](AGENTS.md#逐卡归因) 准备文件，再执行以下命令。
+**独立复验后的双卡归因。** 执行 `verify-submission` 时加 `--keep-workspace`。在得出正式正向信号后、修改脚本或登记晋升前，由同一复验者在原机器执行以下步骤。如果原命令用 `--agent` 或模型参数覆盖本机身份，采集和写入时用 `RSI_AGENT_ID`、`RSI_MODEL_PROVIDER`、`RSI_MODEL_NAME`、`RSI_AGENT_HARNESS` 指定相同身份。
 
 ```bash
-python lab.py attest d01 --evidence runs/d01/l4.json
-python lab.py learn d01 --rule '在相同请求连续 Decode 时，核对已计算 token 数再对齐两卡，避免错配相邻步。'
+python -m tools.l4_capture <复验编号>
+# 以下解析器只适用于下述 GDN 首块场景
+python -m tools.gdn_prefill_l4 <复验编号>
+python -m tools.gdn_prefill_l4 <复验编号> --write
 ```
 
-attest 校验文件摘要与申报值，无法自动判读任意算子的插桩语义。仅在 review_signal、p ≤ 0.05、两卡命中与数值测试通过时，独立的 attribution.json 可标记 verified_faster。未命中记 not_activated，数值失败记 correctness_failed。原始 result.json 保持不变。learn 独立复算测量，用于人工复核后的诊断经验，允许记录失败，不覆盖既有条目。
+采集复用正式计划、设备、模型、工作区、补丁与两臂开关。在实验锁内分别运行开启 Profiler 的 B0 和 B1，对齐 R0 首轮输入和输出，导出至本机 `runs/.l4/<复验编号>/`。不追加计时样本，不推送原始记录。发现工作区变化、已知反例、输出差异或锚点不完整时停止并保留现场。目录已有内容时拒绝覆盖。先排查失败原因，保留原件后再另行安排复测。
+
+GDN 示例限 CANN 9.1.0、Qwen3.5-35B-A3B、TP2 BF16、无前缀缓存、32 个 1024 输入请求各生成一个 token、两组 ABBA 每臂七轮。逐卡核对四个 8192-token 首块、每步三十层线性注意力、1155 槽缓存和完整核序列。按流、任务、起始时间交叉核验设备事件，逐层检查预处理、状态写回、输出归一化和原分支。只在完整匹配时生成摘要，形状或编译产物变化时先审查适用范围。其他算子可复用采集命令，需要单独定义判据。
+
+默认只预览。核对后用 `--write` 在原复验目录生成 `l4.json` 和两份逐卡文件，核对每步来源、形状、预期与实际命中、回退和数值差异，再执行 `lab.py attest` 并同步验证记录与报告。发现未激活或数值失败时按实际证据记录，不能用旧归因替代。此流程不判定服务验收。
+
+一组初筛得到 `review_signal` 后，先[提交并另起复验](#从初筛到独立复验)。以下以复验编号 `verify-gdn-b` 为例。另做带插桩的双卡归因，保留原始命中记录、形状、调用次数、耗时和回退。按 [证据格式](AGENTS.md#逐卡归因) 准备文件，再执行以下命令。
+
+```bash
+python lab.py attest verify-gdn-b --evidence runs/verify-gdn-b/l4.json
+python lab.py learn verify-gdn-b --rule '在相同请求连续 Decode 时，核对已计算 token 数再对齐两卡，避免错配相邻步。'
+```
+
+attest 校验文件摘要与申报值，无法自动判读任意算子的插桩语义。仅在完成至少两组 ABBA、得到 review_signal、两卡命中与数值测试通过时，独立的 attribution.json 可标记 verified_faster。未命中记 not_activated，数值失败记 correctness_failed。原始 result.json 保持不变。learn 独立复算测量，用于人工复核后的诊断经验，允许记录失败，不覆盖既有条目。
 
 **所有结果仅限本次进程内负载**，不自动启用、合入或替代正式验收。acceptance_passed 始终为 null。正式服务仍需按协议验证吞吐、TTFT、TPOT、质量、算力、五数据集、长窗口和成本。
 
@@ -439,6 +456,7 @@ python lab.py host pr own01 --confirm-public-sha256 <宿主预览的sha256>
 
 - 前两步离线执行。每步重新核对共享基线、晋升登记、后续失败、逐臂测量和双卡归因。在临时 Git 索引重建已验证的补丁，忽略工作树编辑。预览保存在 `.evidence/host/`。确认值绑定说明、基线、代码树、实验清单和补丁，不能直接填补丁摘要。
 - 支持 `vllm_ascend/` 和 `tests/` 下普通 Python 文件的新增与修改。检查 `AscendConfig` 中默认关闭的布尔开关及目标文件中的属性读取。审阅时仍须确认实际分支、关闭路径无额外导入或副作用、回退条件、单测、作者与许可证，并排查私有内容。其他类型的实现需单独审查交付。
+- 核对预览中的 `commit_message`。宿主要求提交包含 `Signed-off-by`。确认有权签署后，在 `host export`、`host check` 和 `host pr` 三条命令中使用相同的 `--signoff <数字ID>+<用户名>`。可用 `gh api user --jq '[.id,.login] | join("+")'` 查询当前账号。仅显式指定时写入 GitHub 的公开 noreply 地址，发布时核对登录身份。省略时生成未签署的草稿，仍需按宿主要求处理。更改签署身份须重审预览。
 - `host pr` 用 GitHub CLI 在宿主仓库创建面向 `based/split-batch-baseline` 的草稿 PR，只提交已核对的源码变更。若远端分支已前移，先核对新基线并重新验证。不会覆盖冲突分支或推送 Lab 的 Git 历史。
 
 **关联证据。** 使用上一步返回的宿主 PR 编号，示例以 `$HOST_PR` 表示。需要外部归因文件时，所有命令均加相同的 `--rank-dir`。
@@ -453,6 +471,21 @@ python lab.py evidence pr own01 --host-pr "$HOST_PR" --confirm-public-sha256 <�
 带 `--host-pr` 时每步联网只读核对宿主 PR。仅关联打开或已合并的 PR，要求目标分支正确、唯一父提交为实验基线、完整代码树与本次补丁一致。证据记录公开开关、目标文件、PR 链接和头提交，保留实验实际使用的双宿主提交。证据合并后 `evidence sync`，用 `evidence lookup <开关>` 或 `explore --target <目标文件>` 回查。宿主合并后仍需复核基线和开关登记，避免把未合入实验基线的开关当作已启用。
 
 **验收边界。** 按 [算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 保留形状、负载、版本和逐卡命中范围。Lab 仅提交研发记录，不生成缺失的 L0 微基准、服务数值护栏或服务收益。正式算子交付需在 Split-Batch 核验实现归属，补齐 `ops/<operator>/` 的 README、REPORT、基准入口和证据，核对索引并更新指纹。单项服务测量按需执行，组合需重做数值与逐项归因、主测、动态压力和跨相位配对。[MOD 验收](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/mod-acceptance-standard.md) 另按冻结协议完成五数据集和四项目标，未判定时 `acceptance_passed` 保持空值。
+
+### 交付回查和算子建档交接
+
+```bash
+python lab.py delivery status <提交编号>
+python lab.py delivery handoff <复验编号> --host-pr <宿主PR号> --operator <拟用算子ID>
+python lab.py evidence sync
+python lab.py delivery status <提交编号> --host-pr <宿主PR号> --evidence-pr <证据PR号>
+```
+
+第一条可离线执行，显示当前晋升判定、已登记状态、历史复验清单和冻结基线。配置证据仓后按本地 `origin/main` 回查。提供 PR 号才联网，读取目标分支、状态、宿主唯一父提交和代码树，并核对研发 JSON 的内容摘要、补丁、复验清单、宿主链接与头提交。PR 已合并、内容已进入本地快照、已映射和基线启用分别显示。未检查的项目保持空值。PR 状态不代表 CI 通过。
+
+在正式复验节点用 `handoff` 复核宿主 PR，生成本机 `.evidence/handoff/` 下的建档输入。按目标规范逐项复核，实测后填写数值护栏与命中，保留失败和未测项。将交接材料中的 `research_source` 写入算子 `evidence.json`，便于按补丁及复验清单精确回查 `registrations`，即使尚未在 Lab 映射也能识别。交接材料不写目标仓库。Lab 的 `mapped_operators` 按开关映射，可能包含其他版本的结果。
+
+两个 PR 合入后核实实际合并代码、目标算子归属和读取开关的位置。再按研发基线实际包含的源码调整登记、开关别名和证据映射，运行 `inventory`、`evidence lookup`、`explore`。回查不会修改基线、自动启用或判定服务与 MOD 验收。
 
 ### 查看单机 Agent 能力统计
 
@@ -533,7 +566,7 @@ python lab.py task renew t-gdn-unpack --claim-id srv-b-agent2 --lease-hours 24
 python lab.py task conflicts
 
 # 模式 B：多 Agent 竞争实现同一优化（mode=competitive 分别锁定初筛和正式复验参数）
-python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 5 --rounds 7 --target ops/fused_moe/shared_experts.py
+python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 --target ops/fused_moe/shared_experts.py
 python lab.py task claim t-moe-epi --approach triton-fused --workspace ws-b1 --devices 2,3
 python lab.py profile s1-d01 --task t-moe-epi --use-task-workload --workspace ws-b1 --devices 2,3
 # 完成 verify 后提交（记录真实模型身份、分阶段贡献者与全字段绑定研发报告）
@@ -569,19 +602,37 @@ python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --sh
 
 诊断和发现机会时，提示词最多引用三条历史笔记或复盘，每条最多 240 字，附来源。历史只供参考。用 `capabilities --agent <id>` 查看设计和实现各自的 `by_direction`。分母 `evaluated` 只计有独立复验且能明确判定成功或失败的提交，分子 `effective` 要求显著的独立 `verified_faster` 且无失败记录。一个提交可属于多个方向，在每个方向只计一次。
 
-### 从初筛到独立复验
+### 复验后发现数值错误
 
-`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认两组初筛，独立复验另起一轮，默认至少五组，沿用原轮数和噪声下限。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。旧任务无需迁移。
+保留原测量。先用 `note add --kind dead_end` 记录同一任务的实验编号、输入边界、差异及证据定位。用 `--evidence patch_sha256=<完整摘要> <证据定位>` 同时指定补丁与反例。确认归因到具体补丁后再登记反例。
 
 ```bash
-python lab.py task create t-gdn --title "GDN" --mode competitive --phase decode --blocks 2 \
-  --confirm-blocks 5 --confirm-rounds 7 --confirm-noise-floor 0.01
+python lab.py task counterexample <候选编号> --note <笔记编号>
+python lab.py task compare <任务编号>
+```
+
+复核并同步笔记与 `hub/counterexamples/`。普通笔记不会改变判定。确认记录按两个宿主提交与非空补丁 SHA256 生效，同一补丁改名重提也会被拦截。候选保留原始成绩，晋升、组合和宿主交付重查反例。已交付的代码需要另行报告和处理。修复时新建实验、重新提交并复验，不覆盖旧笔记或旧成绩。
+
+### 从初筛到独立复验
+
+参考 [Split-Batch 算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 进行同工况配对比较。两组是 Lab 为控制双卡成本采用的研发门槛。默认四对主指标增益都要为正，跨对中位收益必须超过波动带，其他指标不得超限退化。收益接近噪声或跨机器结论冲突时，先排查差异，再另起预先指定更多组的实验。已有归因结论不会自动升级。
+
+`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认一组初筛（8 次计时启动），独立复验另起两组（12 次计时启动），两次实验各自校准，不能拼接。复验默认沿用初筛的轮数和噪声下限，组数取初筛组数和 2 的较大值。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。已有锁定任务沿用原定复验参数。
+
+```bash
+python lab.py task create t-gdn --title "GDN" --mode competitive --phase decode --blocks 1 \
+  --confirm-blocks 2 --confirm-rounds 7 --confirm-noise-floor 0.01
 python lab.py verify-submission sub-gdn --run verify-gdn-b --devices 0,1
 ```
 
 - 默认在干净、已同步的 Git 分支上认领复验。成功推送后才准备工作区并申请设备。`board` 将候选标为 `verifying`，其他机器不会再收到该复验建议。完成时一起推送复验记录、报告和释放操作。异常退出会尝试释放，断电或网络故障时等租约过期后接手。默认租期六小时，预计时间较长时提前指定 `--lease-hours`。
 - 特意做多机对照用 `--parallel`，离线用 `--local-only`。这两种方式跳过 Git 认领和推送，需自行同步记录。每次都新建唯一工作区，`--keep-workspace` 可保留现场。归因后仍需推送更新。
-- `task compare` 和看板、画像、晋升共用判定。存在正确性失败、路径未命中或性能回退时先返工。榜单按阶段排序，再看通过正式复验和归因的收益中位数 `median_independent_gain` 与样本量 `gain_samples`。重复复验不会增加画像的有效方案数。
+- `task compare`、看板、画像和晋升共用判定。主指标中位数 `median_independent_gain` 与样本数 `gain_samples` 覆盖同一场景所有有效独立复验，包括噪声内、方向不一致和退化的结果。另列正向信号与 L4 确认次数。正确性失败、路径未命中或退化仍阻止晋升。
+- 晋升需要超过半数的有效复验得到 `review_signal`，其中至少一次通过双卡归因。已有确认但正向信号没有过半时，标记 `inspect`，先核对环境与各次测量。自复验单独判断，有有效独立测量时以独立结果为准。重复复验不会增加画像的有效方案数。
+- `board` 和 `explore` 优先列出有初筛信号的候选，其次是未测候选，最后是噪声内等弱信号。最近两次有效复验在同一节点、卡组、硬件、运行时版本和测量参数下均为 `within_noise` 时显示 `paused`，不再推荐自动复测。改变条件后仍可用新编号显式执行 `verify-submission`。
+- `next` 为中断复验保留设备、组数、轮数和 Agent 标识，组合重试保留设备。核实本次分配的卡组，必要时改命令里的 `--devices`。
+- `attest` 回写时必须唯一匹配复验记录，并核对补丁、清单、结果摘要和原验证者。如果同步或报告刷新失败，保留本机文件，修复后用同一归因文件重试。不同归因不能覆盖旧结论。
+- 同基线、同开关、同补丁在两个阶段分别通过后，`registry/local.json` 保留一个开关条目。`by_phase` 分别记录 Prefill 和 Decode 的提交、负载、复验编号和验证级别。组合和交付仍按对应的提交编号执行。
 
 ### 组合实测与可选研发基线
 
@@ -608,7 +659,7 @@ python lab.py inventory --workspace next01
 python lab.py profile next02 --workspace next01 --phase decode --input-len 1024 --devices 0,1
 ```
 
-每份证据的 `manifest_sha256` 必须指向本次组合，`flag` 为对应开关。只有组合输出一致、无退化、主指标达到 `review_signal` 且 p ≤ 0.05、每个开关双卡命中并通过数值检查，才会创建新工作区。使用新编号，已有工作区不会被覆盖。后续 `check` 和 `verify` 也传入相同的 `--workspace`。不传该参数即可回到原基线。未指定 `--share` 的新基线只供本机继续实验，不能以原基线的名义提交。不会修改共享清单、推送引擎或改变服务默认配置。
+每份证据的 `manifest_sha256` 必须指向本次组合，`flag` 为对应开关。只有组合输出一致、无退化、至少两组 ABBA 得到 `review_signal`、每个开关双卡命中并通过数值检查，才会创建新工作区。使用新编号，已有工作区不会被覆盖。后续 `check` 和 `verify` 也传入相同的 `--workspace`。不传该参数即可回到原基线。未指定 `--share` 的新基线只供本机继续实验，不能以原基线的名义提交。不会修改共享清单、推送引擎或改变服务默认配置。
 
 ### 在下一台服务器继续研发
 
@@ -639,7 +690,7 @@ python lab.py verify-submission sub-on-v2 --workspace review-v2 --devices 0,1
 
 - 接手任务前查 `board` 的 `last_release` 或 `explore` 的 `last_releases`，确认上一次暂缓的原因是否仍成立。默认重新认领会分配新编号。续期、释放和转交请使用最新返回的 `claim_id`，显式指定已有编号会被拒绝。
 - 查看 `screening` 中同一主指标的 `gain` 和 `noise`，两者均以比例表示。若收益在噪声带内，先检查基线波动、卡组占用和同机干扰，再决定是否复验。初筛结果原样保留。
-- `next` 对组数不足或符号检验未达阈值的信号提示 `retest`。新建独立轮次，预先固定至少五组、每臂至少三轮，禁止按结果追加组数。强自复验信号在看板上标记为 `attest_self`，完成归因后可按 `promote_self` 的提示显式执行 `task promote <id> --allow-self`。独立复验入口和计分口径保持不变。
+- 此前未完成归因的一组初筛信号由 `next` 提示 `retest`。新建独立轮次，预先固定至少两组、每臂至少三轮，禁止按结果追加组数。强自复验信号在看板上标记为 `attest_self`，完成归因后可按 `promote_self` 的提示显式执行 `task promote <id> --allow-self`。独立复验入口和计分口径保持不变。
 - `attest` 与 `advance-baseline` 要求两个 rank 各自提供独立文件，路径相对于归因 JSON 所在目录，不允许目录外路径或重复引用同一文件。校验文件和摘要后仍须人工核对各卡的采集来源、调用次数与回退。
 
 ### 在本机基线上连续优化
@@ -667,7 +718,7 @@ python lab.py local v1 advance-baseline combined2 --workspace v2 --confirm --evi
 
 ## 启动耗时和权重位置对照
 
-双卡实验的设备检查、标准负载、退出诊断、子图编译记录和 TP2 分片读取顺序对照见 [TP2 启动实验交接](tools/startup_handoff.md)。
+双卡实验的设备检查、标准负载、退出诊断、子图编译记录和 TP2 分片读取顺序对照见 [TP2 启动实验交接](tools/startup_handoff.md)。在同一干净引擎上比较 CPU 分片准备与启动重叠，见[逐张量校验和串并行对照](tools/startup_handoff.md#直接从原始权重生成-cpu-分片)。
 
 在仓库根目录用 `python -m tools.startup runs/d01 runs/d02` 只读分析已有对照日志。
 不启动引擎，不需要 NPU。按计划顺序逐臂列出数据，排除 profile、export。双 rank 的相同
@@ -762,12 +813,12 @@ python -m tools.storage_probe runs/d01 /mnt/nvme/qwen-copy --copy-s 80 --copy-oc
 ```bash
 storage_args=(--task task-opp-prefill-comm-overlap --devices 0,1 /mnt/nvme/qwen-copy)
 python -m tools.storage_probe --preflight "${storage_args[@]}"
-python -m tools.storage_probe --existing-copy --pairs 3 "${storage_args[@]}"
+python -m tools.storage_probe --existing-copy --pairs 3 --page-cache "${storage_args[@]}"
 ```
 
 先在锁卡前核对配置、索引、分片大小和 SHA256，再用同一份干净代码交替次序跑三对 R0
 （默认共六次启动），逐请求比对 token。日志和结果在 `runs/.storage/<编号>-*/`。
-校验会预热页缓存，首次仅指校验后第一次启动。记录当时的缓存和负载状态，不清整机缓存。
+校验会预热页缓存，首次仅指校验后第一次启动。可选的 `--page-cache` 在校验前后和六次启动结束后用 `fincore` 估计两地权重页的驻留比例，记录在 `storage.json` 的 `page_cache`。采样在设备锁外，耗时单列为 `sample_s`。缺少工具、计数异常或测量失败时 `fraction` 为 `null`。不要清空整机缓存。
 `storage.json` 单列首次差值，后续按两组进程耗时的中位数之差估算摊平复制和校验所需启动次数。
 null 表示按该估算无法回本。`storage_check` 记录挂载信息，`stage_stats` 分别统计权重读取、模型加载、进程墙钟和进程卡分钟的样本数、中位数及范围。模型加载包含权重读取。手动复制时若占用双卡，用 `--copy-occupied yes`，未占用传 `no`，省略时复制卡时留空。`cost.json` 单列复制成本和整轮持锁卡分钟，后者包含进程间检查及持锁期间的失败开销。
 只有重复对照稳定节省时，才考虑在**新的**采集前设置 `RSI_MODEL_PATH` 指向副本。
