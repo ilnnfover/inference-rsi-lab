@@ -161,7 +161,11 @@ class Matrix(unittest.TestCase):
             # Profile latency must not enter the independent baseline summary.
             seconds = 10 if arm == "profile" else 1
             rows = [dict(req, start_s=0, end_s=seconds, output_len=1, ttft_s=seconds,
+                         output_sha256="same", finish_reason="stop",
                          tpot_s=None, e2e_s=seconds) for req in plan["requests"]]
+            if arm == "profile":
+                rows[7]["output_sha256"] = "different"
+                rows[13].update(output_len=2, finish_reason="length")
             lab.save(run / f"{arm}.requests.json", rows)
             if arm == "R0":
                 self.assertEqual(source, self.root / "clean")
@@ -194,8 +198,15 @@ class Matrix(unittest.TestCase):
         self.assertEqual(lab.read(root / "diag-M1/plan.json")["workspace"], "ws-dynamic")
         result = lab.read(root / "M1.json")
         self.assertEqual(result["baseline"]["output_tokens_per_s"], 16)
+        self.assertEqual(result["output_comparison"], {
+            "mismatched_request_ids": [7, 13], "profile_tokens": 17, "R0_tokens": 16,
+        })
         self.assertEqual(result["phase_counts"], {"prefill": 1})
         self.assertFalse(result["coverage"]["mixed_observed"])
         self.assertFalse(result["coverage"]["target_batch_observed"])
         lab.validate_files(root / "diag-M1", lab.read(root / "diag-M1/inputs.json"))
+        plan = lab.read(root / "diag-M1/plan.json")
+        plan["requests"][0]["seed"] += 1
+        with self.assertRaisesRegex(ValueError, "动态请求与计划不符"):
+            matrix.dynamic_observation(root / "diag-M1", plan)
         self.assertFalse((self.root / "diag-M1").exists())

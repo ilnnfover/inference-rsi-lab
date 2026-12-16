@@ -116,7 +116,9 @@ python -m tools.profile_matrix dynamic01 --cases M1 M2 --devices 0,1 --csv --exe
 
 M 系列在矩阵目录下单独归档，使用固定种子的合成输入、不同输出预算并保留 EOS。先采集至多 48 个调度步，按 `phase_counts`、`coverage.mixed_observed` 和 `coverage.target_batch_observed` 核对实际阶段和批量。只有观测到 mixed 步才能据此分析混合调度。再用独立的无插桩 R0 进程按相同请求规格计时，预热不计入结果。两次调度可能不同。
 
-在 M 系列摘要的 `baseline` 查看实际峰值在途请求数、输出吞吐和 TTFT、TPOT、请求总时延的均值及 P95、P99。吞吐按首个提交至最后一个完成的墙钟时间计算，单 token 输出不计入 TPOT。分位数须结合样本数解读。逐请求数据见 `R0.requests.json`。这两项仅用于进程内诊断，不进入单开关晋升或 HTTP 服务验收。各场景分别报告，不汇总为一个加速比。
+在 M 系列摘要的 `baseline` 查看实际峰值在途请求数、输出吞吐和 TTFT、TPOT、请求总时延的均值及 P95、P99。吞吐按首个提交至最后一个完成的墙钟时间计算，单 token 输出不计入 TPOT。分位数须结合样本数解读。逐请求数据见 `R0.requests.json`。
+
+`output_comparison` 列出采集与 R0 各自生成的 token 总数，以及输出哈希、长度或结束原因有差异的请求编号。存在差异时，不能将采集轨迹直接归因到 R0 的逐请求耗时。M 系列仅用于进程内诊断，不进入单开关晋升或 HTTP 服务验收。各场景分别报告，不汇总为一个加速比。
 
 ## 3. 先查重，再实施
 

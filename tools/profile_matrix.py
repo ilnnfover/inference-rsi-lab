@@ -76,6 +76,32 @@ def observation(run):
     }
 
 
+def dynamic_observation(run, row):
+    result = observation(run)
+    profile = lab.read(run / "profile.requests.json")
+    baseline = lab.read(run / "R0.requests.json")
+    mismatches = []
+    for req, a, b in zip(row["requests"], profile, baseline, strict=True):
+        if not (req.items() <= a.items() and req.items() <= b.items()):
+            raise ValueError("动态请求与计划不符")
+        if (a["output_sha256"], a["output_len"], a["finish_reason"]) != (
+            b["output_sha256"], b["output_len"], b["finish_reason"]
+        ):
+            mismatches.append(req["id"])
+    result["output_comparison"] = {
+        "mismatched_request_ids": mismatches,
+        "profile_tokens": sum(r["output_len"] for r in profile),
+        "R0_tokens": sum(r["output_len"] for r in baseline),
+    }
+    result["baseline"] = dynamic_workload.summary(baseline)
+    result["coverage"] = {
+        "mixed_observed": bool(result["phase_counts"].get("mixed")),
+        "target_batch_observed": row["batch"] in result["scheduled_batches"],
+        "cohorts": len({a["cohort_hash"] for a in lab.read(run / "raw/anchors-0.json").values()}),
+    }
+    return result
+
+
 def dynamic_case(run, row, engine, devices, csv, workspace=None):
     lab._create_run(run)
     with lab.record_failure(run, "dynamic_profile"):
@@ -108,13 +134,7 @@ def dynamic_case(run, row, engine, devices, csv, workspace=None):
                 lab.execute(run, "R0", plan, source=source)
             check()
         lab.align_profile(run, run / "raw", csv, lab.ENGINE)
-        result = observation(run)
-        result["baseline"] = dynamic_workload.summary(lab.read(run / "R0.requests.json"))
-        result["coverage"] = {
-            "mixed_observed": bool(result["phase_counts"].get("mixed")),
-            "target_batch_observed": row["batch"] in result["scheduled_batches"],
-            "cohorts": len({a["cohort_hash"] for a in anchors["0"].values()}),
-        }
+        result = dynamic_observation(run, row)
         save(run / "summary.json", result)
         save(run / "inputs.json", evidence_files(run))
         return result
