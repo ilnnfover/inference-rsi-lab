@@ -16,12 +16,12 @@
   "approach": "enable-reduce-sample-tp-argmax",
   "workspace": "r1-reduce",
   "devices": "0,1",
-  "status": "active",
+  "status": "released",
   "claimed_at": "2026-12-15T17:54:00.780854+00:00",
-  "updated_at": "2026-12-15T17:54:00.780854+00:00",
+  "updated_at": "2026-12-16T01:18:02.735465+00:00",
   "expires_at": "2026-12-16T17:54:00.780854+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "时间到，完成 6/12 个进程，未获正式结论。详见 handoff-reduce-sample-20261216-timebox。"
 }

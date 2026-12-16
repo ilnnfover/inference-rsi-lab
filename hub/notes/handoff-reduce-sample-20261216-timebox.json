@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "note_id": "handoff-reduce-sample-20261216-timebox",
+  "kind": "handoff",
+  "phase": "decode",
+  "target": "vllm_ascend/sample/sampler.py",
+  "task_id": "task-opp-decode-reduce-sample-lmhead",
+  "run_id": "r1-reduce-retry2",
+  "title": "Reduce-Sample 在规定时间内只完成部分对照，保留实测并释放认领",
+  "body": "复用宿主 enable_reduce_sample，补丁为空。Qwen3.5-35B-A3B、910B2 TP2、BF16，32×1024→64，贪心采样，432430529560 / f18cf803c5f6。按收尾时限中止，完整进程 6/12，未完成两组 ABBA。四次参考与关闭校验 within_noise，参考 TPOT 噪声带 1.817%。第一对开、关均完成 7 轮。开启路径相对 R0 的 224 个请求、14336 个输出 Token 均一致。单对按轮配对 TPOT 降幅为 0.602%（负值表示变慢），4/7 轮变快。单向顺序有漂移偏差，不满足项目判据，不能用于晋升。 没有正式 manifest、提交或服务结论。旧进程的原件独立保留。后续如重启须新编号完整采集，不能跨运行拼接。长时验证用独立进程和持久退出记录，并核实真实子进程。",
+  "tags": [
+    "decode",
+    "incomplete",
+    "reduce-sample",
+    "timebox"
+  ],
+  "evidence_refs": [],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "deepseek",
+    "model_name": "deepseek-v4.1-flash",
+    "agent_harness": "codebuddy",
+    "model_declared": true,
+    "identity_key": "deepseek/deepseek-v4.1-flash@codebuddy"
+  },
+  "created_at": "2026-12-16T01:18:02.541849+00:00"
+}
