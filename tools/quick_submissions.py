@@ -295,8 +295,6 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
     root.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="trial-", dir=root))
     print(folder, flush=True)
-    workspaces = Path(cfg["workspaces_dir"])
-    workspaces.mkdir(parents=True, exist_ok=True)
     default_engine = lab.engine_config()
     if default_engine["enable_prefix_caching"]:
         raise ValueError("复用引擎预筛需要禁用前缀缓存")
@@ -330,10 +328,9 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
                 print("TP2 native fallback:", common["tp2_shards"]["fallback"], flush=True)
         groups = []
         for index, (subs, path) in enumerate(batches):
-            workspace = stack.enter_context(tempfile.TemporaryDirectory(prefix="screen-", dir=workspaces))
-            engine = lab.node.prepare_workspace(Path(workspace).name, pin, cfg=cfg, seed_repo=lab.ENGINE)
+            ws = stack.enter_context(lab.node.temporary_workspace("screen-", pin, cfg=cfg, seed_repo=lab.ENGINE))
             dest = folder / f"candidate-{index:02d}" if shared else folder
-            groups.append(prepare(dest, common, engine, subs, path, shared))
+            groups.append(prepare(dest, common, ws.engine, subs, path, shared))
         first = groups[0]
         clean = stack.enter_context(lab.reference_source(first.plan, engine=first.engine))
         baseline = first

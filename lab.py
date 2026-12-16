@@ -166,7 +166,10 @@ def reference_source(plan, engine=None):
     base_engine = Path(engine) if engine else ENGINE
     environment = plan["environment"]
     commit = environment["commit"]
-    with tempfile.TemporaryDirectory(prefix=".engine-ref-", dir=ROOT) as temp:
+    with (
+        node.workspace_guard(base_engine, NODE_CFG),
+        tempfile.TemporaryDirectory(prefix=".engine-ref-", dir=ROOT) as temp,
+    ):
         source = Path(temp)
         subprocess.run(
             ["git", "clone", "--quiet", "--no-local", "--no-checkout", base_engine, source], check=True
@@ -239,7 +242,10 @@ def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
     }
     if plan.get("sweep"):
         owner["sweep"] = plan["sweep"]
-    with node.acquire_devices(devices, owner, NODE_CFG["locks_dir"]):
+    with (
+        node.workspace_guard(active_engine, NODE_CFG),
+        node.acquire_devices(devices, owner, NODE_CFG["locks_dir"]),
+    ):
         start = now()
         with (run / (arm + ".log")).open("x") as log:
             check = subprocess.run(
@@ -280,7 +286,7 @@ def align_profile(run, raw, csv_only, engine):
         if len(list(raw.rglob("op_statistic.csv"))) < 2:
             env = runtime_env(plan, engine)
             env.update(plan["baseline"]["env"])
-            with (run / "export.log").open("x") as log:
+            with node.workspace_guard(engine, NODE_CFG), (run / "export.log").open("x") as log:
                 subprocess.run(
                     ["bash", str(ROOT / "launch.sh"), str(run), "export"],
                     env=env, stdout=log, stderr=subprocess.STDOUT, check=True,
@@ -845,23 +851,22 @@ def _materialize(workspace, chain, hub_root, *, publish=None, evidence=None):
     dest = node.workspace_engine(workspace, NODE_CFG).parent
     dest.mkdir(parents=True, exist_ok=False)
     try:
-        engine = node.prepare_workspace(workspace, pin, cfg=NODE_CFG, seed_repo=ENGINE)
-        for index, entry in enumerate(chain):
-            name = "registry" if index == len(chain) - 1 else f"registry-{index}"
-            pin = _install_layer(engine, entry, engine / ".git" / name, hub_root)
-        save(dest / "baseline-source.json", {"source": chain[-1], "evidence": evidence})
-        if publish:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            save(path, dict(chain[-1], sha256=hub.canonical_sha256(chain[-1])))
-        return {
-            "workspace": workspace,
-            "version": pin["version"],
-            "development": pin["development"],
-            "enabled": pin["enabled"],
-        }
-    except Exception:
-        shutil.rmtree(dest)
-        raise
+        with node.new_checkout(dest, pin, cfg=NODE_CFG, seed_repo=ENGINE) as checkout:
+            engine = checkout.engine
+            for index, entry in enumerate(chain):
+                name = "registry" if index == len(chain) - 1 else f"registry-{index}"
+                pin = _install_layer(engine, entry, engine / ".git" / name, hub_root)
+            save(dest / "baseline-source.json", {"source": chain[-1], "evidence": evidence})
+            if publish:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                save(path, dict(chain[-1], sha256=hub.canonical_sha256(chain[-1])))
+            checkout.keep = True
+            return {
+                "workspace": workspace,
+                "version": pin["version"],
+                "development": pin["development"],
+                "enabled": pin["enabled"],
+            }
     finally:
         catalog.REGISTRY = original
 
@@ -984,11 +989,12 @@ def verify_submission(
     )
     _create_run(run)
 
-    root = Path(NODE_CFG["workspaces_dir"]).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    workspace = Path(tempfile.mkdtemp(prefix=f"verify-{verify_id[:40]}-", dir=root))
-    try:
-        ws_engine = node.prepare_workspace(workspace.name, pin, cfg=NODE_CFG, seed_repo=ENGINE)
+    with (
+        record_failure(run, "verify-submission"),
+        node.temporary_workspace(f"verify-{verify_id[:40]}-", pin, cfg=NODE_CFG,
+                                 seed_repo=ENGINE, keep=keep_workspace) as ws,
+    ):
+        ws_engine = ws.engine
         chosen_blocks = wl["blocks"]
         chosen_rounds = wl["rounds"]
         chosen_devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
@@ -1008,7 +1014,7 @@ def verify_submission(
             "node": verifier,
             "task_id": sub["task_id"],
             "verification_of": sub["submission_id"],
-            "workspace": workspace.name,
+            "workspace": ws_engine.parent.name,
             "submission_patch_sha256": sub["patch_sha256"],
             "baseline": catalog.switches(),
             "order": schedule(chosen_blocks),
@@ -1051,8 +1057,8 @@ def verify_submission(
         save(run / "arms.json", arms)
         result = _measure_candidate(run, plan, ws_engine, patch)
         if confirmation_signal(result, chosen_blocks):
-            keep_workspace = True
-            print("已为 L4 归因保留复验工作区", workspace)
+            ws.keep = True
+            print("已为 L4 归因保留复验工作区", ws_engine.parent)
         manifest = read(run / "manifest.json")
         ev_digests = hub.collect_evidence_digests(run, manifest=manifest)
         record = hub.record_verification(
@@ -1069,19 +1075,6 @@ def verify_submission(
             hub_root=hub_root,
         )
         return record
-    except Exception as e:
-        with (run / "failures.jsonl").open("a") as out:
-            print(
-                json.dumps(
-                    {"time": now(), "stage": "verify-submission", "error": str(e), "status": "invalid_experiment"},
-                    ensure_ascii=False,
-                ),
-                file=out,
-            )
-        raise
-    finally:
-        if not keep_workspace:
-            shutil.rmtree(workspace)
 
 
 def finish(run, plan):
@@ -2290,7 +2283,10 @@ def _main(argv, *, capture_only=False):
             }
             captured = []
             errors = []
-            with node.acquire_devices(_parse_tp2_devices(sweep_devices), sweep_owner, NODE_CFG["locks_dir"]):
+            with (
+                node.workspace_guard(ENGINE, NODE_CFG),
+                node.acquire_devices(_parse_tp2_devices(sweep_devices), sweep_owner, NODE_CFG["locks_dir"]),
+            ):
                 for name, n in runs:
                     run = RUNS / name
                     _create_run(run)
