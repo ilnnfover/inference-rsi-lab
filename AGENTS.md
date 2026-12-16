@@ -56,6 +56,7 @@ python lab.py workspace create <ws_id>
 ### 模式 C：一个 Agent 开发，另一个 Agent 独立验证
 
 1. **开发 Agent**：在隔离工作区完成 `profile` → `diagnose` → `check` → 编码与独立数值测试（`numerical_passed: true`）。
+   - 轻量流程使用 `python lab.py pipeline screen <run_id>`。最近一次预筛建议为 `verify` 时，用 `python lab.py submit <run_id> --task <task_id> --from-quick` 直接交接，跳过开发 ABBA。Quick 摘要只用于排序。弱信号或存在权衡时可用 `pipeline verify <run_id> --audit` 抽检。已开始开发计时的实验沿用普通提交。
    - 默认在完成 `verify` 后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result`、校验 `arms.json` 与逐臂 JSONL，并用 `binding_sha256` 强绑定补丁、环境、证据摘要链与实测结果。
    - 仅当开发机无空闲 NPU 做纯代码交接时，可显式使用 `python lab.py submit <run_id> --task <task_id> --pre-verify`（标记 `submission_kind: pre_verify_patch`，不附带 `dev_result`）。
 2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，优先验证有明确初筛信号的候选。`paused` 表示相同条件连续两次收益在噪声内，先排查波动再决定是否手动复测。`inspect` 需先检查证据或复验冲突。独立复验命令如下。

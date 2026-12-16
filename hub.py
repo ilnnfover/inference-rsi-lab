@@ -28,6 +28,7 @@ OPP_PRIORITIES = ("high", "medium", "low")
 OPP_STATUSES = ("open", "claimed", "dismissed", "completed")
 REVIEW_VERDICTS = ("approve", "request_changes", "comment")
 SUBMISSION_DOCUMENTS = ("diagnosis", "change", "review")
+CANDIDATE_FILES = ("plan.json", "diagnosis.json", "change.json", "review.json", "inputs.json")
 SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "reviews", "notes")
 WORKLOAD_KEYS = (
     "phase",
@@ -1117,6 +1118,7 @@ def publish_submission(
     engine_commit=None,
     host_commit=None,
     pre_verify=False,
+    quick_screening=None,
     validate_run_fn=None,
     hub_root=None,
 ):
@@ -1218,6 +1220,14 @@ def publish_submission(
         if (run / "attribution.json").is_file():
             dev_result["attribution_verdict"] = _read_json(run / "attribution.json").get("verdict")
             dev_result["attribution_sha256"] = digest(run / "attribution.json")
+
+    if quick_screening is not None:
+        # Check the exact documents and patch being packaged, even if they changed after screening.
+        binding = {name: ev_digests["files"].get(name) for name in CANDIDATE_FILES}
+        binding["patch_sha256"] = patch_sha
+        if not pre_verify or quick_screening["candidate_sha256"] != canonical_sha256(binding):
+            raise ValueError("提交内容与 Quick 预筛不一致")
+        ev_digests["quick_screening"] = quick_screening
 
     # Resolve per-stage contributors: discovery, design, implementation
     discovery_author = None
@@ -2904,6 +2914,11 @@ def list_notes(hub_root=None, *, kind=None, phase=None, target=None, query=None)
 def _screening(sub):
     result = sub.get("dev_result") or {}
     if not result:
+        quick = (sub.get("evidence_digests") or {}).get("quick_screening")
+        if quick:
+            return dict(verdict="quick_screen", primary=quick["primary"], gain=quick["gain_vs_R0"],
+                        noise_floor=quick["noise_floor"], noise=None, sign_test_p=None,
+                        advice="Quick 仅用于排序，需独立复验")
         return None
     primary = sub["workload"]["primary"]
     noise = (result.get("noise") or {}).get(primary)
@@ -2959,7 +2974,9 @@ def board(hub_root=None):
             stage = "verifying"
         stages[sid] = stage
         screening = _screening(s)
-        priority = "medium" if not screening else "high" if screening["verdict"] == "review_signal" else "low"
+        priority = "medium"
+        if screening and screening["verdict"] != "quick_screen":
+            priority = "high" if screening["verdict"] == "review_signal" else "low"
         if stage in ("retest", "paused"):
             priority = "low"
         actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage,

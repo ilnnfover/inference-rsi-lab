@@ -55,7 +55,7 @@ def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=Fals
         "scope": "pipeline_screen", "acceptance_passed": None, "candidates": entries,
         "workloads": workloads, "fast_start": fast_start, "skip_replay": skip_replay,
         "shared_baseline": shared, "quick_starts": len(entries) + 1 + int(shared),
-        "stages": ["check", "optional_replay", "quick", "verify", "submit", "confirm", "attest"],
+        "stages": ["check", "optional_replay", "quick", "submit --from-quick", "confirm", "attest"],
     }
 
 
@@ -303,49 +303,85 @@ def load_trial(name, trial=None):
 
 
 def report(name, trial=None):
-    _, entry, result = load_trial(name, trial)
+    dest, entry, result = load_trial(name, trial)
     run = lab.RUNS / name
+    screen_sha = digest(dest.parent / "manifest.json")
+    candidate_sha = hub.canonical_sha256(entry["binding"])
+    formal_sha = None
     if (run / "manifest.json").is_file():
         manifest = lab.read(run / "manifest.json")
         binding = entry["binding"].copy()
         binding["candidate.patch"] = binding.pop("patch_sha256")
         if any(manifest.get(k) != v for k, v in binding.items()):
             result["formal"] = {"run": name, "status": "different_candidate"}
-            return result
-        verdict = lab.validate_result(run)
-        sha = digest(run / "manifest.json")
-        submissions, confirmations = [], []
-        for sub in hub.list_submissions():
-            if (sub.get("dev_result") or {}).get("manifest_sha256") != sha:
-                continue
-            sid = sub["submission_id"]
-            checked, _ = hub.load_submission(sid)
-            if checked["patch_sha256"] != binding["candidate.patch"]:
-                raise ValueError("正式补丁与提交不一致")
-            submissions.append(sid)
-            for record in hub.list_verifications(sid):
-                hub.validate_verification_record(record, checked)
-                confirmations.append({k: record.get(k) for k in (
-                    "submission_id", "run_id", "independent", "verdict", "attribution_verdict",
-                )})
-        result["formal"] = dict(run=name, verdict=verdict["verdict"], manifest_sha256=sha,
-                                submissions=submissions, confirmations=confirmations)
+        else:
+            verdict = lab.validate_result(run)
+            formal_sha = digest(run / "manifest.json")
+            result["formal"] = dict(run=name, verdict=verdict["verdict"], manifest_sha256=formal_sha,
+                                    submissions=[], confirmations=[])
+    for sub in hub.list_submissions():
+        quick = (sub.get("evidence_digests") or {}).get("quick_screening", {})
+        if formal_sha and (sub.get("dev_result") or {}).get("manifest_sha256") == formal_sha:
+            link = result["formal"]
+        elif quick.get("manifest_sha256") == screen_sha and quick.get("candidate_sha256") == candidate_sha:
+            link = result.setdefault("handoff", dict(run=name, submissions=[], confirmations=[]))
+        else:
+            continue
+        sid = sub["submission_id"]
+        checked, _ = hub.load_submission(sid)
+        if checked["patch_sha256"] != entry["binding"]["patch_sha256"]:
+            raise ValueError("预筛补丁与提交不一致")
+        link["submissions"].append(sid)
+        for record in hub.list_verifications(sid):
+            hub.validate_verification_record(record, checked)
+            link["confirmations"].append({k: record.get(k) for k in (
+                "submission_id", "run_id", "independent", "verdict", "attribution_verdict",
+            )})
     return result
 
 
-def verify(name, trial=None, *, audit=False):
+def admitted(name, trial=None, *, audit=False):
     dest, entry, result = load_trial(name, trial)
     row = next(c for c in result["candidates"] if c["run"] == name)
     action = row["recommendation"]
     if action == "blocked":
         raise ValueError("预筛不可比，请检查输出、顺序和基线漂移")
     if action != "verify" and not audit:
-        raise ValueError(f"预筛建议 {action}，抽检可指定 --audit")
+        raise ValueError(f"预筛建议 {action}，抽检请使用 pipeline verify {name} --audit")
+    plan = lab.read(dest / "plan.json")
+    if digest(Path(lab.NODE_CFG["runtime_env"])) != plan["runtime_env_sha256"]:
+        raise ValueError("运行环境已变化，请重新预筛")
+    return dest, entry, result, row
+
+
+def handoff(name):
+    """Only the latest comparable, positive screen can replace a developer ABBA run."""
+    dest, entry, result, row = admitted(name)
+    run = lab.RUNS / name
+    plan, review, patch, frozen = lab.checked_candidate(run)
+    binding = dict(frozen, patch_sha256=hashlib.sha256(patch).hexdigest())
+    if (binding != entry["binding"] or plan.get("workspace") != entry["workspace"]
+            or review["flag"] != entry["flag"] or plan["baseline"] != catalog.switches()):
+        raise ValueError("候选已变化，请重新预筛")
+    quick_value.check_switches(dest, entry["flag"], plan["baseline"])
+    index = entry["workloads"][0]["index"]
+    source = row["cases"][index]
+    if (source["selected_as"] != "source"
+            or hub.workload_sha256(result["workloads"][index]) != hub.workload_sha256(plan)):
+        raise ValueError("预筛与提交的原始负载不一致")
+    return patch, dict(
+        trial=result["trial"], manifest_sha256=digest(dest.parent / "manifest.json"),
+        candidate_sha256=hub.canonical_sha256(binding), fast_start=result["fast_start"],
+        primary=plan["primary"], gain_vs_R0=source["gain_vs_R0"], noise_floor=source["noise_floor"],
+        cases=len(row["cases"]), acceptance_passed=None,
+    )
+
+
+def verify(name, trial=None, *, audit=False):
+    dest, entry, _, _ = admitted(name, trial, audit=audit)
     run = lab.RUNS / name
     with workspace(entry["workspace"]):
         plan = lab.read(dest / "plan.json")
-        if digest(Path(lab.NODE_CFG["runtime_env"])) != plan["runtime_env_sha256"]:
-            raise ValueError("运行环境已变化，请重新预筛")
         quick_value.check_switches(dest, entry["flag"], plan["baseline"])
         with lab.record_failure(run, "verify"):
             lab.verify(run, expected=entry["binding"])
@@ -374,6 +410,7 @@ def main(argv):
     cmd.add_argument("--devices")
     cmd.add_argument("--run")
     cmd.add_argument("--workspace")
+    cmd.add_argument("--keep-workspace", action="store_true", help="保留复验工作区供 L4 归因")
     lease = cmd.add_mutually_exclusive_group(required=True)
     lease.add_argument("--claim", action="store_true", help="通过 Git 认领复验")
     lease.add_argument("--local-only", action="store_true", help="离线复验，手动同步")

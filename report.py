@@ -218,6 +218,7 @@ def render_markdown(report):
     how = report["how_implemented"]
     failed = report["what_failed"]
     dev = report["developer_results"]
+    quick = (report["integrity"].get("evidence_digests") or {}).get("quick_screening")
     verifs = report["independent_verifications"]
     reviews = report.get("code_reviews", [])
     integ = report["integrity"]
@@ -337,6 +338,10 @@ def render_markdown(report):
                 f"| 逐组 ABBA 增益 | `{json.dumps(dev.get('block_gains'), ensure_ascii=False)}` |",
             ]
         )
+    elif quick:
+        lines.append(f"- Quick 预筛 `{quick['trial']}` 覆盖 {quick['cases']} 个场景，原场景 "
+                     f"`{quick['primary']}` 相对 R0 增益 {_fmt_pct(quick['gain_vs_R0'])}，"
+                     f"噪声下限 {_fmt_pct(quick['noise_floor'])}。已跳过开发 ABBA，收益以独立复验为准。")
     else:
         lines.append("- 本提交为 `--pre-verify` 模式 C 代码交接，尚未运行本机计时，等待独立验证。")
 
