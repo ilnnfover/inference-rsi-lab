@@ -1,0 +1,14 @@
+{
+  "submission_id": "gdn-prefill-v2-srv-a",
+  "owner": {
+    "node_id": "srv-a",
+    "agent_id": "codex-gdn-review",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "expires_at": "2026-12-16T09:21:25.177507+00:00"
+}
