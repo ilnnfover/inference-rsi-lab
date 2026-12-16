@@ -16,12 +16,21 @@
   "approach": "固定未捕图路径，压缩同一 stream 的冗余事件与主机包装，保留原始算术和 TP 次序",
   "workspace": "ws-opt03",
   "devices": "0,1",
-  "status": "active",
+  "status": "transferred",
   "claimed_at": "2026-12-16T18:45:35.243024+00:00",
-  "updated_at": "2026-12-16T18:45:35.243024+00:00",
+  "updated_at": "2026-12-16T21:27:20.676877+00:00",
   "expires_at": "2026-12-17T18:45:35.243024+00:00",
   "transferred_from": null,
-  "transferred_to": null,
+  "transferred_to": {
+    "claim_id": "opt03b-codex",
+    "owner": {
+      "node_id": "coder-user-hust-lss-auto-78f756d5f7-mtxwp",
+      "agent_id": "coder_50-auto",
+      "hardware_tag": "Ascend910B2"
+    },
+    "transferred_at": "2026-12-16T21:27:20.676877+00:00",
+    "note": "工作区所在实例已更换，物理设备 0,5 改为 0,7。保留旧实测，仅用新节点重新采集、对照和复验。"
+  },
   "handoff_history": [],
-  "note": ""
+  "note": "工作区所在实例已更换，物理设备 0,5 改为 0,7。保留旧实测，仅用新节点重新采集、对照和复验。"
 }
