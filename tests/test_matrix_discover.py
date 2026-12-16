@@ -105,3 +105,70 @@ class MatrixDiscovery(MatrixFixture):
                 self.discover()
             self.assertFalse((self.folder / "opportunities.json").exists())
         self.publish.assert_not_called()
+
+    def test_all_twelve_cases_from_collection_to_local_ranking(self):
+        import shutil
+        from tools import profile_matrix
+
+        def execute(run, arm, plan, **kwargs):
+            lab.save(run / f"{arm}.graph.json", {"cudagraph_mode": "FULL_AND_PIECEWISE"})
+            n = plan["batch"]
+            phase = plan["phase"]
+            if phase == "dynamic":
+                rows = [dict(req, start_s=i // n, end_s=i // n + 1, output_len=1, ttft_s=1, e2e_s=1,
+                             output_sha256="same", finish_reason="stop", tpot_s=None)
+                        for i, req in enumerate(plan["requests"])]
+                lab.save(run / f"{arm}.requests.json", rows)
+            else:
+                rounds = plan["profile_rounds"] if arm == "profile" else plan["rounds"]
+                length = plan["output_len"]
+                req = dict(tokens=[1]*length, ttft_s=.2, e2e_s=1)
+                with (run / ("profile-rounds.jsonl" if arm == "profile" else "R0.jsonl")).open("x") as log:
+                    for i in range(rounds):
+                        print(json.dumps(dict(batch=n, round=i, requests=[req]*n, prompt_sha256=str(i),
+                                              input_tokens_per_s=n*plan["input_len"],
+                                              output_tokens_per_s=n*length)), file=log)
+            if arm == "R0":
+                return
+            prompt = plan.get("input_len", 1)
+            steps = plan.get("decode_steps", plan.get("profile_rounds", 1))
+            anchors = {}
+            for step in range(1, steps+1):
+                anchors[str(step)] = dict(
+                    phase="mixed" if phase == "dynamic" else phase, batch=n,
+                    tokens=n * (prompt if phase == "prefill" else 1), logical_step=str(step),
+                    request_hash=str(step), cohort_hash="fixed", graph="FULL_AND_PIECEWISE",
+                    prompt_lengths=[prompt]*n, spec_tokens=0,
+                    kv_lengths=[0 if phase == "prefill" else prompt+step-1]*n,
+                    prefill_chunks=[[f"{step}-{j}", prompt] for j in range(n)],
+                )
+            for rank in ("0", "1"):
+                dst = run / "raw" / f"rank{rank}"
+                dst.mkdir(parents=True)
+                shutil.copy(lab.EXAMPLE / dst.name / "op_statistic.csv", dst)
+                (dst / "step_trace_time.csv").write_text(
+                    "Step,Stage,Computing,Communication(Not Overlapped),Free\n"
+                    + "".join(f"{step},10,6,2,2\n" for step in anchors))
+                lab.save(run / "raw" / f"anchors-{rank}.json", anchors)
+
+        with (
+            patch.object(lab, "execute", side_effect=execute) as launch,
+            patch.object(lab, "snapshot", return_value={"commit": "clean"}),
+            patch.object(lab.catalog, "audit", return_value=[]),
+            patch.object(lab, "reference_source", side_effect=lambda _: contextlib.nullcontext(self.runs / "clean")),
+            patch.dict(lab.NODE_CFG, locks_dir=self.runs / ".locks"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            profile_matrix.main(["all12", "--execute", "--csv", "--devices", "0,1"])
+        self.assertEqual([c.args[1] for c in launch.call_args_list], ["profile", "R0"] * 12)
+        data = report.build("all12")
+        self.assertEqual(len(data["comparisons"]), 9)
+        self.assertEqual(data["cases"]["D7"]["phases"]["decode"]["kv_range"], [4096, 4127])
+        self.assertEqual(data["cases"]["M2"]["baseline"]["peak_in_flight"], 32)
+        for case, row in data["cases"].items():
+            self.replies.append({"opportunities": [dict(self.item, phase=row["workload"]["phase"])]})
+        self.replies.append({"groups": [dict(members=["C1"], reason="common", priority="medium")]})
+        result = discovery.discover(data, report.write(data))
+        self.assertEqual(self.cli.call_count, 13)
+        self.assertEqual(len(result["opportunities"][0]["cases"]), 12)
+        self.publish.assert_not_called()
