@@ -73,6 +73,50 @@ class Matrix(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asyncio.run(worker.matrix_r0(engine, self.root, "B1", plan, timing))
 
+    def test_baseline_reenters_its_own_device_locks(self):
+        from tools import matrix_runner
+
+        # Stop inside the real lab.execute, after both device locks have been re-entered.
+        class ReachedDeviceCheck(Exception):
+            pass
+
+        locks = lab.NODE_CFG["locks_dir"]
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                root = self.root / ".matrix" / f"trial-{shared}"
+                row = dict(case="D4", run=f"{root.name}-D4")
+                run = self.root / row["run"]
+                run.mkdir()
+                plan = dict(node={}, devices="0,1", environment={}, baseline={"env": {}}, engine={}, rounds=7)
+                graph = dict(cudagraph_mode="FULL", cudagraph_capture_sizes=[32], max_cudagraph_capture_size=32)
+                for name, value in [("plan", plan), ("profile.graph", graph), ("alignment", {})]:
+                    lab.save(run / f"{name}.json", value)
+                lab.save(run / "inputs.json", lab.evidence_files(run))
+                progress = root / "progress" / row["case"]
+                progress.mkdir(parents=True)
+                lab.save(progress / "ready.json", lab.digest(run / "inputs.json"))
+
+                def device_check(cmd, **kwargs):
+                    self.assertEqual(cmd, ["npu-smi", "info"])
+                    for device in ("0", "1"):
+                        owner = lab.read(locks / f"npu-{device}.lock")
+                        self.assertEqual(owner["stage"], "matrix_baseline")
+                        self.assertEqual(owner["arm"], "R0")
+                        self.assertEqual(owner["run"], "shared" if shared else row["run"])
+                    with self.assertRaisesRegex(RuntimeError, "占用"):
+                        with lab.node.acquire_devices(["0", "1"], {"run": "unrelated"}, locks):
+                            self.fail("another run entered the baseline reservation")
+                    raise ReachedDeviceCheck
+
+                with (
+                    patch.object(matrix_runner, "check_source"),
+                    patch.object(lab, "reference_source", return_value=contextlib.nullcontext(self.root / "clean")),
+                    patch.object(lab.subprocess, "run", side_effect=device_check),
+                    self.assertRaises(ReachedDeviceCheck),
+                ):
+                    matrix_runner.baseline(root, {"reuse_r0": shared}, [row])
+                self.assertEqual(lab.node.inspect_locks(locks), {})
+
     def test_retry_archives_partial_exports_and_rejects_changed_capture(self):
         from tools import matrix_runner
 
