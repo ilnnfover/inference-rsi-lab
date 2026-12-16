@@ -1,0 +1,220 @@
+{
+  "schema_version": 4,
+  "submission_id": "gdn-prefill-v2-srv-a",
+  "submission_kind": "verified_run",
+  "task_id": "task-opp-prefill-gdn-skip-zero-gather",
+  "mode": "solo",
+  "approach": "gdn-prefill-triton-strided-ssm",
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "codex-gdn-v2",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "contributors": {
+    "opportunity_discovery": {
+      "node_id": "srv-a",
+      "agent_id": "antigravity-a1",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    },
+    "solution_design": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "antigravity-main",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    },
+    "code_implementation": {
+      "node_id": "srv-a",
+      "agent_id": "codex-gdn-v2",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "openai",
+      "model_name": "gpt-6",
+      "agent_harness": "codex",
+      "model_declared": true,
+      "identity_key": "openai/gpt-6@codex"
+    }
+  },
+  "source_run": "gdn-prefill-v2",
+  "submitted_at": "2026-12-16T03:18:19.078826+00:00",
+  "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "6386b374507ae0a77fe37091ee91da121ef795987df3bc757d946a14dfd0cc68",
+  "patch_bytes": 34357,
+  "flag": "qwen35_gdn_prefill_fused",
+  "action": "new",
+  "target": "ops/gdn.py",
+  "method": "gdn-prefill-fused-stride-aware",
+  "phase": "prefill",
+  "workload": {
+    "phase": "prefill",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 1,
+    "decode_steps": null,
+    "primary": "ttft_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01,
+    "profile_rounds": 5
+  },
+  "workload_sha256": "88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343",
+  "plan_sha256": "e0d125af5aff0a6fe1fcb990515234ebc3fae0407b5a2afeab627e600737a565",
+  "environment_sha256": "1f612bb60d78f8adcfc0284aeba878253d48eebe0c5c7f1052444a5d112b84e8",
+  "diagnosis": {
+    "author": "openai/gpt-6@codex (msprof-mcp and local CSV, msAgent unavailable)",
+    "observation": "TP2 BF16 32x1024→1，4 个匹配的纯 Prefill 步，8 请求及 8192 tokens/步。两卡各 120 次 ChunkGatedDeltaRule。rank 0/1 第三步 stage 为 447629/447628 us，计算 284073/283984，未重叠通信 149512/150971，空闲 14044/12673。按每个主核前后固定位置逐条核对形状与类型，每步首块状态 Index、清零、Cast 与 TensorMove 共 4.954/4.990 ms，末态 Cast 和 IndexPutV2 共 5.885/5.849 ms。初态供主核消费，末态为续块保存。累计核时不作关键路径收益。前轮补丁 76783d252e8b 有 R02 非连续索引反例。",
+    "hypothesis": "保留原生主核与状态 ABI，用真实索引步幅融合状态读写，在可证明首块时跳读，融合预处理和跨步 z 归一化，减少主核前后的冗余搬运，降低首 token 耗时。",
+    "falsifier": "R02 多列状态、边界缓存或逐 token 比对出现差异，关闭路径偏移，图重放失败，目标未命中或 TTFT 未超出噪声均不放行。",
+    "target": "vllm_ascend/ops/gdn.py",
+    "method": "gdn-prefill-fused-stride-aware",
+    "missing": ""
+  },
+  "change": {
+    "flag": "qwen35_gdn_prefill_fused",
+    "action": "new",
+    "review": "复用未晋升候选 76783d252e8b 的设计与代码，R02 证实双列首列视图地址错误，改为分别传索引与历史掩码步幅。区分已登记的 Decode preprocess、unpack、merge、split_ba 及 output norm。关闭不导入候选模块，限制布局，验证公共 z 路径在 Decode 和混批中的正确性。宿主配置优先，环境别名只在配置缺省时生效。固定双宿主与原负载，旧计时不并入本轮。",
+    "change": "在 76783d252e8b 的融合路径上修复 R02，SSM 读写传入实际 index 步幅，读掩码独立取步幅，保留负槽位屏蔽和首轮清零。收紧布局约束，默认关闭并延迟导入，添加服务环境别名 VLLM_HUST_GDN_PREFILL_FUSED，显式 additional_config 优先。公共 strided-z 输出归一化覆盖合适的 Decode 与混批布局。",
+    "test": "R02 原复现程序双卡各 86 项检查全通过，槽位、整池、回读、Decode 和混批的有限值与逐元素比较零差异。复现时的运行时代码与最终补丁相同。初版新增测试错误假设偏移视图的末槽无效，已按真实槽位和掩码计算期望值。重跑默认导入检查及 UT 和单卡数值共 8 例全通过。TP2 的 4×2304→16 两轮，原版与环境别名启动的候选共 128 个 token 逐项一致。单卡 6 个 L0 合成用例逐元素一致。回归摘要 SHA256 df110e249b95d6e6d86a6cbdd9ffb613ebc6c43324f2942d8caeb2cdfe221101。",
+    "numerical_passed": true
+  },
+  "review": {
+    "action": "new",
+    "flag": "qwen35_gdn_prefill_fused",
+    "matches": [
+      {
+        "id": "gdn-decode-preprocess",
+        "phase": "decode",
+        "target": "ops/gdn.py",
+        "method": "pack-norm-gates",
+        "flags": [
+          "qwen35_gdn_decode_preprocess",
+          "VLLM_HUST_GDN_DECODE_PREPROCESS"
+        ],
+        "guard": "BF16 TP2 uniform，实际 token ≤128，head=128，NONE/FULL，检查布局和 head 比例",
+        "source": "upstream"
+      },
+      {
+        "id": "gdn-unpack",
+        "phase": "both",
+        "target": "ops/gdn.py",
+        "method": "unpack-rearrange",
+        "flags": [
+          "VLLM_HUST_GDN_UNPACK_FUSED"
+        ],
+        "guard": "核对投影布局与行数限制，默认最多 4096 行",
+        "source": "upstream"
+      },
+      {
+        "id": "gdn-merge-inproj",
+        "phase": "both",
+        "target": "ops/gdn.py",
+        "method": "merge-projections",
+        "flags": [
+          "VLLM_HUST_GDN_MERGE_INPROJ"
+        ],
+        "guard": "flat QKVZ，检查权重加载和消费路径",
+        "source": "upstream"
+      },
+      {
+        "id": "gdn-conv-pack",
+        "phase": "both",
+        "target": "ops/gdn.py",
+        "method": "pack-conv-weights",
+        "flags": [
+          "VLLM_HUST_D4_CONV_PACK"
+        ],
+        "guard": "检查预打包权重是否实际读取",
+        "source": "upstream"
+      }
+    ],
+    "review": "复用未晋升候选 76783d252e8b 的设计与代码，R02 证实双列首列视图地址错误，改为分别传索引与历史掩码步幅。区分已登记的 Decode preprocess、unpack、merge、split_ba 及 output norm。关闭不导入候选模块，限制布局，验证公共 z 路径在 Decode 和混批中的正确性。宿主配置优先，环境别名只在配置缺省时生效。固定双宿主与原负载，旧计时不并入本轮。",
+    "registry_sha256": "44a27dc784623a6d026f09d642e0006f96d880283b07c4cf785254523d939d98",
+    "target": "ops/gdn.py",
+    "method": "gdn-prefill-fused-stride-aware",
+    "diagnosis_sha256": "e6815f58151727c904acda0ab995fba72aa0db21daa39623207f81ebd973e7ea",
+    "inputs_sha256": "503594bc3d962ff1f7d74cbfecbbcee6c665aebfbb237a564fd87124afb87479",
+    "agent_files": {
+      "msagent-1fpq4uqa/session.log": "29bb25036113299b991efcd98deb23152a81d62bae68fc4e86c2eef2da04f72e",
+      "msagent-1fpq4uqa/trace.jsonl": "1987b5f6abb7dcd3f6b9f4033dd6b0f734b701c4b44c61a125e40e00e1071204"
+    }
+  },
+  "diagnosis_sha256": "e6815f58151727c904acda0ab995fba72aa0db21daa39623207f81ebd973e7ea",
+  "change_sha256": "cc839e26d7575c91c3094edce2df2ae5295a3bced459f861104fa72217602ee1",
+  "review_sha256": "30617dd8aeddbd3010a36326b1a143da509dd178aa5e323ce029f26a9b9c7434",
+  "evidence_digests": {
+    "files": {
+      "plan.json": "e0d125af5aff0a6fe1fcb990515234ebc3fae0407b5a2afeab627e600737a565",
+      "arms.json": "bf82527e5451fbcf2fe305cde1f589d6d792a436f04213f3792ac794eaacc614",
+      "inputs.json": "503594bc3d962ff1f7d74cbfecbbcee6c665aebfbb237a564fd87124afb87479",
+      "profile.json": "7f1dda8747e51374cef41f704ffa8c8dd1e5279c7f87d83095a68e14489ff0e4",
+      "alignment.json": "bd5d8b23fc9794cad9a629422cf4a7d3a50b386ba7e035443ca1ee2fc2e770b5",
+      "diagnosis.json": "e6815f58151727c904acda0ab995fba72aa0db21daa39623207f81ebd973e7ea",
+      "change.json": "cc839e26d7575c91c3094edce2df2ae5295a3bced459f861104fa72217602ee1",
+      "review.json": "30617dd8aeddbd3010a36326b1a143da509dd178aa5e323ce029f26a9b9c7434",
+      "candidate.patch": "6386b374507ae0a77fe37091ee91da121ef795987df3bc757d946a14dfd0cc68",
+      "result.json": "73cc13e86134e596500006b08822d1cd3ec44ade5d6bee9cc753ab6a4bc0ee71",
+      "manifest.json": "6e2718e8e0423683edd999296553842984fd4c8ce560c41196b9774708fe6c32"
+    },
+    "arm_jsonl": {
+      "00-0-B0.jsonl": "054d4bdbab98c8f196c8c7418dba93fcab74a0e9c5b802de885bec4211838b14",
+      "00-0-B1.jsonl": "9275c25f7d4d227558b7b85ae54fb6783d66e6d896d4a0454dc1f074164894ad",
+      "00-1-B0.jsonl": "02102a0d0513344ffc77129b1d1a94e24e8d8fe4ccf376042eb4fbaf0a534eb6",
+      "00-1-B1.jsonl": "0ef3b93d5a04d29183985d16fe23ebd3dcab8ff5a974054fd11e0a5d1edc5c46",
+      "01-0-B0.jsonl": "b2289b8dd4baf313a56ce38f5669fa3dd9d6d1df7f2664d32c8b7fddda1bca32",
+      "01-0-B1.jsonl": "9ee4aafa314e1e2b88c793d56d1ac5242ec4d805735e455f5aa84abf3e7645e0",
+      "01-1-B0.jsonl": "450900aabc7306e42c944fbf3e7663401129338daf63d0ffa482561a625d8711",
+      "01-1-B1.jsonl": "2f54a4cafdf820ad97ec61aa3270003b2632aa706c6462523082357488c697b0",
+      "AA0.jsonl": "f796d8249a6a9816554bb80cc11f87ac247a5587958b953217e37cf514a415a2",
+      "AA1.jsonl": "496f2da17b95a2c7e8c907d7164a34c742c127930a31877f5e5fdb3ebfc77f8a",
+      "R0.jsonl": "4d1aa5874fa5fbd6a6aed7c31f3ac76c76578516939efcab41b4215902d71d91",
+      "R1.jsonl": "597f974fb969222121abcd2b6e2849f0f3ef1475eea8a0084adcd35dc09175af"
+    },
+    "inline_sha256": "3c0147a06f41425fc94fd1bc35fff91991dcc548a41de620acefca52fd86a1df"
+  },
+  "dev_result": {
+    "patch_sha256": "6386b374507ae0a77fe37091ee91da121ef795987df3bc757d946a14dfd0cc68",
+    "manifest_sha256": "6e2718e8e0423683edd999296553842984fd4c8ce560c41196b9774708fe6c32",
+    "result_sha256": "73cc13e86134e596500006b08822d1cd3ec44ade5d6bee9cc753ab6a4bc0ee71",
+    "verdict": "review_signal",
+    "primary": "ttft_s",
+    "gains": {
+      "output_tokens_per_s": 0.03603473733489837,
+      "ttft_s": 0.0344717839221097,
+      "input_tokens_per_s": 0.03603473733489837
+    },
+    "median": {
+      "output_tokens_per_s": 1.0360347373348984,
+      "ttft_s": 0.9655282160778903,
+      "input_tokens_per_s": 1.0360347373348984
+    },
+    "noise": {
+      "output_tokens_per_s": 0.012592945765961181,
+      "ttft_s": 0.0150143021104921,
+      "input_tokens_per_s": 0.012592945765961181
+    },
+    "block_gains": [
+      0.0341651288347154,
+      0.03476309560813062
+    ],
+    "baseline_check_verdict": "within_noise",
+    "sign_test_p": 0.25,
+    "mismatches_count": 0,
+    "requests": 896
+  },
+  "status": "submitted",
+  "binding_sha256": "a5ce1ac8eedbe4fedcb4417fb7b48cfb193a3cdc11de513374cb95200ec2dfe1"
+}
