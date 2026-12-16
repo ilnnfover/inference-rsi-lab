@@ -486,10 +486,7 @@ def checked_candidate(run):
 
     if plan["order"] != schedule(plan["blocks"]):
         raise ValueError("缺少未打补丁的基线测量，请重新采集")
-    frozen = {
-        name: digest(run / name)
-        for name in ("plan.json", "diagnosis.json", "change.json", "review.json", "inputs.json")
-    }
+    frozen = {name: digest(run / name) for name in hub.CANDIDATE_FILES}
 
     return plan, review, patch, frozen
 
@@ -1220,6 +1217,7 @@ def submit_run(
     contributors=None,
     engine=None,
     pre_verify=False,
+    from_quick=False,
     failed_attempts=None,
     design_notes="",
     takeaways="",
@@ -1254,7 +1252,16 @@ def submit_run(
         agent_harness=agent_harness,
     )
     sid = submission_id or f"{author['node_id']}-{run_name}"
-    if pre_verify:
+    quick_screening = None
+    publication = nullcontext()
+    if from_quick:
+        from tools import pipeline
+
+        if pre_verify or active_engine != ENGINE:
+            raise ValueError("轻量提交需使用原实验工作区，且不可同时指定 --pre-verify")
+        patch_bytes, quick_screening = pipeline.handoff(run_name)
+        publication = pipeline.publishing_handoff(run_name, quick_screening)
+    elif pre_verify:
         flag = change["flag"]
         if flag.startswith("qwen35_"):
             config = (active_engine / "vllm_ascend/ascend_config.py").read_text()
@@ -1271,21 +1278,23 @@ def submit_run(
             )
         patch_bytes = (run / "candidate.patch").read_bytes()
 
-    record = hub.publish_submission(
-        run,
-        submission_id=sid,
-        task_id=task_id,
-        approach=approach,
-        patch_bytes=patch_bytes,
-        claim_id=claim_id,
-        author=author,
-        contributors=contributors,
-        engine_commit=plan.get("environment", {}).get("commit"),
-        host_commit=plan.get("environment", {}).get("host_commit"),
-        pre_verify=pre_verify,
-        validate_run_fn=validate_result,
-        hub_root=hub_root,
-    )
+    with publication:
+        record = hub.publish_submission(
+            run,
+            submission_id=sid,
+            task_id=task_id,
+            approach=approach,
+            patch_bytes=patch_bytes,
+            claim_id=claim_id,
+            author=author,
+            contributors=contributors,
+            engine_commit=plan.get("environment", {}).get("commit"),
+            host_commit=plan.get("environment", {}).get("host_commit"),
+            pre_verify=pre_verify or from_quick,
+            quick_screening=quick_screening,
+            validate_run_fn=validate_result,
+            hub_root=hub_root,
+        )
     # Auto-load optional run-local research_notes.json if caller did not supply fields
     merged_failed = list(failed_attempts or [])
     if (run / "research_notes.json").is_file():
@@ -1566,7 +1575,9 @@ def _dispatch_hub(argv):
     p_sub.add_argument("--designer-provider", help="方案设计者模型 provider")
     p_sub.add_argument("--designer-model", help="方案设计者真实模型名")
     p_sub.add_argument("--designer-harness", help="方案设计者 harness")
-    p_sub.add_argument("--pre-verify", action="store_true", help="显式声明仅提交数值通过的补丁交由他人独立验证（不附带 dev_result）")
+    route = p_sub.add_mutually_exclusive_group()
+    route.add_argument("--pre-verify", action="store_true", help="显式声明仅提交数值通过的补丁交由他人独立验证（不附带 dev_result）")
+    route.add_argument("--from-quick", action="store_true", help="复算最近一次 pipeline 预筛，通过后跳过开发 ABBA，直接交给独立验证者")
     p_sub.add_argument("--failed", action="append", default=[], help="记录失败尝试（可重复传参，如 'FP16累加 -> 误差 1e-2'）")
     p_sub.add_argument("--failed-file", type=Path, help="结构化失败尝试 JSON 列表文件")
     p_sub.add_argument("--design-notes", default="", help="设计权衡、守卫与回退说明")
@@ -1683,6 +1694,11 @@ def _dispatch_hub(argv):
             args.local_only = True
         if getattr(args, "share", None) or getattr(args, "merged", False):
             raise ValueError("本机私有基线不能发布共享版本或标记已合入")
+    if args.cmd == "submit" and args.from_quick:
+        original = read(RUNS / node.sanitize_id(args.run_name, "run") / "plan.json").get("workspace")
+        if args.workspace and args.workspace != original:
+            raise ValueError("轻量提交需使用原实验工作区")
+        args.workspace = original
     if args.cmd == "advance-baseline" and args.from_workspace:
         _select_workspace(args.from_workspace)
     elif args.cmd in ("task", "opp", "verify-submission", "submit", "combine") and getattr(args, "workspace", None):
@@ -1981,6 +1997,7 @@ def _dispatch_hub(argv):
                 contributors=contribs or None,
                 engine=eng,
                 pre_verify=args.pre_verify,
+                from_quick=args.from_quick,
                 failed_attempts=failed,
                 design_notes=args.design_notes,
                 takeaways=args.takeaways,

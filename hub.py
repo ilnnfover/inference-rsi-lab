@@ -4,6 +4,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import re
 import statistics
 import subprocess
 import sys
@@ -28,6 +29,7 @@ OPP_PRIORITIES = ("high", "medium", "low")
 OPP_STATUSES = ("open", "claimed", "dismissed", "completed")
 REVIEW_VERDICTS = ("approve", "request_changes", "comment")
 SUBMISSION_DOCUMENTS = ("diagnosis", "change", "review")
+CANDIDATE_FILES = ("plan.json", "diagnosis.json", "change.json", "review.json", "inputs.json")
 SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "reviews", "notes")
 WORKLOAD_KEYS = (
     "phase",
@@ -1104,6 +1106,30 @@ def validate_submission_change(change):
         raise ValueError("提交前需完整记录 change 和 test")
 
 
+def _validate_quick_screening(quick, workload, files, patch_sha):
+    """Verify the portable summary against the submitted workload and candidate files."""
+    if not isinstance(quick, dict):
+        raise ValueError("Quick 预筛摘要格式错误")
+    binding = {name: files.get(name) for name in CANDIDATE_FILES}
+    binding["patch_sha256"] = patch_sha
+    if (not all(binding.values()) or quick.get("candidate_sha256") != canonical_sha256(binding)):
+        raise ValueError("提交内容与 Quick 预筛不一致")
+    trial = node.sanitize_id(quick.get("trial"), "trial")
+    gain = quick.get("gain_vs_R0")
+    if (not trial.startswith("trial-") or not re.fullmatch(r"[0-9a-f]{64}", str(quick.get("manifest_sha256")))
+            or quick.get("primary") != workload["primary"] or quick.get("noise_floor") != workload["noise_floor"]
+            or type(gain) not in (int, float) or not math.isfinite(gain) or gain <= workload["noise_floor"] + 1e-12
+            or type(quick.get("cases")) is not int or quick["cases"] < 1
+            or type(quick.get("fast_start")) is not bool or quick.get("acceptance_passed", False) is not None):
+        raise ValueError("Quick 预筛摘要缺失或与提交负载不一致")
+
+
+def development_verdict(result, evidence):
+    if result:
+        return result["verdict"]
+    return "quick_screen" if isinstance(evidence, dict) and evidence.get("quick_screening") else "pre_verify"
+
+
 def publish_submission(
     run_dir,
     *,
@@ -1117,6 +1143,7 @@ def publish_submission(
     engine_commit=None,
     host_commit=None,
     pre_verify=False,
+    quick_screening=None,
     validate_run_fn=None,
     hub_root=None,
 ):
@@ -1218,6 +1245,12 @@ def publish_submission(
         if (run / "attribution.json").is_file():
             dev_result["attribution_verdict"] = _read_json(run / "attribution.json").get("verdict")
             dev_result["attribution_sha256"] = digest(run / "attribution.json")
+
+    if quick_screening is not None:
+        if not pre_verify:
+            raise ValueError("Quick 预筛仅用于轻量交接")
+        _validate_quick_screening(quick_screening, run_workload, ev_digests["files"], patch_sha)
+        ev_digests["quick_screening"] = quick_screening
 
     # Resolve per-stage contributors: discovery, design, implementation
     discovery_author = None
@@ -1340,6 +1373,12 @@ def load_submission(submission_id, hub_root=None):
             if meta.get("binding_sha256") != expected_binding:
                 raise ValueError(f"提交绑定签名校验失败（疑似元信息、证据摘要或结果被篡改）: {sid}")
             _validate_submission_documents(meta)
+    evidence = meta.get("evidence_digests") or {}
+    if "quick_screening" in evidence:
+        if (meta.get("schema_version", 1) < 4 or meta["submission_kind"] != "pre_verify_patch"
+                or meta["dev_result"] is not None):
+            raise ValueError("Quick 预筛必须绑定轻量交接提交")
+        _validate_quick_screening(evidence["quick_screening"], meta["workload"], evidence["files"], actual_sha)
     return meta, patch_path
 
 
@@ -1578,7 +1617,7 @@ def compare_task(task_id, hub_root=None):
                 "author": f"{sub['author']['node_id']}/{sub['author']['agent_id']}",
                 "patch_sha256": sub["patch_sha256"][:12],
                 "workload_sha256": sub.get("workload_sha256", "")[:12],
-                "dev_verdict": sub["dev_result"]["verdict"] if sub.get("dev_result") else "pre_verify",
+                "dev_verdict": development_verdict(sub.get("dev_result"), sub.get("evidence_digests")),
                 "dev_primary_gain": (
                     sub["dev_result"]["gains"].get(primary)
                     if sub.get("dev_result") and isinstance(sub["dev_result"].get("gains"), dict)
@@ -2402,11 +2441,13 @@ def validate_review_record(record, submission):
 
 def _assessment(sub, records, task, base):
     try:
-        if records:
-            sub, _ = load_submission(sub["submission_id"], base)
-        return evaluate_submission(sub, records, task, hub_root=base)
-    except (ValueError, KeyError, TypeError, OSError):
-        return {"stage": "inspect", "gains": [], "signals": [], "confirmed": []}
+        # Pending candidates already influence the queue, even before a first verification.
+        checked, _ = load_submission(sub["submission_id"], base)
+        result = evaluate_submission(checked, records, task, hub_root=base)
+        return dict(result, screening=_screening(checked))
+    except (ValueError, KeyError, TypeError, OSError, OverflowError):
+        return {"stage": "inspect", "gains": [], "signals": [], "confirmed": [], "screening": None,
+                "failures": ["invalid_evidence"]}
 
 
 def _directions(sub, task):
@@ -2904,6 +2945,11 @@ def list_notes(hub_root=None, *, kind=None, phase=None, target=None, query=None)
 def _screening(sub):
     result = sub.get("dev_result") or {}
     if not result:
+        quick = (sub.get("evidence_digests") or {}).get("quick_screening")
+        if quick:
+            return dict(verdict="quick_screen", primary=quick["primary"], gain=quick["gain_vs_R0"],
+                        noise_floor=quick["noise_floor"], noise=None, sign_test_p=None,
+                        advice="Quick 仅用于排序，需独立复验")
         return None
     primary = sub["workload"]["primary"]
     noise = (result.get("noise") or {}).get(primary)
@@ -2955,11 +3001,13 @@ def board(hub_root=None):
         stage = assessment["stage"]
         if task["status"] == "promoted" and stage not in ("revise", "inspect"):
             continue
-        if sid in leases:
+        if sid in leases and stage != "inspect":
             stage = "verifying"
         stages[sid] = stage
-        screening = _screening(s)
-        priority = "medium" if not screening else "high" if screening["verdict"] == "review_signal" else "low"
+        screening = assessment["screening"]
+        priority = "medium"
+        if screening and screening["verdict"] != "quick_screen":
+            priority = "high" if screening["verdict"] == "review_signal" else "low"
         if stage in ("retest", "paused"):
             priority = "low"
         actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage,
@@ -2977,7 +3025,7 @@ def board(hub_root=None):
                     "priority": priority,
                     "screening": screening,
                     "phase": s["phase"],
-                    "dev_verdict": s["dev_result"]["verdict"] if s.get("dev_result") else "pre_verify",
+                    "dev_verdict": screening["verdict"] if screening else "pre_verify",
                 }
             )
 
@@ -3225,7 +3273,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
                 "target": s["target"],
                 "method": s["method"],
                 "workload_sha256": (s.get("workload_sha256") or "")[:12],
-                "dev_verdict": s["dev_result"]["verdict"] if s.get("dev_result") else "pre_verify",
+                "dev_verdict": development_verdict(s.get("dev_result"), s.get("evidence_digests")),
             }
             for s in subs
         ],

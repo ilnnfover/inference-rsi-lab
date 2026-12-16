@@ -232,7 +232,8 @@ verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和
 python lab.py pipeline plan d01
 python lab.py pipeline screen d01
 python lab.py pipeline report d01
-python lab.py pipeline verify d01
+# 仅当原实验的 recommendation 为 verify，且确认要交给独立验证者时执行
+python lab.py submit d01 --task "$task_id" --from-quick
 ```
 
 | 阶段 | 运行内容 | 如何使用结果 |
@@ -240,7 +241,8 @@ python lab.py pipeline verify d01
 | `plan` | 只读预览形状、选择原因、容量限制和 Quick 启动数 | 默认保留原实验，再选最多两个同阶段对照 |
 | `screen` | 复用 `verify` 的候选检查，按覆盖情况回放算子，再运行多负载 Quick | 比较各场景的主指标、逐请求 token 和基线稳定性 |
 | `report` | 从双卡回放记录、启动计时和逐臂 JSONL 复算，整批卡分钟只计一次 | 有正式结果时，按清单摘要关联该实验的提交、独立复验和 L4 归因 |
-| `verify` | 校验原采集、补丁、开关和运行环境，按原实验计划重新启动全部对照 | 一组 ABBA 共 8 次引擎启动。沿用原判定、证据和提交规则 |
+| `submit --from-quick` | 复算最近一次预筛，核对原实验、补丁、开关和环境后打包 | 无额外启动。只接收 `verify` 建议，不要求开发 ABBA |
+| `pipeline verify`（可选） | 需要开发验证或抽检时，按原实验计划重新启动全部对照 | 一组 ABBA 共 8 次引擎启动。完成后用普通 `submit` 绑定实测结果 |
 | `confirm` | 调用 `verify-submission`，使用已提交的补丁和任务复验配置 | 默认两组 ABBA 共 12 次引擎启动，归因仍需逐卡证据 |
 
 自动矩阵使用 P1–P3、D1–D7 的固定形状。注意力优先对比相同批量下的初始 KV，
@@ -273,14 +275,28 @@ Quick，也可用 `--skip-replay` 跳过。已启动的回放若遇到执行、�
   `python lab.py pipeline verify d01 --audit` 抽检，防止漏掉有效候选。
 - `blocked` 表示 token 分歧、顺序不一致或共享基线漂移。请排查并重筛。图配置不一致或证据缺失也会停止流程。
 
-预筛单独保存在 `runs/.pipeline/trial-*/`，可重复执行。默认查看最近一次尝试，失败时保留日志。
-`report` 和 `verify` 可用 `--trial trial-xxxx` 指定历史批次。正式验证只计原实验，其他形状的收益需另建实验验证。
-预筛不会自动提交候选、认领复验或修改默认开关。正式验证后按任务提交，由独立验证者在同步后的仓库运行复验。
+预筛单独保存在 `runs/.pipeline/trial-*/`，可重复执行。每批启动前在 `runs/.pipeline/attempts.json`
+登记所有候选。默认按登记顺序查找该实验最近一次尝试，复制文件或修改时间戳不会改变顺序。
+最新批次尚未完成、失败或证据损坏时，不能回退到旧结果交接。提交前会再次核对最新批次。
+`report` 和 `verify` 可用 `--trial trial-xxxx` 指定历史批次。升级前未登记的批次也可这样查看，
+要用 `--from-quick` 交接需重新预筛。正式验证只计原实验，其他形状的收益需另建实验验证。
+
+**轻量交接。** `submit --from-quick` 自动选择原实验工作区，只接受最近一次 `pipeline screen`。
+最近一次失败时请排查并重筛。该入口不接受历史批次、`verify --quick` 的单对记录或已开始开发计时的实验。
+提交为 `pre_verify_patch`，`dev_result` 为空。提交元数据绑定预筛清单摘要、原场景信号和候选摘要，
+原始记录留在本机。看板和报告用 `quick_screen` 标记完成预筛且未做开发 ABBA 的候选，
+纯代码交接仍标记为 `pre_verify`。看板展示收益前会核对提交绑定和摘要字段。
+证据异常的候选转入 `inspect`，隐藏收益并移出待复验队列。共享批次中的每个候选单独提交。
+
+单候选按默认参数从预筛到完成独立复验共启动 14 次（2 + 12）。与先预筛再做开发验证和独立复验
+的 22 次相比，省去 8 次开发启动。以上不含前期采集、失败重试及正向复验后另做的两次 L4 采集。
+独立复验仍按任务参数重新测量 R0、AA0、AA1、R1 和至少两组 ABBA，Quick 不参与晋升投票或服务验收。
+
+预筛不会自动提交候选、认领复验或修改默认开关。提交后按协作协议同步候选包，由独立验证者运行复验。
 
 ```bash
-python lab.py submit d01 --task "$task_id"
 # 在验证节点上显式认领。离线调试时用 --local-only 取代 --claim
-python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim --keep-workspace
 # 对符合条件的复验准备逐卡 L4 证据后执行
 python lab.py attest v01 --evidence runs/v01/l4.json
 ```

@@ -218,6 +218,11 @@ def render_markdown(report):
     how = report["how_implemented"]
     failed = report["what_failed"]
     dev = report["developer_results"]
+    evidence = report["integrity"].get("evidence_digests") or {}
+    quick = evidence.get("quick_screening")
+    verdict = hub.development_verdict(dev, evidence)
+    label = {"quick_screen": "quick_screen (已预筛，未做开发 ABBA)",
+             "pre_verify": "pre_verify (未本地计时)"}.get(verdict, verdict)
     verifs = report["independent_verifications"]
     reviews = report.get("code_reviews", [])
     integ = report["integrity"]
@@ -245,7 +250,7 @@ def render_markdown(report):
             f"decode_steps={wl.get('decode_steps')}, rounds={wl['rounds']}, blocks={wl['blocks']} |"
         ),
         f"| Baseline / Host | `{integ['base_commit'][:12]}` / `{integ['host_commit'][:12]}` |",
-        f"| Dev Verdict | `{dev['verdict'] if dev else 'pre_verify (未本地计时)'}` |",
+        f"| Dev Verdict | `{label}` |",
         f"| Independent Verifications | {sum(1 for v in verifs if v['independent'])} 条独立复验（共 {len(verifs)} 条） |",
         f"| Code Reviews | {len(reviews)} 条代码审查 |",
         "",
@@ -337,6 +342,10 @@ def render_markdown(report):
                 f"| 逐组 ABBA 增益 | `{json.dumps(dev.get('block_gains'), ensure_ascii=False)}` |",
             ]
         )
+    elif quick:
+        lines.append(f"- Quick 预筛 `{quick['trial']}` 覆盖 {quick['cases']} 个场景，原场景 "
+                     f"`{quick['primary']}` 相对 R0 增益 {_fmt_pct(quick['gain_vs_R0'])}，"
+                     f"噪声下限 {_fmt_pct(quick['noise_floor'])}。已跳过开发 ABBA，收益以独立复验为准。")
     else:
         lines.append("- 本提交为 `--pre-verify` 模式 C 代码交接，尚未运行本机计时，等待独立验证。")
 
@@ -610,7 +619,7 @@ def list_reports(hub_root=None, *, task_id=None, phase=None, verdict=None):
             continue
         if phase and r["workload"]["phase"] != phase:
             continue
-        dev_verdict = r["developer_results"]["verdict"] if r.get("developer_results") else "pre_verify"
+        dev_verdict = hub.development_verdict(r.get("developer_results"), r["integrity"].get("evidence_digests"))
         indep_verdicts = [v["verdict"] for v in r.get("independent_verifications", []) if v.get("independent")]
         if verdict and verdict != dev_verdict and verdict not in indep_verdicts:
             continue
