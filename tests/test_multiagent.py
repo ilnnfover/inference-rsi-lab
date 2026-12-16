@@ -431,6 +431,26 @@ class MultiAgentSystem(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "图配置"):
             l4_capture.check_graph(self.runs, path)
 
+    def test_gdn_combo_requires_exact_norm_shapes_and_dtypes(self):
+        from tools import gdn_prefill_l4 as gdn
+
+        fields = {
+            "Input Shapes": "8192,16,128;8192,6144;128",
+            "Output Shapes": "8192,2048",
+            "Input Data Types": "DT_BF16;DT_BF16;DT_BF16",
+            "Output Data Types": "DT_BF16",
+        }
+        legacy = dict.fromkeys(fields, "N/A")
+        gdn.check_output_norm(fields, combination=True)
+        gdn.check_output_norm(legacy, combination=False)
+        for row in [legacy, *(fields | {k: "N/A"} for k in fields),
+                    fields | {"Input Shapes": "8192,16,128;8192,4096;128"},
+                    fields | {"Output Data Types": "FLOAT"}]:
+            with self.subTest(row=row), self.assertRaises(AssertionError):
+                gdn.check_output_norm(row, combination=True)
+        with self.assertRaises(AssertionError):
+            gdn.check_output_norm(fields, combination=False)
+
     def test_profile_round_and_gdn_recipe_fail_closed(self):
         from tools import gdn_prefill_l4 as gdn
         from tools import l4_capture

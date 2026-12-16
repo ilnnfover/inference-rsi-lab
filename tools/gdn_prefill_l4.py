@@ -265,7 +265,16 @@ BASE = PREFIX + [
 FIRST = PREFIX + [PRE, "ZerosLike", "TensorMove", CORE, WRITE, "TensorMove", NORM, "MatMulV3"]
 
 
-def classify(rows, i):
+def check_output_norm(row, *, combination):
+    if combination:
+        # The current TP2 capture exposes core_attn_out, mixed_qkvz and the RMS weight.
+        tensor(row, f"{OUT};8192,6144;128", "8192,2048", ";".join([BF] * 3), BF)
+    else:
+        # The original independent fixture only has neighboring copy/projection shapes.
+        tensor(row, "N/A", "N/A", "N/A", "N/A")
+
+
+def classify(rows, i, *, combination=False):
     matches = []
     for label, pattern in (("original", BASE), ("first_chunk", FIRST)):
         start = i - pattern.index(CORE)
@@ -299,8 +308,7 @@ def classify(rows, i):
         tensor(w[9], STATE, STATE, BF, BF)
         tensor(w[12], STATE + ";8", CACHE, BF + ";INT32", "FLOAT")
         tensor(w[13], OUT, OUT, BF, BF)
-        # ACL graph gives no direct RMS shape. Preserve N/A and the neighboring projection evidence.
-        tensor(w[14], "N/A", "N/A", "N/A", "N/A")
+        check_output_norm(w[14], combination=combination)
     else:
         tensor(w[14], CACHE + ";1;4;8", STATE, "FLOAT;INT64;INT64;INT32", "FLOAT")
         tensor(w[15], "8", STATE, "BOOL", "FLOAT")
@@ -339,7 +347,7 @@ def signature(w):
     ]
 
 
-def rank_arm(root, arm, rank, anchors, step_path, layers):
+def rank_arm(root, arm, rank, anchors, step_path, layers, *, combination):
     base = step_path.parent
     d = root / arm
     source_paths = [
@@ -395,7 +403,7 @@ def rank_arm(root, arm, rank, anchors, step_path, layers):
         for layer, (i, x) in enumerate(boundary):
             if x["Type"] == FULL:
                 continue
-            label, w = classify(rows, i)
+            label, w = classify(rows, i, combination=combination)
             occupied = {item["line"] for item in w}
             assert not (used & occupied)
             used.update(occupied)
@@ -540,7 +548,11 @@ def build(run):
             "layer_numbering": "Zero-based positions in the observed ChunkGatedDeltaRule / FusedInferAttentionScore sequence, checked against config. CSV has no layer ID.",
             "event_coordinates": "CSV lines start at 1 including header. Trace index is zero-based in trace_view.json. Start and duration in us. Paths relative to the paired profiles directory.",
             "count_unit": "One complete first-chunk GDN path per anchored step and linear layer. B0 original is the control. Only B1 original would be fallback.",
-            "shape_basis": "Primary shape is packed BF16 after convolution. Signatures preserve raw N/A. RMS shape is bounded by neighboring output copy and projection, not directly recorded.",
+            "shape_basis": (
+                "Primary shape is packed BF16 after convolution. RMS inputs and output are recorded in the kernel CSV."
+                if "combination" in p else
+                "Primary shape is packed BF16 after convolution. RMS shape is bounded by neighboring output copy and projection."
+            ),
             "duration_basis": "Sum kernel_details.csv Duration(us) of the three exclusive Triton kernels. Common core, copies and both kinds of ZerosLike excluded.",
             "duration_ops": list(EXCLUSIVE),
             "numerical": dict(
@@ -559,7 +571,7 @@ def build(run):
             "generator_sha256": digest(Path(__file__)),
         }
         for arm, (anc, paths, _) in captures.items():
-            final[arm] = rank_arm(root, arm, rank, anc[rank], paths[rank], layers)
+            final[arm] = rank_arm(root, arm, rank, anc[rank], paths[rank], layers, combination="combination" in p)
         b0, b1 = (final[arm]["totals"] for arm in ARMS)
         assert b0["hits"] == 0 and b0["original"] == b0["expected"] == b1["expected"] == b1["hits"]
         assert b1["fallback"] == 0
