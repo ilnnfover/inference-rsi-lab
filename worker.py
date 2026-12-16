@@ -273,6 +273,7 @@ async def run_workload(engine, folder, arm, plan, timing, prefix=""):
             "batch": len(inputs),
             "round": i,
             "requests": rows,
+            "elapsed_s": elapsed,
             "prompt_sha256": hashlib.sha256(json.dumps(inputs).encode()).hexdigest(),
             "input_tokens_per_s": len(rows) * plan["input_len"] / elapsed,
             "output_tokens_per_s": len(rows) * plan["output_len"] / elapsed,

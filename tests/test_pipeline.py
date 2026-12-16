@@ -259,7 +259,11 @@ class Pipeline(unittest.TestCase):
             "before_engine_s": 1, "engine_init_s": 1, "warmup_s": 6, "measurement_s": 12.0,
             "rounds": 3, "shutdown_s": 1,
         })
-        self.assertEqual(len((self.root / "R0.jsonl").read_text().splitlines()), 3)
+        path = self.root / "R0.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([r["elapsed_s"] for r in rows], [4, 4, 4])
+        plan = dict(lab.read(self.root / "plan.json"), mode="live")
+        self.assertEqual(lab.compare(path, path, plan)["median"]["input_tokens_per_s"], 1)
 
     def test_screen_reuses_engine_and_requires_reset(self):
         events = []
@@ -385,6 +389,7 @@ class Pipeline(unittest.TestCase):
         rows = [json.loads(line) for line in (self.root / "R0.jsonl").read_text().splitlines()]
         self.assertEqual(len(rows), 1)
         self.assertEqual([r["tokens"] for r in rows[0]["requests"]], [[11, 22]] * 3)
+        self.assertEqual(rows[0]["output_tokens_per_s"], 6 / rows[0]["elapsed_s"])
 
     def test_real_runner_environment(self):
         arms = {
