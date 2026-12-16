@@ -405,6 +405,26 @@ python -m tools.quick_submissions --devices 0,1 \
 - 输出目录为 `runs/.quick/submissions/trial-*/`。按参数顺序从 `0/` 开始分存逐轮 JSONL，`quick.json` 按负载分别报告主指标和逐请求 token 分歧。有分歧的负载提前结束且增益为空。重复使用引擎可能引入顺序效应，单对结果仅供排错与排序。正式独立复验仍需对每份提交分别执行完整 `verify-submission`。
 - 对输出目录运行 `python -m tools.startup <目录>`。完整两臂的 `estimated_avoided_init_s` 按两次实测引擎初始化耗时之和乘以负载数减一估算，假定分开启动的初始化成本相同。该估算不含导入、退出和额外的默认配置对照。使用 `--check-text-only` 时，启动报告会将默认对照计入进程数和进程卡分钟一次。含对照和臂间检查的实际双卡占用见 `quick.json` 的 `total_card_minutes`。任一进程中断、计划或实测轮数缺失、轮数不符时均不估算。
 
+### 为多个补丁安排可比的 Quick 批次
+
+当不同补丁覆盖的负载不同时，先用 `tools.quick_batches` 预览。预览不启动引擎。`--pending` 只读取待复验队列，执行时用 `--run`、`--devices` 和明确选定的提交编号。
+
+```bash
+python -m tools.quick_batches --pending
+
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+ids=("$prefix-prefill-comm-01" "$prefix-hccl-aiv-dec-02" opt01-d4-gdn-preprocess \
+     "$prefix-bf16-nz-01" "$prefix-decode-mmar-01")
+python -m tools.quick_batches --fast-start --compact-graphs "${ids[@]}"
+python -m tools.quick_batches --run --devices 0,1 --fast-start --compact-graphs "${ids[@]}"
+```
+
+预览中 `as_given_shared.order_conflicts` 列出按原顺序直接共享基线会失去可比性的提交。上例逐份预筛需启动 10 次，按补丁合并需 8 次，直接全共享需 6 次但有 3 份顺序不符。排批后共 7 次。第一批先测输出 64 个 token 的 Decode，再测 Prefill，三个补丁共享首尾基线。输出 128 个 token 的 Decode 在第二批独立测量。基线合计仍为 35 轮。
+
+工具按完整负载摘要排列顺序，每个候选都从共享基线的第一项开始，且无需增加候选负载。同一补丁组不拆分。含重复负载的组独立执行，保留原顺序。工具优先最小化启动次数，次数相同时最小化基线测量轮数。长短负载每轮耗时不同，预览里的启动数和轮数不能直接换算为节省的卡分钟。需要固定顺序时继续使用 `tools.quick_submissions`。
+
+每批复用原有预筛、设备锁和证据复算流程。图差异、输出分歧及首尾基线漂移仍可能导致结果不可比。执行结束时，`time_to_first_batch_s` 和 `time_to_result_s` 分别为首批与整组反馈耗时。`card_minutes_per_comparable` 用全部批次实测卡分钟除以可比提交数，没有可比结果时为空。预筛不自动启动正式复验，也不改变晋升条件。
+
 ### 多补丁共享首尾基线与纯文本预筛
 
 `--shared-baseline` 按补丁、开关和基线把指定的提交分组，每组有独立工作区、进程和编译缓存。所有组在同一对卡上依次执行。干净基线在开头和末尾各启动一次，用完整的负载 SHA256 去重并配对。每份候选只测自己的负载。G 组共启动 G+2 次，分组单独预筛要 2G 次。三组以上才会减少启动次数。

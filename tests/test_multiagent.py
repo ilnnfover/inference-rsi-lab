@@ -656,6 +656,45 @@ class MultiAgentSystem(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "change 内容校验失败"):
                     hub.load_submission("gdn")
 
+    def test_planned_quick_uses_only_requested_workloads_and_replays_both_batches(self):
+        from tools import quick_batches
+
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        prefill = {"phase": "prefill", "primary": "ttft_s", "output_len": 1, "decode_steps": None}
+        targets = [("prefill", "a", prefill), ("b", "b", {}), ("c", "c", {"noise_floor": .02}),
+                   ("d", "d", {}), ("decode", "a", {})]
+        for name, flag, changes in targets:
+            hub.create_task(name, title=name, phase=changes.get("phase", "decode"))
+            hub.claim_task(name, author=node.identity(self.node_cfg))
+            ws = node.prepare_workspace(name, catalog.read("baseline"), cfg=self.node_cfg, seed_repo=self.seed_engine)
+            self._make_dev_run(name, ws, f"qwen35_{flag}", "ops/gdn.py", name, f"# {flag}\n", workload=changes)
+            lab.submit_run(name, task_id=name, submission_id=name, engine=ws, pre_verify=True)
+        launches = []
+        before = lab.evidence_files(self.hub_root)
+
+        def execute(run, arm, plan, **kwargs):
+            self.assertEqual(len(node._HELD_LOCKS), 2)
+            launches.append((arm, [w["phase"] for w in plan["screen_workloads"]]))
+            save(run / f"{arm}.graph.json", GRAPH)
+            save(run / f"{arm}.command.json", {"exit_code": 0, "devices": "0,1", "process_s": .001})
+            save(run / f"{arm}.timing.json", {"engine_init_s": .0005, "warmup_s": .0001, "measurement_s": .0001})
+            settings = lab.read(run / "arms.json")["B1"] if candidate(arm) else plan["baseline"]
+            save(run / f"{arm}.settings.json", settings)
+            for i, workload in enumerate(plan["screen_workloads"]):
+                tokens = (1,) if workload["phase"] == "prefill" else (1, 2)
+                _write_arm(run / str(i) / f"{arm}.jsonl", tokens=tokens)
+
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", execute):
+            report = quick_batches.run([name for name, _, _ in targets], "0,1", fast_start=True)
+        self.assertEqual([arm for arm, _ in launches], ["R0", "00-0-B1", "00-0-B1", "00-0-B1", "R1", "R0", "00-0-B1"])
+        self.assertEqual([len(cases) for _, cases in launches], [2, 2, 1, 1, 2, 1, 1])
+        self.assertEqual(launches[0][1], ["decode", "prefill"])
+        self.assertEqual(report["comparable"], 5)
+        self.assertEqual(report["engine_starts"], 7)
+        self.assertEqual(lab.evidence_files(self.hub_root), before)
+        self.assertEqual(node.inspect_locks(self.locks), {})
+
     def test_shared_quick_references_and_text_control(self):
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()
