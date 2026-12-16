@@ -274,7 +274,7 @@ def align_profile(run, raw, csv_only, engine):
     if raw == run / "raw":
         anchors = {str(i): read(raw / f"anchors-{i}.json") for i in range(2)}
         plan = read(run / "plan.json")
-        validate_capture(plan, anchors)
+        coverage = validate_capture(plan, anchors)
         if len(list(raw.rglob("op_statistic.csv"))) < 2:
             env = runtime_env(plan, engine)
             env.update(plan["baseline"]["env"])
@@ -296,6 +296,8 @@ def align_profile(run, raw, csv_only, engine):
         alignment = read(run / "alignment.json")
         if alignment["status"] != "anchored" or alignment["matched_steps"] != len(anchors["0"]):
             raise ValueError("双卡采集未完整映射到逻辑步")
+        if coverage is not None:
+            save(run / "prefill_coverage.json", coverage)
 
 
 def handoff(run, raw, csv_only):
@@ -2138,7 +2140,7 @@ def _main(argv):
     parser.add_argument("--draft", action="store_true", help="learn 仅生成本地复盘草稿")
     parser.add_argument("--save-review", action="store_true", help="learn 将已复核的草稿保存到当前 Hub 的 notes")
     parser.add_argument("--rule", help="已复核的诊断建议")
-    parser.add_argument("--profile-rounds", type=int, help="Prefill 采集请求批次，默认 5")
+    parser.add_argument("--profile-rounds", type=int, help="Prefill 采集请求批次，默认 5，多 token 输出限 1 批")
     parser.add_argument("--input-len", type=int, help="Prefill 输入长度（默认 1024）；Decode 可替代单档 --kv-lens")
     parser.add_argument("--output-len", type=int, help="输出长度（Prefill 默认 1，Decode 默认 64）")
     parser.add_argument(
@@ -2273,7 +2275,10 @@ def _main(argv):
             return
         args.input_len = 1024 if args.input_len is None else args.input_len
         args.output_len = 1 if args.output_len is None else args.output_len
-        args.profile_rounds = 5 if args.profile_rounds is None else args.profile_rounds
+        if args.profile_rounds is None:
+            args.profile_rounds = 1 if args.output_len > 1 else 5
+        if args.output_len > 1 and args.profile_rounds > 1:
+            parser.error("多 token 输出会在批次间进入 Decode，纯 Prefill 采集请使用 --profile-rounds 1")
     if args.kv_lens is not None or args.decode_steps is not None:
         parser.error("KV 长度和 Decode 采集步数仅适用于 profile --phase decode")
     dispatch(parser, args)

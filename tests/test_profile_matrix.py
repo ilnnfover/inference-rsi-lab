@@ -79,6 +79,34 @@ class Matrix(unittest.TestCase):
         self.assertEqual(result["inputs_sha256"], lab.digest(self.root / "trial-D6/inputs.json"))
         self.assertIsNone(result["acceptance_passed"])
 
+    def test_prefill_coverage_is_bound_to_the_aligned_run(self):
+        run = self.root / "trial-P1"
+        raw = run / "raw"
+        raw.mkdir(parents=True)
+        lab.save(run / "plan.json", dict(phase="prefill", profile_rounds=2, input_len=8, batch=1))
+        lab.save(run / "profile.graph.json", {"cudagraph_mode": "FULL_AND_PIECEWISE"})
+        anchors = {}
+        for i in (1, 2):
+            request = SimpleNamespace(req_id=str(i), prompt_len=8, num_computed_tokens=0)
+            out = SimpleNamespace(scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+                                  scheduled_new_reqs=[request], num_scheduled_tokens={str(i): 8},
+                                  total_num_scheduled_tokens=8)
+            anchors[str(i)] = alignment.scheduler_anchor(out, "full")
+        for rank in ("0", "1"):
+            dst = raw / f"rank{rank}"
+            dst.mkdir()
+            shutil.copy(lab.EXAMPLE / dst.name / "op_statistic.csv", dst)
+            (dst / "step_trace_time.csv").write_text(
+                "Step,Stage,Computing,Communication(Not Overlapped),Free\n1,10,6,2,2\n2,12,8,2,2\n"
+            )
+            lab.save(raw / f"anchors-{rank}.json", anchors)
+        lab.complete_profile(run, True)
+        result = matrix.observation(run)
+        self.assertEqual(result["coverage"]["captured_tokens"], 16)
+        self.assertEqual(result["coverage"]["completed_rounds"], 2)
+        self.assertEqual(lab.read(run / "inputs.json")["prefill_coverage.json"],
+                         lab.digest(run / "prefill_coverage.json"))
+
     def test_failure_retains_case_and_stops_before_next(self):
         with patch.object(lab, "_main", side_effect=ValueError("capacity")) as launch:
             with self.assertRaisesRegex(ValueError, "capacity"):

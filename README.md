@@ -116,6 +116,8 @@ python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-step
 
 [配置](qwen35.json) 固定 BF16、TP2、图模式、种子和调度上限。Prefill 输入 1024、输出 1，采集批次由 `--profile-rounds` 指定，默认 5。Decode 输出 64，`--kv-lens` 指定不同的初始 prompt 长度。每个进程先预热一轮。
 
+固定 Prefill 允许批次间出现空调度步，逐请求核对两卡的输入分块从位置 0 连续覆盖到提示末尾。分块有重叠、缺口或请求数不符时停止分析，保留原始采集和失败记录。成功时在 `prefill_coverage.json` 和 P 系列矩阵摘要的 `coverage` 中查看批次、请求与输入 token 数。指定 `--output-len` 大于 1 时，首批后会进入 Decode，纯 Prefill 只采集一批，计时轮数仍由 `--rounds` 控制。
+
 实验室使用 `FULL_AND_PIECEWISE`，对符合条件的纯 Decode 批次捕获整图，对 Prefill 和混合批次捕获分段图。采集和计时均使用引擎默认图档位，不指定 `cudagraph_capture_sizes` 或 `max_cudagraph_capture_size`。设备、软件版本和调度上限会影响最终档位。切换模式或档位后新建编号重新采集和计时，避免与旧基线混用。
 
 启动后查看 `profile.graph.json` 和各计时进程的 `<arm>.graph.json`，其中记录引擎解析出的图模式、档位及上限。同一实验目录内，图配置与已有采集或 R0 不一致时停止。实际回放与填充量仍需核对调度和逐卡执行形状。

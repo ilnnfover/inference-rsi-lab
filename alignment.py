@@ -44,7 +44,7 @@ def scheduler_anchor(output, graph, prompt_lengths=None):
         phase = next(iter(phases)) if len(phases) == 1 else "mixed"
     key = hashlib.sha256(json.dumps(scheduled).encode()).hexdigest()
     ids = [row[0] for row in scheduled]
-    return {
+    anchor = {
         "logical_step": key,
         "phase": phase,
         "batch": len(scheduled),
@@ -56,6 +56,13 @@ def scheduler_anchor(output, graph, prompt_lengths=None):
         "prompt_lengths": [row[3] for row in scheduled],
         "spec_tokens": sum(row[4] for row in scheduled),
     }
+    if phase == "prefill":
+        # The cohort can change between chunks. Keep per-request continuity
+        # without persisting raw scheduler IDs or relying on their format.
+        anchor["prefill_chunks"] = [
+            [hashlib.sha256(rid.encode()).hexdigest(), n] for rid, _, n, _, _ in scheduled
+        ]
+    return anchor
 
 
 class ProfileWindow:
@@ -66,6 +73,7 @@ class ProfileWindow:
         self.anchors = {}
         self.prompt_lengths = {}
         self.skipped = Counter()
+        self.prefill_tokens = 0
 
     def select(self, anchor):
         if self.plan.get("mode") == "dynamic_profile":
@@ -79,6 +87,10 @@ class ProfileWindow:
             return "record"
         if not anchor["batch"]:
             self.skipped["empty"] += 1
+            # The frontend submits fixed batches serially. Cleanup between
+            # two rounds can produce an empty step while profiling is armed.
+            if self.plan["phase"] == "prefill" and self.prefill_tokens < _planned_tokens(self.plan):
+                return "skip"
             return "skip" if not self.anchors else "stop"
         if self.plan["phase"] == "decode":
             if len(self.anchors) >= self.plan["decode_steps"]:
@@ -95,9 +107,58 @@ class ProfileWindow:
                 self.skipped[anchor["phase"]] += 1
                 return "skip"
         elif anchor["phase"] != "prefill":
+            self.skipped[anchor["phase"]] += 1
             return "stop"
+        else:
+            self.prefill_tokens += anchor["tokens"]
         self.anchors[str(len(self.anchors) + 1)] = anchor
         return "record"
+
+
+def _planned_tokens(plan):
+    return plan["profile_rounds"] * plan["batch"] * plan["input_len"]
+
+
+def _prefill_coverage(plan, steps):
+    """Check each prompt interval exactly once, independent of chunk sizes."""
+    length, batch = plan["input_len"], plan["batch"]
+    offsets = {}
+    completed = 0
+    rounds = 0
+    for step, anchor in steps.items():
+        chunks = anchor.get("prefill_chunks", [])
+        starts = anchor["kv_lengths"]
+        count = len(chunks)
+        if (not 0 < count <= batch or count != anchor["batch"] or len(starts) != count
+                or anchor["prompt_lengths"] != [length] * count or anchor["spec_tokens"] != 0
+                or len({rid for rid, _ in chunks}) != count
+                or sum(n for _, n in chunks) != anchor["tokens"]):
+            raise ValueError(f"Prefill 步 {step} 的请求或分块信息与计划不符")
+        for (rid, n), start in zip(chunks, starts, strict=True):
+            if (type(start) is not int or type(n) is not int or n <= 0
+                    or start != offsets.get(rid, 0) or start + n > length):
+                raise ValueError(f"Prefill 步 {step} 的输入分块重复、缺失或越界")
+            offsets[rid] = start + n
+            if start + n == length:
+                completed += 1
+        # worker.measure awaits all requests before submitting another batch.
+        boundary = (rounds + 1) * batch
+        if len(offsets) > boundary:
+            raise ValueError(f"Prefill 步 {step} 在上一批完成前出现额外请求")
+        if completed == boundary:
+            rounds += 1
+
+    planned = batch * plan["profile_rounds"]
+    tokens = sum(offsets.values())
+    if len(offsets) != planned or completed != planned:
+        raise ValueError(
+            f"Prefill 采集覆盖不完整：完成请求 {completed}/{planned}，输入 token {tokens}/{_planned_tokens(plan)}"
+        )
+    return {
+        "planned_rounds": plan["profile_rounds"], "completed_rounds": rounds,
+        "planned_requests": planned, "completed_requests": completed,
+        "planned_tokens": _planned_tokens(plan), "captured_tokens": tokens,
+    }
 
 
 def validate_capture(plan, ranks):
@@ -111,6 +172,12 @@ def validate_capture(plan, ranks):
                     or not 0 < step["batch"] <= plan["batch"] or step["tokens"] <= 0):
                 raise ValueError("动态负载的调度阶段或批量无效")
         return
+    if plan["phase"] == "prefill":
+        if list(ranks["0"].items()) != list(ranks["1"].items()):
+            raise ValueError("Prefill 双卡采集窗口不一致")
+        if any(a["phase"] != "prefill" for a in ranks["0"].values()):
+            raise ValueError("Prefill 采集窗口包含非目标阶段")
+        return _prefill_coverage(plan, ranks["0"])
     for steps in ranks.values():
         if not steps or any(a["phase"] != plan["phase"] for a in steps.values()):
             raise ValueError("采集窗口为空或包含非目标阶段")
