@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import random
+import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -61,10 +63,57 @@ def read_model_info(path):
     return data
 
 
+def inspect_model_info():
+    """Run the pinned registry's class inspection in a fresh interpreter."""
+    from vllm.model_executor.models import registry
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+    model = registry.ModelRegistry.models[MODEL_CLASS]
+    if (not isinstance(model, registry._LazyRegisteredModel)
+            or model.module_name != "vllm.model_executor.models.qwen3_5" or model.class_name != MODEL_CLASS):
+        raise ValueError("模型注册入口与当前固定基线不一致")
+    # This is already the child. Calling inspect_model_cls here would
+    # recursively start a second interpreter for the same inspection.
+    module_hash = model._get_modelinfo_module_hash(Path(registry.__file__).with_name("qwen3_5.py"))
+    info = registry._ModelInfo.from_model_cls(model.load_model_cls())
+    model._save_modelinfo_to_cache(info, module_hash)
+
+
+@contextmanager
+def overlap_model_info(plan, arm):
+    """Only the clean R0 may prepare its own metadata alongside frontend imports."""
+    if not plan.get("overlap_model_info") or arm != "R0":
+        yield
+        return
+    check_quick_arm(plan, arm)
+    if (not plan["engine"].get("language_model_only") or plan.get("quick_compile_cache") is not False
+            or plan.get("pipeline")):
+        raise ValueError("并行检查模型描述仅适用于纯文本快速预筛")
+    dest = Path(os.environ["VLLM_CACHE_ROOT"]) / "modelinfos" / MODEL_INFO
+    with tempfile.TemporaryDirectory(prefix="rsi-model-info-") as root:
+        child = subprocess.Popen([sys.executable, __file__, "--inspect-model-info"],
+                                 env=dict(os.environ, VLLM_CACHE_ROOT=root))
+        try:
+            yield
+            start = time.perf_counter()
+            if child.wait(timeout=120):
+                raise RuntimeError("并行检查模型描述失败")
+            print(f"Quick model info wait {time.perf_counter() - start:.6f} s")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        data = read_model_info(Path(root) / "modelinfos" / MODEL_INFO)
+        dest.parent.mkdir(exist_ok=True)
+        with dest.open("xb") as out:
+            out.write(data)
+
+
 @contextmanager
 def model_info_cache(folder, arm, plan):
     """Seed only a fresh Quick cache. vLLM still checks its own module hash and schema."""
-    if not plan.get("reuse_model_info"):
+    if not plan.get("reuse_model_info") and not (arm == "R0" and plan.get("overlap_model_info")):
         yield
         return
     check_quick_arm(plan, arm)
@@ -145,8 +194,9 @@ async def run(folder, arm):
             raise RuntimeError(f"源码加载错误 {src}")
         print(name, src)
 
-    from vllm.engine.arg_utils import AsyncEngineArgs
-    from vllm.v1.engine.async_llm import AsyncLLM
+    with overlap_model_info(plan, arm):
+        from vllm.engine.arg_utils import AsyncEngineArgs
+        from vllm.v1.engine.async_llm import AsyncLLM
 
     if "quick_compile_cache" in plan:
         from vllm import envs
@@ -335,4 +385,7 @@ async def run_workload(engine, folder, arm, plan, timing, prefix=""):
 
 
 if __name__ == "__main__":
-    asyncio.run(run(Path(sys.argv[1]), sys.argv[2]))
+    if sys.argv[1:] == ["--inspect-model-info"]:
+        inspect_model_info()
+    else:
+        asyncio.run(run(Path(sys.argv[1]), sys.argv[2]))

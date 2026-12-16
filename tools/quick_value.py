@@ -1,15 +1,21 @@
 """Replay completed Quick submission batches to measure costs and model screening tradeoffs."""
 
 import argparse
+import hashlib
 import json
 import math
 from collections import defaultdict
 from pathlib import Path
 
 import lab
+import worker
 from evidence import positive
 from tools import quick_graphs, startup
 from tools import quick_submissions as quick
+
+# Archived Quick plans recorded the planner digest before sparse padding targets
+# were introduced. Select their original grid by provenance, never by the output.
+DENSE_GRAPH_PLANNER = "8510e903a3a08a5907115c29b0296e589ca98e9aabca6644988a350ae2baa967"
 
 
 def cost(root, summary, folders, device_ids):
@@ -138,12 +144,26 @@ def check_graphs(root, summary, base, groups):
     if compact:
         original = dict(engine, compilation_config={"cudagraph_mode": "FULL_AND_PIECEWISE"})
         original.pop("worker_cls", None)
+        dense = base.get("compact_graphs", {}).get("quick_graphs.py") == DENSE_GRAPH_PLANNER
         if (not base.get("compact_graphs") or not summary.get("fast_start")
-                or engine != quick_graphs.compact_engine(original, base["screen_workloads"])
+                or engine != quick_graphs.compact_engine(original, base["screen_workloads"], legacy=dense)
                 or summary.get("compact_graphs") != engine["compilation_config"]["cudagraph_capture_sizes"]):
             raise ValueError("精简图档位与预筛计划不一致")
         for name in expected:
             quick_graphs.check_resolved(engine, lab.read(root / name))
+
+
+def inspection_digest(folder, overlap):
+    """Check the actual R0 registry path and the record exported after initialization."""
+    log = folder / "R0.log"
+    status = startup.parse_log(log)
+    if status["model_info_hit"] is not overlap or (status["model_info_wait_s"] is not None) != overlap:
+        raise ValueError("R0 模型描述命中情况与计划不符")
+    digest = hashlib.sha256(worker.read_model_info(folder / "R0.modelinfo.json")).hexdigest()
+    with log.open(errors="replace") as lines:
+        if not any(line.strip() == f"Quick model info captured {digest}" for line in lines):
+            raise ValueError("R0 模型描述与启动记录不符")
+    return digest
 
 
 def load_batch(root):
@@ -174,6 +194,12 @@ def load_batch(root):
             raise ValueError("基线负载重复")
     else:
         base = lab.read(root / "plan.json")
+    if "overlap_model_info" in base or "overlap_model_info" in summary:
+        if (base.get("overlap_model_info") is not True or summary.get("overlap_model_info") is not True
+                or not summary.get("fast_start") or not base["engine"].get("language_model_only")
+                or base.get("quick_compile_cache") is not False):
+            raise ValueError("并行检查模型描述与快速预筛配置不符")
+        inspection_digest(baseline if shared else root, True)
     check_graphs(root, summary, base, groups)
     if "early_spawn" in base or "early_spawn" in summary:
         check_spawn(root, summary, base)
@@ -186,6 +212,7 @@ def load_batch(root):
         if (plan["order"] != (["00-0-B1"] if shared else ["R0", "00-0-B1"])
                 or plan["engine"] != base["engine"] or plan["baseline"] != base["baseline"]
                 or plan.get("compact_graphs") != base.get("compact_graphs")
+                or plan.get("overlap_model_info") != base.get("overlap_model_info")
                 or env != dict(base["environment"], source=env["source"])):
             raise ValueError("候选与基线的配置、环境或启动顺序不一致")
         lab.validate_files(folder, {"candidate.patch": plan["patch_sha256"]})
@@ -313,6 +340,11 @@ def compare_iterations(before, after):
         for signature, _, _ in iterations:
             signature.pop("early_spawn", None)
     (plan, base, old), (other, trial, new) = iterations
+    if plan.get("overlap_model_info") or other.get("overlap_model_info"):
+        first_digest = inspection_digest(before, plan.pop("overlap_model_info", False))
+        second_digest = inspection_digest(after, other.pop("overlap_model_info", False))
+        if first_digest != second_digest:
+            raise ValueError("两次预筛的 R0 模型描述不同")
     if plan != other or base["batch_id"] == trial["batch_id"]:
         raise ValueError("请提供同环境、同负载与同补丁的两次独立执行")
     pairs = []

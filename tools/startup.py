@@ -14,6 +14,7 @@ PATTERNS = {
     name: re.compile(prefix + SECONDS, re.IGNORECASE)
     for name, prefix in {
         "registry_inspect_s": r"Registry inspect model class: Elapsed time\s+",
+        "model_info_wait_s": r"Quick model info wait\s+",
         "mm_warmup_s": r"(?<!readonly )multi-modal warmup completed in\s+",
         "readonly_mm_warmup_s": r"readonly multi-modal warmup completed in\s+",
         "weights_s": r"loading weights took\s+",

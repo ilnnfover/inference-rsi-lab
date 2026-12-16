@@ -106,7 +106,10 @@ def capture(run):
     with (run / "R0.jsonl").open() as source:
         ref = json.loads(source.readline())
     devices = lab._parse_tp2_devices(plan["devices"])
-    with node.acquire_devices(devices, owner, lab.NODE_CFG["locks_dir"]):
+    with (
+        node.workspace_guard(engine, lab.NODE_CFG),
+        node.acquire_devices(devices, owner, lab.NODE_CFG["locks_dir"]),
+    ):
         arms = check_source(run, plan, rec, engine)
         root.mkdir(parents=True)
         for arm in ("B0", "B1"):

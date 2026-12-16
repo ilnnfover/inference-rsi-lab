@@ -313,6 +313,32 @@ python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim 
 python lab.py attest v01 --evidence runs/v01/l4.json
 ```
 
+### 在认领独立复验前复算本机 Quick
+
+如果验证节点已有 `tools.quick_submissions` 生成的批次，可给 `pipeline confirm` 传入
+`--quick-batch`。先用 `--preview` 查看建议和启动预算。预览只读本机数据和设备信息，
+不认领、不建实验目录、不启动引擎。不传批次时，原有 `--claim` 和 `--local-only` 流程保持不变。
+
+```bash
+# batch 为提交预筛打印的完整批次目录，共享批次也传顶层目录
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --preview
+# 执行时会重新核对证据。若建议暂缓，可显式加 --audit 抽检
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --claim --run v01
+```
+
+按提交编号复算逐请求记录，同一补丁的不同场景分别决策。可重复传入 `--quick-batch` 指定多次观测，
+每批都须包含该提交。只使用明确指定的批次，请一并提供有冲突的观测。脚本、运行环境、设备顺序、
+提交补丁、负载和基线必须匹配。缺少原始记录、复制同一次启动或摘要与复算不符时停止。
+
+- `confirm` 表示至少一次可比收益超过预筛与正式噪声下限中的较小值，执行完整独立复验。
+- `defer` 表示所有可比观测都未超过该阈值。默认在申请租约前停止，加 `--audit` 可执行完整复验。
+- `blocked` 表示存在输出分歧、图配置或顺序不可比、共享基线漂移或已知失败。先排查，`--audit` 不会绕过。
+
+`formal_starts` 是原任务完整复验的启动数，`planned_starts` 是按本次建议和抽检选项安排的启动数。
+例如同一补丁两个场景共用 2 次 Quick 启动，若一项进入两组 ABBA 复验、一项暂缓，共计划 14 次启动。
+两个场景直接完整复验共需 24 次。若两项都复验，连同预筛则需 26 次。同一批次的 `batch_card_minutes`
+按 `batch_id` 只计一次。预筛信号可能漏检，需结合抽检检查，不能作为正式结论或修改晋升票数。
+
 ### 单步算子回放
 
 `tools.subgraph_replay` 从固定 BF16 TP2 采集提取一个双卡对齐步，默认只读。用 `--step` 指定从 1 开始的步序号，省略 `--op` 时要求五项均有完整证据。缺少逐请求分块的旧 Prefill 采集、推测解码、无法核对的形状或缺失的算子调用都会停止回放。
@@ -456,17 +482,54 @@ python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/
 python -m tools.startup_probe --devices 0,1 --diagnostic compact-graphs \
   --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
 
+# 单独比较旧版精简档位与当前版本。两次启动均在干净基线上完成
+python -m tools.startup_probe --devices 0,1 --diagnostic compact-graphs --dense-control \
+  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
+
 # 用同一补丁的两个提交进行预筛
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
 python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs \
   "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
 ```
 
-适用于当前 TP2、`FULL_AND_PIECEWISE`、关闭前缀缓存、输入长度为 512 的正整数倍的固定请求。对每个负载保留覆盖批量所需的小档位。多 token 输出时，按 `batch × ceil(batch × input_len / 8192)` 预留分块过程中穿插的 Decode。取整批负载中的最大值，向上对齐到默认档位，并保留原上限 512。例如 B32、输入 1024、输出 64 时预留 4 块，保留至 128 的 19 档和上限 512，共 20 档。若没有可省的档位，启动前终止。
+适用于当前 TP2、`FULL_AND_PIECEWISE`、关闭前缀缓存、输入长度为 512 的正整数倍的固定请求。
+假设同一批请求在恢复调度前全部入队，每步有 8192 个 token 预算。先扣除仍在 Decode 的请求，
+剩余预算按顺序处理输入。每个请求在输入结束时已产生第一个输出，随后最多再占用 `output_len - 1` 步。
+用完预算的整步超过捕获上限。对最后一个仍在处理输入的步骤，保留预测 token 数向上取整到的原始档位。
+再合并所有负载的纯 Decode 档位（覆盖到最大批量）和上限 512。若没有可省的档位，启动前终止。
 
-各 Worker 在每个调度步检查 token 数。如果需要已省略的档位，整批终止，去掉 `--compact-graphs` 后重新预筛。每个进程的实测图配置都须符合计划。`quick.json` 的 `compact_graphs` 列出档位，`graph_sha256` 绑定各臂记录。`tools.quick_value` 可离线核对，`--compare` 仍要求图配置相同。
+例如 B32、输入 1024、输出 64 时，前四步预计累计完成 8、15、23、31 个请求的输入。
+最后一步还需处理 46 个输入 token 和 31 个 Decode token，合计 77，保留原档位 80。
+最终捕获 `1, 2, 4, 8, 16, 24, 32, 80, 512` 共 9 档，旧版为 20 档。
+
+各 Worker 在每个调度步按原始 51 档检查补齐目标，包括中间跳过的档位。如果需要已省略的档位，
+整批终止，去掉 `--compact-graphs` 后重新预筛。每个进程的实测图配置都须符合计划。
+`quick.json` 的 `compact_graphs` 列出档位，`graph_sha256` 绑定各臂记录。
+`tools.quick_value` 根据计划内的脚本摘要复算旧版档位，`--compare` 仍要求两次实测图配置相同。
 
 跨档位的启动成本看探测目录 `summary.json` 的 `arms`。两次均按需读权重、保留 AOT、关闭编译缓存，逐请求核对输入和输出。比较 `engine_init_s`、`capture_s` 和 `process_s`，同时检查各负载的主指标 `ratio` 距 1 的偏差。单次固定顺序对照只供诊断，主指标偏移超出负载噪声下限时应回到默认档位复核。
+
+#### 并行检查 R0 的模型描述
+
+在已提交补丁的 `--fast-start` 预筛中加 `--overlap-model-info`，让干净基线 R0 在导入前端的同时启动独立解释器，检查本轮 Qwen3.5 模型类。适合 CPU 有空余的节点。支持单补丁和 `--shared-baseline`，可单独启用或配合 `--compact-graphs`，不能与 `--tp2-reference` 同用。候选和 R1 沿用原有的模型描述复用条件。
+
+```bash
+# 对照两次干净 R0，两组都使用精简图档位，分别串行和并行检查
+python -m tools.startup_probe --devices 0,1 --diagnostic overlap-model-info \
+  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
+
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs --overlap-model-info \
+  "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
+```
+
+每次 R0 重新生成模型描述。子进程使用固定宿主的注册表接口，退出后仅将校验过的 JSON 复制到本轮空缓存，vLLM 再按模块摘要检查。子进程失败、输出无效或未命中时在启动候选前中止。去掉 `--overlap-model-info` 恢复串行检查。更新宿主或插件后先重跑对照。
+
+升级时注意 `worker.py` 属于环境指纹。继续已开始的计时实验时请使用原脚本版本。若要在新版使用独立的 `--tp2-reference` 路径，需重新做 [本机原生校准](tools/startup_handoff.md#直接从原始权重生成-cpu-分片)。
+
+探测会核对两组模型描述的 SHA256、图配置、输入和输出。在 `summary.json` 比较 `frontend_to_ready_s`，它包含前端导入、等待子进程结束和引擎初始化。单看 `engine_init_s` 会漏掉前两项。`model_info_wait_s` 是前端导入后剩余的等待时间，已计入 `before_engine_s`。整进程开销看 `process_s`。用 `tools.quick_value --compare` 比较两次单补丁预筛时，涉及该选项的两组 R0 均须保存与日志一致的相同模型描述，并使用相同图配置。
+
+需检查顺序影响时，把上面的诊断参数改为 `--diagnostic overlap-model-info-reverse`，先并行再串行。每组的 `ratio` 都以该组首次启动为分母。跨组比较时请按相同方向重新配对原始请求。若主指标变化超过负载的噪声下限，保留串行检查进行复核。
 
 ### 核算 Quick 的成本和漏检风险
 
@@ -812,6 +875,10 @@ python lab.py doctor --workspace ws-decode
 ```
 
 在多卡机器上，不同 Agent 使用各自 `--workspace` 和 `--devices`（取 `npu-smi info -m` 的逻辑号）即可并行运行，互不覆盖源码且自动防止抢卡。
+
+实验使用工作区时，框架会对 `workspaces/<id>` 目录加共享锁。配对验证从干净对照到最后一轮 ABBA 持续持锁，批量 Quick 也会保护等待测量的候选。其他工作区可继续使用。此时 `workspace remove --force` 和 `workspace create --replace` 会立即报忙，请在实验结束后重试。`--force` 只跳过未提交改动检查。
+
+若临时工作区仍有其他读者，自动清理会打印保留路径。读者退出后可用 `python lab.py workspace remove <id> --force` 清理。锁随进程退出释放，只有遵守同一锁协议的命令才受保护。请勿直接用 `rm`、旧版脚本或外部清理任务改动运行中的工作区。
 
 ### 模式 A / B / C 常用命令
 

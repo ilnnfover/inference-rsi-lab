@@ -345,7 +345,7 @@ class Pipeline(unittest.TestCase):
             self.patches[engine] = path.read_bytes()
             return self.patches[engine]
 
-        with (patch.object(node, "prepare_workspace", return_value=self.root / "independent"),
+        with (patch.object(node, "_prepare_workspace"),
               patch.object(lab.catalog, "audit", return_value=[]),
               patch.object(lab, "_apply_patch", side_effect=apply)):
             record = lab.verify_submission("one", run_name="confirmed", agent="other", devices="0,1")

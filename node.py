@@ -8,7 +8,10 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
+import tempfile
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -185,6 +188,83 @@ def workspace_engine(workspace_id, cfg=None):
     return Path(cfg["workspaces_dir"]).resolve() / ws / "engine"
 
 
+class WorkspaceBusy(RuntimeError):
+    """A measurement and a destructive workspace operation would overlap."""
+
+
+def _lock_directory(fd, workspace, *, exclusive):
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    try:
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise WorkspaceBusy(f"工作区 {workspace.name} 正在使用，无法获取工作区锁，请稍后重试") from None
+    # Recheck after each acquisition, including upgrades from shared to exclusive.
+    if not os.path.samestat(os.fstat(fd), workspace.stat(follow_symlinks=False)):
+        raise WorkspaceBusy(f"工作区 {workspace.name} 已被替换，请重新检查")
+
+
+@contextmanager
+def _workspace_lock(workspace, *, exclusive):
+    # Lock the directory itself so all clients agree even with different NPU lock roots.
+    fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _lock_directory(fd, workspace, exclusive=exclusive)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def workspace_guard(engine, cfg):
+    """Pin a managed checkout across launches, including time spent running clean controls."""
+    engine = Path(engine)
+    if engine.name != "engine" or engine.parent.parent.resolve() != Path(cfg["workspaces_dir"]).resolve():
+        yield
+        return
+    with _workspace_lock(engine.parent, exclusive=False):
+        if not engine.is_dir():
+            raise ValueError(f"工作区不存在: {engine.parent.name}")
+        yield
+
+
+@dataclass
+class TemporaryWorkspace:
+    engine: Path
+    keep: bool
+
+
+@contextmanager
+def temporary_workspace(prefix, baseline, *, cfg, seed_repo, keep=False):
+    root = Path(cfg["workspaces_dir"]).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    workspace = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+    with new_checkout(workspace, baseline, cfg=cfg, seed_repo=seed_repo, keep=keep) as checkout:
+        yield checkout
+
+
+@contextmanager
+def new_checkout(workspace, baseline, *, cfg, seed_repo, keep=False):
+    """Populate a newly reserved directory and keep its original handle through cleanup."""
+    checkout = TemporaryWorkspace(workspace / "engine", keep)
+    with _workspace_lock(workspace, exclusive=True) as fd:
+        if any(workspace.iterdir()):
+            raise ValueError(f"新工作区必须为空: {workspace}")
+        try:
+            _prepare_workspace(checkout.engine, baseline, cfg, seed_repo)
+            _lock_directory(fd, workspace, exclusive=False)
+            yield checkout
+        finally:
+            if not checkout.keep:
+                try:
+                    _lock_directory(fd, workspace, exclusive=True)
+                    shutil.rmtree(workspace)
+                except WorkspaceBusy as exc:
+                    print(f"保留工作区 {workspace}，{exc}", file=sys.stderr)
+                except FileNotFoundError:
+                    if workspace.exists():
+                        raise
+
+
 def copy_native_extensions(va_base, dest_engine):
     src_pkg = Path(va_base) / "vllm_ascend"
     dst_pkg = Path(dest_engine) / "vllm_ascend"
@@ -204,18 +284,26 @@ def prepare_workspace(workspace_id, baseline, *, cfg=None, seed_repo=None, repla
     """Create an isolated clean vllm-ascend checkout for one agent or verification job."""
     cfg = cfg or load_config()
     engine = workspace_engine(workspace_id, cfg)
+    if not replace and engine.exists():
+        with workspace_guard(engine, cfg):
+            head = subprocess.check_output(["git", "-C", engine, "rev-parse", "HEAD"], text=True).strip()
+            if head != baseline["development"]:
+                raise ValueError(f"工作区 {workspace_id} 处于非基线提交 {head}，请使用新名称或 --replace")
+            return engine
+    engine.parent.mkdir(parents=True, exist_ok=True)
+    with _workspace_lock(engine.parent, exclusive=True):
+        return _prepare_workspace(engine, baseline, cfg, seed_repo, replace=replace)
+
+
+def _prepare_workspace(engine, baseline, cfg, seed_repo, *, replace=False):
     commit = baseline["development"]
     ref = baseline["reference"]
     url = baseline["repository"]
     if engine.exists():
         if not replace:
-            head = subprocess.check_output(["git", "-C", engine, "rev-parse", "HEAD"], text=True).strip()
-            if head != commit:
-                raise ValueError(f"工作区 {workspace_id} 处于非基线提交 {head}，请使用新名称或 --replace")
-            return engine
+            raise WorkspaceBusy(f"工作区 {engine.parent.name} 已由其他进程创建，请重新检查")
         shutil.rmtree(engine)
-    engine.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(engine.parent) / f".stage-{workspace_id}-{os.getpid()}"
+    stage = engine.parent / f".stage-{engine.parent.name}-{os.getpid()}"
     if stage.exists():
         shutil.rmtree(stage)
     try:
@@ -292,13 +380,16 @@ def list_workspaces(cfg=None):
 def remove_workspace(workspace_id, cfg=None, *, force=False):
     cfg = cfg or load_config()
     engine = workspace_engine(workspace_id, cfg)
-    if not engine.exists():
+    if not engine.parent.exists():
         raise ValueError(f"工作区不存在: {workspace_id}")
-    if not force:
-        dirty = subprocess.check_output(["git", "-C", engine, "status", "--porcelain"], text=True).strip()
-        if dirty:
-            raise ValueError(f"工作区 {workspace_id} 存在未提交改动，如需强制删除请加 --force")
-    shutil.rmtree(engine.parent)
+    with _workspace_lock(engine.parent, exclusive=True):
+        if not engine.exists():
+            raise ValueError(f"工作区不存在: {workspace_id}")
+        if not force:
+            dirty = subprocess.check_output(["git", "-C", engine, "status", "--porcelain"], text=True).strip()
+            if dirty:
+                raise ValueError(f"工作区 {workspace_id} 存在未提交改动，如需强制删除请加 --force")
+        shutil.rmtree(engine.parent)
 
 
 def _write_lock_metadata(fh, payload):
