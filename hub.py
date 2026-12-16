@@ -1441,6 +1441,22 @@ def validate_verification_record(record, submission):
             raise ValueError(f"验证记录 {record['verify_id']} 的 L4 归因绑定校验失败（疑似归因被篡改）")
 
 
+def available_verification_path(submission_id, verify_id, run_id, hub_root=None):
+    """Both the immutable record and the later L4 lookup must be unique per submission."""
+    base = Path(hub_root) if hub_root else HUB
+    sid = node.sanitize_id(submission_id, "submission_id")
+    vid = node.sanitize_id(verify_id, "verify_id")
+    path = base / "verifications" / f"{sid}__{vid}.json"
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"验证记录已存在: {sid}__{vid}，复测请用 --run 指定新编号")
+    # Imported records can have different verify_id and run_id. Attribution
+    # looks up the latter, regardless of the filename or the verifier's node.
+    for previous in list_verifications(sid, hub_root=base):
+        if previous.get("verify_id") == vid or previous.get("run_id") == run_id:
+            raise ValueError(f"验证记录已存在: {sid} 的复验或实验编号重复，复测请用 --run 指定新编号")
+    return path
+
+
 def record_verification(
     submission,
     *,
@@ -1493,9 +1509,7 @@ def record_verification(
     if scenario(wl) != scenario(submission["workload"]):
         raise ValueError("复验场景与提交不一致")
 
-    path = base / "verifications" / f"{sid}__{vid}.json"
-    if path.exists():
-        raise ValueError(f"验证记录已存在: {sid}__{vid}")
+    path = available_verification_path(sid, vid, run_id, base)
     author = _normalize_identity(submission["author"])
     verifier = _normalize_identity(verifier)
     independent = (verifier["node_id"] != author["node_id"]) or (
@@ -2962,6 +2976,22 @@ def _screening(sub):
     }
 
 
+def latest_submissions(submissions):
+    """Select one current submission per task, breaking timestamp ties by ID."""
+    return {s["task_id"]: s["submission_id"]
+            for s in sorted(submissions, key=lambda s: (s["submitted_at"], s["submission_id"]))}
+
+
+def inactive_reason(task, sid, latest):
+    if task["status"] == "closed":
+        return "closed"
+    if task["status"] == "promoted":
+        return None if sid == task.get("promoted_submission") else "superseded"
+    if task["mode"] == "solo" and sid != latest[task["task_id"]]:
+        return "superseded"
+    return None
+
+
 def board(hub_root=None):
     """Situational awareness across all servers, opportunities, tasks, claims, conflicts, and Mode C queue."""
     base = Path(hub_root) if hub_root else HUB
@@ -2983,19 +3013,12 @@ def board(hub_root=None):
     pending_independent = []
     actions = []
     stages = {}
-    latest = {}
-    for sub in sorted(subs, key=lambda s: (s["submitted_at"], s["submission_id"])):
-        latest[sub["task_id"]] = sub["submission_id"]
+    latest = latest_submissions(subs)
     by_id = {t["task_id"]: t for t in tasks}
     for s in subs:
         sid = s["submission_id"]
         task = by_id.get(s["task_id"])
-        if not task or task["status"] == "closed":
-            continue
-        if task["status"] == "promoted":
-            if sid != task.get("promoted_submission"):
-                continue
-        elif task["mode"] == "solo" and sid != latest[s["task_id"]]:
+        if not task or inactive_reason(task, sid, latest):
             continue
         assessment = _assessment(s, verifs_by_sub.get(sid, []), task, base)
         stage = assessment["stage"]

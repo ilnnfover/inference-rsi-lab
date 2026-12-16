@@ -45,6 +45,8 @@ class Pipeline(unittest.TestCase):
         return dict(commit=pin["development"], host_commit=pin["host"], source=str(engine or lab.ENGINE))
 
     def git(self, engine, *args):
+        if args == ("ls-files", "--others", "--exclude-standard"):
+            return b""
         if "--name-only" in args:
             return b"vllm_ascend/ops/a.py\0"
         self.assertEqual(args, ("diff", "--binary", "HEAD"))
@@ -268,10 +270,7 @@ class Pipeline(unittest.TestCase):
         self.create()
         hub.create_task("test", title="code only", phase="decode")
         hub.claim_task("test", author=node.identity(self.cfg))
-        original = self.git
-        with (pipeline.workspace("one"),
-              patch.object(lab, "git", side_effect=lambda eng, *args:
-                           b"" if "ls-files" in args else original(eng, *args))):
+        with pipeline.workspace("one"):
             lab.submit_run("one", task_id="test", submission_id="one", pre_verify=True)
         _, path = hub.load_submission("one")
         self.assertIn("pre_verify (未本地计时)", (path.parent / "REPORT.md").read_text())
@@ -477,6 +476,11 @@ class Pipeline(unittest.TestCase):
         self.assertTrue((trial / "failures.jsonl").is_file())
 
     def test_confirm_requires_submission_and_reuses_existing_dispatch(self):
+        self.create()
+        hub.create_task("test", title="quick", phase="decode")
+        hub.claim_task("test", author=node.identity(self.cfg))
+        with pipeline.workspace("one"):
+            lab.submit_run("one", task_id="test", submission_id="sub", pre_verify=True)
         with patch.object(lab, "_dispatch_hub") as dispatch:
             args = ["sub", "--local-only", "--devices", "2,3", "--keep-workspace"]
             lab._main(["pipeline", "confirm", *args])

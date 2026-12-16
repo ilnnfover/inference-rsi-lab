@@ -313,26 +313,37 @@ python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim 
 python lab.py attest v01 --evidence runs/v01/l4.json
 ```
 
-### 在认领独立复验前复算本机 Quick
+### 在认领前检查复验状态和启动预算
 
-如果验证节点已有 `tools.quick_submissions` 生成的批次，可给 `pipeline confirm` 传入
-`--quick-batch`。先用 `--preview` 查看建议和启动预算。预览只读本机数据和设备信息，
-不认领、不建实验目录、不启动引擎。不传批次时，原有 `--claim` 和 `--local-only` 流程保持不变。
+`pipeline confirm` 在申请租约、创建复验目录或占卡前检查当前提交、验证者身份及 Hub 记录。
+先同步最新状态，再用 `--preview` 查看建议。预览只读本机快照，不保留租约或修改原工作区。
+执行时重新检查，远端并发认领仍由 `--claim` 的 Git 推送仲裁。
 
 ```bash
+python lab.py sync --pull
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --preview
+# 如果验证节点已有 tools.quick_submissions 生成的批次，再加 --quick-batch 复算
 # batch 为提交预筛打印的完整批次目录，共享批次也传顶层目录
-python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --preview
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --quick-batch "$batch" --preview
 # 执行时会重新核对证据。若建议暂缓，可显式加 --audit 抽检
 python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --claim --run v01
 ```
 
-按提交编号复算逐请求记录，同一补丁的不同场景分别决策。可重复传入 `--quick-batch` 指定多次观测，
+`stage` 显示任务当前阶段，`independent` 表示当前验证者能否提供独立结果。首次验证和需要复测的任务可继续。
+已有自验正向信号时，其他验证者仍可独立复验。被替代的独占任务提交、已关闭任务、正在复验、
+等待独立结果归因、等待晋升、已独立晋升或需排查的提交会列出 `blocked_by` 并将本次预算置零。
+多方案竞争任务分别判断每个提交。需要在排查后手动复测时可用 `verify-submission` 和新的 `--run` 编号。
+
+所有复验入口都会检查本地目录以及同一提交在 Hub 中的验证编号和实验编号。即使本机没有原始实验目录，
+也不能覆盖远端同步来的记录或让 L4 归因对应多个结果。编号冲突时请先核对已有结果。
+
+指定批次时按提交编号复算逐请求记录，同一补丁的不同场景分别决策。可重复传入 `--quick-batch` 指定多次观测，
 每批都须包含该提交。只使用明确指定的批次，请一并提供有冲突的观测。脚本、运行环境、设备顺序、
 提交补丁、负载和基线必须匹配。缺少原始记录、复制同一次启动或摘要与复算不符时停止。
 
-- `confirm` 表示至少一次可比收益超过预筛与正式噪声下限中的较小值，执行完整独立复验。
+- `confirm` 表示当前阶段允许复验。若指定预筛批次，还需至少一次可比收益超过预筛与正式噪声下限中的较小值。
 - `defer` 表示所有可比观测都未超过该阈值。默认在申请租约前停止，加 `--audit` 可执行完整复验。
-- `blocked` 表示存在输出分歧、图配置或顺序不可比、共享基线漂移或已知失败。先排查，`--audit` 不会绕过。
+- `blocked` 表示当前阶段不适合复验，或存在输出分歧、图配置或顺序不可比、共享基线漂移或已知失败。`--audit` 只用于抽检 `defer`，不会绕过这些检查。
 
 `formal_starts` 是原任务完整复验的启动数，`planned_starts` 是按本次建议和抽检选项安排的启动数。
 例如同一补丁两个场景共用 2 次 Quick 启动，若一项进入两组 ABBA 复验、一项暂缓，共计划 14 次启动。
