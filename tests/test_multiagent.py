@@ -1966,6 +1966,114 @@ class MultiAgentSystem(unittest.TestCase):
                 lab._combination(["gdn"], self.hub_root)
             self.assertEqual(catalog.read("local"), [promoted])
 
+    def _rolling_parent(self):
+        self._use_local_lab()
+        sub = self._candidate("gdn")
+        self._verification(sub, "independent", hit="verified_faster")
+        hub.promote_submission("gdn")
+        runtime = {"extensions": {}, "versions": {}, "logical_to_physical": {"0": "5", "1": "6"}}
+        self.enterContext(patch.object(lab, "doctor", return_value=runtime))
+
+        def measure(run, arm, plan, *, engine, source=None):
+            self._simulate(run, arm, plan)
+            key = "reference" if source else "B1" if candidate(arm) else "B0"
+            save(run / f"{arm}.settings.json", lab.read(run / "arms.json")[key])
+
+        with patch.object(lab, "execute", measure):
+            lab.combine(["gdn"], "combo", "0,1")
+        folder = self.runs / "combo"
+        lab.advance_baseline(folder, "roll", self._proofs(folder, [sub["flag"]]), confirm=True)
+        return hub.scenario(lab.read(folder / "plan.json"))
+
+    def test_rolling_profile_matches_exact_shape_and_restores_root(self):
+        from tools import rolling_profile as rolling
+
+        scenario = self._rolling_parent()
+        self.assertEqual(rolling.scenarios("new", None, "combo"), [("new", scenario)])
+        variants = [dict(scenario, **{k: v}) for k, v in [
+            ("phase", "prefill"), ("input_len", 64), ("batch", 2), ("output_len", 128),
+            ("decode_steps", 2), ("primary", "output_tokens_per_s")]]
+        choice, *other = rolling.routes(["roll"], [scenario, *variants], "0,1")
+        self.assertEqual(choice["workspace"], "roll")
+        self.assertEqual(other, [None] * len(other))
+        self.assertEqual(rolling.routes(["roll"], [scenario], "1,0"), [None])
+        (self.model_dir / "config.json").write_text('{"changed": true}')
+        self.assertEqual(rolling.routes(["roll"], [scenario], "0,1"), [None])
+        self.assertEqual(lab.ENGINE, self.seed_engine)
+        self.assertEqual(hub.HUB, self.hub_root)
+        self.assertEqual(catalog.REGISTRY, self.registry)
+
+    def test_rolling_profile_uses_real_profile_dispatch_only_after_execute(self):
+        from tools import rolling_profile as rolling
+
+        scenario = self._rolling_parent()
+        calls = []
+
+        def capture(run, arm, plan):
+            self.assertEqual(arm, "profile")
+            calls.append((plan["environment"].get("local_parent"), hub.scenario(plan), plan["baseline"]))
+            save(run / "profile.settings.json", plan["baseline"])
+            save(run / "profile.graph.json", GRAPH)
+
+        args = ["next", "--parent", "roll", "--like", "combo", "--devices", "0,1"]
+        with patch.object(lab, "execute", capture), patch.object(lab, "complete_profile") as finish:
+            rolling.main(args)
+            self.assertFalse(calls)
+            rolling.main([*args, "--execute"])
+            rolling.main(["fallback", "--parent", "roll", "--cases", "P2", "--devices", "0,1", "--execute"])
+            self.assertEqual(finish.call_count, 2)
+            with self.assertRaisesRegex(ValueError, "已有实验"):
+                rolling.main([*args, "--execute"])
+        self.assertEqual(calls[0], ("roll", scenario, lab.read(self.runs / "combo/arms.json")["B1"]))
+        self.assertIsNone(calls[1][0])
+        self.assertEqual(calls[1][1]["phase"], "prefill")
+        self.assertEqual(calls[1][2], catalog.switches())
+        self.assertEqual(lab.ENGINE, self.seed_engine)
+
+    def test_rolling_profile_rejects_bad_commit_missing_proof_and_changed_graph(self):
+        from tools import rolling_profile as rolling
+
+        scenario = self._rolling_parent()
+        opts = (["roll"], [scenario], "0,1")
+        dirty = node.workspace_engine("roll", lab.NODE_CFG) / "untracked"
+        dirty.touch()
+        with self.assertRaisesRegex(ValueError, "源码有改动"):
+            rolling.routes(*opts)
+        dirty.unlink()
+        choice, = rolling.routes(*opts)
+
+        def capture(run, arm, plan):
+            save(run / "profile.settings.json", plan["baseline"])
+            save(run / "profile.graph.json", dict(GRAPH, cudagraph_mode="NONE"))
+
+        with patch.object(lab, "execute", capture), patch.object(lab, "complete_profile") as finish:
+            with self.assertRaisesRegex(ValueError, "实际采集"):
+                rolling.profile("mismatch", scenario, "0,1", choice, True, False)
+            finish.assert_not_called()
+        (self.runs / "combo/qwen35_gdn-0.csv").write_text("different")
+        with self.assertRaisesRegex(ValueError, "归因证据"):
+            rolling.routes(*opts)
+        self.assertEqual(lab.ENGINE, self.seed_engine)
+
+    def test_rolling_profile_requires_coverage_in_every_generation(self):
+        from tools import rolling_profile as rolling
+
+        row = {"phase": "decode", "batch": 1}
+        first = {"workspace": "a", "parent": None, "compatible": True, "graph": GRAPH, "scenario": row}
+        second = dict(first, workspace="b", parent="a")
+        layers = {"a": first, "b": second}
+        with patch.object(rolling, "check_layer", side_effect=lambda n, d: layers[n]):
+            self.assertEqual(rolling.routes(["b"], [row], "0,1"), [second])
+            second["graph"] = {}
+            self.assertEqual(rolling.routes(["b"], [row], "0,1"), [first])
+            second["graph"] = GRAPH
+            first["scenario"] = dict(row, batch=2)
+            self.assertEqual(rolling.routes(["b"], [row], "0,1"), [None])
+            first["scenario"] = row
+            first["parent"] = "b"
+            with self.assertRaisesRegex(ValueError, "循环"):
+                rolling.routes(["b"], [row], "0,1")
+
     def test_two_private_generations_use_separate_hubs(self):
         self._use_local_lab()
         first = self._candidate("gdn")

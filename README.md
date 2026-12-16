@@ -1023,6 +1023,21 @@ python lab.py verify-submission sub-on-v2 --workspace review-v2 --devices 0,1
 - 此前未完成归因的一组初筛信号由 `next` 提示 `retest`。新建独立轮次，预先固定至少两组、每臂至少三轮，禁止按结果追加组数。强自复验信号在看板上标记为 `attest_self`，完成归因后可按 `promote_self` 的提示显式执行 `task promote <id> --allow-self`。独立复验入口和计分口径保持不变。
 - `attest` 与 `advance-baseline` 要求两个 rank 各自提供独立文件，路径相对于归因 JSON 所在目录，不允许目录外路径或重复引用同一文件。校验文件和摘要后仍须人工核对各卡的采集来源、调用次数与回退。
 
+### 按实测场景选择滚动研发基线
+
+用 `advance-baseline` 创建本机父工作区后，可以按场景选取工作区。下面的命令先预览每个实验的提交和组合证据编号。加 `--execute` 后才占用设备。用 `--like` 读取已有实机计划的场景，便于复测固定矩阵以外的输入输出长度。
+
+```bash
+python -m tools.rolling_profile sweep01 --parent v1 --devices 0,1 --cases P2 P3 D1
+python -m tools.rolling_profile sweep01 --parent v1 --devices 0,1 --cases P2 --execute --csv
+python -m tools.rolling_profile follow02 --parent v1 --devices 0,1 --like single01 --execute --csv --msagent
+```
+
+- 只接受本机私有父工作区。保留原始组合实验目录、其中的逐卡文件和各代工作区。预检复算组合计时、晋升记录、每个开关的双卡归因以及实际安装的提交和补丁。证据缺失、源码被修改、开关或图配置记录损坏时停止。
+- 阶段、批量、输入和输出长度、Decode 连续步数、主指标均须与实测场景一致。还要匹配设备、引擎配置、模型、依赖和运行脚本。只在所有前代也满足条件时使用该工作区。优先使用匹配链中最深的一代，可重复指定 `--parent`，同深度优先选择先列出的工作区。
+- 未覆盖的形状或环境回到原始基线，预览显示 `workspace: null`。不会根据相邻批量推断收益。每个固定场景独立启动，实际图配置和开关须与所选基线一致，然后才导出、分析。动态混合请求继续使用原始矩阵入口。
+- 使用了本机父版本的实验继续用 `python lab.py local <预览中的工作区> ...` 研发。直接使用 `local` 会固定该工作区的全部开关，不执行上述场景选择。此工具不修改注册表或服务配置。
+
 ### 在本机基线上连续优化
 
 已通过 `advance-baseline` 创建本机工作区 `v1` 后，给下一轮命令加 `local v1` 前缀。使用同一 Agent 身份，默认读写独立的本机 Hub。父工作区必须保留 `baseline-source.json`、原提交和已实测的启用开关。任务、候选、报告、复验放在 `runs_dir/.local-hubs/<父工作区>/<父提交>/`，实验仍用全机唯一编号，单项实验继续纳入 `capabilities`。
