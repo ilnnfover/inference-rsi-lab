@@ -221,6 +221,68 @@ cat runs/d01/lesson.md
 
 verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。失败记录见 failures.jsonl。已开始计时的编号不可重跑。
 
+### 从研发补丁到独立复验
+
+在原实验完成 `check`、实现和数值测试后，保留引擎工作区的未提交补丁。以下命令直接读取
+`runs/d01` 里的诊断和计划，自动选择原工作区及设备。可以在实现前用 `plan` 预览。
+
+```bash
+python lab.py pipeline plan d01
+python lab.py pipeline screen d01
+python lab.py pipeline report d01
+python lab.py pipeline verify d01
+```
+
+| 阶段 | 运行内容 | 如何使用结果 |
+|---|---|---|
+| `plan` | 只读预览形状、选择原因、容量限制和 Quick 启动数 | 默认保留原实验，再选最多两个同阶段对照 |
+| `screen` | 复用 `verify` 的候选检查，按覆盖情况回放算子，再运行多负载 Quick | 比较各场景的主指标、逐请求 token 和基线稳定性 |
+| `report` | 从双卡回放记录、启动计时和逐臂 JSONL 复算，整批卡分钟只计一次 | 有正式结果时，按清单摘要关联该实验的提交、独立复验和 L4 归因 |
+| `verify` | 校验原采集、补丁、开关和运行环境，按原实验计划重新启动全部对照 | 一组 ABBA 共 8 次引擎启动。沿用原判定、证据和提交规则 |
+| `confirm` | 调用 `verify-submission`，使用已提交的补丁和任务复验配置 | 默认两组 ABBA 共 12 次引擎启动，归因仍需逐卡证据 |
+
+自动矩阵使用 P1–P3、D1–D7 的固定形状。注意力优先对比相同批量下的初始 KV，
+MoE 和集合通信优先看高并发，GDN 和归一化会结合阶段选择小批量或 Prefill 分块对照。
+原实验保留输出长度、轮数、主指标和噪声阈值。新增对照沿用该实验的指标和轮数。
+自动跳过已覆盖或超出容量的形状。显式指定不兼容的场景会报错。M1/M2 仍由动态采集单独检查。
+
+```bash
+# 只预筛原实验
+python lab.py pipeline screen d01 --limit 1
+# 在原实验外指定对照，快速启动只影响本次 Quick
+python lab.py pipeline screen d01 --cases D3 D7 --fast-start
+# 两个工作区内的不同补丁共享首尾基线
+python lab.py pipeline plan d01 d02
+python lab.py pipeline screen d01 d02
+```
+
+单补丁用 R0 和 B1 两次启动覆盖全部场景。N 个不同候选共享 R0 和 R1，共 N+2 次启动。
+批内要求阶段、基线、引擎配置、设备和采集环境一致。各臂按相同顺序执行所有场景的去重并集，
+`selected_as` 标出每个候选的原实验和所选对照。额外场景同样检查退化。
+`--fast-start` 启用纯文本、按需读取权重、关闭编译缓存，并在满足条件时复用本轮模型描述。
+图捕获沿用引擎默认档位，核对采集时保存的 `profile.graph.json`。缺少该证据或执行代码已变化时需重新采集。
+
+算子回放当前覆盖 BF16 TP2 的 `qwen35_mm_allreduce_fused`。缺少匹配的双卡轨迹时记录原因并进入
+Quick，也可用 `--skip-replay` 跳过。已启动的回放若遇到执行、数值、命中或回退检查失败会停止本批。
+回放耗时只供诊断，Quick 逐场景给出相对 R0 的收益，均保留 `acceptance_passed: null`。
+
+- `verify` 表示原场景收益超过噪声下限，各对照未出现超阈值退化。
+- `defer` 表示原场景信号偏弱，`review_tradeoff` 表示其他场景有退化。两者均可用
+  `python lab.py pipeline verify d01 --audit` 抽检，防止漏掉有效候选。
+- `blocked` 表示 token 分歧、顺序不一致或共享基线漂移。请排查并重筛。图配置不一致或证据缺失也会停止流程。
+
+预筛单独保存在 `runs/.pipeline/trial-*/`，可重复执行。默认查看最近一次尝试，失败时保留日志。
+`report` 和 `verify` 可用 `--trial trial-xxxx` 指定历史批次。正式验证只计原实验，其他形状的收益需另建实验验证。
+预筛不会自动提交候选、认领复验或修改默认开关。正式验证后按任务提交，由独立验证者在同步后的仓库运行复验。
+
+```bash
+python lab.py submit d01 --task "$task_id"
+# 在验证节点上显式认领。离线调试时用 --local-only 取代 --claim
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim
+# 对符合条件的复验准备逐卡 L4 证据后执行
+python lab.py attest v01 --evidence runs/v01/l4.json
+```
+
 ### 在预筛前回放 MM-AllReduce 子图
 
 用同一补丁的历史提交和本机双卡采集做影子评估。每个 `--case` 指定一个提交编号和一份对应的 live 采集目录，允许单独测一个阶段。下例中的采集只保存在采集机器上，换机时需提供与提交基线和负载哈希一致的本机数据。

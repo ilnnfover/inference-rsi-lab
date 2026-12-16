@@ -464,7 +464,8 @@ def quick_screen(run):
     return output
 
 
-def verify(run, *, screen=None):
+def checked_candidate(run):
+    """One admission check for development Quick, staged screening and ordinary verify."""
     plan = read(run / "plan.json")
     review = proposal(run)
     if not (run / "review.json").exists() or review != read(run / "review.json"):
@@ -489,6 +490,15 @@ def verify(run, *, screen=None):
         name: digest(run / name)
         for name in ("plan.json", "diagnosis.json", "change.json", "review.json", "inputs.json")
     }
+
+    return plan, review, patch, frozen
+
+
+def verify(run, *, screen=None, expected=None):
+    plan, review, patch, frozen = checked_candidate(run)
+    if expected is not None and expected != dict(frozen, patch_sha256=hashlib.sha256(patch).hexdigest()):
+        raise ValueError("候选已变化，请重新预筛")
+    flag = review["flag"]
 
     def check():
         if (
@@ -2100,7 +2110,7 @@ def main():
         if len(argv) < 3 or argv[2] not in (
             "task", "submit", "verify-submission", "combine", "advance-baseline", "board", "explore",
             "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "capabilities", "report",
-            "next", "learn", "evidence",
+            "next", "learn", "evidence", "pipeline",
         ):
             raise ValueError("用法：lab.py local <本机父工作区> <实验命令>，不支持远端操作")
         with local_parent(argv[1]):
@@ -2109,6 +2119,9 @@ def main():
 
 
 def _main(argv):
+    if argv[:1] == ["pipeline"]:
+        from tools import pipeline
+        return pipeline.main(argv[1:])
     if argv and argv[0] in HUB_COMMANDS:
         _dispatch_hub(argv)
         return
@@ -2118,6 +2131,7 @@ def _main(argv):
         "cmd",
         choices=[
             "demo",
+            "pipeline",
             "next",
             "analyze",
             "profile",
@@ -2355,4 +2369,6 @@ def record_failure(run, stage, errors=None):
 
 
 if __name__ == "__main__":
+    # Tools importing lab must see the selected workspace and local Hub.
+    sys.modules.setdefault("lab", sys.modules[__name__])
     main()
