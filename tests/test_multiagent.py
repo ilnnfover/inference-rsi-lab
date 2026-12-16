@@ -255,8 +255,7 @@ class MultiAgentSystem(unittest.TestCase):
         self._candidate("gdn")
         self.enterContext(patch.object(lab, "doctor", lambda **kw: {"node": node.identity(lab.NODE_CFG), "extensions": {}}))
         with patch.object(lab, "execute", self._simulate):
-            lab._dispatch_hub(["verify-submission", "gdn", "--run", "review", "--agent", "other",
-                               "--keep-workspace", "--local-only"])
+            lab._dispatch_hub(["verify-submission", "gdn", "--run", "review", "--agent", "other", "--local-only"])
         run = self.runs / "review"
         v = lab.read(self.hub_root / "verifications/gdn__review.json")
         recorded = lab.read(run / "plan.json")
@@ -436,6 +435,21 @@ class MultiAgentSystem(unittest.TestCase):
         for key, val in (("blocks", 5), ("rounds", 8), ("noise_floor", 0.01), ("input_len", 128)):
             with self.assertRaisesRegex(ValueError, key):
                 hub.assert_workload_matches(task, dict(formal, **{key: val}), formal=True)
+
+    def test_neutral_verification_workspace_cleanup_and_override(self):
+        self._use_local_lab()
+        self._candidate("gdn", workload={"blocks": 2})
+
+        def neutral(run, arm, plan, **kwargs):
+            save(run / f"{arm}.graph.json", GRAPH)
+            _write_arm(run / f"{arm}.jsonl", n=plan["rounds"])
+
+        with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", neutral):
+            for name, keep in (("default", False), ("debug", True)):
+                record = lab.verify_submission("gdn", agent="other", run_name=name, keep_workspace=keep)
+                self.assertEqual(record["verdict"], "within_noise")
+                workspace = lab.read(self.runs / name / "plan.json")["workspace"]
+                self.assertEqual((self.workspaces / workspace).exists(), keep)
 
     def test_verification_workspace_collision_cleanup_and_keep(self):
         self._use_local_lab()

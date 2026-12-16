@@ -449,7 +449,7 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 
 ### 归因与复盘
 
-**独立复验后的双卡归因。** 执行 `verify-submission` 时加 `--keep-workspace`。在得出正式正向信号后、修改脚本或登记晋升前，由同一复验者在原机器执行以下步骤。如果原命令用 `--agent` 或模型参数覆盖本机身份，采集和写入时用 `RSI_AGENT_ID`、`RSI_MODEL_PROVIDER`、`RSI_MODEL_NAME`、`RSI_AGENT_HARNESS` 指定相同身份。
+**独立复验后的双卡归因。** `verify-submission` 得到 `review_signal` 后自动保留工作区并打印路径。修改脚本或登记晋升前，由同一复验者在原机器执行以下步骤。如果原命令用 `--agent` 或模型参数覆盖本机身份，采集和写入时用 `RSI_AGENT_ID`、`RSI_MODEL_PROVIDER`、`RSI_MODEL_NAME`、`RSI_AGENT_HARNESS` 指定相同身份。
 
 ```bash
 python -m tools.l4_capture <复验编号>
@@ -715,7 +715,7 @@ python lab.py verify-submission sub-gdn --run verify-gdn-b --devices 0,1
 ```
 
 - 默认在干净、已同步的 Git 分支上认领复验。成功推送后才准备工作区并申请设备。`board` 将候选标为 `verifying`，其他机器不会再收到该复验建议。完成时一起推送复验记录、报告和释放操作。异常退出会尝试释放，断电或网络故障时等租约过期后接手。默认租期六小时，预计时间较长时提前指定 `--lease-hours`。
-- 特意做多机对照用 `--parallel`，离线用 `--local-only`。这两种方式跳过 Git 认领和推送，需自行同步记录。每次都新建唯一工作区，`--keep-workspace` 可保留现场。归因后仍需推送更新。
+- 特意做多机对照用 `--parallel`，离线用 `--local-only`。这两种方式跳过 Git 认领和推送，需自行同步记录。每次都新建唯一工作区，默认仅保留正向复验的工作区，`--keep-workspace` 可保留其他结果和失败现场。归因后仍需推送更新。确认无需再用且没有额外改动后，可按 `plan.json` 的 `workspace` 字段执行 `python lab.py workspace remove <工作区名> --force` 清理含复验补丁的副本。
 - `task compare`、看板、画像和晋升共用判定。主指标中位数 `median_independent_gain` 与样本数 `gain_samples` 覆盖同一场景所有有效独立复验，包括噪声内、方向不一致和退化的结果。另列正向信号与 L4 确认次数。正确性失败、路径未命中或退化仍阻止晋升。
 - 晋升需要超过半数的有效复验得到 `review_signal`，其中至少一次通过双卡归因。已有确认但正向信号没有过半时，标记 `inspect`，先核对环境与各次测量。自复验单独判断，有有效独立测量时以独立结果为准。重复复验不会增加画像的有效方案数。
 - `board` 和 `explore` 优先列出有初筛信号的候选，其次是未测候选，最后是噪声内等弱信号。最近两次有效复验在同一节点、卡组、硬件、运行时版本和测量参数下均为 `within_noise` 时显示 `paused`，不再推荐自动复测。改变条件后仍可用新编号显式执行 `verify-submission`。
