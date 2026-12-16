@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "note_id": "handoff-gdn-prefill-v2-86-92",
+  "kind": "handoff",
+  "phase": "prefill",
+  "target": "ops/gdn.py",
+  "task_id": "task-opp-prefill-gdn-skip-zero-gather",
+  "run_id": "v-gdn-prefill-v2-srv-a",
+  "title": "GDN Prefill 步幅修复与双仓草稿的复验、交接和回查",
+  "body": "复查对象为 gdn-prefill-v2-srv-a，补丁 6386b374507a，复验清单 139746a4c520。旧版 76783d252e8b 的 R02 反例仍有效。列视图按各自步幅读写，按整池、未选槽和后续读取检查，单轮 token 一致无法排除此类污染。开发与复验在同机同卡、不同 Agent 和独立工作区完成。正式进程内 BF16 TP2、32×1024→1，四对共 896 个请求零差异，首 token 时间下降 3.46%，两组符号检验 p=0.25，不作显著性或服务结论。保留工作区后先执行 tools.l4_capture 再用 tools.gdn_prefill_l4 核对首块。两卡分别 120/120 命中，未回退。微基准的预处理略慢，保留分项。每次完整验证含 12 次约五分钟启动，后续适合初筛的竞争任务可事先区分初筛和正式负载。宿主 #86 与 Split-Batch #92 已交接用户审核，宿主保持默认关闭，未改基线。研究记录与算子目录共用实验索引，按两个提交放入同一草稿。审核后同步 evidence sync，运行 python lab.py delivery status gdn-prefill-v2-srv-a --host-pr 86 --evidence-pr 92，核对宿主树、研究记录、算子登记和映射。若宿主代码有变，按变更重验。未合入前保留 patch_only，服务与组合需另外核验。",
+  "tags": [
+    "delivery",
+    "gdn",
+    "l4",
+    "stride"
+  ],
+  "evidence_refs": [
+    "hub/submissions/gdn-prefill-v2-srv-a/REPORT.md",
+    "hub/verifications/gdn-prefill-v2-srv-a__v-gdn-prefill-v2-srv-a.json",
+    "https://github.com/vLLM-HUST/vllm-ascend-hust/pull/86",
+    "https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/pull/92"
+  ],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "codex-gdn-v2",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-16T04:36:15.512125+00:00"
+}
