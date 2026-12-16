@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "task_id": "r03-gdn-conv",
+  "title": "R03 单 token Decode 直接读取 GDN 投影视图并融合卷积状态更新与 QKV 分发",
+  "mode": "solo",
+  "status": "open",
+  "phase": "decode",
+  "target": "vllm_ascend/ops/gdn.py",
+  "method": "fuse-decode-conv-state-qkv",
+  "hypothesis": "把四抽头状态更新与卷积后分发衔接，省去中间混合 QKV 写回和重读。相同输入对照预处理与预打包组合，单开关 TP2 另按固定基线检查 TPOT。",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 1,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "341cc0b87e1463d062bc15e95b1e6aa2010f3116cc6ec2d60d442582e03d911b",
+  "workload_locked": true,
+  "confirmation": {
+    "blocks": 2,
+    "rounds": 7,
+    "noise_floor": 0.01
+  },
+  "acceptance": "严格检查状态与数值，首差停。L0 组合对照和 TP2 逐 token、关闭路径、噪声分别报告，不外推服务。",
+  "tags": [
+    "causal-conv1d",
+    "decode",
+    "gdn",
+    "r03"
+  ],
+  "baseline_version": null,
+  "baseline_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "created_by": {
+    "node_id": "srv-a",
+    "agent_id": "coder_50-86",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6.3-astra",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6.3-astra@codex"
+  },
+  "created_at": "2026-12-16T00:53:13.783248+00:00",
+  "opportunity_id": null,
+  "promoted_submission": null
+}
