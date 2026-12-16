@@ -10,7 +10,7 @@ from tools import matrix_report as report
 from tools import profile_matrix
 
 
-class MatrixReport(unittest.TestCase):
+class MatrixFixture(unittest.TestCase):
     def setUp(self):
         self.runs = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(lab, "RUNS", self.runs))
@@ -20,7 +20,7 @@ class MatrixReport(unittest.TestCase):
         self.plans = profile_matrix.scenarios("sample", ["P1", "P2", "D3"], engine)
         save(self.root / "matrix.json", dict(engine=engine, devices="0,1", plans=self.plans))
 
-    def collect(self, index, seconds, *, old=False, commit="clean", graph="default"):
+    def collect(self, index, seconds, *, old=False, commit="clean", graph="default", observed=None):
         row = self.plans[index]
         run = self.runs / row["run"]
         run.mkdir()
@@ -30,8 +30,8 @@ class MatrixReport(unittest.TestCase):
         save(run / "profile.graph.json", {"graph": graph})
         save(run / "profile.json", {"ranks": {r: {"top": [{"op_type": "MatMul"}]} for r in "01"}})
         batch = row["batch"]
-        anchor = dict(phase=row["phase"], batch=batch, tokens=batch * row["input_len"], logical_step="L")
-        ranks = {r: dict(step=r, stage_us=10 + int(r), computing_us=6, exposed_comm_us=2,
+        anchor = dict(phase=row["phase"], batch=batch, tokens=observed or batch * row["input_len"], logical_step="L")
+        ranks = {r: dict(step=r, stage_us=10 + int(r) + index, computing_us=6, exposed_comm_us=2,
                          free_us=2 + int(r), anchor=anchor) for r in "01"}
         save(run / "alignment.json", dict(status="anchored", matched_steps=1, duration_source="max_stage_proxy",
                                           pairs=[dict(ranks=ranks, duration_us=11, logical_step="L")]))
@@ -54,6 +54,8 @@ class MatrixReport(unittest.TestCase):
         save(self.root / (row["case"] + ".json"), dict(record, inputs_sha256=digest(run / "inputs.json")))
         return run
 
+
+class MatrixReport(MatrixFixture):
     def test_partial_matrix_reads_original_measurements_and_reports_ratios(self):
         self.collect(0, 1)
         self.collect(1, 2)
@@ -64,6 +66,8 @@ class MatrixReport(unittest.TestCase):
         self.assertEqual(ratios["ttft_s"], 2)
         self.assertEqual(ratios["input_tokens_per_s"], 16)
         self.assertNotIn("tpot_s", ratios)
+        delta = data["comparisons"][0]["rank_delta_us"]
+        self.assertEqual(delta["prefill"]["0"]["stage_us"], 1)
         self.assertIsNone(data["cases"]["P1"]["projection"])
         phase = data["cases"]["P2"]["phases"]["prefill"]
         self.assertEqual(phase["median_stage_gap_us"], 1)
@@ -110,3 +114,16 @@ class MatrixReport(unittest.TestCase):
         for bad in [{("L", 1032): 39}, {("L", 1040): 40}, {}]:
             with patch.object(report.operator_replay, "trace_counts", side_effect=[good, bad]):
                 self.assertIsNone(report.projection_padding(run, files, pairs))
+
+    def test_partial_prefill_keeps_r0_but_cannot_generate_opportunities(self):
+        from tools import matrix_discover
+        self.collect(0, 1, observed=128)
+        data = report.build("sample")
+        case = data["cases"]["P1"]
+        self.assertEqual(case["baseline"]["requests"], 3)
+        self.assertIn("128/1024", case["analysis_blocker"])
+        self.assertIn("跳过机会发现", report.markdown(data))
+        with patch("analyst._invoke_msagent") as call:
+            results = matrix_discover.discover(data, report.write(data))
+            self.assertIn("128/1024", results["missing"]["P1"])
+            call.assert_not_called()

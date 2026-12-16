@@ -2,7 +2,6 @@
 import argparse
 from collections import defaultdict
 import csv
-import json
 from pathlib import Path
 import re
 import statistics
@@ -102,6 +101,7 @@ def case_report(root, spec, row):
         files += ["raw/anchors-0.json", "profile.requests.json", "R0.requests.json", "R0.graph.json"]
     elif "baseline_inputs_sha256" in record:
         files += ["profile-rounds.jsonl"]
+    files.extend(name for name in ("inventory.json", "prefill_coverage.json") if (run / name).exists())
     manifest = bound_files(run, record["inputs_sha256"], files)
     plan = lab.read(run / "plan.json")
     workload = {k: v for k, v in row.items() if k not in ("case", "run")}
@@ -130,6 +130,15 @@ def case_report(root, spec, row):
     if ref and lab.read(ref / "R0.graph.json") != result["graph"]:
         raise ValueError(f"{case} 采集与计时的图配置不同")
 
+    result["analysis_blocker"] = None
+    if row["phase"] == "prefill":
+        expected = plan["profile_rounds"] * plan["batch"] * plan["input_len"]
+        observed = sum(p["ranks"]["0"]["anchor"]["tokens"] for p in pairs)
+        result["prefill_tokens"] = {"planned": expected, "observed": observed}
+        if expected != observed:
+            result["analysis_blocker"] = f"Prefill 轨迹仅覆盖 {observed}/{expected} 个输入 token，需重新采集"
+    if not result["baseline"]:
+        result["analysis_blocker"] = "，".join(filter(None, [result["analysis_blocker"], "缺少独立 R0"]))
     phases = defaultdict(list)
     for p in pairs:
         phases[p["ranks"]["0"]["anchor"]["phase"]].append(p)
@@ -160,7 +169,17 @@ def contrasts(cases):
             continue
         x, y = metrics(cases[a]), metrics(cases[b])
         ratios = {k: y[k] / x[k] for k in x if k in y and x[k] > 0}
-        rows.append(dict(left=a, right=b, variable=variable, right_over_left=ratios))
+        deltas = {}
+        if not cases[a]["analysis_blocker"] and not cases[b]["analysis_blocker"]:
+            for phase, left in cases[a]["phases"].items():
+                right = cases[b]["phases"].get(phase)
+                if right:
+                    deltas[phase] = {
+                        rank: {k: right["rank_medians"][rank][k] - left["rank_medians"][rank][k]
+                               for k in RANK_METRICS} for rank in ("0", "1")
+                    }
+        rows.append(dict(left=a, right=b, variable=variable, right_over_left=ratios,
+                         rank_delta_us=deltas))
     return rows
 
 
@@ -221,6 +240,8 @@ def markdown(report):
         values = [f"{ratios[k]:.3f}" if k in ratios else "—"
                   for k in ("input_tokens_per_s", "output_tokens_per_s", "ttft_s", "tpot_s", "e2e_s")]
         lines.append(f"|{row['left']} → {row['right']}|{row['variable']}|" + "|".join(values) + "|")
+    if not report["comparisons"]:
+        lines.append("|当前没有可配对的工况|—|—|—|—|—|—|")
     lines += ["", "## 双卡调度窗口", "",
               "逐卡统计为中位数，单位 μs。未校时时步耗时取两卡 Stage 较大值。"
               "算子总耗时不能证明关键路径，采集与 R0 输出不同时禁止逐请求归因。", "",
@@ -239,12 +260,20 @@ def markdown(report):
         proj = case["projection"]
         ratio = f"{proj['fraction']:.2%}" if proj else "—"
         batches = case["scheduled_batches"]
-        detail = f"调度批量 {min(batches)}–{max(batches)}，投影填充 {ratio}"
+        workload = case["workload"]
+        shape = (f"并发上限 {workload['batch']}" if name in matrix.DYNAMIC
+                 else f"{workload['batch']} × {workload['input_len']} → {workload['output_len']}")
+        detail = f"{shape}，调度批量 {min(batches)}–{max(batches)}，投影填充 {ratio}"
+        if "decode" in case["phases"]:
+            decode = case["phases"]["decode"]
+            detail += f"，Decode KV {decode['kv_range']}，推测 token {decode['spec_tokens']}"
         if name in matrix.DYNAMIC:
             coverage = case["coverage"]
             detail += (f"，峰值在途 {case['baseline']['peak_in_flight']}，混合步 "
                        f"{case['phase_counts'].get('mixed', 0)}，"
                        f"目标批量{'已' if coverage['target_batch_observed'] else '未'}观测到")
+        if case["analysis_blocker"]:
+            detail += f"。跳过机会发现，{case['analysis_blocker']}"
         lines.append(f"- {name}　{detail}")
     return "\n".join(lines) + "\n"
 
