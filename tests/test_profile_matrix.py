@@ -73,7 +73,7 @@ class Matrix(unittest.TestCase):
                     requests = [dict(ttft_s=.25, e2e_s=t, tokens=[1] * length) for _ in range(n)]
                     if arm == "profile" and i == 0:
                         requests[0]["tokens"][0] = 2
-                    print(json.dumps(dict(batch=n, round=i, requests=requests, prompt_sha256=str(i),
+                    print(json.dumps(dict(batch=n, round=i, requests=requests, prompt_sha256=str(i), elapsed_s=t,
                                           input_tokens_per_s=n*plan["input_len"]/t,
                                           output_tokens_per_s=n*length/t)), file=log)
 
@@ -117,6 +117,60 @@ class Matrix(unittest.TestCase):
         log.write_text(log.read_text().replace('"prompt_sha256": "0"', '"prompt_sha256": "1"'))
         with self.assertRaisesRegex(ValueError, "不匹配"):
             matrix.fixed_observation(run, ref, plan)
+
+    def fixed_rounds(self):
+        plan = dict(mode="live", batch=1, input_len=1024, output_len=2, rounds=3, profile_rounds=1)
+        req = dict(tokens=[1, 2], ttft_s=.2, e2e_s=.8)
+        rows = [dict(batch=1, round=i, prompt_sha256=str(i), requests=[req], elapsed_s=t,
+                     input_tokens_per_s=1024 / t, output_tokens_per_s=2 / t) for i, t in enumerate((1, 2, 4))]
+        lab.save(self.root / "profile.graph.json", {})
+        lab.save(self.root / "alignment.json", dict(matched_steps=0, pairs=[]))
+        (self.root / "profile-rounds.jsonl").write_text(json.dumps(rows[0]))
+        return plan, rows
+
+    def observe(self, plan, rows):
+        log = self.root / "R0.jsonl"
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return matrix.fixed_observation(self.root, self.root, plan)["baseline"]
+
+    def test_fixed_throughput_uses_recorded_windows_even_with_rounded_rates(self):
+        plan, rows = self.fixed_rounds()
+        for row in rows:
+            row["input_tokens_per_s"] *= 1.0000001
+            row["output_tokens_per_s"] *= 1.0000001
+        result = self.observe(plan, rows)
+        self.assertEqual(result["elapsed_s"], 7)
+        self.assertEqual(result["output_tokens_per_s"], 6 / 7)
+        self.assertEqual(result["input_tokens_per_s"], 3072 / 7)
+
+    def test_fixed_and_paired_measurements_reject_the_same_invalid_windows(self):
+        plan, rows = self.fixed_rounds()
+        log = self.root / "R0.jsonl"
+        for change in (
+            dict(output_tokens_per_s=4, input_tokens_per_s=2048),
+            dict(input_tokens_per_s=2048),
+            dict(elapsed_s=.5, output_tokens_per_s=4, input_tokens_per_s=2048),
+            dict(elapsed_s=0), dict(elapsed_s=float("nan")), dict(elapsed_s=float("inf")),
+            dict(requests=[dict(rows[0]["requests"][0], ttft_s=.9)]),
+        ):
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError):
+                    self.observe(plan, [dict(rows[0], **change), *rows[1:]])
+                with self.assertRaises(ValueError):
+                    lab.compare(log, log, plan)
+
+    def test_fixed_legacy_windows_must_be_consistent_and_cover_requests(self):
+        plan, rows = self.fixed_rounds()
+        for row in rows:
+            del row["elapsed_s"]
+        self.assertEqual(self.observe(plan, rows)["elapsed_s"], 7)
+        rows[1]["elapsed_s"] = 2
+        with self.assertRaisesRegex(ValueError, "混用"):
+            self.observe(plan, rows)
+        del rows[1]["elapsed_s"]
+        rows[0].update(output_tokens_per_s=4, input_tokens_per_s=2048)
+        with self.assertRaisesRegex(ValueError, "请求时延"):
+            self.observe(plan, rows)
 
     def test_prefill_coverage_is_bound_to_the_aligned_run(self):
         run = self.root / "trial-P1"

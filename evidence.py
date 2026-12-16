@@ -140,6 +140,42 @@ def analyze(raw, run, mcp_python):
     )
 
 
+def validate_timing_format(*arms):
+    """A comparison or an R0 series must use a single timing format."""
+    formats = {"elapsed_s" in row for rows in arms for row in rows}
+    if len(formats) > 1:
+        raise ValueError("不能混用带整批耗时的新记录和旧记录")
+
+
+def batch_timing(row, plan):
+    """Validate a complete fixed batch and return its window and comparable rates."""
+    batch, length = plan["batch"], plan["output_len"]
+    tokens = batch * length
+    timed = "elapsed_s" in row
+    rate = positive(row.get("output_tokens_per_s"))
+    if timed:
+        elapsed = positive(row.get("elapsed_s"))
+        if not math.isclose(rate, tokens / elapsed, rel_tol=1e-6):
+            raise ValueError("输出吞吐与整批耗时不一致")
+        rate = tokens / elapsed
+    else:
+        elapsed = positive(tokens / rate)
+    for req in row["requests"]:
+        first = positive(req.get("ttft_s"))
+        end = positive(req.get("e2e_s", first if not timed and length == 1 else None))
+        if not first <= end <= elapsed + 1e-9:
+            raise ValueError("请求时延与整批耗时不一致")
+    rates = {"output_tokens_per_s": rate}
+    if length == 1 or "input_tokens_per_s" in row:
+        expected = batch * plan["input_len"] / elapsed if timed else rate * plan["input_len"] / length
+        reported = positive(row.get("input_tokens_per_s", expected))
+        if not math.isclose(expected, reported, rel_tol=1e-6):
+            raise ValueError("输入与输出吞吐不一致")
+        if length == 1:
+            rates["input_tokens_per_s"] = expected if timed else reported
+    return elapsed, rates
+
+
 def compare(a, b, plan):
     batch, rounds, length = (plan[k] for k in ("batch", "rounds", "output_len"))
     if rounds < 3 or batch < 1 or length < 1:
@@ -187,35 +223,12 @@ def compare(a, b, plan):
     if len(pairs) != rounds:
         raise ValueError("候选未完成且未发现 token 差异")
 
-    # Older logs have rates only. Never mix them with timed rounds in one pair.
-    timed = any("elapsed_s" in row for rows in arms for row in rows)
+    validate_timing_format(*arms)
 
     def metrics(row):
+        _, out = batch_timing(row, plan)
         reqs = row["requests"]
-        rate = positive(row.get("output_tokens_per_s"))
-        tokens = batch * length  # Checked against the actual token lists above.
-        if timed:
-            elapsed = positive(row.get("elapsed_s"))
-            if not math.isclose(rate, tokens / elapsed, rel_tol=1e-6):
-                raise ValueError("输出吞吐与整批耗时不一致")
-            rate = tokens / elapsed
-        else:
-            elapsed = tokens / rate
-        for req in reqs:
-            end = positive(req.get("e2e_s", req["ttft_s"]))
-            if not positive(req["ttft_s"]) <= end <= elapsed + 1e-9:
-                raise ValueError("请求时延与整批耗时不一致")
-        out = {
-            "output_tokens_per_s": rate,
-            "ttft_s": stats.mean(r["ttft_s"] for r in reqs),
-        }
-        if length == 1 or "input_tokens_per_s" in row:
-            expected = batch * plan["input_len"] / elapsed if timed else rate * plan["input_len"] / length
-            reported = positive(row.get("input_tokens_per_s", expected))
-            if not math.isclose(expected, reported, rel_tol=1e-6):
-                raise ValueError("输入与输出吞吐不一致")
-            if length == 1:
-                out["input_tokens_per_s"] = expected if timed else reported
+        out["ttft_s"] = stats.mean(r["ttft_s"] for r in reqs)
         if length > 1:
             out["tpot_s"] = stats.mean(positive(r["e2e_s"] - r["ttft_s"]) / (length - 1) for r in reqs)
         return out
