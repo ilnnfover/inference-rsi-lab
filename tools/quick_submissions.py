@@ -183,8 +183,8 @@ def results(folder, plan, references=None):
         elif not matched:
             row["next"] = "incomparable_order"
         else:
-            # Only the candidate changed how its workers started. Keep the
-            # directional signal, but don't use it to admit or defer confirmation.
+            # Speculative startup is exploratory even when all six handoffs
+            # succeed. A partial fallback can make the two arms asymmetric.
             action = "recheck_standard_spawn" if "early_spawn" in plan else "needs_full_verify"
             row.update(gain_vs_R0=lab.gain(key, pair["median"][key]), next=action)
         prefix_matched = matched and completed
@@ -206,10 +206,10 @@ def compare_control(control, baseline, variant):
     return {"workloads": rows, "costs": costs, "tokens_match": all(not r["mismatches"] for r in rows)}
 
 
-def spawn_status(folder):
+def spawn_status(folder, arm):
     from tools import spawn_entry, startup
 
-    log = folder / "00-0-B1.log"
+    log = folder / f"{arm}.log"
     lines = startup.ANSI.sub("", log.read_text(errors="replace")).splitlines()
     used = sorted(line.split()[-1] for line in lines if "RSI spawn prepared " in line)
     fallback = any("RSI spawn fallback " in line for line in lines)
@@ -217,7 +217,7 @@ def spawn_status(folder):
     return {"prepared": used, "fallback": fallback, "complete": complete, "log_sha256": lab.digest(log)}
 
 
-def measure(folder, groups, baseline, control, clean, shared, pair=None, *, spawn_dir=None):
+def measure(folder, groups, baseline, control, clean, shared, pair=None):
     """All plans are frozen before locking. Bind each new result before the next launch."""
     frozen = lab.evidence_files(folder)
 
@@ -232,10 +232,12 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None, *, spaw
         print(f"{lab.now()} {trial.folder.name} {arm}", flush=True)
         with pair.launch(trial, arm) if pair is not None else nullcontext():
             lab.execute(trial.folder, arm, trial.plan, source=clean if is_ref else None,
-                        engine=groups[0].engine if is_ref else trial.engine,
-                        **({"spawn_dir": spawn_dir} if spawn_dir is not None else {}))
+                        engine=groups[0].engine if is_ref else trial.engine)
         trial.check()
         lab.validate_files(folder, frozen)
+        if "early_spawn" in trial.plan:
+            log = trial.folder / f"{arm}.log"
+            frozen[log.relative_to(folder).as_posix()] = lab.digest(log)
         if "compact_graphs" in trial.plan:
             quick_graphs.check_resolved(trial.plan["engine"], lab.read(trial.folder / f"{arm}.graph.json"))
         if (shared or trial.plan.get("pipeline") or "compact_graphs" in trial.plan) and trial is not control:
@@ -387,14 +389,8 @@ def screen(ids, devices, *, shared=False, early_spawn=False, text_only=False, ch
         owner = dict(common["node"], run=folder.name, sweep=folder.name, stage="quick-submissions", scope="experiment")
         with lab.node.acquire_devices(device_ids, owner, cfg["locks_dir"]):
             start = time.monotonic()
-            # Only this pair can supply settings for speculative imports.
-            # Never load a previous trial's environment or persist it in evidence.
-            with (
-                pair if pair is not None else nullcontext(),
-                tempfile.TemporaryDirectory(prefix="quick-spawn-") if early_spawn else nullcontext() as scratch,
-            ):
-                rows, wall, graphs = measure(folder, groups, baseline, control, clean, shared, pair,
-                                             spawn_dir=scratch)
+            with pair if pair is not None else nullcontext():
+                rows, wall, graphs = measure(folder, groups, baseline, control, clean, shared, pair)
             occupied = time.monotonic() - start
     summary = {
         "scope": "quick_screen", "acceptance_passed": None, "workloads": rows,
@@ -417,7 +413,8 @@ def screen(ids, devices, *, shared=False, early_spawn=False, text_only=False, ch
     if fast_start:
         summary["fast_start"] = True
     if early_spawn:
-        summary["early_spawn"] = spawn_status(folder)
+        arms = {arm: spawn_status(folder, arm) for arm in first.plan["order"]}
+        summary["early_spawn"] = {"arms": arms, "complete": all(row["complete"] for row in arms.values())}
     if tp2_reference is not None:
         summary["tp2_shards"] = dict(common["tp2_shards"], used=False)
         if pair is not None:
@@ -437,7 +434,7 @@ if __name__ == "__main__":
     parser.add_argument("--list", action="store_true", help="list pending groups without using NPUs")
     parser.add_argument("--shared-baseline", action="store_true", help="share clean R0/R1 across patch groups")
     parser.add_argument("--early-spawn", action="store_true",
-                        help="pre-import the candidate core and two TP workers during --fast-start frontend imports")
+                        help="pre-import the core and two TP workers for both arms of --fast-start")
     parser.add_argument("--fast-start", action="store_true",
                         help="warm text-only Quick: lazy weights, eligible model info reuse, AOT without disk cache")
     parser.add_argument("--compact-graphs", action="store_true",

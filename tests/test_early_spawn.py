@@ -123,8 +123,6 @@ class EarlySpawnTests(unittest.TestCase):
 class QuickSpawnTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.scratch = self.root / "private"
-        self.scratch.mkdir()
         self.plan = {
             "mode": "live", "quick": True, "early_spawn": {"spawn_entry.py": "sha"},
             "quick_compile_cache": False, "reuse_model_info": True, "order": ["R0", "00-0-B1"],
@@ -137,7 +135,7 @@ class QuickSpawnTests(unittest.TestCase):
 
     def launch(self, arm, **changes):
         (self.root / "plan.json").write_text(json.dumps(dict(self.plan, **changes)))
-        return entry.quick_context(self.root, arm, self.scratch)
+        return entry.quick_context(self.root, arm)
 
     def test_reject_outside_eligible_pair_before_import(self):
         with patch.object(entry, "prepared") as prepare:
@@ -150,36 +148,53 @@ class QuickSpawnTests(unittest.TestCase):
                 self.launch("profile")
             prepare.assert_not_called()
 
-    def test_quick_uses_current_pair_and_applies_compile_policy_before_import(self):
-        with patch.object(mp.context.SpawnProcess, "_Popen") as launch, self.launch("R0"):
-            for name, targets in entry.TARGETS.items():
-                module, target = targets[0]
-                fn = SimpleNamespace(__module__=module, __qualname__=target)
-                mp.context.SpawnProcess._Popen(SimpleNamespace(name=name, _target=fn))
-            self.assertEqual(launch.call_count, 3)
-        os.environ.clear()
-        with patch.object(entry, "prepared") as prepare:
-            self.launch("00-0-B1")
-            self.assertEqual(os.environ["VLLM_DISABLE_COMPILE_CACHE"], "1")
-            self.assertEqual(os.environ["VLLM_USE_AOT_COMPILE"], "1")
-            prepare.assert_called_once_with(entry.specs(self.scratch))
-        self.assertFalse(list(self.root.glob("*.env.json")))
+    def test_same_preparation_for_both_arms_without_previous_record(self):
+        os.environ.update(LD_LIBRARY_PATH="/runtime", ASCEND_RT_VISIBLE_DEVICES="0,1",
+                          VLLM_CACHE_ROOT="/per-arm", PYTHONPATH="/engine")
+        with (patch.object(entry, "prepared") as prepare, patch.object(entry, "library_prefix", return_value="/cv:"),
+              patch.object(entry.getpass, "getuser", return_value="local")):
+            for arm in ("R0", "00-0-B1"):
+                self.launch(arm)
+                self.assertEqual(os.environ["VLLM_DISABLE_COMPILE_CACHE"], "1")
+                self.assertEqual(os.environ["VLLM_USE_AOT_COMPILE"], "1")
+            self.assertEqual(prepare.call_count, 2)
+            self.assertEqual(*prepare.call_args_list)
+            core = prepare.call_args.args[0][entry.CORE]
+        self.assertIn((core["module"], core["target"]), entry.TARGETS[entry.CORE])
+        self.assertTrue(core["check_runtime"])
+        self.assertEqual(set(core["env"]), entry.ALLOWED)
+        self.assertEqual(core["env"]["LD_LIBRARY_PATH"], "/cv:/runtime")
+        self.assertEqual(Path(core["env"]["TORCHINDUCTOR_CACHE_DIR"]).name, "torchinductor_local")
+        self.assertEqual(set(core["children"]), set(entry.RANKS))
+        for spec in core["children"].values():
+            self.assertEqual(spec["env"], {"LD_LIBRARY_PATH": "/cv:/cv:/runtime"})
+            self.assertTrue(spec["check_runtime"])
+        self.assertEqual(os.environ["LD_LIBRARY_PATH"], "/runtime")
+        self.assertFalse(set(os.environ).intersection(entry.IMPORT_DEFAULTS))
+        self.assertEqual(list(self.root.iterdir()), [self.root / "plan.json"])
 
-    def test_incomplete_or_unexpected_record_falls_back_without_replaying(self):
-        with redirect_stdout(io.StringIO()) as out, patch.object(early, "_Slot") as slot:
+    def test_explicit_configuration_is_inherited_without_overrides(self):
+        os.environ.update(TORCHINDUCTOR_CACHE_DIR="/private", TORCHINDUCTOR_COMPILE_THREADS="3")
+        with patch.object(entry, "library_prefix", return_value="/cv:"):
+            env = entry.quick_specs()[entry.CORE]["env"]
+        self.assertNotIn("TORCHINDUCTOR_CACHE_DIR", env)
+        self.assertNotIn("TORCHINDUCTOR_COMPILE_THREADS", env)
+
+    def test_unavailable_or_ambiguous_runtime_falls_back_without_spawning(self):
+        with (redirect_stdout(io.StringIO()) as out, patch.object(early, "_Slot") as slot,
+              patch.object(entry.subprocess, "check_output") as probe):
+            for value in (None, "", "relative:", "/one:/two:", "/bad", "/bad\x00:"):
+                probe.return_value = json.dumps(value).encode()
+                with self.launch("R0"):
+                    pass
+            probe.side_effect = entry.subprocess.TimeoutExpired("cv2", 5)
             with self.launch("00-0-B1"):
                 pass
-            with patch.object(mp.context.SpawnProcess, "_Popen") as launch, self.launch("R0"):
-                os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "5,6"
-                module, target = entry.TARGETS[entry.CORE][0]
-                fn = SimpleNamespace(__module__=module, __qualname__=target)
-                mp.context.SpawnProcess._Popen(SimpleNamespace(name=entry.CORE, _target=fn))
-                launch.assert_called_once()
-            self.assertEqual(list(self.scratch.iterdir()), [self.scratch / "disabled"])
-            with self.launch("00-0-B1"):
+            with patch.object(sys, "version_info", (3, 13)), self.launch("R0"):
                 pass
+            self.assertEqual(probe.call_count, 7)
             slot.assert_not_called()
-        self.assertEqual(out.getvalue().count("RSI spawn fallback"), 3)
+        self.assertEqual(out.getvalue().count("RSI spawn fallback"), 8)
 
 
 class ProbeTests(unittest.TestCase):

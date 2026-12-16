@@ -30,6 +30,8 @@ def cost(root, summary, folders, device_ids):
         cmd = lab.read(path)
         if cmd["exit_code"] != 0 or cmd["devices"] != device_ids:
             raise ValueError(f"启动未成功或设备不符 {path}")
+        if "--quick-spawn" in cmd.get("cmd", []) and "early_spawn" not in summary:
+            raise ValueError("提前导入的启动命令缺少探索性预筛标记")
         elapsed = positive(cmd["process_s"])
         timing = lab.read(path.with_name(path.name.removesuffix(".command.json") + ".timing.json"))
         values = {k: positive(timing[k]) for k in startup.TIMINGS}
@@ -95,20 +97,28 @@ def load_pair(root, sid):
 def check_spawn(root, summary, plan):
     """A fallback still costs two starts, but is not a preloading measurement."""
     scripts = plan.get("early_spawn")
+    status = summary.get("early_spawn")
     if (summary.get("shared_baseline") or not summary.get("fast_start")
             or not isinstance(scripts, dict) or set(scripts) != {"spawn_entry.py", "early_spawn.py", "import_workers.py"}
             or not plan.get("reuse_model_info") or plan.get("quick_compile_cache") is not False
             or plan["order"] != ["R0", "00-0-B1"] or "tp2_shards" in plan
-            or summary.get("early_spawn") != quick.spawn_status(root)):
+            or not isinstance(status, dict)):
         raise ValueError("提前导入的计划、日志或摘要不一致")
-    scratch = []
-    for arm in plan["order"]:
-        cmd = lab.read(root / f"{arm}.command.json").get("cmd", [])
-        if len(cmd) != 6 or cmd[3:5] != [arm, "--quick-spawn"] or not cmd[5]:
-            raise ValueError("缺少提前导入启动命令")
-        scratch.append(cmd[5])
-    if scratch[0] != scratch[1]:
-        raise ValueError("提前导入未使用同一轮的基线")
+    # Older candidate-only trials used the same temporary directory for
+    # baseline recording and candidate replay. Keep their cost readable.
+    commands = [lab.read(root / f"{arm}.command.json").get("cmd", []) for arm in plan["order"]]
+    if "arms" not in status:
+        if (not all(len(cmd) == 6 and cmd[3:5] == [arm, "--quick-spawn"] and cmd[5]
+                    for arm, cmd in zip(plan["order"], commands, strict=True))
+                or commands[0][5] != commands[1][5] or status != quick.spawn_status(root, "00-0-B1")):
+            raise ValueError("旧版候选提前导入日志或命令不完整")
+        return
+    for arm, cmd in zip(plan["order"], commands, strict=True):
+        if len(cmd) != 5 or cmd[3:] != [arm, "--quick-spawn"]:
+            raise ValueError("缺少双臂提前导入启动命令")
+    arms = {arm: quick.spawn_status(root, arm) for arm in plan["order"]}
+    if status != {"arms": arms, "complete": all(row["complete"] for row in arms.values())}:
+        raise ValueError("提前导入的双臂日志与摘要不一致")
 
 
 def check_graphs(root, summary, base, groups):
@@ -236,9 +246,9 @@ def check_spawn_comparison(before, after):
         plan = lab.read(root / "plan.json")
         summary = lab.read(root / "quick.json")
         if "early_spawn" in plan:
-            lab.validate_files(Path(__file__).parent, plan["early_spawn"])
-            if not summary["early_spawn"]["complete"]:
+            if "arms" not in summary["early_spawn"] or not summary["early_spawn"]["complete"]:
                 raise ValueError("提前导入未全部命中，不能用于耗时对照")
+            lab.validate_files(Path(__file__).parent, plan["early_spawn"])
         elif any("--quick-spawn" in lab.read(root / f"{arm}.command.json")["cmd"] for arm in plan["order"]):
             raise ValueError("对照组含提前导入启动命令")
         if (not summary.get("fast_start") or not plan.get("reuse_model_info")
@@ -255,6 +265,16 @@ def check_spawn_comparison(before, after):
         records.append((digest, startup.parse_log(root / "R0.log")["model_info_hit"]))
     if records[0] != records[1] or records[0][1] is None:
         raise ValueError("两轮 R0 模型描述或缓存命中状态不同")
+
+
+def spawn_recheck_cost(standard, early):
+    """Price an extra standard screen at the observed cost of the control.
+
+    For n development iterations and k extra standard screens, the cost is
+    n * early + k * standard. Savings require k/n strictly below the limit.
+    """
+    return {"standard": standard, "early": early, "early_plus_one_standard": early + standard,
+            "break_even_recheck_fraction": 1 - early / standard if early <= standard else None}
 
 
 def compare_iterations(before, after):
@@ -287,7 +307,8 @@ def compare_iterations(before, after):
         for key in ("sweep", "reuse_model_info", "quick_compile_cache"):
             signature.pop(key, None)
         iterations.append((signature, batch, elapsed))
-    if any("early_spawn" in signature for signature, _, _ in iterations):
+    preloaded = ["early_spawn" in signature for signature, _, _ in iterations]
+    if any(preloaded):
         check_spawn_comparison(before, after)
         for signature, _, _ in iterations:
             signature.pop("early_spawn", None)
@@ -304,13 +325,30 @@ def compare_iterations(before, after):
             change = pair["median"][workload["primary"]] - 1
             pairs.append({"arm": arm, "phase": workload["phase"], "requests": pair["requests"],
                           "primary_change": change, "within_noise": abs(change) <= workload["noise_floor"] + 1e-12})
-    return {
+    result = {
         "scope": "quick_iteration_comparison", "acceptance_passed": None, "pairs": pairs,
         "time_to_result_s": [old, new], "observed_saved_s": old - new,
         "observed_fraction_saved": 1 - new / old,
         "card_minutes": [base["card_minutes"], trial["card_minutes"]],
         "timings": [base["timings"], trial["timings"]],
     }
+    if any(preloaded):
+        # Small movements in opposite directions in R0 and B1 can still
+        # change whether the patch gain clears the workload noise floor.
+        signals = []
+        for left, right in zip(base["rows"], trial["rows"], strict=True):
+            gains = [left["gain"], right["gain"]]
+            above = [gain > left["noise_floor"] + 1e-12 for gain in gains]
+            signals.append({"submission_id": left["submission_id"], "gain_vs_R0": gains,
+                            "above_noise": above, "crossed_threshold": above[0] != above[1]})
+        result["early_spawn"] = {"enabled": preloaded, "signals": signals}
+        if preloaded.count(True) == 1:
+            standard, early = preloaded.index(False), preloaded.index(True)
+            result["early_spawn"]["recheck_cost"] = {
+                key: spawn_recheck_cost(result[key][standard], result[key][early])
+                for key in ("time_to_result_s", "card_minutes")
+            }
+    return result
 
 
 def outcome(sid):

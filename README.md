@@ -534,7 +534,7 @@ python -m tools.spawn_probe --devices 0,1 runs/p02 runs/s01-kv1024
 
 查看 `runs/.spawn-probe/trial-*/summary.json` 的 `process_saved_s`，分别比较两次模型描述未命中和两次命中的整进程时间。如果有回退、缺少交接、缓存命中情况不符或首尾主指标漂移超出负载噪声阈值，节省时间留空。逐请求 token 不一致立即终止，保留失败日志和 `cost.json`。每种缓存状态只有一对观测，不能据此决定默认启用。
 
-#### 在单补丁 Quick 中提前导入候选进程
+#### 在单补丁 Quick 中同时加速基线和候选启动
 
 Linux CPython 3.12 上可给 `--fast-start` 加 `--early-spawn`。适用于通过模型描述复用检查的纯文本 TP2 补丁。可以合并同补丁的多个负载，可配合 `--compact-graphs`，暂不支持 `--shared-baseline` 或 `--tp2-reference`。保持默认 Quick、开发 pipeline 和正式验证的启动方式不变。
 
@@ -544,11 +544,13 @@ targets=("$prefix-prefill-comm-01" "$prefix-decode-mmar-01")
 python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs --early-spawn "${targets[@]}"
 ```
 
-照常启动一次干净 R0，记录允许的子进程入口和环境变化。本轮私有临时目录在双臂结束时删除。候选前端导入 vLLM 时，三个全新解释器并行导入 EngineCore 和两个 TP Worker 的入口。进程交接前检查源码路径，并确认尚未初始化 NPU 和分布式通信。两个引擎仍各自加载权重、编译和执行全部请求。
+干净 R0 和候选各启动一次。每次启动都用当前 Python 环境独立探测 OpenCV 添加的动态库路径前缀，并根据固定版本的导入行为推算派生进程的环境。探测在短时 CPU 子进程中完成。无需预先启动引擎或读取上次运行的环境文件。前端导入 vLLM 时，三个新解释器并行导入 EngineCore 和两个 TP Worker 的入口。交接前核对真实入口、完整环境、工作目录、解释器和 CPU 亲和性，检查源码路径并确认尚未初始化 NPU 和分布式通信。两臂仍各自加载权重、编译和执行全部请求。
 
-查看 `quick.json` 中的 `early_spawn.prepared`、`fallback` 和 `complete`。未完整命中时仍按实际占卡时间计费。首次评估可去掉 `--early-spawn` 跑一轮相同负载，再用 `python -m tools.quick_value --compare <普通批次目录> <提前导入批次目录>` 复核。比较要求三个进程均命中、两轮 R0 模型描述及缓存状态相同、候选均命中模型描述缓存。需同时查看整轮耗时、逐请求 token 及主指标漂移。
+`quick.json` 的 `early_spawn.arms` 分别列出两臂成功交接的进程、回退状态和日志摘要。任一臂未完成三个交接时，`early_spawn.complete` 为 false，仍按实际占卡时间计费。首次评估可去掉 `--early-spawn` 跑一轮相同负载，再用 `python -m tools.quick_value --compare <普通批次目录> <提前导入批次目录>` 复核。两臂共六次交接必须全部命中，两个批次的 R0 模型描述及缓存状态须相同，候选均命中模型描述缓存。探测开销包含在进程总耗时和整轮等待中。
 
-**仅用于探索。** 一次双卡对照中，候选 Decode 的 TPOT 在两种启动方式间相差 1.20%，超过该负载 1% 的噪声阈值，补丁相对基线的收益方向也发生了变化。提前导入只作用于候选，所以匹配的结果保留收益数值，标为 `recheck_standard_spawn`。用它快速检查输出和观察方向。决定是否进入正式复验时，使用去掉 `--early-spawn` 的标准预筛结果。工具不会自动追加启动。
+**仅用于探索。** 初版只加速候选，一次对照中 Decode TPOT 相差 1.20%，超过负载的 1% 噪声阈值，补丁相对基线的收益方向也改变了。即使两臂改用相同的启动方式，也应核对 `pairs` 中的同臂漂移和 `early_spawn.signals` 中各补丁收益是否跨过噪声阈值。完整且 token 一致的探索结果保留收益数值，标为 `recheck_standard_spawn`。决定是否进入正式复验时，使用去掉 `--early-spawn` 的标准预筛结果。工具不会自动追加启动。
+
+若只跑一次就要决定是否复验，直接使用普通预筛。反复调试时，`--compare` 输出的 `early_spawn.recheck_cost` 会按实测等待时间和卡分钟分别估算成本。假设额外一次普通预筛与本轮对照等价，只有「额外普通预筛次数 ÷ 探索轮数」低于 `break_even_recheck_fraction` 才能节省相应成本。值为 null 表示即使不追加普通预筛，提前导入也更慢或更贵。这项估算不包含正式复验。
 
 ### 验证双卡权重常驻的故障恢复
 

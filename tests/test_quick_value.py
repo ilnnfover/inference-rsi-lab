@@ -24,6 +24,15 @@ def arm(path, seconds, token=1):
                               for i in range(3)))
 
 
+class RecheckCostTests(unittest.TestCase):
+    def test_savings_must_cover_extra_standard_screens(self):
+        cost = value.spawn_recheck_cost(500, 400)
+        self.assertEqual(cost["early_plus_one_standard"], 900)
+        self.assertAlmostEqual(cost["break_even_recheck_fraction"], 1 / 5)
+        self.assertEqual(value.spawn_recheck_cost(500, 500)["break_even_recheck_fraction"], 0)
+        self.assertIsNone(value.spawn_recheck_cost(500, 510)["break_even_recheck_fraction"])
+
+
 class RegistryTests(unittest.TestCase):
     def test_offline_registry_does_not_replace_live_switches(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

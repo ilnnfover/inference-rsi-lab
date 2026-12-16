@@ -1,10 +1,13 @@
-"""Entrypoint for the TP2 startup probe and explicit two-arm Quick preloading."""
+"""Entrypoint for the TP2 startup probe and opt-in Quick. No hooks in the regular worker."""
 
 import asyncio
 import atexit
+import getpass
 import json
 import os
+import subprocess
 import sys
+import tempfile
 from contextlib import ExitStack, contextmanager
 from multiprocessing import context, current_process
 from pathlib import Path
@@ -40,29 +43,19 @@ def changes(before, after):
 
 
 @contextmanager
-def record(folder, targets=TARGETS, *, strict=True):
+def record(folder, targets=TARGETS):
     before = dict(os.environ)
     original = context.SpawnProcess._Popen
 
-    def observe(proc):
-        for module, target in targets[proc.name]:
-            if matches(proc, {"module": module, "target": target}):
-                break
-        else:
-            raise ValueError(f"unexpected spawn target: {proc.name}")
-        data = {"module": module, "target": target, "env": changes(before, os.environ)}
-        with (folder / f"{proc.name}.env.json").open("x") as out:
-            json.dump(data, out)
-
     def launch(proc):
         if proc.name in targets:
-            try:
-                observe(proc)
-            except (ValueError, OSError):
-                if strict:
-                    raise
-                (folder / "disabled").touch()
-                print(f"RSI spawn fallback {proc.name} recording unavailable", flush=True)
+            for module, target in targets[proc.name]:
+                if matches(proc, {"module": module, "target": target}):
+                    break
+            else:
+                raise ValueError(f"unexpected spawn target: {proc.name}")
+            with (folder / f"{proc.name}.env.json").open("x") as out:
+                json.dump({"module": module, "target": target, "env": changes(before, os.environ)}, out)
         return original(proc)
 
     context.SpawnProcess._Popen = staticmethod(launch)
@@ -85,7 +78,67 @@ def specs(folder, targets=TARGETS):
     return {CORE: dict(spec(CORE), children={rank: spec(rank) for rank in RANKS})}
 
 
-def quick_context(folder, arm, scratch):
+if __name__ == "__mp_main__" and sys.argv[-1] == "record" and current_process().name == CORE:
+    # CPython runs this after preparing sys.argv, before loading the
+    # target module. Measure the core -> worker delta independently.
+    observer = ExitStack()
+    observer.enter_context(record(Path(sys.argv[1])))
+    atexit.register(observer.close)
+
+
+# Defaults observed between frontend import and EngineCore.start() on the
+# pinned Ascend TP2 stack. They only apply to speculative children. At handoff
+# _Slot.ready compares the entire environment with the actual parent's.
+IMPORT_DEFAULTS = {
+    "TORCH_DEVICE_BACKEND_AUTOLOAD": "1",
+    "TILELANG_CLEANUP_TEMP_FILES": "1",
+    "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
+    "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    "TRITON_CACHE_AUTOTUNING": "1",
+    "VLLM_DISABLE_SHARED_EXPERTS_STREAM": "1",
+    "PYTORCH_NVML_BASED_CUDA_CHECK": "1",
+    "TORCHINDUCTOR_COMPILE_THREADS": "1",
+}
+
+
+def library_prefix():
+    # Read the installed OpenCV loader's actual prepend without changing
+    # frontend import order, guessing a wheel layout or consuming a saved path.
+    probe = (
+        "import os, json; old = os.environ.get('LD_LIBRARY_PATH', ''); "
+        "import cv2; new = os.environ.get('LD_LIBRARY_PATH', ''); "
+        "print(json.dumps(new.removesuffix(old) if new.endswith(old) else None))"
+    )
+    output = subprocess.check_output([sys.executable, "-P", "-c", probe], timeout=5)
+    prefix = json.loads(output)
+    if (not isinstance(prefix, str) or not prefix.startswith("/") or not prefix.endswith(":")
+            or prefix.count(":") != 1 or "\x00" in prefix):
+        raise ValueError("unexpected OpenCV loader paths")
+    return prefix
+
+
+def quick_specs():
+    prefix = library_prefix()
+    library = prefix + os.environ.get("LD_LIBRARY_PATH", "")
+    env = {key: value for key, value in IMPORT_DEFAULTS.items() if key not in os.environ}
+    if "TORCHINDUCTOR_CACHE_DIR" not in os.environ:
+        user = getpass.getuser()
+        if not user or not all(c.isalnum() or c in ".-_" for c in user):
+            raise ValueError("unsupported cache directory")
+        env["TORCHINDUCTOR_CACHE_DIR"] = str(Path(tempfile.gettempdir()) / f"torchinductor_{user}")
+    env["LD_LIBRARY_PATH"] = library
+    # Each new interpreter imports cv2 once before spawning its children.
+    children = {}
+    for rank in RANKS:
+        module, target = TARGETS[rank][0]
+        children[rank] = {"module": module, "target": target, "check_runtime": True,
+                          "env": {"LD_LIBRARY_PATH": prefix + library}}
+    module, target = TARGETS[CORE][1]  # Ascend wraps EngineCore even with DyntraLB disabled.
+    return {CORE: {"module": module, "target": target, "check_runtime": True,
+                   "env": env, "children": children}}
+
+
+def quick_context(folder, arm):
     import worker
 
     plan = json.loads((folder / "plan.json").read_text())
@@ -102,26 +155,11 @@ def quick_context(folder, arm, scratch):
             or sys.version_info[:2] != (3, 12)):
         print("RSI spawn fallback EngineCore unsupported runtime", flush=True)
         return prepared({})
-    if arm == "R0":
-        return record(scratch, strict=False)
     try:
-        if (scratch / "disabled").exists():
-            raise ValueError("incomplete recording")
-        return prepared(specs(scratch))
-    except (OSError, ValueError):
-        print("RSI spawn fallback EngineCore recording unavailable", flush=True)
+        return prepared(quick_specs())
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        print("RSI spawn fallback EngineCore launch settings unavailable", flush=True)
         return prepared({})
-
-
-if __name__ == "__mp_main__" and current_process().name == CORE:
-    # CPython runs this after preparing sys.argv, before loading the
-    # target module. Measure the core -> worker delta independently.
-    observer = ExitStack()
-    if sys.argv[-1] == "record":
-        observer.enter_context(record(Path(sys.argv[1])))
-    elif len(sys.argv) == 5 and sys.argv[2:4] == ["R0", "quick"]:
-        observer.enter_context(record(Path(sys.argv[4]), strict=False))
-    atexit.register(observer.close)
 
 
 if __name__ == "__main__":
@@ -129,7 +167,7 @@ if __name__ == "__main__":
 
     folder, arm, mode = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     if mode == "quick":
-        launch_context = quick_context(folder, arm, Path(sys.argv[4]))
+        launch_context = quick_context(folder, arm)
     elif mode == "record":
         launch_context = record(folder)
     elif mode in ("early", "serial"):
