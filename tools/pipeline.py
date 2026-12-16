@@ -1,6 +1,7 @@
 """Local development pipeline. Screening never produces a submission or a formal verdict."""
 import argparse
 from contextlib import contextmanager
+import fcntl
 import hashlib
 from pathlib import Path
 import tempfile
@@ -168,14 +169,68 @@ def measure_batch(folder, batch, groups):
                 pair_wall_s=wall, total_wall_s=occupied, total_card_minutes=occupied / 30)
 
 
+@contextmanager
+def _attempt_lock(root):
+    # Serialize registration and final publication, never the NPU work or evidence replay.
+    with (root / ".attempts.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _attempts(root):
+    path = root / "attempts.json"
+    if path.is_symlink():
+        raise ValueError("预筛登记文件不能是符号链接")
+    if not path.exists():
+        return []
+    index = lab.read(path)
+    records = index.get("attempts") if isinstance(index, dict) else None
+    if not isinstance(records, list) or index.get("sha256") != hub.canonical_sha256(records):
+        raise ValueError("预筛登记校验失败，无法确认最新批次")
+    return records
+
+
+def _register_attempt(root, runs):
+    # Record the start before any preflight that can fail. Finishing an earlier
+    # screen must never make it current again.
+    with _attempt_lock(root):
+        records = _attempts(root)
+        folder = Path(tempfile.mkdtemp(prefix="trial-", dir=root)).resolve()
+        records.append({"trial": folder.name, "runs": runs})
+        hub._write_atomic(root / "attempts.json", {"attempts": records, "sha256": hub.canonical_sha256(records)})
+        return folder, len(records)
+
+
+def _latest_attempt(root, name):
+    records = _attempts(root)
+    for i in range(len(records) - 1, -1, -1):
+        record = records[i]
+        if name in record["runs"]:
+            return root / node.sanitize_id(record["trial"], "trial"), i + 1
+    raise ValueError("未找到该实验的预筛登记，请重新预筛或用 --trial 查看历史批次")
+
+
+@contextmanager
+def publishing_handoff(name, quick):
+    root = lab.RUNS / ".pipeline"
+    with _attempt_lock(root):
+        folder, sequence = _latest_attempt(root, name)
+        if (folder.name != quick["trial"] or sequence != quick["attempt"]
+                or digest(folder / "manifest.json") != quick["manifest_sha256"]):
+            raise ValueError("最新预筛已变化，请重新核对后提交")
+        yield
+
+
 def screen(batch):
     root = lab.RUNS / ".pipeline"
     root.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix="trial-", dir=root)).resolve()
-    print(folder, flush=True)
     entries = batch["candidates"]
+    names = [e["run"] for e in entries]
+    folder, sequence = _register_attempt(root, names)
+    batch = dict(batch, attempt=sequence)
+    print(folder, flush=True)
     with lab.record_failure(folder, "pipeline-screen"):
-        save(folder / "runs.json", [e["run"] for e in entries])
+        save(folder / "runs.json", names)
         groups = [prepare_local(folder / f"candidate-{i}", entry, batch, folder.name)
                   for i, entry in enumerate(entries)]
         if len({(g.plan["flag"], g.plan["patch_sha256"]) for g in groups}) != len(groups):
@@ -277,11 +332,7 @@ def load_trial(name, trial=None):
     if trial:
         folder = root / node.sanitize_id(trial, "trial")
     else:
-        attempts = (p for p in root.glob("trial-*/runs.json") if name in lab.read(p))
-        last = max(attempts, key=lambda p: p.stat().st_mtime_ns, default=None)
-        if last is None:
-            raise ValueError("未找到该实验的预筛记录")
-        folder = last.parent
+        folder, sequence = _latest_attempt(root, name)
     if folder.is_symlink() or not folder.name.startswith("trial-") or not (folder / "manifest.json").is_file():
         raise ValueError(f"预筛未完成，请检查 {folder}")
     files = evidence_files(folder)
@@ -291,8 +342,10 @@ def load_trial(name, trial=None):
     result = recompute(folder)
     if result != lab.read(folder / "report.json"):
         raise ValueError("预筛报告复算不一致")
-    entries = lab.read(folder / "pipeline.json")["candidates"]
-    for i, entry in enumerate(entries):
+    batch = lab.read(folder / "pipeline.json")
+    if not trial and batch.get("attempt") != sequence:
+        raise ValueError("预筛批次与登记顺序不一致")
+    for i, entry in enumerate(batch["candidates"]):
         if entry["run"] == name:
             dest = folder / f"candidate-{i}"
             plan = lab.read(dest / "plan.json")
@@ -370,7 +423,8 @@ def handoff(name):
             or hub.workload_sha256(result["workloads"][index]) != hub.workload_sha256(plan)):
         raise ValueError("预筛与提交的原始负载不一致")
     return patch, dict(
-        trial=result["trial"], manifest_sha256=digest(dest.parent / "manifest.json"),
+        trial=result["trial"], attempt=lab.read(dest.parent / "pipeline.json")["attempt"],
+        manifest_sha256=digest(dest.parent / "manifest.json"),
         candidate_sha256=hub.canonical_sha256(binding), fast_start=result["fast_start"],
         primary=plan["primary"], gain_vs_R0=source["gain_vs_R0"], noise_floor=source["noise_floor"],
         cases=len(row["cases"]), acceptance_passed=None,

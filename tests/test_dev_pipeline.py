@@ -1,6 +1,7 @@
 """Run the development pipeline offline, including the real JSONL and verdict readers."""
 
 import json
+import os
 from contextlib import nullcontext
 from pathlib import Path
 import tempfile
@@ -211,19 +212,122 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(quick["manifest_sha256"], digest(folder / "manifest.json"))
         self.assertAlmostEqual(quick["gain_vs_R0"], .10)
         self.assertIsNone(quick["acceptance_passed"])
-        self.assertIn("Quick", (path.parent / "REPORT.md").read_text())
+        markdown = (path.parent / "REPORT.md").read_text()
+        self.assertIn("Quick 预筛", markdown)
+        self.assertIn("Dev Verdict | `quick_screen", markdown)
+        self.assertNotIn("未本地计时", markdown)
         lab.report_mod.verify_report("sample")
+        listed, = lab.report_mod.list_reports(verdict="quick_screen")
+        self.assertEqual(listed["submission_id"], "sample")
+        self.assertEqual(hub.compare_task("test")["leaderboard"][0]["dev_verdict"], "quick_screen")
         self.assertEqual(pipeline.report("two")["handoff"]["submissions"], ["sample"])
         self.assertNotIn("handoff", pipeline.report("one"))
         self.assertEqual(hub.evaluate_submission(sub, [], task)["stage"], "verify")
         pending, = hub.board()["mode_c_verification_queue"]
         self.assertEqual(pending["screening"]["verdict"], "quick_screen")
+        self.assertEqual(pending["dev_verdict"], "quick_screen")
         preflight = lab._preflight_verification("sample", agent="other")
         self.assertEqual(preflight[4]["blocks"], 3)
         quick["gain_vs_R0"] = 1
         (path.parent / "submission.json").write_text(json.dumps(sub))
         with self.assertRaisesRegex(ValueError, "绑定"):
             hub.load_submission("sample")
+
+    def test_board_quarantines_invalid_screens_before_first_verification(self):
+        self.create()
+        hub.create_task("test", title="quick", phase="decode")
+        hub.claim_task("test", author=node.identity(self.cfg))
+        pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        with pipeline.workspace("one"):
+            lab.submit_run("one", task_id="test", submission_id="one", from_quick=True)
+        sub, patch_path = hub.load_submission("one")
+        path = patch_path.parent / "submission.json"
+        data = sub["evidence_digests"]
+        quick = data["quick_screening"]
+        incomplete = {k: v for k, v in quick.items() if k != "gain_vs_R0"}
+        for broken, rebind in ((dict(quick, gain_vs_R0=.99), False), (incomplete, False),
+                               (incomplete, True), (dict(quick, primary="ttft_s"), True),
+                               (dict(quick, candidate_sha256="0" * 64), True)):
+            with self.subTest(broken=broken, rebind=rebind):
+                data["quick_screening"] = broken
+                if rebind:
+                    sub["binding_sha256"] = hub.submission_binding_sha256(sub)
+                path.write_text(json.dumps(sub))
+                with self.assertRaises(ValueError):
+                    hub.load_submission("one")
+                for leases in ({}, {"one": {"submission_id": "one"}}):
+                    with patch.object(hub, "active_verifications", return_value=leases):
+                        board = hub.board()
+                    self.assertFalse(board["mode_c_verification_queue"])
+                    action, = board["submission_actions"]
+                    self.assertEqual(action["stage"], "inspect")
+                    self.assertIsNone(action["screening"])
+                    self.assertEqual(board["tasks"][0]["stage"], "inspect")
+
+    def test_plain_patch_handoff_keeps_unmeasured_label(self):
+        self.create()
+        hub.create_task("test", title="code only", phase="decode")
+        hub.claim_task("test", author=node.identity(self.cfg))
+        original = self.git
+        with (pipeline.workspace("one"),
+              patch.object(lab, "git", side_effect=lambda eng, *args:
+                           b"" if "ls-files" in args else original(eng, *args))):
+            lab.submit_run("one", task_id="test", submission_id="one", pre_verify=True)
+        _, path = hub.load_submission("one")
+        self.assertIn("pre_verify (未本地计时)", (path.parent / "REPORT.md").read_text())
+        self.assertEqual(lab.report_mod.list_reports()[0]["dev_verdict"], "pre_verify")
+        self.assertIsNone(hub.board()["mode_c_verification_queue"][0]["screening"])
+
+    def test_newer_token_mismatch_blocks_handoff_even_if_old_files_are_newer(self):
+        self.create()
+        self.create("two", batch=8)
+        first = pipeline.screen(pipeline.plan_batch(["one", "two"], limit=1))
+        self.mismatch = True
+        second = pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        # Restoring or copying the older evidence can change mtime without changing any digest.
+        stamp = (second / "runs.json").stat().st_mtime_ns + 10_000_000_000
+        os.utime(first / "runs.json", ns=(stamp, stamp))
+        self.assertEqual(pipeline.report("one")["trial"], second.name)
+        self.assertEqual(pipeline.report("one", first.name)["trial"], first.name)
+        with pipeline.workspace("one"), self.assertRaisesRegex(ValueError, "不可比"):
+            pipeline.handoff("one")
+        with pipeline.workspace("two"):
+            _, quick = pipeline.handoff("two")
+            self.assertEqual(quick["trial"], first.name)
+        (second / "runs.json").unlink()
+        with self.assertRaisesRegex(ValueError, "证据已变化"):
+            pipeline.handoff("one")
+
+    def test_missing_attempt_order_requires_explicit_history_or_a_new_screen(self):
+        self.create()
+        trial = pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        index = trial.parent / "attempts.json"
+        registry = lab.read(index)
+        registry["attempts"].pop()
+        index.write_text(json.dumps(registry))
+        with self.assertRaisesRegex(ValueError, "预筛登记校验失败"):
+            pipeline.handoff("one")
+        index.unlink()
+        with self.assertRaisesRegex(ValueError, "预筛登记"):
+            pipeline.handoff("one")
+        self.assertEqual(pipeline.report("one", trial.name)["trial"], trial.name)
+
+    def test_submission_rechecks_latest_attempt_after_replay(self):
+        self.create()
+        hub.create_task("test", title="quick", phase="decode")
+        hub.claim_task("test", author=node.identity(self.cfg))
+        pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        original = pipeline.handoff
+
+        def start_new_screen(name):
+            ready = original(name)
+            pipeline._register_attempt(self.root / ".pipeline", [name])
+            return ready
+
+        with (pipeline.workspace("one"), patch.object(pipeline, "handoff", side_effect=start_new_screen),
+              self.assertRaisesRegex(ValueError, "最新预筛已变化")):
+            lab.submit_run("one", task_id="test", submission_id="stale", from_quick=True)
+        self.assertFalse((hub.HUB / "submissions/stale").exists())
 
     def test_two_quick_starts_then_twelve_fresh_independent_arms(self):
         self.create()
@@ -368,7 +472,7 @@ class Pipeline(unittest.TestCase):
             pipeline.screen(pipeline.plan_batch(["one"], limit=1))
         self.assertFalse(self.calls)
         self.assertFalse(lab.progress.measurement_started(run))
-        trial, = (self.root / ".pipeline").iterdir()
+        trial, = (self.root / ".pipeline").glob("trial-*")
         self.assertTrue((trial / "candidate-0/replay/cost.json").is_file())
         self.assertTrue((trial / "failures.jsonl").is_file())
 

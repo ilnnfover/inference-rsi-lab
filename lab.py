@@ -1253,12 +1253,14 @@ def submit_run(
     )
     sid = submission_id or f"{author['node_id']}-{run_name}"
     quick_screening = None
+    publication = nullcontext()
     if from_quick:
         from tools import pipeline
 
         if pre_verify or active_engine != ENGINE:
             raise ValueError("轻量提交需使用原实验工作区，且不可同时指定 --pre-verify")
         patch_bytes, quick_screening = pipeline.handoff(run_name)
+        publication = pipeline.publishing_handoff(run_name, quick_screening)
     elif pre_verify:
         flag = change["flag"]
         if flag.startswith("qwen35_"):
@@ -1276,22 +1278,23 @@ def submit_run(
             )
         patch_bytes = (run / "candidate.patch").read_bytes()
 
-    record = hub.publish_submission(
-        run,
-        submission_id=sid,
-        task_id=task_id,
-        approach=approach,
-        patch_bytes=patch_bytes,
-        claim_id=claim_id,
-        author=author,
-        contributors=contributors,
-        engine_commit=plan.get("environment", {}).get("commit"),
-        host_commit=plan.get("environment", {}).get("host_commit"),
-        pre_verify=pre_verify or from_quick,
-        quick_screening=quick_screening,
-        validate_run_fn=validate_result,
-        hub_root=hub_root,
-    )
+    with publication:
+        record = hub.publish_submission(
+            run,
+            submission_id=sid,
+            task_id=task_id,
+            approach=approach,
+            patch_bytes=patch_bytes,
+            claim_id=claim_id,
+            author=author,
+            contributors=contributors,
+            engine_commit=plan.get("environment", {}).get("commit"),
+            host_commit=plan.get("environment", {}).get("host_commit"),
+            pre_verify=pre_verify or from_quick,
+            quick_screening=quick_screening,
+            validate_run_fn=validate_result,
+            hub_root=hub_root,
+        )
     # Auto-load optional run-local research_notes.json if caller did not supply fields
     merged_failed = list(failed_attempts or [])
     if (run / "research_notes.json").is_file():
