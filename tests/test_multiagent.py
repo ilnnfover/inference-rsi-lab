@@ -19,6 +19,10 @@ from evidence import candidate, digest, save, schedule
 from tools import quick_submissions, startup, startup_probe
 
 
+GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 16],
+             max_cudagraph_capture_size=16)
+
+
 def _init_git_repo(path, files):
     path.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
@@ -241,6 +245,7 @@ class MultiAgentSystem(unittest.TestCase):
 
     @staticmethod
     def _simulate(run, arm, plan, **kwargs):
+        save(run / f"{arm}.graph.json", GRAPH)
         _write_arm(run / f"{arm}.jsonl", tpot=0.9 if candidate(arm) else 1.0, n=plan["rounds"])
 
     def test_post_measurement_profiles_bound_to_formal_run(self):
@@ -279,6 +284,7 @@ class MultiAgentSystem(unittest.TestCase):
             self.assertEqual(q["baseline"], arms[path.name])
             calls.append(q["activation_arm"])
             lab.save(path / "profile.settings.json", q["baseline"])
+            lab.save(path / "profile.graph.json", GRAPH)
             _write_arm(path / "profile-rounds.jsonl", n=1)
             (path / "raw").mkdir()
             for i in range(2):
@@ -299,6 +305,27 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(lab.read(root / "captured.json"), {k: lab.digest(root / k / "inputs.json") for k in calls})
         self.assertEqual(l4_capture.bound_result(run), (plan, rec, result))
         self.assertFalse((run / "attribution.json").exists())
+
+    def test_l4_graph_must_match_manifest_bound_reference(self):
+        from tools import l4_capture
+
+        ref = self.runs / "R0.graph.json"
+        save(ref, GRAPH)
+        save(self.runs / "manifest.json", {ref.name: digest(ref)})
+        for arm in ("B0", "B1"):
+            path = self.runs / arm
+            path.mkdir()
+            with self.assertRaisesRegex(ValueError, "图配置"):
+                l4_capture.check_graph(self.runs, path)
+            graph = path / "profile.graph.json"
+            save(graph, dict(GRAPH, cudagraph_capture_sizes=[1, 2, 8, 16]))
+            with self.assertRaisesRegex(ValueError, "图配置"):
+                l4_capture.check_graph(self.runs, path)
+            shutil.copyfile(ref, graph)
+            l4_capture.check_graph(self.runs, path)
+        ref.write_text(json.dumps(GRAPH))
+        with self.assertRaisesRegex(ValueError, "图配置"):
+            l4_capture.check_graph(self.runs, path)
 
     def test_profile_round_and_gdn_recipe_fail_closed(self):
         from tools import gdn_prefill_l4 as gdn
@@ -633,6 +660,7 @@ class MultiAgentSystem(unittest.TestCase):
 
         def execute(run, arm, plan, *, source, engine):
             name = run.name
+            save(run / f"{arm}.graph.json", GRAPH)
             self.assertEqual(source is not None, arm in ("R0", "R1"))
             self.assertEqual(plan["engine"].get("language_model_only", False), name != "default")
             self.assertEqual(plan["engine"]["safetensors_load_strategy"], "lazy")
@@ -667,6 +695,8 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertTrue(lab.read(folder / "text_check.json")["tokens_match"])
         summary = lab.read(folder / "quick.json")
         self.assertEqual(summary["engine_starts"], 5)
+        self.assertEqual(len(summary["graph_sha256"]), 4)
+        lab.validate_files(folder, summary["graph_sha256"])
         a, b, c = summary["workloads"]
         self.assertEqual(a["next"], "unstable_reference")
         self.assertIsNone(a["gain_vs_R0"])
@@ -692,6 +722,7 @@ class MultiAgentSystem(unittest.TestCase):
 
         def execute(run, arm, plan, **kwargs):
             seed = run / "R0.modelinfo.json"
+            save(run / f"{arm}.graph.json", GRAPH)
             calls.append((run.name, arm))
             self.assertEqual(plan["reuse_model_info"], run.name != "default")
             if arm == "R0":
@@ -951,6 +982,7 @@ class MultiAgentSystem(unittest.TestCase):
 
         def execute(run, arm, plan, **kwargs):
             self.assertTrue(plan["engine"]["language_model_only"])
+            save(run / f"{arm}.graph.json", GRAPH)
             calls.append((run.name, arm, plan["quick_compile_cache"]))
             _write_arm(run / "0" / f"{arm}.jsonl", tokens=(2, 1) if mismatch and run.name == "default" else (1, 2))
             save(run / f"{arm}.command.json", {"exit_code": 0, "process_s": 210})
@@ -994,6 +1026,7 @@ class MultiAgentSystem(unittest.TestCase):
 
         def execute(run, arm, plan, **kwargs):
             calls.append(arm)
+            save(run / f"{arm}.graph.json", GRAPH)
             _write_arm(run / "0" / f"{arm}.jsonl", tokens=(1, 3) if run.name == "default" else (1, 2))
             save(run / f"{arm}.command.json", {"process_s": 200})
             save(run / f"{arm}.timing.json", {"engine_init_s": 150})
@@ -1012,6 +1045,8 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(node.inspect_locks(self.locks), {})
 
     def test_quick_requires_same_completed_prefix_for_gain(self):
+        for name in ("R0", "R1", "00-0-B1"):
+            save(self.runs / f"{name}.graph.json", GRAPH)
         wl = {"phase": "decode", "primary": "tpot_s", "batch": 1, "input_len": 32, "output_len": 2,
               "decode_steps": 1, "rounds": 3, "noise_floor": 0.01, "blocks": 2, "submission_id": "m"}
         workloads = [dict(wl, input_len=n) for n in (32, 64, 96)]
@@ -1041,6 +1076,8 @@ class MultiAgentSystem(unittest.TestCase):
             _write_arm(path)
 
     def test_shared_quick_suppresses_drift_and_rejects_different_inputs(self):
+        for name in ("R0", "R1", "00-0-B1"):
+            save(self.runs / f"{name}.graph.json", GRAPH)
         wl = {"phase": "decode", "primary": "tpot_s", "batch": 1, "input_len": 32, "output_len": 2,
               "decode_steps": 1, "rounds": 3, "noise_floor": 0.01, "blocks": 2, "submission_id": "m"}
         plan = {"screen_workloads": [wl]}

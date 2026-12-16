@@ -273,6 +273,7 @@ python -m tools.quick_submissions --devices 0,1 --shared-baseline --check-text-o
 - 默认保持原引擎配置。`--text-only` 仅对 Quick 的 token ID 输入启用 `language_model_only=True`，两侧使用相同设置。禁用多模态输入会改变引擎配置和内存布局，结果仅适用于本次文本预筛。不要用于含图片或视频的请求。
 - 新环境或新模型可先用 `--check-text-only`。它先额外启动一次默认配置的干净引擎，再启动纯文本 R0。两者使用相同负载和提示，逐请求比对 token，发现分歧即停止，不启动候选。结果见 `text_check.json`。这是一次按固定顺序执行的启动对照，可能受文件缓存和系统负载影响。后续同环境可单用 `--text-only` 省去这次对照。
 - 共享批次写到 `runs/.quick/shared/trial-*/`。在 `batch.json` 查看组顺序，在 `candidate-*/plan.json` 查看提交和负载。每组按 SHA256 取得对应的 R0 副本。首尾基线的输入必须一致。逐请求 token 不同，或主指标的逐轮 R1/R0 比值中位数与 1 的差值绝对值超过该负载的 `noise_floor` 时，该负载标为 `unstable_reference`，增益留空。候选的 token 分歧也单独保留。其余结果仍只作初筛，正式复验必须重新独立运行。
+- 共享预筛和 `tools.quick_value` 复算逐组比对基线 R0、R1 与候选 B1 实际解析的图模式、档位和上限。图配置不同或旧记录缺少配置时，`graph_matched=false`，保留 token 比对，增益留空。没有基线漂移或 token 分歧时标为 `incomparable_graph`。新批次在 `quick.json` 保存 `graph_sha256`，复算时拒绝已改写的图配置。
 - 比较耗时要求当前负载和所有前置负载顺序一致，且前置负载均跑满计划轮数。否则 `order_matched=false`，保留 token 比对并将增益留空。如果没有基线漂移或 token 分歧，`next` 标为 `incomparable_order`。例如上例的 BF16 NZ 只测 Decode，而基线先测 Prefill 再测 Decode。要查看该项增益，可将它与其他只测 Decode 的补丁分批运行，或单独预筛。
 - 把批次目录传给 `python -m tools.startup <目录>` 可按启动顺序查看成本。共享模式下 `quick.json` 的 `pair_wall_s` 覆盖首个预筛基线 R0 到末尾 R1 的测量与校验，`total_wall_s` 和 `total_card_minutes` 还计入可选的默认配置对照。启动数 `engine_starts` 包含额外对照。默认情况下，`estimated_avoided_init_s` 用两次干净基线的平均初始化耗时乘以 G−2，仅在全部进程完整时估算。它不包含纯文本设置带来的变化，也不代表实测墙钟差。
 
@@ -455,7 +456,7 @@ python -m tools.gdn_prefill_l4 <复验编号>
 python -m tools.gdn_prefill_l4 <复验编号> --write
 ```
 
-采集复用正式计划、设备、模型、工作区、补丁与两臂开关。在实验锁内分别运行开启 Profiler 的 B0 和 B1，对齐 R0 首轮输入和输出，导出至本机 `runs/.l4/<复验编号>/`。不追加计时样本，不推送原始记录。发现工作区变化、已知反例、输出差异或锚点不完整时停止并保留现场。目录已有内容时拒绝覆盖。先排查失败原因，保留原件后再另行安排复测。
+采集复用正式计划、设备、模型、工作区、补丁与两臂开关。在实验锁内分别运行开启 Profiler 的 B0 和 B1，对齐 R0 首轮输入和输出，导出至本机 `runs/.l4/<复验编号>/`。两臂的 `profile.graph.json` 必须与正式复验清单绑定的 `R0.graph.json` 一致，缺失或不一致时停止。不追加计时样本，不推送原始记录。发现工作区变化、已知反例、输出差异或锚点不完整时停止并保留现场。目录已有内容时拒绝覆盖。先排查失败原因，保留原件后再另行安排复测。
 
 GDN 示例限 CANN 9.1.0、Qwen3.5-35B-A3B、TP2 BF16、无前缀缓存、32 个 1024 输入请求各生成一个 token、两组 ABBA 每臂七轮。逐卡核对四个 8192-token 首块、每步三十层线性注意力、1155 槽缓存和完整核序列。按流、任务、起始时间交叉核验设备事件，逐层检查预处理、状态写回、输出归一化和原分支。只在完整匹配时生成摘要，形状或编译产物变化时先审查适用范围。其他算子可复用采集命令，需要单独定义判据。
 

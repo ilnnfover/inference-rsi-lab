@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import lab
+from evidence import matching_graphs
 
 
 def group_key(sub):
@@ -152,6 +153,9 @@ def results(folder, plan, references=None):
         stable = True
         if references is not None:
             ref = references[lab.hub.workload_sha256(wl)]
+            row["graph_matched"] = matching_graphs(
+                ref.parent / "R0.graph.json", ref.parent / "R1.graph.json", folder / "00-0-B1.graph.json"
+            )
             reference_index = int(ref.name)
             matched = matched and index == reference_index
             drift = compare_files(ref / "R0.jsonl", ref / "R1.jsonl", wl)
@@ -166,6 +170,8 @@ def results(folder, plan, references=None):
             row["next"] = "unstable_reference"
         elif pair["mismatches"]:
             row["next"] = "inspect_tokens"
+        elif references is not None and not row["graph_matched"]:
+            row["next"] = "incomparable_graph"
         elif not matched:
             row["next"] = "incomparable_order"
         else:
@@ -207,6 +213,9 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None):
                         engine=groups[0].engine if is_ref else trial.engine)
         trial.check()
         lab.validate_files(folder, frozen)
+        if shared and trial is not control:
+            graph = trial.folder / f"{arm}.graph.json"
+            frozen[graph.relative_to(folder).as_posix()] = lab.digest(graph)
         if pair is not None:
             receipt = trial.folder / f"{arm}.preparation.json"
             frozen[receipt.relative_to(folder).as_posix()] = lab.digest(receipt)
@@ -251,9 +260,11 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None):
         launch(group, "00-0-B1")
     if shared:
         launch(baseline, "R1")
+        lab.validate_files(folder, frozen)
     wall = time.monotonic() - started
     rows = [row for group in groups for row in results(group.folder, group.plan, refs)]
-    return rows, wall
+    graphs = {name: sha for name, sha in frozen.items() if name.endswith(".graph.json")}
+    return rows, wall, graphs
 
 
 def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reuse_model_info=False,
@@ -340,7 +351,7 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         with lab.node.acquire_devices(device_ids, owner, cfg["locks_dir"]):
             start = time.monotonic()
             with pair if pair is not None else nullcontext():
-                rows, wall = measure(folder, groups, baseline, control, clean, shared, pair)
+                rows, wall, graphs = measure(folder, groups, baseline, control, clean, shared, pair)
             occupied = time.monotonic() - start
     summary = {
         "scope": "quick_screen", "acceptance_passed": None, "workloads": rows,
@@ -350,6 +361,8 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         "pair_wall_s": wall, "pair_card_minutes": wall / 30, "total_wall_s": occupied,
         "total_card_minutes": occupied / 30,
     }
+    if shared:
+        summary["graph_sha256"] = graphs
     if reuse_model_info:
         summary["model_info_eligible"] = [g.folder.name for g in groups if g.plan["reuse_model_info"]]
     if compile_cache:

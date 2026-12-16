@@ -9,6 +9,10 @@ import lab
 from tools import quick_value as value
 
 
+GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 16],
+             max_cudagraph_capture_size=16)
+
+
 def write(path, data):
     path.write_text(json.dumps(data))
 
@@ -64,12 +68,48 @@ class BatchTests(unittest.TestCase):
             arm(path / "0/R0.jsonl", 1)
         arm(baseline / "0/R1.jsonl", 1)
         arm(candidate / "0/00-0-B1.jsonl", 1.05)
+        write(baseline / "R0.graph.json", GRAPH)
+        write(baseline / "R1.graph.json", GRAPH)
+        write(candidate / "00-0-B1.graph.json", GRAPH)
         write(self.root / "batch.json", {"reference": "baseline", "text_check": True, "groups": ["candidate-00"],
                                        "order": ["R0", "candidate-00", "R1"]})
         # The old summary claims a speedup. Only the raw arm files are authoritative.
         write(self.root / "quick.json", dict(self.summary, engine_starts=4, shared_baseline=True,
               total_card_minutes=6, total_wall_s=180, workloads=[{"submission_id": "s", "gain_vs_R0": .5}]))
         return baseline, candidate
+
+    def test_shared_graph_mismatch_never_earns_gain_or_deferral(self):
+        baseline, candidate = self.shared()
+        arm(candidate / "0/00-0-B1.jsonl", .95)
+        self.assertAlmostEqual(value.load_batch(self.root)["rows"][0]["gain"], .05)
+        graph = candidate / "00-0-B1.graph.json"
+        for change in (dict(cudagraph_mode="NONE"), dict(cudagraph_capture_sizes=[1, 2, 8, 16]),
+                       dict(max_cudagraph_capture_size=32)):
+            write(graph, dict(GRAPH, **change))
+            row = value.load_batch(self.root)["rows"][0]
+            self.assertEqual(row["next"], "incomparable_graph")
+            self.assertIsNone(row["gain"])
+        write(graph, GRAPH)
+        arm(candidate / "0/00-0-B1.jsonl", 1.05)
+        (baseline / "R1.graph.json").unlink()
+        report = value.analyze([self.root])
+        self.assertIsNone(report["batches"][0]["rows"][0]["gain"])
+        for policy in report["scenarios"].values():
+            self.assertEqual(policy["potentially_avoided"], 0)
+
+    def test_shared_graph_digests_are_checked_before_replay(self):
+        _, candidate = self.shared()
+        summary = lab.read(self.root / "quick.json")
+        hashes = {p.relative_to(self.root).as_posix(): lab.digest(p) for p in self.root.glob("*/*.graph.json")}
+        write(self.root / "quick.json", dict(summary, graph_sha256=hashes))
+        self.assertIsNotNone(value.load_batch(self.root)["rows"][0]["gain"])
+        write(candidate / "00-0-B1.graph.json", dict(GRAPH, cudagraph_mode="NONE"))
+        with self.assertRaisesRegex(ValueError, "证据已变化"):
+            value.load_batch(self.root)
+        hashes.pop("candidate-00/00-0-B1.graph.json")
+        write(self.root / "quick.json", dict(summary, graph_sha256=hashes))
+        with self.assertRaisesRegex(ValueError, "图配置摘要不完整"):
+            value.load_batch(self.root)
 
     def test_compare_finished_iterations_and_reject_changed_inputs(self):
         self.launch(".", ["R0", "00-0-B1"], screen_workloads=[dict(self.wl, submission_id="s")],

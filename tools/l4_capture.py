@@ -21,6 +21,8 @@ def bound_result(run):
     rec = read(hub.HUB / "verifications" / f"{sid}__{run.name}.json")
     hub.validate_verification_record(rec, sub)
     result = lab.validate_result(run)
+    if "R0.graph.json" not in read(run / "manifest.json") or not evidence.matching_graphs(run / "R0.graph.json"):
+        raise ValueError("正式复验缺少已绑定的 R0 图配置")
     if not (
         rec["run_id"] == rec["verify_id"] == run.name
         and rec["independent"] is True
@@ -82,6 +84,13 @@ def check_round(ref, trial, plan):
         raise ValueError("归因采集与 R0 首轮输入、请求数或输出不一致")
 
 
+def check_graph(run, path):
+    reference = run / "R0.graph.json"
+    if (not evidence.matching_graphs(reference, path / "profile.graph.json")
+            or read(run / "manifest.json").get(reference.name) != digest(reference)):
+        raise ValueError(f"{path.name} 归因采集缺少图配置或与正式 R0 的图配置不一致")
+
+
 def capture(run):
     plan, rec, _ = bound_result(run)
     if plan["node"] != node.identity(lab.NODE_CFG) or rec["attribution_verdict"] is not None:
@@ -110,6 +119,7 @@ def capture(run):
             check_source(run, plan, rec, engine)
             if read(path / "profile.settings.json") != arms[arm]:
                 raise ValueError("采集开关不匹配")
+            check_graph(run, path)
             check_round(ref, read(path / "profile-rounds.jsonl"), q)
             anchors = {str(i): read(path / "raw" / f"anchors-{i}.json") for i in range(2)}
             alignment.validate_capture(q, anchors)
@@ -129,6 +139,7 @@ def capture(run):
         aligned = read(path / "alignment.json")
         if aligned["excluded"] or any(aligned["unmatched"].values()):
             raise ValueError("存在未映射的逻辑步")
+        check_graph(run, path)
         save(path / "inputs.json", evidence.evidence_files(path))
     if bound_result(run)[:2] != (plan, rec):
         raise ValueError("采集期间原始正式复验已改变")
