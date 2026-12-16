@@ -12,6 +12,7 @@ from pathlib import Path
 
 import lab
 from evidence import matching_graphs
+from tools import quick_graphs
 
 
 def group_key(sub):
@@ -66,6 +67,8 @@ class ArmSet:
         return self.plan["screen_workloads"]
 
     def check(self):
+        if "compact_graphs" in self.plan:
+            lab.validate_files(Path(__file__).parent, self.plan["compact_graphs"])
         if (
             lab.snapshot(self.plan, engine=self.engine) != self.plan["environment"]
             or lab.digest(Path(__file__)) != self.plan["screen_script_sha256"]
@@ -214,7 +217,9 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None):
                         engine=groups[0].engine if is_ref else trial.engine)
         trial.check()
         lab.validate_files(folder, frozen)
-        if (shared or trial.plan.get("pipeline")) and trial is not control:
+        if "compact_graphs" in trial.plan:
+            quick_graphs.check_resolved(trial.plan["engine"], lab.read(trial.folder / f"{arm}.graph.json"))
+        if (shared or trial.plan.get("pipeline") or "compact_graphs" in trial.plan) and trial is not control:
             graph = trial.folder / f"{arm}.graph.json"
             frozen[graph.relative_to(folder).as_posix()] = lab.digest(graph)
         if pair is not None:
@@ -269,8 +274,10 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None):
 
 
 def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reuse_model_info=False,
-           compile_cache=None, lazy_weights=False, fast_start=False, tp2_reference=None):
+           compile_cache=None, lazy_weights=False, fast_start=False, tp2_reference=None, compact_graphs=False):
     started = time.monotonic()
+    if compact_graphs and (not fast_start or tp2_reference is not None):
+        raise ValueError("--compact-graphs 仅用于 --fast-start，不能与 --tp2-reference 组合")
     if tp2_reference is not None and (shared or not fast_start):
         raise ValueError("--tp2-reference 仅用于单补丁 --fast-start")
     if fast_start:
@@ -304,6 +311,11 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         "screen_script_sha256": lab.digest(Path(__file__)),
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
     }
+    if compact_graphs:
+        workloads = [s["workload"] for subs, _ in batches for s in subs]
+        common["engine"] = quick_graphs.compact_engine(common["engine"], workloads)
+        common["compact_graphs"] = {name: lab.digest(Path(__file__).with_name(name))
+                                    for name in ("quick_graphs.py", "quick_graph_worker.py")}
     if reuse_model_info:
         common["reuse_model_info"] = True
     if compile_cache:
@@ -362,8 +374,10 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         "pair_wall_s": wall, "pair_card_minutes": wall / 30, "total_wall_s": occupied,
         "total_card_minutes": occupied / 30,
     }
-    if shared:
+    if shared or compact_graphs:
         summary["graph_sha256"] = graphs
+    if compact_graphs:
+        summary["compact_graphs"] = common["engine"]["compilation_config"]["cudagraph_capture_sizes"]
     if reuse_model_info:
         summary["model_info_eligible"] = [g.folder.name for g in groups if g.plan["reuse_model_info"]]
     if compile_cache:
@@ -392,6 +406,8 @@ if __name__ == "__main__":
     parser.add_argument("--shared-baseline", action="store_true", help="share clean R0/R1 across patch groups")
     parser.add_argument("--fast-start", action="store_true",
                         help="warm text-only Quick: lazy weights, eligible model info reuse, AOT without disk cache")
+    parser.add_argument("--compact-graphs", action="store_true",
+                        help="capture fewer graph sizes for fixed text --fast-start workloads")
     parser.add_argument("--tp2-reference", type=Path, help="local tp2-native trial for a reviewed --fast-start pair")
     parser.add_argument("--reuse-model-info", action="store_true", help="seed eligible engines with clean R0 model info")
     parser.add_argument("--lazy-weights", action="store_true", help="skip automatic safetensors prefetch on warm storage")
@@ -407,7 +423,7 @@ if __name__ == "__main__":
     if args.list:
         if (args.submissions or args.devices or args.text_only or args.check_text_only
                 or args.shared_baseline or args.reuse_model_info or args.compile_cache or args.lazy_weights
-                or args.fast_start or args.tp2_reference):
+                or args.fast_start or args.tp2_reference or args.compact_graphs):
             parser.error("--list 仅列出待预筛分组")
         print(json.dumps(pending_groups(), indent=2))
     elif args.fast_start and (args.check_text_only or args.compile_cache == "check"):
@@ -420,4 +436,4 @@ if __name__ == "__main__":
         screen(args.submissions, args.devices, shared=args.shared_baseline,
                text_only=args.text_only, check_text=args.check_text_only, reuse_model_info=args.reuse_model_info,
                compile_cache=args.compile_cache, lazy_weights=args.lazy_weights, fast_start=args.fast_start,
-               tp2_reference=args.tp2_reference)
+               tp2_reference=args.tp2_reference, compact_graphs=args.compact_graphs)
