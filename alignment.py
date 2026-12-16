@@ -121,13 +121,15 @@ def _planned_tokens(plan):
 
 def _prefill_coverage(plan, steps):
     """Check each prompt interval exactly once, independent of chunk sizes."""
+    if "profile_rounds" not in plan:
+        raise ValueError("缺少 Prefill 采集批次，需重新采集")
     length, batch = plan["input_len"], plan["batch"]
     offsets = {}
     completed = 0
     rounds = 0
     for step, anchor in steps.items():
         chunks = anchor.get("prefill_chunks", [])
-        starts = anchor["kv_lengths"]
+        starts = anchor.get("kv_lengths", [])
         count = len(chunks)
         if (not 0 < count <= batch or count != anchor["batch"] or len(starts) != count
                 or anchor["prompt_lengths"] != [length] * count or anchor["spec_tokens"] != 0
@@ -173,8 +175,12 @@ def validate_capture(plan, ranks):
                 raise ValueError("动态负载的调度阶段或批量无效")
         return
     if plan["phase"] == "prefill":
-        if list(ranks["0"].items()) != list(ranks["1"].items()):
-            raise ValueError("Prefill 双卡采集窗口不一致")
+        # Replay pairs may have different local step numbers and timestamps.
+        def contexts(steps):
+            return [{k: v for k, v in a.items() if k not in ("start_us", "end_us")} for a in steps.values()]
+
+        if contexts(ranks["0"]) != contexts(ranks["1"]):
+            raise ValueError("Prefill 双卡调度上下文不一致")
         if any(a["phase"] != "prefill" for a in ranks["0"].values()):
             raise ValueError("Prefill 采集窗口包含非目标阶段")
         return _prefill_coverage(plan, ranks["0"])

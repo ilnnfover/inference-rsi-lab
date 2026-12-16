@@ -201,6 +201,8 @@ verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和
 
 用同一补丁的历史提交和本机双卡采集做影子评估。每个 `--case` 指定一个提交编号和一份对应的 live 采集目录，允许单独测一个阶段。下例中的采集只保存在采集机器上，换机时需提供与提交基线和负载哈希一致的本机数据。
 
+Prefill 回放按逻辑步核对两卡的调度内容，允许本地步号和时间戳不同。缺少 `profile_rounds` 或逐请求 `prefill_chunks` 的旧采集无法证明完整覆盖，需新建编号重新采集。请保留旧证据原件。
+
 ```bash
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
 python -m tools.operator_replay --devices 0,1 \

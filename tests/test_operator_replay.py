@@ -27,7 +27,8 @@ class TraceTests(unittest.TestCase):
         }
         self.plan = {
             "phase": "prefill",
-            "batch": 32,
+            "batch": 6,
+            "profile_rounds": 1,
             "rounds": 7,
             "input_len": 1024,
             "output_len": 1,
@@ -52,6 +53,11 @@ class TraceTests(unittest.TestCase):
             r: {
                 "phase": "prefill",
                 "tokens": 6144,
+                "batch": 6,
+                "kv_lengths": [0] * 6,
+                "prompt_lengths": [1024] * 6,
+                "spec_tokens": 0,
+                "prefill_chunks": [[str(i), 1024] for i in range(6)],
                 "logical_step": "a",
                 "request_hash": "a",
                 "graph": "FULL_AND_PIECEWISE",
@@ -127,8 +133,9 @@ class TraceTests(unittest.TestCase):
     def test_platform_sizes_require_frozen_profile_graph(self):
         config = self.plan["engine"]["compilation_config"]
         config.pop("cudagraph_capture_sizes")
+        self.plan.update(batch=1, input_len=129)
         for rank, anchor in self.anchors.items():
-            anchor["tokens"] = 129
+            anchor.update(tokens=129, batch=1, kv_lengths=[0], prompt_lengths=[129], prefill_chunks=[["0", 129]])
             self.kernels(rank, rows=136)
         graph = self.profile / "profile.graph.json"
         self.save()
@@ -143,8 +150,16 @@ class TraceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "已变化"):
             replay.extract(self.profile, self.sub)
 
+    def test_prefill_rejects_missing_batch_even_when_both_ranks_agree(self):
+        self.plan["profile_rounds"] = 2
+        for rank in self.anchors:
+            self.kernels(rank)
+        self.save()
+        with self.assertRaisesRegex(ValueError, "6/12.*6144/12288"):
+            replay.extract(self.profile, self.sub)
+
     def test_decode_requires_full_window(self):
-        self.plan.update(phase="decode", decode_steps=1, output_len=64, primary="tpot_s")
+        self.plan.update(phase="decode", batch=32, decode_steps=1, output_len=64, primary="tpot_s")
         config = {"cudagraph_mode": "FULL_DECODE_ONLY"}
         self.plan["engine"]["compilation_config"] = config
         lab.save(self.profile / "profile.graph.json", dict(config, cudagraph_capture_sizes=[8, 16, 32]))
