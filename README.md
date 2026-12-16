@@ -267,6 +267,10 @@ MoE 和集合通信优先看高并发，GDN 和归一化会结合阶段选择小
 python lab.py pipeline screen d01 --limit 1
 # 在原实验外指定对照，快速启动只影响本次 Quick
 python lab.py pipeline screen d01 --cases D3 D7 --fast-start
+# 有空闲 CPU 时，先预览再在干净 R0 上并行检查模型描述
+python lab.py pipeline plan d01 --limit 1 --fast-start --overlap-model-info
+python lab.py pipeline screen d01 --limit 1 --fast-start --overlap-model-info
+python lab.py pipeline report d01
 # 两个工作区内的不同补丁共享首尾基线
 python lab.py pipeline plan d01 d02
 python lab.py pipeline screen d01 d02
@@ -277,6 +281,21 @@ python lab.py pipeline screen d01 d02
 `selected_as` 标出每个候选的原实验和所选对照。额外场景同样检查退化。
 `--fast-start` 启用纯文本、按需读取权重、关闭编译缓存，并在满足条件时复用本轮模型描述。
 图捕获沿用引擎默认档位，核对采集时保存的 `profile.graph.json`。缺少该证据或执行代码已变化时需重新采集。
+
+开发预筛可在 `--fast-start` 上加 `--overlap-model-info`，让干净 R0 在导入前端时并行检查模型类。
+R0 必须命中本轮生成的模型描述，未命中时会在候选启动前停止。共享批次的 R1 可使用同一份描述，
+每个候选仍按补丁路径和进程环境单独判断能否复用。复算会核对 R0 日志、描述文件及候选副本。
+`submit --from-quick` 记录该选项，开发验证和独立复验均使用原配置。
+
+查看 `pipeline report` 的 `r0_startup.frontend_to_ready_s`，比较从前端导入到引擎就绪的时间。
+其中 `before_engine_s` 已包含导入结束后等待模型检查的时间，`engine_init_s` 已包含模型注册表查询时间。
+旧记录缺少完整计时时不显示该项。可用下面的独立诊断对照两次干净启动，保留默认图档位。
+将诊断名换为 `pipeline-model-info-reverse` 可先并行再串行。对照只测启动成本，不能替代候选复验。
+
+```bash
+python -m tools.startup_probe --devices 0,1 --diagnostic pipeline-model-info \
+  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
+```
 
 算子回放当前覆盖 BF16 TP2 的 `qwen35_mm_allreduce_fused`。缺少匹配的双卡轨迹时记录原因并进入
 Quick，也可用 `--skip-replay` 跳过。已启动的回放若遇到执行、数值、命中或回退检查失败会停止本批。

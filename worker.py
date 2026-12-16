@@ -87,9 +87,15 @@ def overlap_model_info(plan, arm):
         yield
         return
     check_quick_arm(plan, arm)
-    if (not plan["engine"].get("language_model_only") or plan.get("quick_compile_cache") is not False
-            or plan.get("pipeline")):
+    engine = plan["engine"]
+    if not engine.get("language_model_only") or plan.get("quick_compile_cache") is not False:
         raise ValueError("并行检查模型描述仅适用于纯文本快速预筛")
+    if plan.get("pipeline") and (
+        plan.get("mode") != "live" or engine.get("safetensors_load_strategy") != "lazy"
+        or engine.get("worker_cls") or "compact_graphs" in plan
+        or "cudagraph_capture_sizes" in engine.get("compilation_config", {})
+    ):
+        raise ValueError("开发预筛并行检查需要默认图配置与快速启动")
     dest = Path(os.environ["VLLM_CACHE_ROOT"]) / "modelinfos" / MODEL_INFO
     with tempfile.TemporaryDirectory(prefix="rsi-model-info-") as root:
         child = subprocess.Popen([sys.executable, __file__, "--inspect-model-info"],

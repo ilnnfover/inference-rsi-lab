@@ -14,7 +14,7 @@ import lab
 import node
 from evidence import digest, evidence_files, matching_graphs, save, validate_files
 from tools import operator_replay as replay, pipeline_matrix as matrix
-from tools import quick_graphs, quick_submissions as quick, quick_value
+from tools import quick_graphs, quick_submissions as quick, quick_value, startup
 
 B1 = "00-0-B1"
 
@@ -30,15 +30,20 @@ def workspace(name):
         lab.ENGINE, catalog.REGISTRY = previous
 
 
-def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=False):
+def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=False, overlap_model_info=False):
     if not names or len(names) != len(set(names)):
         raise ValueError("需要不重复的实验编号")
+    if overlap_model_info and not fast_start:
+        raise ValueError("--overlap-model-info 需要 --fast-start")
     entries = []
     for name in names:
         run = lab.RUNS / node.sanitize_id(name, "run")
         plan = lab.read(run / "plan.json")
         if run.is_symlink() or lab.progress._review_parent(run, plan) != lab.NODE_CFG.get("local_parent"):
             raise ValueError("请在原采集的父工作区运行")
+        if overlap_model_info and (plan["engine"].get("worker_cls")
+                                   or "cudagraph_capture_sizes" in plan["engine"].get("compilation_config", {})):
+            raise ValueError("开发预筛并行检查需要默认图配置与快速启动")
         entry = matrix.select(run, plan, cases, limit)
         lab._parse_tp2_devices(plan["devices"])
         env = plan["environment"]
@@ -56,9 +61,19 @@ def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=Fals
     return {
         "scope": "pipeline_screen", "acceptance_passed": None, "candidates": entries,
         "workloads": workloads, "fast_start": fast_start, "skip_replay": skip_replay,
+        **({"overlap_model_info": True} if overlap_model_info else {}),
         "shared_baseline": shared, "quick_starts": len(entries) + 1 + int(shared),
         "stages": ["check", "optional_replay", "quick", "submit --from-quick", "confirm", "attest"],
     }
+
+
+def _inspection_options(batch):
+    # Keep the old serialized report and handoff format when the option is absent.
+    if "overlap_model_info" not in batch:
+        return {}
+    if batch["overlap_model_info"] is not True or batch.get("fast_start") is not True:
+        raise ValueError("--overlap-model-info 需要 --fast-start")
+    return {"overlap_model_info": True}
 
 
 def prepare_local(dest, entry, batch, sweep):
@@ -81,7 +96,7 @@ def prepare_local(dest, entry, batch, sweep):
                     rounds=sum(w["rounds"] for w in workloads), order=[B1] if batch["shared_baseline"] else ["R0", B1],
                     flag=entry["flag"], patch_sha256=entry["binding"]["patch_sha256"],
                     screen_script_sha256=digest(Path(quick.__file__)),
-                    runtime_env_sha256=digest(Path(lab.NODE_CFG["runtime_env"])))
+                    runtime_env_sha256=digest(Path(lab.NODE_CFG["runtime_env"])), **_inspection_options(batch))
         if batch["fast_start"]:
             if work["engine"].get("safetensors_load_strategy") or work["engine"].get("model_loader_extra_config"):
                 raise ValueError("快速启动需要默认的 Safetensors 配置")
@@ -154,7 +169,9 @@ def measure_batch(folder, batch, groups):
             for key in ("flag", "patch_sha256"):
                 common.pop(key)
             if batch["fast_start"]:
-                common["reuse_model_info"] = any(group.plan["reuse_model_info"] for group in groups)
+                # R1 uses the same clean source as R0 even when no candidate is eligible.
+                common["reuse_model_info"] = bool(batch.get("overlap_model_info")) or any(
+                    group.plan["reuse_model_info"] for group in groups)
             baseline = quick.reference(folder / "baseline", common, clean, batch["workloads"], ["R0", "R1"])
             if baseline.plan["environment"] != dict(first.plan["environment"], source=str(clean)):
                 raise ValueError("共享基线与采集环境不一致")
@@ -167,7 +184,8 @@ def measure_batch(folder, batch, groups):
                 save(folder / "cost.json", {"locked_s": occupied, "card_minutes": occupied / 30})
     return dict(scope="pipeline_screen", acceptance_passed=None, engine_starts=batch["quick_starts"],
                 shared_baseline=shared, workloads=rows, graph_sha256=graphs,
-                pair_wall_s=wall, total_wall_s=occupied, total_card_minutes=occupied / 30)
+                pair_wall_s=wall, total_wall_s=occupied, total_card_minutes=occupied / 30,
+                **_inspection_options(batch))
 
 
 @contextmanager
@@ -287,6 +305,16 @@ def recompute(folder):
     shared = len(entries) > 1
     base = folder / "baseline" if shared else groups[0]
     base_plan = lab.read(base / "plan.json")
+    options = _inspection_options(batch)
+    overlap = options.get("overlap_model_info")
+    if summary.get("overlap_model_info") is not overlap or base_plan.get("overlap_model_info") is not overlap:
+        raise ValueError("并行检查模型描述与预筛计划不一致")
+    if overlap:
+        engine = base_plan["engine"]
+        if (base_plan.get("pipeline") is not True or base_plan.get("quick_compile_cache") is not False
+                or not engine.get("language_model_only") or engine.get("safetensors_load_strategy") != "lazy"):
+            raise ValueError("并行检查模型描述需要快速预筛")
+        seed_sha = quick_value.inspection_digest(base, True)
     if (lab.read(folder / "runs.json") != [e["run"] for e in entries]
             or batch["scope"] != "pipeline_screen" or summary["scope"] != batch["scope"]
             or summary["acceptance_passed"] is not None or summary["shared_baseline"] != shared
@@ -307,6 +335,7 @@ def recompute(folder):
         arms = lab.read(dest / "arms.json")
         if (plan["screen_workloads"] != workloads or plan["flag"] != entry["flag"]
                 or plan["order"] != ([B1] if shared else ["R0", B1])
+                or plan.get("overlap_model_info") is not overlap
                 or plan["engine"] != base_plan["engine"] or plan["baseline"] != base_plan["baseline"]
                 or plan["patch_sha256"] != entry["binding"]["patch_sha256"]
                 or digest(dest / "candidate.patch") != plan["patch_sha256"]
@@ -317,6 +346,8 @@ def recompute(folder):
         if shared:
             validate_files(dest, {f"{i}/R0.jsonl": digest(base / str(i) / "R0.jsonl")
                                   for i in range(len(workloads))})
+            if overlap and plan["reuse_model_info"]:
+                validate_files(dest, {"R0.modelinfo.json": seed_sha})
         if (entry["replay"]["status"] == "measured"
                 and replay_result(dest / "replay", plan["patch_sha256"]) != entry["replay"]):
             raise ValueError("算子回放复算不一致")
@@ -328,7 +359,7 @@ def recompute(folder):
     replay_minutes = sum(e["replay"].get("card_minutes", 0) for e in entries)
     return dict(trial=folder.name, scope=batch["scope"], acceptance_passed=None, fast_start=batch["fast_start"],
                 workloads=workloads, candidates=results, quick=billing, replay_card_minutes=replay_minutes,
-                total_card_minutes=billing["card_minutes"] + replay_minutes)
+                total_card_minutes=billing["card_minutes"] + replay_minutes, **options)
 
 
 def load_trial(name, trial=None):
@@ -362,6 +393,14 @@ def load_trial(name, trial=None):
 
 def report(name, trial=None):
     dest, entry, result = load_trial(name, trial)
+    # Compare old and new runs without changing the frozen report. Waiting
+    # for inspection is part of frontend startup, outside the engine timer.
+    base = dest.parent / "baseline" if len(result["candidates"]) > 1 else dest
+    r0 = startup.single_report(base)["arms"][0]
+    if r0["status"] == "complete" and r0["before_engine_s"] is not None:
+        result["r0_startup"] = {key: r0[key] for key in (
+            "before_engine_s", "engine_init_s", "model_info_wait_s", "registry_inspect_s")}
+        result["r0_startup"]["frontend_to_ready_s"] = r0["before_engine_s"] + r0["engine_init_s"]
     run = lab.RUNS / name
     screen_sha = digest(dest.parent / "manifest.json")
     candidate_sha = hub.canonical_sha256(entry["binding"])
@@ -432,7 +471,7 @@ def handoff(name):
         manifest_sha256=digest(dest.parent / "manifest.json"),
         candidate_sha256=hub.canonical_sha256(binding), fast_start=result["fast_start"],
         primary=plan["primary"], gain_vs_R0=source["gain_vs_R0"], noise_floor=source["noise_floor"],
-        cases=len(row["cases"]), acceptance_passed=None,
+        cases=len(row["cases"]), acceptance_passed=None, **_inspection_options(result),
     )
 
 
@@ -534,6 +573,8 @@ def main(argv):
         choice.add_argument("--cases", nargs="+", help="在原实验外指定固定场景")
         cmd.add_argument("--skip-replay", action="store_true")
         cmd.add_argument("--fast-start", action="store_true", help="仅为本次 Quick 启用快速启动")
+        cmd.add_argument("--overlap-model-info", action="store_true",
+                         help="在干净 R0 导入前端时并行检查模型描述，需 --fast-start")
     for stage in ("report", "verify"):
         cmd = stages.add_parser(stage, help="复算预筛证据" if stage == "report" else "在原实验上完整验证")
         cmd.add_argument("run")
@@ -581,7 +622,8 @@ def main(argv):
         return lab._dispatch_hub(command)
     if args.stage in ("plan", "screen"):
         batch = plan_batch(args.runs, cases=args.cases, limit=args.limit,
-                           fast_start=args.fast_start, skip_replay=args.skip_replay)
+                           fast_start=args.fast_start, skip_replay=args.skip_replay,
+                           overlap_model_info=args.overlap_model_info)
         output = batch if args.stage == "plan" else lab.read(screen(batch) / "report.json")
     elif args.stage == "report":
         output = report(args.run, args.trial)
