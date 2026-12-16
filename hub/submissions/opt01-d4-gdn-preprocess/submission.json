@@ -1,0 +1,216 @@
+{
+  "schema_version": 4,
+  "submission_id": "opt01-d4-gdn-preprocess",
+  "submission_kind": "pre_verify_patch",
+  "task_id": "task-opp-decode-gdn-preprocess",
+  "mode": "solo",
+  "approach": "pack-norm-gates",
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "contributors": {
+    "opportunity_discovery": {
+      "node_id": "srv-a",
+      "agent_id": "antigravity-a1",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "google",
+      "model_name": "gemini-4-neon-high",
+      "agent_harness": "antigravity",
+      "model_declared": true,
+      "identity_key": "google/gemini-4-neon-high@antigravity"
+    },
+    "solution_design": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "coder_50-auto",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "openai",
+      "model_name": "gpt-6",
+      "agent_harness": "codex",
+      "model_declared": true,
+      "identity_key": "openai/gpt-6@codex"
+    },
+    "code_implementation": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "coder_50-auto",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "openai",
+      "model_name": "gpt-6",
+      "agent_harness": "codex",
+      "model_declared": true,
+      "identity_key": "openai/gpt-6@codex"
+    }
+  },
+  "source_run": "opt01-D4",
+  "submitted_at": "2026-12-16T15:01:50.132936+00:00",
+  "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "patch_file": "candidate.patch",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "patch_bytes": 0,
+  "flag": "qwen35_gdn_decode_preprocess",
+  "action": "reuse",
+  "target": "ops/gdn.py",
+  "method": "pack-norm-gates",
+  "phase": "decode",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 128,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 1,
+    "noise_floor": 0.01,
+    "profile_rounds": 1
+  },
+  "workload_sha256": "fddedbbeb86dae3b2066530987a86d1358f69b71f74376319700a0a21edec109",
+  "plan_sha256": "3fde5a1cb2a62a1cd1ce6da81f131dc509a77285e6d6a1feb8e974eacfa0454c",
+  "environment_sha256": "c21a397e0945299a54294606679f3a931ac0ecc523fdf9e2470f48f91fc1378f",
+  "diagnosis": {
+    "author": "msAgent/Profiler",
+    "observation": "结论：有条件进入局部预筛，尚无整机收益证据，不能解释首步长尾。依据 opt01-D4 所附 alignment.json 步对及双卡 kernel_details.csv 提取摘要。Decode batch=32，每步32 tokens，初始 prompt=1024，输出128，连续 Step 1–32，实际 KV=1024–1059，推测 token=0。32对逻辑步全部锚定，未跨卡校时，采用双卡最大 Stage 代理，P50/P95/最大值分别为26389.00/27427.525/48328.50 us。Step 1 保留在统计中，rank0 的计算/未重叠通信/空闲/Stage 为22371.22/10821.56/15135.76/48328.50 us，rank1 为22506.18/2987.24/17695.98/43189.50 us。Step 2 同一逻辑步、KV=1025–1029，rank0 为21903.60/3130.82/1374.22/26408.75 us，rank1 为22077.96/3166.24/1152.68/26396.75 us。首步相对第2步，rank0 空闲增加13761.54 us、暴露通信增加7690.74 us，rank1 空闲增加16543.30 us，两卡计算仅增加467.62/428.22 us。Step 2–32 双卡最大 Stage 范围25664.00–27465.75 us，逐步两卡 Stage 差不超过26.50 us。首步存在采集起始干扰风险，无法确定等待方向。两卡每步均有30条同流连续链，位于 CausalConv1d 后、RecurrentGatedDeltaRule 前，依次为3个 Slice、ConcatD、fused_gdn_gating_kernel、2个 l2norm_fwd_kernel2。端点 Model ID 相同，中间 Triton 行未指定。rank0/1 每步 prep_time P50 为1406.15/1351.98 us，prep_window P50 为1410.55/1356.37 us，窗口全程极差仅9.98/9.66 us，无法解释首步超过16 ms的额外耗时。窗口约占各卡 Stage 中位数的5.35%/5.14%，仅代表局部时间规模。op_statistic.csv 摘要中两卡 RecurrentGatedDeltaRule 均960次，与32×30一致。采集时方法清单和当前 registry 节选均登记 upstream 的 pack-norm-gates。",
+    "hypothesis": "在本轮固定 Decode 负载下，若已有 qwen35_gdn_decode_preprocess 布尔配置能够命中原生预处理分支，复用 pack-norm-gates 可缩短卷积结束至 recurrent 状态更新前的预处理窗口，并保持输出与状态正确，具有局部预筛价值。整机收益可能被跨流重叠、通信同步等待、其他计算波动或新增布局转换抵消，现有数据不能证明该区间位于关键路径。",
+    "falsifier": "仅切换该布尔配置进行同负载、同请求进度、同 KV 向量的配对 A/B，建议至少3轮，分别统计完整32步及Step 2–32，首步单列。若开启后保护条件未命中、实际回退或原七核链未被预期路径替代，则否定本负载下的适用性。确认命中后，以相同卷积和 recurrent 边界计入全部替代核、转换及等待，若任一卡连续3轮稳态配对窗口节省量中位数均≤0 us，则否定双卡局部加速假设。若输出、卷积状态或 recurrent 状态超出既定精度容差，或 padding 路径报错，直接淘汰。即使局部缩短，若重复配对的双卡最大 Stage 及独立端到端 Decode 延迟均未改善，则不支持整机收益，禁止由局部窗口推算加速比。",
+    "target": "vllm_ascend/ops/gdn.py",
+    "method": "pack-norm-gates",
+    "missing": "待验证：仅依据所附摘要、步对、文件清单与 registry 节选，未直接读取 profile.json、alignment.json 全文、mcp.json、原始 CSV、trace_view.json 或源码。缺少七核实际张量 shape、dtype、stride、padding 分布、逐层逐步时间戳、Triton 模型归属、跨流事件依赖及双卡校时，无法确认关键路径、首步空闲和通信的因果关系。FULL_AND_PIECEWISE 仅为配置，实际图执行与回退记录缺失。需核实 gdn.py 和 ops/triton/gdn_decode_preprocess.py 的实现版本、配置默认值、保护条件、基线开关状态、实际命中次数及回退原因。target 仅依据登记路径确定。旧任务输出64，本轮输出128，旧任务未完成本地配对测量，不能沿用其收益结论。旧版卷积状态修改曾在 padding 路径出错，本次限定卷积后、recurrent 更新前的已有预处理，仍缺少含 padding 的正确性与状态一致性验证、同负载配对性能及端到端测量。"
+  },
+  "change": {
+    "flag": "qwen35_gdn_decode_preprocess",
+    "action": "reuse",
+    "review": "复核表中同文件项目。43243052 的 gdn-decode-preprocess 已实现 pack-norm-gates，环境别名 VLLM_HUST_GDN_DECODE_PREPROCESS 保持未设。此次仅切换默认关闭的布尔项，保留空补丁。gdn-unpack 只改拆分，gdn-merge-inproj 和 gdn-conv-pack 位于上游，gdn-prefill-v2-srv-a 限 Prefill，均保持关闭。历史该任务 32×1024→64 在 AA1 前中断，缺少配对结论。本次 32×1024→128 的 32 个连续步每卡每步有 30 组七核链，需检查 TP2、纯解码、uniform、BF16、1–128 tokens 和图模式等命中条件。在卷积之后、recurrent 之前替换，不变更缓存写入约定，保留 padding 与超限回退对照。",
+    "change": "仅对候选启用 qwen35_gdn_decode_preprocess，空补丁。沿用 43243052 自带 Triton 算子，融合因果卷积后 QKV 拆排、Q/K 归一化和门控，保留原生卷积、递归更新及回退逻辑。基准不打开任何候选开关。",
+    "test": "Ascend910B2 上 24 项通过。宿主现有 NPUGraph 测试 7 项覆盖 1/2/7/32/33/64/128 行及非连续输入；补充 13 项 _forward_core 测试，模拟调度/并行上下文，真实卷积与递归，31→32 填充、128 上限命中及 129/200 行、非 uniform、无描述符、分段图、PCP、模型和步长回退均符合预期，39 组输出与状态最大绝对差为 0。另有 4 项 tile 保护测试。两卡基于 D4、D5 第 2 步形状，合成 BF16 激活和真实第 0 层分片参数，三次更换输入连续回放（含初次），Q/K/V/g/β/递归输出/状态差异 0，未用槽保持。12 对交替计时，每臂每次回放 100 遍，取两卡较慢的中位数。32 行预处理 49.10→12.87 μs，128 行 58.76→17.05 μs，仅为局部结果。单测与回放清单 SHA256 分别为 805c6c9487a8cae4e3c951694fb41df3887e063fe9ffec0dd1a811fd55c56b27、406b2b599e893286a4ce3cb0589edd4d0226e1580ae15598a814ab13ca2361f1。",
+    "numerical_passed": true
+  },
+  "review": {
+    "action": "reuse",
+    "flag": "qwen35_gdn_decode_preprocess",
+    "matches": [
+      {
+        "id": "gdn-decode-preprocess",
+        "phase": "decode",
+        "target": "ops/gdn.py",
+        "method": "pack-norm-gates",
+        "flags": [
+          "qwen35_gdn_decode_preprocess",
+          "VLLM_HUST_GDN_DECODE_PREPROCESS"
+        ],
+        "guard": "BF16 TP2 uniform，实际 token ≤128，head=128，NONE/FULL，检查布局和 head 比例",
+        "source": "upstream"
+      },
+      {
+        "id": "gdn-unpack",
+        "phase": "both",
+        "target": "ops/gdn.py",
+        "method": "unpack-rearrange",
+        "flags": [
+          "VLLM_HUST_GDN_UNPACK_FUSED"
+        ],
+        "guard": "核对投影布局与行数限制，默认最多 4096 行",
+        "source": "upstream"
+      },
+      {
+        "id": "gdn-merge-inproj",
+        "phase": "both",
+        "target": "ops/gdn.py",
+        "method": "merge-projections",
+        "flags": [
+          "VLLM_HUST_GDN_MERGE_INPROJ"
+        ],
+        "guard": "flat QKVZ，检查权重加载和消费路径",
+        "source": "upstream"
+      },
+      {
+        "id": "gdn-conv-pack",
+        "phase": "both",
+        "target": "ops/gdn.py",
+        "method": "pack-conv-weights",
+        "flags": [
+          "VLLM_HUST_D4_CONV_PACK"
+        ],
+        "guard": "检查预打包权重是否实际读取",
+        "source": "upstream"
+      },
+      {
+        "id": "gdn-prefill-v2-srv-a",
+        "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+        "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+        "phase": "prefill",
+        "target": "ops/gdn.py",
+        "method": "gdn-prefill-fused-stride-aware",
+        "flags": [
+          "qwen35_gdn_prefill_fused"
+        ],
+        "guard": "默认关闭。纯 Prefill、无投机掩码、PCP=1、支持的 BF16 头布局与连续 FP32 状态池，索引和掩码按各自步幅读写。输出归一化可跨相位，组合前重验。",
+        "patch_only": true,
+        "submission_id": "gdn-prefill-v2-srv-a",
+        "task_id": "task-opp-prefill-gdn-skip-zero-gather",
+        "patch_sha256": "6386b374507ae0a77fe37091ee91da121ef795987df3bc757d946a14dfd0cc68",
+        "workload_sha256": "88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343",
+        "verifications": [
+          "v-gdn-prefill-v2-srv-a"
+        ],
+        "runtime_verified": true,
+        "performance_verified": true,
+        "verification_level": "independent",
+        "source": "local"
+      }
+    ],
+    "review": "复核表中同文件项目。43243052 的 gdn-decode-preprocess 已实现 pack-norm-gates，环境别名 VLLM_HUST_GDN_DECODE_PREPROCESS 保持未设。此次仅切换默认关闭的布尔项，保留空补丁。gdn-unpack 只改拆分，gdn-merge-inproj 和 gdn-conv-pack 位于上游，gdn-prefill-v2-srv-a 限 Prefill，均保持关闭。历史该任务 32×1024→64 在 AA1 前中断，缺少配对结论。本次 32×1024→128 的 32 个连续步每卡每步有 30 组七核链，需检查 TP2、纯解码、uniform、BF16、1–128 tokens 和图模式等命中条件。在卷积之后、recurrent 之前替换，不变更缓存写入约定，保留 padding 与超限回退对照。",
+    "registry_sha256": "a324edb699259c5f14d7e022111a5f4f56b71b80939cd8fe683041b01db53cd6",
+    "target": "ops/gdn.py",
+    "method": "pack-norm-gates",
+    "diagnosis_sha256": "d3f398b02c5018960f6a0589007b442b08ff7dd2620f14ea7309ead5edfd6c15",
+    "inputs_sha256": "2d20552bf69d7cf2773ee3408028e21593adcb1452a53efe11a3ec55a4742325",
+    "agent_files": {
+      "msagent-focus-D4-bhdhnqjs/focus.py": "35b0db59cd2c2f03ff232d9d88c764064b290ec94c0f9952ebbe3e793dee6c7c",
+      "msagent-focus-D4-bhdhnqjs/inspect_trace.py": "00ee66cd7379cae4550227ea5a99ba0aac19606580a2b68cb2b4615c11b46f08",
+      "msagent-focus-D4-bhdhnqjs/opt01-D4-segments.json": "40dcd90e1649b790cc8c102a20a3c9717a7cc8aff124ed8bea26780ff18ccca1",
+      "msagent-focus-D4-bhdhnqjs/prompt.txt": "31bc109ff972e6b441eda3919f70342fc3eb37d34e3f73cab249b7a88c31e373",
+      "msagent-focus-D4-bhdhnqjs/provenance.json": "aa69005af6644b24d7f428a9adfa6dbd6a6748102d3e384ca685e90896d3197a",
+      "msagent-focus-D4-bhdhnqjs/reply.json": "e4aed8ce2d3fba98ee94bef42ce8957852b5536a7589cfe7453e0f11413f36fb",
+      "msagent-focus-D4-bhdhnqjs/session.log": "8694fba55c114eec8f3657b745bd53fb463d8c30c145c16208def6865cc493cf",
+      "msagent-focus-D4-bhdhnqjs/trace.jsonl": "e395e394814865670c8cdbe950b022488551321cf3fdbf79d2be14d9d7b4cb3c"
+    }
+  },
+  "diagnosis_sha256": "d3f398b02c5018960f6a0589007b442b08ff7dd2620f14ea7309ead5edfd6c15",
+  "change_sha256": "b568f0acf691c56b339906d780b61aea501a621b6bd5cc0004ed6429a88a98a9",
+  "review_sha256": "bcd211a459ff0a0d7189f71e34c8d678bdd9b4793c8d24be8ac0be80b89d3417",
+  "evidence_digests": {
+    "files": {
+      "plan.json": "3fde5a1cb2a62a1cd1ce6da81f131dc509a77285e6d6a1feb8e974eacfa0454c",
+      "inputs.json": "2d20552bf69d7cf2773ee3408028e21593adcb1452a53efe11a3ec55a4742325",
+      "profile.json": "495a9cfa1335a76713afee58dedd13eafb2735c0ebbc7b06f1d28062690eed5a",
+      "alignment.json": "f6dc6c086430195052686137d516e0bb16331c5af9da2504dc7f680450d590fa",
+      "diagnosis.json": "d3f398b02c5018960f6a0589007b442b08ff7dd2620f14ea7309ead5edfd6c15",
+      "change.json": "b568f0acf691c56b339906d780b61aea501a621b6bd5cc0004ed6429a88a98a9",
+      "review.json": "bcd211a459ff0a0d7189f71e34c8d678bdd9b4793c8d24be8ac0be80b89d3417"
+    },
+    "arm_jsonl": {},
+    "quick_screening": {
+      "trial": "trial-i0xb1qcj",
+      "attempt": 1,
+      "manifest_sha256": "430a188ac8c90d66ab7cbe6eeb1efb39d943db17da09914f43cce3a4deeb07cf",
+      "candidate_sha256": "42699e939fd6100192869f7cf3fadf2cb2edc4f615c7b5737b5e43411147d1c8",
+      "fast_start": false,
+      "primary": "tpot_s",
+      "gain_vs_R0": 0.02740824216232718,
+      "noise_floor": 0.01,
+      "cases": 4,
+      "acceptance_passed": null
+    },
+    "inline_sha256": "5eed176690874c60e9165e205d4f8210760f15aefd696ad6de04e37198c746a1"
+  },
+  "dev_result": null,
+  "status": "submitted",
+  "binding_sha256": "58f86f26289983d95c36a28e741bdf91d5a3ccef2251f85b7b804ef796a3b185"
+}

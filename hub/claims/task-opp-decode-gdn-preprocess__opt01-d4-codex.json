@@ -16,12 +16,12 @@
   "approach": "pack-norm-gates",
   "workspace": "ws-opt01",
   "devices": "0,1",
-  "status": "active",
+  "status": "submitted",
   "claimed_at": "2026-12-16T14:22:15.830385+00:00",
-  "updated_at": "2026-12-16T14:22:15.830385+00:00",
+  "updated_at": "2026-12-16T15:01:50.143923+00:00",
   "expires_at": "2026-12-17T14:22:15.830385+00:00",
   "transferred_from": null,
   "transferred_to": null,
   "handoff_history": [],
-  "note": ""
+  "note": "submission=opt01-d4-gdn-preprocess"
 }
