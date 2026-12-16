@@ -95,9 +95,10 @@
       "R1.jsonl": "f0a90598908af93ccd16143855dffc7d955278fc01b1eea15d51bf1826aeff07"
     }
   },
-  "attribution_verdict": null,
-  "attribution_sha256": null,
-  "attribution_binding_sha256": null,
+  "attribution_verdict": "verified_faster",
+  "attribution_sha256": "a2b95929224ec941e6cf5ee55d9b4a77eb399f1ad2b40abfeffc84e15e98f829",
+  "attribution_binding_sha256": "02a7bff456c2c41675a8f0083155df3abf27eb74c90795901600ac8c8cabd774",
   "acceptance_passed": null,
-  "binding_sha256": "2c90cd23e0be50e9cf57bf61ed704e10d6017acd31724333785b6195722a6c88"
+  "binding_sha256": "2c90cd23e0be50e9cf57bf61ed704e10d6017acd31724333785b6195722a6c88",
+  "attribution_updated_at": "2026-12-16T04:31:41.202889+00:00"
 }
