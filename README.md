@@ -313,6 +313,32 @@ python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim 
 python lab.py attest v01 --evidence runs/v01/l4.json
 ```
 
+### 在认领独立复验前复算本机 Quick
+
+如果验证节点已有 `tools.quick_submissions` 生成的批次，可给 `pipeline confirm` 传入
+`--quick-batch`。先用 `--preview` 查看建议和启动预算。预览只读本机数据和设备信息，
+不认领、不建实验目录、不启动引擎。不传批次时，原有 `--claim` 和 `--local-only` 流程保持不变。
+
+```bash
+# batch 为提交预筛打印的完整批次目录，共享批次也传顶层目录
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --preview
+# 执行时会重新核对证据。若建议暂缓，可显式加 --audit 抽检
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --claim --run v01
+```
+
+按提交编号复算逐请求记录，同一补丁的不同场景分别决策。可重复传入 `--quick-batch` 指定多次观测，
+每批都须包含该提交。只使用明确指定的批次，请一并提供有冲突的观测。脚本、运行环境、设备顺序、
+提交补丁、负载和基线必须匹配。缺少原始记录、复制同一次启动或摘要与复算不符时停止。
+
+- `confirm` 表示至少一次可比收益超过预筛与正式噪声下限中的较小值，执行完整独立复验。
+- `defer` 表示所有可比观测都未超过该阈值。默认在申请租约前停止，加 `--audit` 可执行完整复验。
+- `blocked` 表示存在输出分歧、图配置或顺序不可比、共享基线漂移或已知失败。先排查，`--audit` 不会绕过。
+
+`formal_starts` 是原任务完整复验的启动数，`planned_starts` 是按本次建议和抽检选项安排的启动数。
+例如同一补丁两个场景共用 2 次 Quick 启动，若一项进入两组 ABBA 复验、一项暂缓，共计划 14 次启动。
+两个场景直接完整复验共需 24 次。若两项都复验，连同预筛则需 26 次。同一批次的 `batch_card_minutes`
+按 `batch_id` 只计一次。预筛信号可能漏检，需结合抽检检查，不能作为正式结论或修改晋升票数。
+
 ### 单步算子回放
 
 `tools.subgraph_replay` 从固定 BF16 TP2 采集提取一个双卡对齐步，默认只读。用 `--step` 指定从 1 开始的步序号，省略 `--op` 时要求五项均有完整证据。缺少逐请求分块的旧 Prefill 采集、推测解码、无法核对的形状或缺失的算子调用都会停止回放。
