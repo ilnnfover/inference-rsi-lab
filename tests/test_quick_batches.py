@@ -1,5 +1,8 @@
+import fcntl
 import io
 import json
+import os
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from functools import lru_cache
@@ -112,10 +115,29 @@ class BatchPlanner(unittest.TestCase):
             batches.main(["--pending"])
             self.assertEqual(json.loads(out.getvalue())["planned_starts"], 0)
             for args in (["--pending", "--run", "--devices", "0,1"], ["--run", "s"],
+                         ["--pending", "--request-id", "resume"], ["--request-id", "resume", "s"],
                          ["--pending", "s"], ["--compact-graphs", "s"], ["--devices", "0,1", "s"]):
                 with self.assertRaises(SystemExit):
                     batches.main(args)
+            with self.assertRaisesRegex(ValueError, "无效预筛请求编号"):
+                batches.main(["--run", "--request-id", "../escape", "--devices", "0,1", "s"])
             screen.assert_not_called()
+
+    def test_lock_only_serializes_the_same_request_and_releases_on_failure(self):
+        lock = batches.quick_requests.request_lock
+        with tempfile.TemporaryDirectory() as tmp, patch.object(batches.lab, "RUNS", Path(tmp)):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"), lock("first") as root:
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                self.addCleanup(os.close, fd)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with lock("other") as other:
+                    self.assertNotEqual(root, other)
+                raise RuntimeError("interrupted")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (root.parent / "alias").symlink_to(root)
+            with self.assertRaisesRegex(ValueError, "符号链接"), lock("alias"):
+                self.fail("symlink accepted")
 
     def test_preflight_rejects_the_last_batch_before_launching_the_first(self):
         rows = groups("a", "a", "a", "b")

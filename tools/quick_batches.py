@@ -3,9 +3,10 @@
 import argparse
 import json
 import time
+from contextlib import nullcontext
 
 import lab
-from tools import quick_graphs, quick_value
+from tools import quick_graphs, quick_requests, quick_value
 from tools import quick_submissions as quick
 
 
@@ -126,33 +127,57 @@ def plan(ids, *, compact_graphs=False):
     }
 
 
-def run(ids, devices, *, fast_start=False, compact_graphs=False):
+def run(ids, devices, *, fast_start=False, compact_graphs=False, request_id=None):
     """Use the ordinary screen and its evidence replay for every planned batch."""
     started = time.monotonic()
     if compact_graphs and not fast_start:
         raise ValueError("--compact-graphs 需要 --fast-start")
     lab._parse_tp2_devices(devices)
-    schedule = plan(ids, compact_graphs=compact_graphs)
-    print(json.dumps(schedule, indent=2), flush=True)
+    with quick_requests.request_lock(request_id) if request_id is not None else nullcontext() as root:
+        schedule = plan(ids, compact_graphs=compact_graphs)
+        request = None
+        if root is not None:
+            request = quick_requests.Request(root, ids, devices, fast_start, compact_graphs, schedule)
+        print(json.dumps(schedule, indent=2), flush=True)
+        return _execute(schedule, devices, fast_start, compact_graphs, started, request)
+
+
+def _execute(schedule, devices, fast_start, compact_graphs, started, request):
     results = []
-    for batch in schedule["batches"]:
-        folder = quick.screen(batch["submissions"], devices, shared=batch["shared_baseline"],
-                              fast_start=fast_start, compact_graphs=compact_graphs)
+    for index, batch in enumerate(schedule["batches"]):
+        folder = request.folder(index) if request else None
+        reused = folder is not None
+        if not reused:
+            folder = quick.screen(batch["submissions"], devices, shared=batch["shared_baseline"],
+                                  fast_start=fast_start, compact_graphs=compact_graphs)
+        digest = request.evidence(index, folder) if request else None
         result = quick_value.load_batch(folder)
         if (result["starts"] != batch["engine_starts"]
                 or [row["submission_id"] for row in result["rows"]] != batch["submissions"]):
             raise ValueError("实测启动次数或提交顺序与排批计划不一致")
+        if request:
+            request.verify(index, folder, result, digest)
+            result["reused"] = reused
         results.append(dict(result, elapsed_to_result_s=time.monotonic() - started))
     comparable = sum(row["next"] == "needs_full_verify" for b in results for row in b["rows"])
     minutes = sum(b["card_minutes"] for b in results)
-    return {
+    report = {
         "scope": "quick_batch_results", "acceptance_passed": None, "batches": results,
         "engine_starts": sum(b["starts"] for b in results),
         "card_minutes": minutes, "comparable": comparable,
         "card_minutes_per_comparable": minutes / comparable if comparable else None,
         "time_to_first_batch_s": results[0]["elapsed_to_result_s"],
-        "submissions": len(ids), "time_to_result_s": time.monotonic() - started,
+        "submissions": sum(len(b["rows"]) for b in results), "time_to_result_s": time.monotonic() - started,
     }
+    if request:
+        fresh = [b for b in results if not b["reused"]]
+        report["request_id"] = request.path.parent.name
+        report["this_invocation"] = {
+            "reused_batches": len(results) - len(fresh),
+            "engine_starts": sum(b["starts"] for b in fresh),
+            "card_minutes": sum(b["card_minutes"] for b in fresh),
+        }
+    return report
 
 
 def main(argv=None):
@@ -161,6 +186,7 @@ def main(argv=None):
     parser.add_argument("--pending", action="store_true", help="preview the current verification queue")
     parser.add_argument("--run", action="store_true", help="execute the plan for explicit submission IDs")
     parser.add_argument("--devices", help="two logical NPU IDs for --run")
+    parser.add_argument("--request-id", help="retry a named local run, replaying only its completed batches")
     parser.add_argument("--fast-start", action="store_true")
     parser.add_argument("--compact-graphs", action="store_true")
     args = parser.parse_args(argv)
@@ -171,10 +197,11 @@ def main(argv=None):
     if args.run:
         if args.pending or not args.devices:
             parser.error("执行预筛需要明确列出提交编号并指定 --devices")
-        result = run(args.submissions, args.devices, fast_start=args.fast_start, compact_graphs=args.compact_graphs)
+        result = run(args.submissions, args.devices, fast_start=args.fast_start, compact_graphs=args.compact_graphs,
+                     request_id=args.request_id)
     else:
-        if args.devices:
-            parser.error("--devices 仅用于 --run")
+        if args.devices or args.request_id is not None:
+            parser.error("--devices 和 --request-id 仅用于 --run")
         ids = args.submissions
         if args.pending:
             ids = [row["submission_id"] for row in lab.hub.board()["mode_c_verification_queue"]]
