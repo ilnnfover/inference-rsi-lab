@@ -140,7 +140,7 @@ run="$PWD/runs/d01"
 python lab.py analyze d01-recovered --raw "$run/raw"
 ```
 
-raw/step_map.json 保存逻辑步、每请求实际已计算的 KV 长度和推测 token 数。分块调度时不同请求可能先后进入 Decode，因此采集窗口内的实际 KV 范围以 alignment.json 的 kv_range 为准。raw/skipped-*.json 记录窗口前跳过的步。测量进程不启用 Profiler，整批输出吞吐仍包含首 token 阶段，诊断 Decode 优先看 TPOT。
+raw/step_map.json 保存逻辑步、每请求实际已计算的 KV 长度和推测 token 数。固定 Decode 窗口逐请求检查相邻步，正常每步 KV 增加 1，使用推测生成时最多再增加该请求上一步的推测 token 数。停滞、回退或跳步会阻止分析。分块调度时不同请求可能先后进入 Decode，因此采集窗口内的实际 KV 范围以 alignment.json 的 kv_range 为准。raw/skipped-*.json 记录窗口前跳过的步。测量进程不启用 Profiler，整批输出吞吐仍包含首 token 阶段，诊断 Decode 优先看 TPOT。
 
 [alignment.py](alignment.py) 将逐卡 step_trace_time.csv 映射到同一逻辑步，核对阶段、实际 batch、token 数、图配置和请求摘要。图配置不能证明实际回放命中。重复、缺失、上下文冲突和未配对的步见 alignment.json。按上下文分组，选两卡共同的 P50、P95、最慢步，少于 20 步标记 small_sample。profile.json 的算子排名覆盖整次采集，不能单凭排名确定关键路径。
 
@@ -188,6 +188,8 @@ python -m tools.matrix_discover sweep01 --per-case 3 --max 5 --execute
 ```
 
 **计时口径。** 每个场景都独立启动 profiler 和干净源码的无插桩 R0，跳过预热。配置、设备、引擎提交和实际图档位须一致。P、D 的 R0 在 `runs/.matrix/<前缀>/baseline/<实验编号>/`，独立于原实验的 `check`、`verify`。固定请求默认测 7 轮，按请求等权汇总 TTFT、TPOT、E2E，吞吐用总 token 数除以各批计时窗口之和。多请求固定批次从恢复调度开始计时，排除预先入队时间。仅比对采集与计时共有的输入轮次，差异编号为从 0 开始的 [轮次, 批内序号]。M 系列仍按一轮动态到达计时，差异编号为请求 ID。时延及吞吐均取自 R0。
+
+固定场景在生成摘要和离线报告时都逐轮校验 R0 的 `elapsed_s`。按批量和输入、输出 token 数复算吞吐，并检查每个请求的首 token 时延、总时延和整批耗时依次不减。仅当全部 R0 轮次都没有 `elapsed_s` 时，才从输出吞吐反推耗时。新旧格式混用、吞吐不符或请求时延超出计时窗口时停止生成结果。
 
 **离线报告。** `matrix_report` 在矩阵目录新建 `report-*/REPORT.md` 和 `report.json`。它校验所用证据的清单和摘要，从原始计时记录复算指标。旧采集可以没有 `inventory.json` 或 `prefill_coverage.json`。一旦清单记录了这些文件，缺失或内容变化都会中止报告生成。缺失场景单列，未记录独立基线的旧固定场景仅展示采集信息。Prefill 轨迹输入总量与计划不符时保留计时、标出缺口，并跳过该场景的机会发现。未完成任何场景、证据变化或跨场景基线不一致会停止。
 
@@ -535,7 +537,7 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 ### 开关收益筛选
 
 1. `--blocks` 默认 1 组，ABBA 使用两种波动带中较大的一项。Prefill 默认主指标 TTFT，可改为 input_tokens_per_s。Decode 默认 TPOT，可改为 output_tokens_per_s。
-2. 吞吐按整批计算，时延逐请求等权平均，单 token 输出不计算 TPOT。
+2. 吞吐按整批计算，时延逐请求等权平均，单 token 输出不计算 TPOT。每轮 JSONL 记录整批耗时 `elapsed_s`，比较时用 token 数和耗时复算吞吐，并检查整批耗时覆盖每个请求。旧日志可按输出吞吐反推耗时做一致性检查，同一对照不能混用新旧格式。
 3. 每对相邻异臂先算逐轮 B1/B0 倍率中位数，再取跨对中位数。任一指标退化超过自身波动带记 regression。主指标在带内记 within_noise。主指标改善超出波动带但各对方向不一致记 needs_retest。各对方向一致且无超限退化记 review_signal，允许其他指标持平。
 4. 每个 ABBA 组取正反两对主指标增益均值，超过该指标波动带记一次胜出。单侧精确符号检验以组为单位，假设各组独立。两组全胜时 p=0.25。保留 `sign_test_p` 供诊断，归因与晋升不以 p 值为门槛，不能据此宣称统计显著。实验前选定组数，不按结果追加组数或更换主指标。
 
@@ -545,7 +547,7 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 
 ### 归因与复盘
 
-**独立复验后的双卡归因。** 执行 `verify-submission` 时加 `--keep-workspace`。在得出正式正向信号后、修改脚本或登记晋升前，由同一复验者在原机器执行以下步骤。如果原命令用 `--agent` 或模型参数覆盖本机身份，采集和写入时用 `RSI_AGENT_ID`、`RSI_MODEL_PROVIDER`、`RSI_MODEL_NAME`、`RSI_AGENT_HARNESS` 指定相同身份。
+**独立复验后的双卡归因。** `verify-submission` 得到 `review_signal` 后自动保留工作区并打印路径。修改脚本或登记晋升前，由同一复验者在原机器执行以下步骤。如果原命令用 `--agent` 或模型参数覆盖本机身份，采集和写入时用 `RSI_AGENT_ID`、`RSI_MODEL_PROVIDER`、`RSI_MODEL_NAME`、`RSI_AGENT_HARNESS` 指定相同身份。
 
 ```bash
 python -m tools.l4_capture <复验编号>
@@ -811,7 +813,7 @@ python lab.py verify-submission sub-gdn --run verify-gdn-b --devices 0,1
 ```
 
 - 默认在干净、已同步的 Git 分支上认领复验。成功推送后才准备工作区并申请设备。`board` 将候选标为 `verifying`，其他机器不会再收到该复验建议。完成时一起推送复验记录、报告和释放操作。异常退出会尝试释放，断电或网络故障时等租约过期后接手。默认租期六小时，预计时间较长时提前指定 `--lease-hours`。
-- 特意做多机对照用 `--parallel`，离线用 `--local-only`。这两种方式跳过 Git 认领和推送，需自行同步记录。每次都新建唯一工作区，`--keep-workspace` 可保留现场。归因后仍需推送更新。
+- 特意做多机对照用 `--parallel`，离线用 `--local-only`。这两种方式跳过 Git 认领和推送，需自行同步记录。每次都新建唯一工作区，默认仅保留正向复验的工作区，`--keep-workspace` 可保留其他结果和失败现场。归因后仍需推送更新。确认无需再用且没有额外改动后，可按 `plan.json` 的 `workspace` 字段执行 `python lab.py workspace remove <工作区名> --force` 清理含复验补丁的副本。
 - `task compare`、看板、画像和晋升共用判定。主指标中位数 `median_independent_gain` 与样本数 `gain_samples` 覆盖同一场景所有有效独立复验，包括噪声内、方向不一致和退化的结果。另列正向信号与 L4 确认次数。正确性失败、路径未命中或退化仍阻止晋升。
 - 晋升需要超过半数的有效复验得到 `review_signal`，其中至少一次通过双卡归因。已有确认但正向信号没有过半时，标记 `inspect`，先核对环境与各次测量。自复验单独判断，有有效独立测量时以独立结果为准。重复复验不会增加画像的有效方案数。
 - `board` 和 `explore` 优先列出有初筛信号的候选，其次是未测候选，最后是噪声内等弱信号。最近两次有效复验在同一节点、卡组、硬件、运行时版本和测量参数下均为 `within_noise` 时显示 `paused`，不再推荐自动复测。改变条件后仍可用新编号显式执行 `verify-submission`。

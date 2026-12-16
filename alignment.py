@@ -62,6 +62,8 @@ def scheduler_anchor(output, graph, prompt_lengths=None):
         anchor["prefill_chunks"] = [
             [hashlib.sha256(rid.encode()).hexdigest(), n] for rid, _, n, _, _ in scheduled
         ]
+    elif phase == "decode" and anchor["spec_tokens"]:
+        anchor["spec_tokens_by_request"] = [row[4] for row in scheduled]
     return anchor
 
 
@@ -190,14 +192,27 @@ def validate_capture(plan, ranks):
         if plan["phase"] == "decode":
             if len(steps) != plan["decode_steps"] or len({a["cohort_hash"] for a in steps.values()}) != 1:
                 raise ValueError("Decode 连续窗口不足或请求集合变化")
-            for a in steps.values():
+            previous = None
+            for step, a in steps.items():
+                kv = a["kv_lengths"]
+                drafts = a.get("spec_tokens_by_request", [0] * plan["batch"])
                 if (
                     a["batch"] != plan["batch"]
                     or a["prompt_lengths"] != [plan["input_len"]] * plan["batch"]
-                    or len(a["kv_lengths"]) != plan["batch"]
-                    or min(a["kv_lengths"]) < plan["input_len"]
+                    or len(kv) != plan["batch"]
+                    or any(type(n) is not int or n < plan["input_len"] for n in kv)
                 ):
                     raise ValueError("Decode 历史 KV 或 batch 不符合计划")
+                if (len(drafts) != len(kv) or any(type(n) is not int or n < 0 for n in drafts)
+                        or sum(drafts) != a["spec_tokens"] or a["tokens"] != len(kv) + sum(drafts)):
+                    raise ValueError(f"Decode 步 {step} 的逐请求推测 token 数与调度不符")
+                # Requests are sorted by ID in a fixed cohort. Drafts may be rejected.
+                if previous is not None:
+                    starts, offered = previous
+                    for i, (start, end, extra) in enumerate(zip(starts, kv, offered, strict=True)):
+                        if not 1 <= end - start <= 1 + extra:
+                            raise ValueError(f"Decode 步 {step} 请求 {i} 的 KV 不连续 {start} -> {end}")
+                previous = kv, drafts
     if [a["logical_step"] for a in ranks["0"].values()] != [a["logical_step"] for a in ranks["1"].values()]:
         raise ValueError("双卡采集窗口不一致")
 
@@ -282,6 +297,7 @@ def align(raw, paths):
                 "graph",
                 "request_hash",
                 "spec_tokens",
+                "spec_tokens_by_request",
                 "prompt_lengths",
                 "kv_lengths",
             )

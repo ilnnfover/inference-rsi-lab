@@ -98,6 +98,20 @@ class MatrixReport(MatrixFixture):
         with self.assertRaisesRegex(ValueError, "证据已变化"):
             report.build("sample")
 
+    def test_bound_but_inconsistent_batch_timing_stops_report(self):
+        run = self.collect(0, 1)
+        ref = self.root / "baseline" / run.name
+        log = ref / "R0.jsonl"
+        rows = [dict(json.loads(line), elapsed_s=2) for line in log.read_text().splitlines()]
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        # Bind the inconsistent rates so the report has to validate the measurements themselves.
+        manifest = ref / "inputs.json"
+        manifest.write_text(json.dumps({**lab.read(manifest), log.name: digest(log)}))
+        record = self.root / "P1.json"
+        record.write_text(json.dumps(dict(lab.read(record), baseline_inputs_sha256=digest(manifest))))
+        with self.assertRaisesRegex(ValueError, "输出吞吐与整批耗时"):
+            report.build("sample")
+
     def test_old_profiles_never_supply_timing(self):
         run = self.collect(0, 1, old=True)
         self.collect(1, 2)

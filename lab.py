@@ -1048,6 +1048,9 @@ def verify_submission(
         }
         save(run / "arms.json", arms)
         result = _measure_candidate(run, plan, ws_engine, patch)
+        if confirmation_signal(result, chosen_blocks):
+            keep_workspace = True
+            print("已为 L4 归因保留复验工作区", workspace)
         manifest = read(run / "manifest.json")
         ev_digests = hub.collect_evidence_digests(run, manifest=manifest)
         record = hub.record_verification(
@@ -1609,7 +1612,7 @@ def _dispatch_hub(argv):
     leases.add_argument("--local-only", action="store_true", help="离线复验，手工同步结果")
     p_vs.add_argument("--lease-hours", type=float, default=6)
     _add_identity_args(p_vs)
-    p_vs.add_argument("--keep-workspace", action="store_true")
+    p_vs.add_argument("--keep-workspace", action="store_true", help="正向复验自动保留工作区，指定后其他结果也保留")
 
     p_rev = sub.add_parser("review", help="记录与查看针对提交的结构化代码审查（纳入 Agent 能力画像）")
     rev_sub = p_rev.add_subparsers(dest="action", required=True)
