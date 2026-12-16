@@ -68,6 +68,15 @@ class ProfileWindow:
         self.skipped = Counter()
 
     def select(self, anchor):
+        if self.plan.get("mode") == "dynamic_profile":
+            # Bounded trace of the actual arrivals, including cohort changes.
+            if len(self.anchors) >= self.plan["trace_steps"]:
+                return "stop"
+            if not anchor["batch"]:
+                self.skipped["empty"] += 1
+                return "stop" if self.anchors else "skip"
+            self.anchors[str(len(self.anchors) + 1)] = anchor
+            return "record"
         if not anchor["batch"]:
             self.skipped["empty"] += 1
             return "skip" if not self.anchors else "stop"
@@ -93,6 +102,15 @@ class ProfileWindow:
 
 def validate_capture(plan, ranks):
     """Reject partial or mixed captures before interpreting cumulative operator tables."""
+    if plan.get("mode") == "dynamic_profile":
+        if (not ranks["0"] or ranks["0"] != ranks["1"] or list(ranks["0"]) != list(ranks["1"])
+                or len(ranks["0"]) > plan["trace_steps"]):
+            raise ValueError("动态负载的双卡采集窗口不一致或为空")
+        for step in ranks["0"].values():
+            if (step["phase"] not in ("prefill", "mixed", "decode")
+                    or not 0 < step["batch"] <= plan["batch"] or step["tokens"] <= 0):
+                raise ValueError("动态负载的调度阶段或批量无效")
+        return
     for steps in ranks.values():
         if not steps or any(a["phase"] != plan["phase"] for a in steps.values()):
             raise ValueError("采集窗口为空或包含非目标阶段")

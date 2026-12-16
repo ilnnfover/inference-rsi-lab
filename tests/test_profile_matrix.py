@@ -1,0 +1,192 @@
+import asyncio
+import contextlib
+import io
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import alignment
+import dynamic_workload
+import lab
+from tools import profile_matrix as matrix
+
+
+class Matrix(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.enterContext(patch.object(lab, "RUNS", self.root))
+        self.enterContext(patch.dict(lab.NODE_CFG, locks_dir=self.root / ".locks"))
+
+    def test_preview_is_offline_and_uses_requested_shapes(self):
+        with patch.object(lab, "execute") as execute, contextlib.redirect_stdout(io.StringIO()) as output:
+            matrix.main(["sample"])
+        execute.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([(r["batch"], r["input_len"], r["output_len"]) for r in rows[:3]],
+                         [(1, 1024, 1), (32, 1024, 1), (8, 4096, 1)])
+        self.assertEqual([(r["batch"], r["input_len"]) for r in rows[3:10]],
+                         [(1, 1024), (8, 1024), (16, 1024), (32, 1024), (128, 512), (200, 512), (16, 4096)])
+        self.assertTrue(all(r["output_len"] == 128 and r["decode_steps"] == 32 for r in rows[3:10]))
+        self.assertEqual([(r["case"], r["batch"], r["request_count"]) for r in rows[10:]],
+                         [("M1", 16, 16), ("M2", 32, 96)])
+
+    def test_reject_invalid_or_colliding_plans_before_launch(self):
+        with patch.object(lab, "execute") as execute:
+            (self.root / "old-D6").mkdir()
+            for args in [["old", "--cases", "P1", "D6"], ["../bad"], ["sample", "--cases", "P1", "P1"]]:
+                with self.assertRaises(ValueError):
+                    matrix.main([*args, "--execute"])
+            for field, value in [("max_num_seqs", 128), ("max_model_len", 4096),
+                                 ("max_num_batched_tokens", 128)]:
+                with self.assertRaises(ValueError):
+                    matrix.scenarios("test", ["D6", "D7"], {**lab.engine_config(), field: value})
+            execute.assert_not_called()
+        self.assertFalse((self.root / ".matrix").exists())
+
+    def test_fixed_cases_use_normal_profile_and_separate_runs(self):
+        def execute(folder, arm, plan):
+            self.assertEqual(arm, "profile")
+            self.assertEqual(plan["devices"], "2,3")
+            lab.save(folder / "profile.graph.json", {"cudagraph_mode": "FULL_AND_PIECEWISE"})
+            anchor = dict(phase=plan["phase"], batch=1, tokens=1)
+            lab.save(folder / "alignment.json", {"matched_steps": 1, "pairs": [{"ranks": {"0": {"anchor": anchor}}}]})
+
+        with (
+            patch.object(lab, "execute", side_effect=execute) as launch,
+            patch.object(lab, "handoff"),
+            patch.object(lab, "snapshot", return_value={}),
+            patch.object(lab.catalog, "audit", return_value=[]),
+            patch.object(lab, "git", return_value=b""),
+        ):
+            matrix.main(["trial", "--cases", "P2", "D6", "--devices", "2,3", "--execute", "--csv"])
+            self.assertEqual(launch.call_count, 2)
+        self.assertEqual(lab.read(self.root / "trial-P2/plan.json")["profile_rounds"], 5)
+        decode = lab.read(self.root / "trial-D6/plan.json")
+        self.assertEqual((decode["batch"], decode["input_len"], decode["output_len"]), (200, 512, 128))
+        result = lab.read(self.root / ".matrix/trial/D6.json")
+        self.assertEqual(result["inputs_sha256"], lab.digest(self.root / "trial-D6/inputs.json"))
+        self.assertIsNone(result["acceptance_passed"])
+
+    def test_failure_retains_case_and_stops_before_next(self):
+        with patch.object(lab, "_main", side_effect=ValueError("capacity")) as launch:
+            with self.assertRaisesRegex(ValueError, "capacity"):
+                matrix.main(["t", "--cases", "D6", "M1", "--execute"])
+            launch.assert_called_once()
+        self.assertEqual(lab.read(self.root / ".matrix/t/failures.jsonl")["stage"], "D6")
+        self.assertFalse((self.root / ".matrix/t/D6.json").exists())
+
+    def test_dynamic_window_does_not_relax_decode_requirements(self):
+        dynamic = dict(mode="dynamic_profile", phase="dynamic", batch=2, trace_steps=2)
+        window = alignment.ProfileWindow(dynamic)
+        first = dict(phase="prefill", batch=1, tokens=128, logical_step="a")
+        second = dict(phase="mixed", batch=2, tokens=129, logical_step="b")
+        self.assertEqual(window.select(first), "record")
+        self.assertEqual(window.select(second), "record")
+        self.assertEqual(window.select(second), "stop")
+        ranks = dict.fromkeys(("0", "1"), window.anchors)
+        alignment.validate_capture(dynamic, ranks)
+        with self.assertRaises(ValueError):
+            alignment.validate_capture(dict(mode="live", phase="decode"), ranks)
+        with self.assertRaises(ValueError):
+            alignment.validate_capture(dynamic, {**ranks, "1": {"1": first}})
+        for change in (dict(phase="unknown"), dict(batch=3), dict(tokens=0)):
+            bad = {"1": {**first, **change}}
+            with self.assertRaises(ValueError):
+                alignment.validate_capture(dynamic, dict.fromkeys(("0", "1"), bad))
+
+    def test_dynamic_loads_use_bounded_admission_and_uninstrumented_timing(self):
+        class Engine:
+            def __init__(self):
+                self.events = []
+
+            async def start_profile(self):
+                self.events.append("profile")
+
+            async def stop_profile(self):
+                self.events.append("stop")
+
+            async def generate(self, prompt, params, ident):
+                self.events.append(("start", ident))
+                await asyncio.sleep(0)
+                self.events.append(("first", ident))
+                yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1])], finished=False)
+                await asyncio.sleep(0)
+                self.events.append(("end", ident))
+                yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1, 2], finish_reason="stop")], finished=True)
+
+        for case in ("M1", "M2"):
+            plan = matrix.scenarios("x", [case], lab.engine_config())[0]
+            d = self.root / case
+            d.mkdir()
+            for arm in ("profile", "R0"):
+                engine = Engine()
+                with patch.dict("sys.modules", vllm=SimpleNamespace(SamplingParams=SimpleNamespace)):
+                    asyncio.run(dynamic_workload.run_dynamic(engine, d, arm, plan, {}))
+                events = engine.events
+                self.assertEqual("profile" in events, arm == "profile")
+                self.assertEqual("stop" in events, arm == "profile")
+                if case == "M1":
+                    self.assertLess(events.index(("first", "0")), events.index(("start", "8")))
+                else:
+                    self.assertLess(events.index(("end", "0")), events.index(("start", "32")))
+                rows = lab.read(d / f"{arm}.requests.json")
+                self.assertEqual(len(rows), len(plan["requests"]))
+                self.assertLessEqual(dynamic_workload.summary(rows)["peak_in_flight"], plan["batch"])
+
+    def test_single_token_exclusion_and_wall_time(self):
+        rows = [dict(start_s=0, end_s=2, output_len=1, ttft_s=2, tpot_s=None, e2e_s=2),
+                dict(start_s=1, end_s=4, output_len=3, ttft_s=1, tpot_s=1, e2e_s=3)]
+        results = dynamic_workload.summary(rows)
+        self.assertEqual(results["output_tokens_per_s"], 1)
+        self.assertEqual(results["peak_in_flight"], 2)
+        self.assertEqual(results["tpot_s"]["samples"], 1)
+        self.assertEqual(results["ttft_s"]["p95"], 1.95)
+
+    def test_dynamic_archive_keeps_missing_coverage_visible_and_uses_r0(self):
+        def launch(run, arm, plan, *, source=None):
+            self.assertEqual(set(lab.node.inspect_locks(self.root / ".locks")), {"0", "1"})
+            lab.save(run / f"{arm}.graph.json", {"cudagraph_mode": "FULL_AND_PIECEWISE"})
+            # Profile latency must not enter the independent baseline summary.
+            seconds = 10 if arm == "profile" else 1
+            rows = [dict(req, start_s=0, end_s=seconds, output_len=1, ttft_s=seconds,
+                         tpot_s=None, e2e_s=seconds) for req in plan["requests"]]
+            lab.save(run / f"{arm}.requests.json", rows)
+            if arm == "R0":
+                self.assertEqual(source, self.root / "clean")
+                return
+            raw = run / "raw"
+            for rank in ("0", "1"):
+                dst = raw / f"rank{rank}"
+                dst.mkdir(parents=True)
+                shutil.copy(lab.EXAMPLE / dst.name / "op_statistic.csv", dst)
+                (dst / "step_trace_time.csv").write_text(
+                    "Step,Stage,Computing,Communication(Not Overlapped),Free\n1,10,6,2,2\n"
+                )
+                lab.save(raw / f"anchors-{rank}.json", {"1": dict(
+                    phase="prefill", batch=8, tokens=128, logical_step="1",
+                    request_hash="req", cohort_hash="cohort", graph="FULL_AND_PIECEWISE",
+                )})
+
+        with (
+            patch.object(lab, "execute", side_effect=launch) as execute,
+            patch.object(lab, "git", return_value=b""),
+            patch.object(lab, "snapshot", return_value={}),
+            patch.object(lab, "reference_source", return_value=contextlib.nullcontext(self.root / "clean")),
+        ):
+            matrix.main(["diag", "--cases", "M1", "--execute", "--csv", "--devices", "0,1"])
+        self.assertEqual([c.args[1] for c in execute.call_args_list], ["profile", "R0"])
+        root = self.root / ".matrix/diag"
+        result = lab.read(root / "M1.json")
+        self.assertEqual(result["baseline"]["output_tokens_per_s"], 16)
+        self.assertEqual(result["phase_counts"], {"prefill": 1})
+        self.assertFalse(result["coverage"]["mixed_observed"])
+        self.assertFalse(result["coverage"]["target_batch_observed"])
+        lab.validate_files(root / "diag-M1", lab.read(root / "diag-M1/inputs.json"))
+        self.assertFalse((self.root / "diag-M1").exists())

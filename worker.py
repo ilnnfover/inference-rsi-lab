@@ -161,7 +161,11 @@ async def run(folder, arm):
             timing["before_engine_s"] = init_start - run_start
         record_graph_config(folder, arm, engine.vllm_config.compilation_config)
         workloads = plan.get("screen_workloads")
-        if workloads is None:
+        if plan.get("mode") == "dynamic_profile":
+            from dynamic_workload import run_dynamic
+
+            await run_dynamic(engine, folder, arm, plan, timing)
+        elif workloads is None:
             await run_workload(engine, folder, arm, plan, timing)
         else:
             allowed = ("R0", "R1") if plan.get("shared_reference") else ("R0", "00-0-B1")

@@ -91,6 +91,33 @@ raw/step_map.json 保存逻辑步、每请求实际已计算的 KV 长度和推�
 
 无校时证据时使用两卡 Stage 较大值作代理。外部 step_map.json 可按 `ranks[rank][本地Step]` 提供 logical_step、phase、batch、tokens、graph、request_hash，并用 evidence 注明来源。仅当 clock_aligned 为 true 且各步有同一时基的 start_us、end_us 时计算跨卡时间跨度。只有 CSV 步号时标为 step_id_only，仅供初筛。check 要求目标阶段存在 anchored 配对。
 
+### 按场景采集双卡性能
+
+用 [profile_matrix](tools/profile_matrix.py) 比较同一引擎在不同批量、上下文和到达方式下的行为。只给前缀时打印全部计划，不创建目录、不占卡。正式运行沿用上文的环境、设备映射和干净基线要求。每次执行使用新前缀。
+
+```bash
+python -m tools.profile_matrix preview
+python -m tools.profile_matrix fixed01 --cases P1 D3 D6 --devices 0,1 --execute
+python -m tools.profile_matrix dynamic01 --cases M1 M2 --devices 0,1 --csv --execute
+```
+
+| 编号 | 目标批量或并发上限 | 每请求输入 token | 每请求输出 token | 采集方式 |
+|---|---|---|---|---|
+| P1、P2、P3 | 1、32、8 | 1024、1024、4096 | 1 | 各发 5 批，按实际 Prefill 步对齐 |
+| D1、D2、D3、D4 | 1、8、16、32 | 1024 | 128 | 固定请求集合，连续 32 个 Decode 步 |
+| D5、D6 | 128、200 | 512 | 128 | 同上，核对实际活跃批量和 KV 长度 |
+| D7 | 16 | 4096 | 128 | 同上，检查长上下文 |
+| M1 | 16 | 128 至 4096 | 上限 8 至 128 | 先提交 8 个请求，收到首个 token 后再提交 8 个 |
+| M2 | 32 | 128 至 2048 | 上限 8 至 128 | 共 96 个请求，每完成一个就补入下一个，直至排空 |
+
+省去 `--cases` 并加 `--execute` 会顺序运行全部 12 项，共启动 14 个引擎进程。可选 `--workspace <id>` 选择独立工作区，`--csv` 跳过 MCP。先检查高并发场景的显存与 KV 容量。遇到失败保留已完成的场景，停止后续启动，在 `runs/.matrix/<前缀>/failures.jsonl` 查看失败编号。排查后用新前缀和 `--cases` 选取待跑项。请求无法同时进入目标 Decode 窗口时不缩批或降低步数。
+
+在 `runs/.matrix/<前缀>/` 查看 `matrix.json` 和逐项摘要（如 `D6.json`）。`scheduled_batches` 和 `scheduled_tokens` 来自两卡对齐后的实际调度，可能与提交量不同。P、D 复用 `lab.py profile`，完整数据在 `runs/<前缀>-<编号>/`，如 `runs/fixed01-D3/`。可按下文单独执行诊断、查重和验证。D 系列矩阵输出 128 个 token，普通 `lab.py profile` 仍默认输出 64 个。
+
+M 系列在矩阵目录下单独归档，使用固定种子的合成输入、不同输出预算并保留 EOS。先采集至多 48 个调度步，按 `phase_counts`、`coverage.mixed_observed` 和 `coverage.target_batch_observed` 核对实际阶段和批量。只有观测到 mixed 步才能据此分析混合调度。再用独立的无插桩 R0 进程按相同请求规格计时，预热不计入结果。两次调度可能不同。
+
+在 M 系列摘要的 `baseline` 查看实际峰值在途请求数、输出吞吐和 TTFT、TPOT、请求总时延的均值及 P95、P99。吞吐按首个提交至最后一个完成的墙钟时间计算，单 token 输出不计入 TPOT。分位数须结合样本数解读。逐请求数据见 `R0.requests.json`。这两项仅用于进程内诊断，不进入单开关晋升或 HTTP 服务验收。各场景分别报告，不汇总为一个加速比。
+
 ## 3. 先查重，再实施
 
 根据 [协作协议](AGENTS.md) 复核 diagnosis.json。先填写 change.json 的 flag、action、review，在**修改代码之前**运行以下命令。

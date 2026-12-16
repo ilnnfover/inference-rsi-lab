@@ -1,0 +1,164 @@
+"""Plan or collect independent Qwen TP2 diagnostics. Preview by default."""
+
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import re
+
+import alignment
+import dynamic_workload
+import lab
+import node
+from evidence import digest, evidence_files, save, validate_files
+
+
+# (batch, prompt tokens); no automatic down-sizing when a device cannot fit the workload.
+FIXED = {
+    "P1": (1, 1024), "P2": (32, 1024), "P3": (8, 4096),
+    "D1": (1, 1024), "D2": (8, 1024), "D3": (16, 1024), "D4": (32, 1024),
+    "D5": (128, 512), "D6": (200, 512), "D7": (16, 4096),
+}
+DYNAMIC = {"M1": 16, "M2": 32}
+
+
+def scenarios(prefix, cases, engine):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,60}", prefix):
+        raise ValueError("矩阵编号需以字母或数字起始，仅使用字母、数字、下划线、短横线，最长 61")
+    if not cases or len(cases) != len(set(cases)):
+        raise ValueError("场景为空或重复")
+    plans = []
+    for case in cases:
+        row = {"case": case, "run": f"{prefix}-{case}"}
+        if case in DYNAMIC:
+            requests = dynamic_workload.requests_for(case)
+            row.update(phase="dynamic", batch=DYNAMIC[case], trace_steps=48, requests=requests)
+            longest = max(r["input_len"] + r["max_tokens"] for r in requests)
+        else:
+            batch, prompt = FIXED[case]
+            decode = case.startswith("D")
+            row.update(phase="decode" if decode else "prefill", batch=batch,
+                       input_len=prompt, output_len=128 if decode else 1)
+            if decode:
+                row["decode_steps"] = 32
+            longest = prompt + row["output_len"]
+        if row["batch"] > engine["max_num_seqs"] or longest > engine["max_model_len"]:
+            raise ValueError(f"{case} 超出序列数或上下文限制")
+        if row["phase"] == "decode" and row["batch"] > engine["max_num_batched_tokens"]:
+            raise ValueError(f"{case} 无法在一个 Decode 步调度整个批次")
+        plans.append(row)
+    return plans
+
+
+def fixed_args(row, devices, csv):
+    args = ["profile", row["run"], "--phase", row["phase"], "--batch", str(row["batch"]),
+            "--input-len", str(row["input_len"]), "--output-len", str(row["output_len"]),
+            "--devices", devices]
+    if "decode_steps" in row:
+        args.extend(["--decode-steps", str(row["decode_steps"])])
+    if csv:
+        args.append("--csv")
+    return args
+
+
+def observation(run):
+    aligned = lab.read(run / "alignment.json")
+    steps = [pair["ranks"]["0"]["anchor"] for pair in aligned["pairs"]]
+    return {
+        "matched_steps": aligned["matched_steps"],
+        "phase_counts": dict(Counter(s["phase"] for s in steps)),
+        "scheduled_batches": sorted({s["batch"] for s in steps}),
+        "scheduled_tokens": sorted({s["tokens"] for s in steps}),
+        "graph": lab.read(run / "profile.graph.json"),
+    }
+
+
+def dynamic_case(run, row, engine, devices, csv):
+    lab._create_run(run)
+    with lab.record_failure(run, "dynamic_profile"):
+        plan = dict(row, mode="dynamic_profile", devices=devices, engine=engine,
+                    baseline=lab.catalog.switches(), node=node.identity(lab.NODE_CFG))
+        plan["environment"] = lab.snapshot(plan)
+        save(run / "plan.json", plan)
+        frozen = {"plan.json": digest(run / "plan.json")}
+
+        def check():
+            validate_files(run, frozen)
+            if (lab.git(lab.ENGINE, "status", "--porcelain").strip()
+                    or lab.snapshot(plan) != plan["environment"]):
+                raise ValueError("动态采集需保持干净基线和相同运行环境")
+
+        owner = dict(plan["node"], scope="experiment", stage="dynamic_profile", run=run.name)
+        with node.acquire_devices(lab._parse_tp2_devices(devices), owner, lab.NODE_CFG["locks_dir"]):
+            check()
+            lab.execute(run, "profile", plan)
+            anchors = {r: lab.read(run / "raw" / f"anchors-{r}.json") for r in ("0", "1")}
+            alignment.validate_capture(plan, anchors)
+            frozen["profile.graph.json"] = digest(run / "profile.graph.json")
+            check()
+            # Never report request latency from the instrumented engine.
+            with lab.reference_source(plan) as source:
+                lab.execute(run, "R0", plan, source=source)
+            check()
+        lab.align_profile(run, run / "raw", csv, lab.ENGINE)
+        result = observation(run)
+        result["baseline"] = dynamic_workload.summary(lab.read(run / "R0.requests.json"))
+        result["coverage"] = {
+            "mixed_observed": bool(result["phase_counts"].get("mixed")),
+            "target_batch_observed": row["batch"] in result["scheduled_batches"],
+            "cohorts": len({a["cohort_hash"] for a in anchors["0"].values()}),
+        }
+        save(run / "summary.json", result)
+        save(run / "inputs.json", evidence_files(run))
+        return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prefix")
+    parser.add_argument("--cases", nargs="+", choices=[*FIXED, *DYNAMIC], default=[*FIXED, *DYNAMIC])
+    parser.add_argument("--devices", default=os.getenv("ASCEND_RT_VISIBLE_DEVICES", "0,1"))
+    parser.add_argument("--workspace")
+    parser.add_argument("--csv", action="store_true", help="跳过 MCP")
+    parser.add_argument("--execute", action="store_true", help="执行采集，默认只预览")
+    args = parser.parse_args(argv)
+    engine = lab.engine_config()
+    plans = scenarios(args.prefix, args.cases, engine)
+    if not args.execute:
+        for row in plans:
+            preview = dict(row)
+            if "requests" in preview:
+                requests = preview.pop("requests")
+                preview.update(request_count=len(requests), lengths=sorted({r["input_len"] for r in requests}),
+                               budgets=sorted({r["max_tokens"] for r in requests}))
+            print(json.dumps(preview))
+        return
+
+    lab._parse_tp2_devices(args.devices)
+    if args.workspace:
+        lab._select_workspace(args.workspace)
+    root = lab.RUNS / ".matrix" / args.prefix
+    paths = [(root if row["case"] in DYNAMIC else lab.RUNS) / row["run"] for row in plans]
+    for path in [root, *paths]:
+        if path.exists():
+            raise ValueError(f"编号已存在，请更换前缀 {path}")
+    root.mkdir(parents=True)
+    save(root / "matrix.json", dict(engine=engine, plans=plans, devices=args.devices,
+                                    workspace=args.workspace, runner_sha256=digest(Path(__file__))))
+    for row, run in zip(plans, paths, strict=True):
+        print(row["case"], run, flush=True)
+        with lab.record_failure(root, row["case"]):
+            if lab.engine_config() != engine:
+                raise ValueError("矩阵运行期间引擎配置变化")
+            if row["case"] in DYNAMIC:
+                result = dynamic_case(run, row, engine, args.devices, args.csv)
+            else:
+                lab._main(fixed_args(row, args.devices, args.csv))
+                result = observation(run)
+            save(root / (row["case"] + ".json"), dict(result, run=row["run"],
+                 inputs_sha256=digest(run / "inputs.json"), acceptance_passed=None))
+
+
+if __name__ == "__main__":
+    main()
