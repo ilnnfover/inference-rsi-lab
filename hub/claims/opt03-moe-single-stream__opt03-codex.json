@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "claim_id": "opt03-codex",
+  "task_id": "opt03-moe-single-stream",
+  "mode": "solo",
+  "owner": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "approach": "固定未捕图路径，压缩同一 stream 的冗余事件与主机包装，保留原始算术和 TP 次序",
+  "workspace": "ws-opt03",
+  "devices": "0,1",
+  "status": "active",
+  "claimed_at": "2026-12-16T18:45:35.243024+00:00",
+  "updated_at": "2026-12-16T18:45:35.243024+00:00",
+  "expires_at": "2026-12-17T18:45:35.243024+00:00",
+  "transferred_from": null,
+  "transferred_to": null,
+  "handoff_history": [],
+  "note": ""
+}

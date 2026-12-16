@@ -3,7 +3,7 @@
   "task_id": "opt03-moe-single-stream",
   "title": "4K 混合请求的单流 MoE 主机调度",
   "mode": "solo",
-  "status": "open",
+  "status": "active",
   "phase": "prefill",
   "target": "vllm_ascend/ops/fused_moe/fused_moe.py",
   "method": "single-stream-moe-dispatch",
