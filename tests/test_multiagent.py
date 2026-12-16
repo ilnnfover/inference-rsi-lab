@@ -1430,6 +1430,20 @@ class MultiAgentSystem(unittest.TestCase):
             info = host("export")
             self.assertEqual(info, host("check"))
             self.assertIn("(self)", info["body"])
+            self.assertTrue(info["commit_message"].startswith("perf: "))
+            self.assertNotIn("Signed-off-by", info["commit_message"])
+            with self.assertRaisesRegex(ValueError, "签署身份"):
+                host("export", "--signoff", "3+tester\nother")
+            signer = ("--signoff", "3+tester")
+            signed = host("export", *signer)
+            self.assertEqual(signed, host("check", *signer))
+            self.assertNotEqual(signed["sha256"], info["sha256"])
+            self.assertIn("Signed-off-by: tester <3+tester@users.noreply.github.com>", signed["commit_message"])
+            with self.assertRaisesRegex(ValueError, "SHA256"):
+                host("pr", *signer, "--confirm-public-sha256", info["sha256"])
+            with patch.object(delivery, "authenticated_signer", return_value="4+other"):
+                with self.assertRaisesRegex(ValueError, "登录账号"):
+                    host("pr", *signer, "--confirm-public-sha256", signed["sha256"])
             self.assertEqual(Path(info["preview"]).read_bytes(), (run / "candidate.patch").read_bytes())
             with self.assertRaisesRegex(ValueError, "SHA256"):
                 host("pr", "--confirm-public-sha256", "wrong")
@@ -1440,7 +1454,10 @@ class MultiAgentSystem(unittest.TestCase):
              "html_url": "url", "state": "open"},
         ]
         with patch.object(delivery, "github", side_effect=replies) as api:
-            result = host("pr", "--confirm-public-sha256", info["sha256"])
+            with patch.object(delivery, "authenticated_signer", return_value="3+tester"):
+                result = host("pr", *signer, "--confirm-public-sha256", signed["sha256"])
+            self.assertEqual(api.call_args_list[3].kwargs["message"], signed["commit_message"])
+            self.assertEqual(api.call_args.kwargs["title"], signed["title"])
             self.assertEqual(result["pr"]["number"], 17)
             self.assertTrue(all(call.args[0] == delivery.HOST for call in api.call_args_list))
             self.assertNotIn("private", str(api.call_args_list))
@@ -1454,6 +1471,17 @@ class MultiAgentSystem(unittest.TestCase):
         self._verification(hub.load_submission("fusion")[0], "later", verdict="regression")
         with self.assertRaisesRegex(ValueError, "失败"):
             host("export")
+
+    def test_host_signoff_must_match_existing_commit(self):
+        replies = [
+            {"sha": "base", "commit": {"tree": {"sha": "orig"}}}, {"sha": "new"},
+            [{"ref": "refs/heads/work/x", "object": {"sha": "head"}}],
+            {"tree": {"sha": "new"}, "parents": [{"sha": "base"}], "message": "perf: unsigned"},
+        ]
+        with patch.object(delivery, "host_api", side_effect=replies) as api:
+            with self.assertRaisesRegex(ValueError, "签署身份"):
+                delivery.draft(api, delivery.HOST, "work/x", delivery.BASE, "base", {}, "title", "body",
+                               commit_message=delivery.host_message("qwen35_demo", "3+tester"))
 
     def test_delivery_rejects_default_on_and_unrelated_files(self):
         config = self.seed_engine / "vllm_ascend/ascend_config.py"

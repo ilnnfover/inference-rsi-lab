@@ -22,7 +22,7 @@ def github(repo, endpoint, **body):
     return json.loads(subprocess.check_output(cmd, input=hub.canonical_bytes(body) if body else None))
 
 
-def draft(api, repo, branch, base_ref, commit, files, title, body, expected_tree=None):
+def draft(api, repo, branch, base_ref, commit, files, title, body, expected_tree=None, *, commit_message=None):
     """Only create fresh refs from the target's own base, never push local Git objects."""
     base = api(f"commits/{base_ref}")
     if base["sha"] != commit:
@@ -44,8 +44,10 @@ def draft(api, repo, branch, base_ref, commit, files, title, body, expected_tree
         existing = api(f"git/commits/{head}")
         if existing["tree"]["sha"] != tree or [p["sha"] for p in existing["parents"]] != [commit]:
             raise ValueError("已有同名分支，内容或父提交冲突")
+        if commit_message and existing["message"].rstrip("\n") != commit_message:
+            raise ValueError("已有同名分支的提交说明或签署身份与预览不一致")
     else:
-        head = api("git/commits", message=title, tree=tree, parents=[commit])["sha"]
+        head = api("git/commits", message=commit_message or title, tree=tree, parents=[commit])["sha"]
         api("git/refs", ref=f"refs/heads/{branch}", sha=head)
     prs = api(f"pulls?state=all&base={base_ref}&head={repo.split('/')[0]}:{branch}")
     pr = (
@@ -188,8 +190,24 @@ def prepare(engine, run, record):
     return proposal, patch, files
 
 
-def deliver(engine, run, record, cache, action, confirm):
+def host_message(flag, signoff):
+    message = f"perf: add opt-in {flag} on Ascend"
+    if signoff is None:
+        return message
+    match = re.fullmatch(r"[1-9][0-9]*\+([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)", signoff)
+    if not match:
+        raise ValueError("签署身份请填写 GitHub 数字 ID+用户名，勿输入个人邮箱")
+    return f"{message}\n\nSigned-off-by: {match[1]} <{signoff}@users.noreply.github.com>"
+
+
+def authenticated_signer():
+    user = json.loads(subprocess.check_output(["gh", "api", "--hostname", "github.com", "user"]))
+    return f"{user['id']}+{user['login']}"
+
+
+def deliver(engine, run, record, cache, action, confirm, *, signoff=None):
     proposal, patch, files = prepare(engine, run, record)
+    proposal["commit_message"] = host_message(proposal["flag"], signoff)
     sha = hub.canonical_sha256(proposal)
     preview = cache / "host" / sha / "candidate.patch"
     if action == "export":
@@ -203,6 +221,8 @@ def deliver(engine, run, record, cache, action, confirm):
     if action == "pr":
         if confirm != sha:
             raise ValueError("公开代码需要确认交付预览 SHA256")
+        if signoff is not None and authenticated_signer() != signoff:
+            raise ValueError("签署身份与 GitHub 登录账号不一致")
         info["pr"] = draft(
             host_api,
             HOST,
@@ -213,6 +233,7 @@ def deliver(engine, run, record, cache, action, confirm):
             proposal["title"],
             proposal["body"],
             proposal["tree"],
+            commit_message=proposal["commit_message"],
         )
     return info
 

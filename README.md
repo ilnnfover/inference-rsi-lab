@@ -454,6 +454,7 @@ python lab.py host pr own01 --confirm-public-sha256 <宿主预览的sha256>
 
 - 前两步离线执行。每步重新核对共享基线、晋升登记、后续失败、逐臂测量和双卡归因。在临时 Git 索引重建已验证的补丁，忽略工作树编辑。预览保存在 `.evidence/host/`。确认值绑定说明、基线、代码树、实验清单和补丁，不能直接填补丁摘要。
 - 支持 `vllm_ascend/` 和 `tests/` 下普通 Python 文件的新增与修改。检查 `AscendConfig` 中默认关闭的布尔开关及目标文件中的属性读取。审阅时仍须确认实际分支、关闭路径无额外导入或副作用、回退条件、单测、作者与许可证，并排查私有内容。其他类型的实现需单独审查交付。
+- 核对预览中的 `commit_message`。宿主要求提交包含 `Signed-off-by`。确认有权签署后，在 `host export`、`host check` 和 `host pr` 三条命令中使用相同的 `--signoff <数字ID>+<用户名>`。可用 `gh api user --jq '[.id,.login] | join("+")'` 查询当前账号。仅显式指定时写入 GitHub 的公开 noreply 地址，发布时核对登录身份。省略时生成未签署的草稿，仍需按宿主要求处理。更改签署身份须重审预览。
 - `host pr` 用 GitHub CLI 在宿主仓库创建面向 `based/split-batch-baseline` 的草稿 PR，只提交已核对的源码变更。若远端分支已前移，先核对新基线并重新验证。不会覆盖冲突分支或推送 Lab 的 Git 历史。
 
 **关联证据。** 使用上一步返回的宿主 PR 编号，示例以 `$HOST_PR` 表示。需要外部归因文件时，所有命令均加相同的 `--rank-dir`。
