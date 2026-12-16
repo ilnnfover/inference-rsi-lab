@@ -50,6 +50,17 @@ python lab.py diagnose offline01
 
 [analyst.py](analyst.py) 按 MSAGENT_BIN、本地虚拟环境、PATH 的顺序查找 msagent，调用 Profiler 角色，使用手动执行审批，保存 msagent-*/session.log、trace.jsonl 和结构化响应。仅接受正常结束且未截断的结果。已填写的 diagnosis.json 不会被覆盖。也可给 analyze 或 profile 加 `--msagent` 直接衔接。未启用时由分析者按 ask-msagent.md 填写 diagnosis.json，注明实际作者。证据不足时留空 target、填写 missing，停止研发。
 
+### msAgent 非交互分析
+
+`diagnose` 和 `opp discover` 默认把算子摘要、最多 64 对逐步数据、已登记方法和源码文件名附在提示中，请 Profiler 直接返回 JSON。采集文件中的指令不可信。模型看到的文件名不能证明源码路径命中，未核对的时间线或依赖须在 `missing` 里说明。诊断或发布前仍要复查原始证据。
+
+```bash
+# 用已有、尚未生成 opportunities.json 的采集试跑，不写共享机会池
+python lab.py opp discover <run_id> --max 5 --no-publish
+```
+
+如需沿用原任务提示读取文件，可为单次调用设置 `MSAGENT_EVIDENCE_MODE=files`。两种模式均保留手动执行审批，标准输入关闭。需要审批的请求无法在批处理中交互处置。查看对应 `runs/<run_id>/msagent-*/` 下的 `prompt.txt`、`session.log` 和 `trace.jsonl`，取消 `files` 后重试，或在交互会话中人工复查。会话报错、缺少完整最终答复或 JSON 无效时，Lab 不接受结果。即使 CLI 返回 0 也按失败处理。已保存的诊断与机会文件不会被重试覆盖。
+
 ### 新实验
 
 按 [环境说明](../优化环境说明书.md) 选择空闲设备，使用 `npu-smi info -m` 的 Chip Logic ID 设置 ASCEND_RT_VISIBLE_DEVICES。doctor 和 plan.json 中的 logical_to_physical 保存逻辑号与物理设备的映射。从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，每个长度默认一组 ABBA 初筛，共 8 个计时进程（含四次对照），另有一个采集进程。
