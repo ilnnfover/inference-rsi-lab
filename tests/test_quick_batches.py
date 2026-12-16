@@ -74,6 +74,8 @@ class BatchPlanner(unittest.TestCase):
 
     def test_reorders_whole_patches_without_extra_measurements(self):
         rows = groups("pd", "d", "l", "d")
+        rows[0][0]["workload"]["input_len"] = 2048
+        rows[2][0]["workload"]["input_len"] = 512
         with fixture(rows):
             result = batches.plan(ids(rows), compact_graphs=True)
         self.assertIsNone(result["acceptance_passed"])
@@ -82,7 +84,12 @@ class BatchPlanner(unittest.TestCase):
         self.assertEqual(result["grouped_reference_rounds"], result["planned_reference_rounds"])
         first, second = result["batches"]
         self.assertEqual(first["submissions"], ["0-1", "0-0", "1-0", "3-0"])
-        self.assertEqual(len(first["capture_sizes"]), 20)
+        # Each batch must use exactly the worker's grid for its own workloads.
+        engine = dict(batches.lab.engine_config(), language_model_only=True)
+        for spec, group in ((first, rows[0]), (second, rows[2])):
+            expected = batches.quick_graphs.compact_engine(engine, [sub["workload"] for sub in group])
+            self.assertEqual(spec["capture_sizes"], expected["compilation_config"]["cudagraph_capture_sizes"])
+        self.assertNotEqual(first["capture_sizes"], second["capture_sizes"])
         self.assertTrue(first["shared_baseline"])
         self.assertEqual(second["submissions"], ["2-0"])
         self.assertFalse(second["shared_baseline"])
