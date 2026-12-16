@@ -1295,6 +1295,43 @@ class MultiAgentSystem(unittest.TestCase):
         hub._write_atomic(self.registry / "baseline.json", pin)
         return run
 
+    def test_counterexample_blocks_same_patch_only(self):
+        run = self._delivery_run(independent=True)
+        sub, _ = hub.load_submission("fusion")
+        hub.add_note("failure", kind="dead_end", title="state", body="wrong slot",
+                     task_id="fusion", run_id="regression", evidence_refs=["sha256=" + "b" * 64])
+        self.assertEqual(hub.board()["tasks"][0]["stage"], "promote")
+        with patch.object(lab, "_print_json") as output:
+            lab._dispatch_hub(["task", "counterexample", "fusion", "--note", "failure"])
+            self.assertEqual(output.call_args.args[0], hub.record_counterexample("fusion", "failure"))
+        self.assertEqual(hub.board()["tasks"][0]["stage"], "revise")
+        row, = hub.compare_task("fusion")["leaderboard"]
+        self.assertEqual(row["failures"], ["counterexample:failure"])
+        self.assertEqual(row["gain_samples"], 1)
+        with self.assertRaisesRegex(ValueError, "counterexample:failure"):
+            hub.promote_submission("fusion")
+        self.assertTrue(hub._counterexamples(dict(sub, submission_id="retry"), hub.HUB))
+        for key in ("base_commit", "host_commit", "patch_sha256"):
+            self.assertFalse(hub._counterexamples(dict(sub, **{key: "different"}), hub.HUB))
+        self.assertEqual(split_batch.research_record(run, lab.validate_result)["verdict"], "verified_faster")
+        note = hub.HUB / "notes/failure.json"
+        hub._write_atomic(note, dict(hub._read_json(note), body="edited"))
+        with self.assertRaisesRegex(ValueError, "反例绑定"):
+            hub.promote_submission("fusion")
+
+    def test_counterexample_after_promotion_blocks_delivery(self):
+        run = self._delivery_run(independent=True)
+        hub.promote_submission("fusion")
+        record = split_batch.research_record(run, lab.validate_result)
+        for task in ("other", "fusion"):
+            hub.add_note(task, kind="dead_end", title="state", body="mismatch",
+                         task_id=task, run_id="case", evidence_refs=["snapshot"])
+        with self.assertRaisesRegex(ValueError, "同任务"):
+            hub.record_counterexample("fusion", "other")
+        hub.record_counterexample("fusion", "fusion")
+        with self.assertRaisesRegex(ValueError, "counterexample:fusion"):
+            delivery.prepare(self.seed_engine, run, record)
+
     def test_host_draft_from_self_verified_run(self):
         run = self._delivery_run()
 

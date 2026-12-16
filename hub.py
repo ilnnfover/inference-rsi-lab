@@ -1558,7 +1558,7 @@ def compare_task(task_id, hub_root=None):
     for sub in subs:
         sid = sub["submission_id"]
         sub_verifs = by_sub.get(sid, [])
-        assessment = evaluate_submission(sub, sub_verifs, task)
+        assessment = evaluate_submission(sub, sub_verifs, task, hub_root=base)
         indep = [v for v in sub_verifs if v["independent"]]
         primary = sub["workload"]["primary"]
         for v in sub_verifs:
@@ -1670,12 +1670,60 @@ def _repeated_noise(samples):
             )))
 
 
-def evaluate_submission(sub, records, task, *, allow_self=False):
+def _patch_scope(sub):
+    return {k: sub[k] for k in ("base_commit", "host_commit", "patch_sha256")}
+
+
+def record_counterexample(submission_id, note_id, *, hub_root=None):
+    """Confirm an observed numerical failure without rewriting the original experiment."""
+    base = ensure_layout(hub_root)
+    sub, patch = load_submission(submission_id, base)
+    nid = node.sanitize_id(note_id, "note_id")
+    note = _read_json(base / "notes" / f"{nid}.json")
+    scope = _patch_scope(sub)
+    if (
+        not patch.stat().st_size
+        or note.get("note_id") != nid
+        or note.get("kind") != "dead_end"
+        or note.get("task_id") != sub["task_id"]
+        or not note.get("run_id")
+        or not note.get("evidence_refs")
+    ):
+        raise ValueError("数值反例需要非空补丁和同任务带实验编号与证据的 dead_end 笔记")
+    record = dict(scope, submission_id=submission_id, task_id=sub["task_id"], note_id=nid,
+                  note_sha256=canonical_sha256(note), run_id=note["run_id"])
+    path = base / "counterexamples" / canonical_sha256(scope) / f"{nid}.json"
+    if path.exists():
+        existing = _read_json(path)
+        if any(existing.get(k) != v for k, v in record.items()):
+            raise ValueError("反例绑定已改变，请使用新的笔记编号")
+        return existing
+    record.update(confirmed_by=node.identity(), confirmed_at=node.utc_now())
+    _write_atomic(path, record)
+    return record
+
+
+def _counterexamples(sub, base):
+    # A change of task, approach or submission ID must not clear the same patch's failure.
+    scope = _patch_scope(sub)
+    folder = base / "counterexamples" / canonical_sha256(scope)
+    failures = []
+    for record, path in _iter_json(folder):
+        nid = node.sanitize_id(path.stem, "note_id")
+        note = _read_json(base / "notes" / f"{nid}.json")
+        if (_patch_scope(record) != scope or record["note_id"] != nid
+                or record["note_sha256"] != canonical_sha256(note)):
+            raise ValueError(f"数值反例绑定校验失败 {nid}")
+        failures.append(f"counterexample:{nid}")
+    return failures
+
+
+def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None):
     """One evidence gate for ranking, promotion, planning and attribution of credit."""
     assert_workload_matches(task, sub["workload"], context="提交")
     if sub["base_commit"] != task["baseline_commit"] or sub["host_commit"] != task["host_commit"]:
         raise ValueError("提交和任务基线不一致")
-    failures = []
+    failures = _counterexamples(sub, Path(hub_root) if hub_root else HUB)
     if _failed(sub.get("dev_result") or {}):
         failures.append("dev_result")
     primary = sub["workload"]["primary"]
@@ -1730,7 +1778,7 @@ def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True
     sub, patch = load_submission(submission_id, base)
     task = get_task(sub["task_id"], base)
     records = list_verifications(submission_id=submission_id, hub_root=base)
-    result = evaluate_submission(sub, records, task, allow_self=allow_self)
+    result = evaluate_submission(sub, records, task, allow_self=allow_self, hub_root=base)
     if result["failures"]:
         raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {result['failures']}，禁止晋升，请复核")
     if result["stage"] in ("inspect", "paused"):
@@ -2350,7 +2398,7 @@ def _assessment(sub, records, task, base):
     try:
         if records:
             sub, _ = load_submission(sub["submission_id"], base)
-        return evaluate_submission(sub, records, task)
+        return evaluate_submission(sub, records, task, hub_root=base)
     except (ValueError, KeyError, TypeError, OSError):
         return {"stage": "inspect", "gains": [], "signals": [], "confirmed": []}
 
@@ -2894,7 +2942,8 @@ def board(hub_root=None):
             continue
         if task["mode"] == "solo" and sid != latest[s["task_id"]]:
             continue
-        stage = _assessment(s, verifs_by_sub.get(sid, []), task, base)["stage"]
+        assessment = _assessment(s, verifs_by_sub.get(sid, []), task, base)
+        stage = assessment["stage"]
         if sid in leases:
             stage = "verifying"
         stages[sid] = stage
@@ -2903,7 +2952,7 @@ def board(hub_root=None):
         if stage in ("retest", "paused"):
             priority = "low"
         actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage,
-                        "screening": screening, "priority": priority})
+                        "screening": screening, "priority": priority, "failures": assessment.get("failures", [])})
         if stage in ("verify", "attest_self", "promote_self"):
             pending_independent.append(
                 {

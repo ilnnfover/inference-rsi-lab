@@ -1520,6 +1520,10 @@ def _dispatch_hub(argv):
     p_tcmp = task_sub.add_parser("compare", help="模式B/C：横向对比某任务的全部提交与独立验证结果")
     p_tcmp.add_argument("task_id")
 
+    counter = task_sub.add_parser("counterexample", help="确认同一补丁的数值反例，阻止晋升与宿主交付")
+    counter.add_argument("submission_id")
+    counter.add_argument("--note", required=True)
+
     p_tpro = task_sub.add_parser("promote", help="将通过独立验证的胜出提交晋升至 registry/local.json")
     p_tpro.add_argument("submission_id")
     p_tpro.add_argument("--allow-self", action="store_true")
@@ -1916,6 +1920,8 @@ def _dispatch_hub(argv):
             _print_json(hub.detect_claim_conflicts())
         elif args.action == "compare":
             _print_json(hub.compare_task(args.task_id))
+        elif args.action == "counterexample":
+            _print_json(hub.record_counterexample(args.submission_id, args.note))
         elif args.action == "promote":
             _print_json(
                 hub.promote_submission(

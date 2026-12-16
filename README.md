@@ -569,6 +569,17 @@ python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --sh
 
 诊断和发现机会时，提示词最多引用三条历史笔记或复盘，每条最多 240 字，附来源。历史只供参考。用 `capabilities --agent <id>` 查看设计和实现各自的 `by_direction`。分母 `evaluated` 只计有独立复验且能明确判定成功或失败的提交，分子 `effective` 要求显著的独立 `verified_faster` 且无失败记录。一个提交可属于多个方向，在每个方向只计一次。
 
+### 复验后发现数值错误
+
+保留原测量。先用 `note add --kind dead_end` 记录同一任务的实验编号、输入边界、差异及证据定位。确认归因到具体补丁后再登记反例。
+
+```bash
+python lab.py task counterexample <候选编号> --note <笔记编号>
+python lab.py task compare <任务编号>
+```
+
+复核并同步笔记与 `hub/counterexamples/`。普通笔记不会改变判定。确认记录按两个宿主提交与非空补丁 SHA256 生效，同一补丁改名重提也会被拦截。候选保留原始成绩，晋升、组合和宿主交付重查反例。已交付的代码需要另行报告和处理。修复时新建实验、重新提交并复验，不覆盖旧笔记或旧成绩。
+
 ### 从初筛到独立复验
 
 参考 [Split-Batch 算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 进行同工况配对比较。两组是 Lab 为控制双卡成本采用的研发门槛。默认四对主指标增益都要为正，跨对中位收益必须超过波动带，其他指标不得超限退化。收益接近噪声或跨机器结论冲突时，先排查差异，再另起预先指定更多组的实验。已有归因结论不会自动升级。
