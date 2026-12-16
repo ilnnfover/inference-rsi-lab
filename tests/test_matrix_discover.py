@@ -3,7 +3,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import analyst
 import hub
@@ -18,22 +18,31 @@ else:
 class MatrixDiscovery(MatrixFixture):
     def setUp(self):
         super().setUp()
-        self.collect(0, 1)
-        self.collect(1, 2)
         engine = self.runs / "engine"
         target = engine / "vllm_ascend/ops/test.py"
         target.parent.mkdir(parents=True)
         target.touch()
         self.enterContext(patch.object(lab, "ENGINE", engine))
-        self.enterContext(patch.object(lab, "git", side_effect=lambda path, op, *_: b"clean" if op == "rev-parse" else b""))
+        lab.git(engine, "init", "-q")
+        lab.git(engine, "add", "vllm_ascend")
+        self.commit_engine()
+        self.commit = lab.git(engine, "rev-parse", "HEAD").decode().strip()
+        self.collect(0, 1, commit=self.commit)
+        self.collect(1, 2, commit=self.commit)
         self.enterContext(patch.object(analyst, "binary", return_value="msagent"))
         self.enterContext(patch.object(hub, "HUB", self.runs / "hub"))
         self.publish = self.enterContext(patch.object(hub, "publish_opportunities_batch"))
-        self.cli = self.enterContext(patch.object(analyst.subprocess, "run", side_effect=self.fake_cli))
+        self.cli = Mock(side_effect=self.fake_cli)
+        self.enterContext(patch.object(analyst, "subprocess", Mock(
+            run=self.cli, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT)))
         self.replies = []
         self.item = dict(opportunity_id="opp", phase="prefill", title="first", target="ops/test.py",
                          method="pack", observation="row 1", hypothesis="reduce copies", priority="medium",
                          expected_impact="TTFT", risk="rounding", falsifier="duration unchanged")
+
+    def commit_engine(self):
+        lab.git(lab.ENGINE, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "commit", "-qm", "fixture", "--allow-empty")
 
     def fake_cli(self, args, **kwargs):
         self.assertEqual(args[args.index("--execute-approval-mode")+1], "manual")
@@ -89,6 +98,44 @@ class MatrixDiscovery(MatrixFixture):
         self.assertEqual(len(result["missing"]), 2)
         self.assertEqual(self.cli.call_count, 2)
         self.assertEqual(result["opportunities"], [])
+
+    def test_last_case_cannot_introduce_new_source(self):
+        def add_file(*args, **kwargs):
+            if self.cli.call_count == 2:
+                (lab.ENGINE / "vllm_ascend/ops/new.py").touch()
+            return self.fake_cli(*args, **kwargs)
+
+        self.cli.side_effect = add_file
+        self.replies = [{"opportunities": [], "missing": "timeline"},
+                        {"opportunities": [dict(self.item, target="ops/new.py")]},
+                        {"groups": [dict(members=["C1"], priority="high", reason="new")]}]
+        with self.assertRaisesRegex(ValueError, "干净引擎提交"):
+            self.discover()
+        self.assertEqual(self.cli.call_count, 2)
+        self.assertFalse((self.folder / "opportunities.json").exists())
+
+    def test_ignored_file_is_not_part_of_captured_source(self):
+        (lab.ENGINE / ".git/info/exclude").write_text("ignored.py\n")
+        (lab.ENGINE / "vllm_ascend/ops/ignored.py").touch()
+        self.replies = [{"opportunities": [dict(self.item, target="ops/ignored.py")]},
+                        {"opportunities": [], "missing": "timeline"},
+                        {"groups": [dict(members=["C1"], priority="high", reason="ignored")]}]
+        with self.assertRaisesRegex(ValueError, "采集提交"):
+            self.discover()
+        self.assertFalse((self.folder / "opportunities.json").exists())
+
+    def test_commit_change_during_synthesis_blocks_ranking(self):
+        def switch_commit(*args, **kwargs):
+            if self.cli.call_count == 3:
+                self.commit_engine()
+            return self.fake_cli(*args, **kwargs)
+
+        self.cli.side_effect = switch_commit
+        self.replies = [{"opportunities": [self.item]}] * 2 + [
+            {"groups": [dict(members=["C1"], priority="high", reason="shared")]}]
+        with self.assertRaisesRegex(ValueError, "干净引擎提交"):
+            self.discover()
+        self.assertFalse((self.folder / "opportunities.json").exists())
 
     def test_fail_closed_on_approval_invalid_source_or_cross_case_invention(self):
         good = {"opportunities": [self.item]}
@@ -153,7 +200,7 @@ class MatrixDiscovery(MatrixFixture):
 
         with (
             patch.object(lab, "execute", side_effect=execute) as launch,
-            patch.object(lab, "snapshot", return_value={"commit": "clean"}),
+            patch.object(lab, "snapshot", return_value={"commit": self.commit}),
             patch.object(lab.catalog, "audit", return_value=[]),
             patch.object(lab, "reference_source", side_effect=lambda _: contextlib.nullcontext(self.runs / "clean")),
             patch.dict(lab.NODE_CFG, locks_dir=self.runs / ".locks"),

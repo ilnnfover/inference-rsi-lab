@@ -25,7 +25,15 @@ def ask(program, folder, prefix, prompt):
     return analyst._invoke_msagent(program, prompt, folder, prefix)
 
 
+def check_engine(commit):
+    if (lab.git(lab.ENGINE, "status", "--porcelain").strip()
+            or lab.git(lab.ENGINE, "rev-parse", "HEAD").decode().strip() != commit):
+        raise ValueError("发现机会需要采集时的干净引擎提交")
+
+
 def case_candidates(program, folder, case, data, run, plan, limit, known):
+    commit = plan["environment"]["commit"]
+    check_engine(commit)
     summary = {k: v for k, v in data.items() if k not in ("projection", "graph", "workload", "output_comparison")}
     workload = dict(data["workload"])
     requests = workload.pop("requests", [])
@@ -48,12 +56,17 @@ target 必须是 vllm_ascend 下存在的相对文件路径。对照已登记机
 已知机会 {encode(known)}
 证据 {encode(summary)}"""
     attempt, trace = ask(program, folder, case + "-", analyst._batch_prompt(run, prompt, lab.ENGINE))
+    check_engine(commit)
     parsed = analyst.parse_opportunities(trace, engine=lab.ENGINE)
     raw = analyst._extract_reply_json(trace)
     if not isinstance(raw.get("missing", ""), str) or len(parsed["opportunities"]) > limit:
         raise ValueError(f"{case} 的证据缺口或候选数无效")
+    # A clean status still permits ignored files in the source directory.
+    tracked = set(lab.git(lab.ENGINE, "ls-tree", "-rz", "--name-only", commit, "--", "vllm_ascend/").split(b"\0"))
     ids = set()
     for item, original in zip(parsed["opportunities"], raw["opportunities"], strict=True):
+        if ("vllm_ascend/" + item["target"]).encode() not in tracked:
+            raise ValueError(f"{case} 的候选源码不在采集提交中：{item['target']}")
         if (item["phase"] != plan["phase"] or item["priority"] not in hub.OPP_PRIORITIES
                 or item["opportunity_id"] in ids or any(not isinstance(original.get(k), str)
                 or not original[k].strip() for k in ("method", "risk", "expected_impact"))):
@@ -130,6 +143,7 @@ def discover(report, folder, *, per_case=3, maximum=5):
     known = [[x["opportunity_id"], x["status"], *method_key(x)] for x in existing]
     author = analyst.msagent_identity()
     findings = {}
+    commit = None
     for case, data in report["cases"].items():
         if data["analysis_blocker"]:
             findings[case] = {"opportunities": [], "missing": data["analysis_blocker"], "run": data["run"],
@@ -140,14 +154,14 @@ def discover(report, folder, *, per_case=3, maximum=5):
             raise ValueError("未安装 msAgent，请先检查 tools/check_msagent.py")
         run = (root if data["workload"]["phase"] == "dynamic" else lab.RUNS) / data["run"]
         plan = lab.read(run / "plan.json")
-        if (lab.git(lab.ENGINE, "status", "--porcelain").strip()
-                or lab.git(lab.ENGINE, "rev-parse", "HEAD").decode().strip() != plan["environment"]["commit"]):
-            raise ValueError("发现机会需要采集时的干净引擎提交")
+        commit = plan["environment"]["commit"]
         findings[case] = case_candidates(program, folder, case, data, run, plan, per_case, known)
         save(folder / f"{case}.json", findings[case])
     ranked, remaining = consolidate(program, folder, findings, report["comparisons"], existing, maximum)
     if matrix_report.build(report["prefix"]) != report or lab.read(folder / "report.json") != report:
         raise ValueError("分析期间矩阵或报告已变化")
+    if commit is not None:
+        check_engine(commit)
     result = dict(report_sha256=digest(folder / "report.json"), author_identity=author,
                   opportunities=ranked, deferred=remaining, missing_cases=report["missing_cases"],
                   missing={k: v["missing"] for k, v in findings.items() if v["missing"]},
