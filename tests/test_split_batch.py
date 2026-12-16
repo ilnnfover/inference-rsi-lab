@@ -30,6 +30,7 @@ def measurement(run, *, mismatch=False, faster=False):
         "input_len": 32,
         "output_len": 2,
         "decode_steps": 1,
+        "engine": {"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}},
         "environment": {"commit": "1" * 40, "host_commit": "2" * 40, "source": "/private-machine"},
         "node": {"agent_id": "private-agent"},
         "baseline": catalog.switches(),
@@ -157,6 +158,7 @@ class SplitBatch(unittest.TestCase):
             self.assertIsNone(record["acceptance_passed"])
             self.assertNotIn("patch_sha256", record)
             self.assertEqual(record["schema"], "rsi-research/v2")
+            self.assertEqual(record["environment"]["configured_graph"], "FULL_DECODE_ONLY")
             metrics = {m["name"]: m for m in record["measurement"]["metrics"]}
             self.assertEqual(metrics["tpot_s"]["gain"], 0)
             self.assertNotRegex(preview.read_text(), r"(?i)(ttft|tpot|throughput|latency|tokens/s|实测|吞吐|延迟).{0,60}\d")

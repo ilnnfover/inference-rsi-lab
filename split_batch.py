@@ -248,7 +248,7 @@ def research_record(run, validate_result, rank_dir=None):
             if type(engine.get("tensor_parallel_size")) is int
             else None,
             "configured_graph": graph
-            if graph in ("NONE", "FULL", "PIECEWISE", "FULL_AND_PIECEWISE")
+            if graph in ("NONE", "FULL", "PIECEWISE", "FULL_AND_PIECEWISE", "FULL_DECODE_ONLY")
             else None,
             "model_files_sha256": hub.canonical_sha256(env["model_files"])
             if env.get("model_files")

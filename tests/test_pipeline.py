@@ -15,6 +15,13 @@ from alignment import align, scheduler_anchor
 from evidence import digest, save
 
 
+def resolved_config():
+    return SimpleNamespace(compilation_config=SimpleNamespace(
+        cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 4, 8],
+        max_cudagraph_capture_size=8,
+    ))
+
+
 class Pipeline(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -198,8 +205,30 @@ class Pipeline(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.execute(self.root, "R0", dict(plan, devices="5,6"), source=self.root / "clean")
 
+    def test_capture_sizes_come_from_platform_and_match_across_arms(self):
+        requested = lab.engine_config()["compilation_config"]
+        self.assertEqual(requested["cudagraph_mode"], "FULL_AND_PIECEWISE")
+        self.assertNotIn("cudagraph_capture_sizes", requested)
+        self.assertNotIn("max_cudagraph_capture_size", requested)
+        config = resolved_config().compilation_config
+        worker.record_graph_config(self.root, "profile", config)
+        worker.record_graph_config(self.root, "R0", config)
+        self.assertEqual(lab.read(self.root / "profile.graph.json"), vars(config))
+        config.cudagraph_capture_sizes = [1, 2, 8]
+        with self.assertRaisesRegex(ValueError, "图配置不一致"):
+            worker.record_graph_config(self.root, "00-0-B1", config)
+
+    def test_independent_verification_uses_r0_graph(self):
+        config = resolved_config().compilation_config
+        worker.record_graph_config(self.root, "R0", config)
+        config.cudagraph_mode = "NONE"
+        with self.assertRaisesRegex(ValueError, "R0"):
+            worker.record_graph_config(self.root, "AA0", config)
+
     def test_worker_timing_separates_warmup_and_measured_rounds(self):
         class FakeEngine:
+            vllm_config = resolved_config()
+
             async def generate(self, prompt, params, ident):
                 yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1])])
 
@@ -225,6 +254,7 @@ class Pipeline(unittest.TestCase):
         ):
             asyncio.run(worker.run(self.root, "R0"))
         timing = lab.read(self.root / "R0.timing.json")
+        self.assertEqual(lab.read(self.root / "R0.graph.json"), vars(FakeEngine.vllm_config.compilation_config))
         self.assertEqual(timing, {
             "before_engine_s": 1, "engine_init_s": 1, "warmup_s": 6, "measurement_s": 12.0,
             "rounds": 3, "shutdown_s": 1,
@@ -235,6 +265,8 @@ class Pipeline(unittest.TestCase):
         events = []
 
         class Engine:
+            vllm_config = resolved_config()
+
             async def generate(self, prompt, params, ident):
                 events.append((ident, params.max_tokens))
                 yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[42] * params.max_tokens)])
@@ -301,6 +333,8 @@ class Pipeline(unittest.TestCase):
                 return self.items.pop(0)
 
         class FakeBatchEngine:
+            vllm_config = resolved_config()
+
             async def pause_generation(self, *, mode="abort", clear_cache=True):
                 events.append(("pause", mode, clear_cache))
 

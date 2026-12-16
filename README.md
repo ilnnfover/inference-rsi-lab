@@ -63,6 +63,10 @@ python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-step
 
 [配置](qwen35.json) 固定 BF16、TP2、图模式、种子和调度上限。Prefill 输入 1024、输出 1，采集批次由 `--profile-rounds` 指定，默认 5。Decode 输出 64，`--kv-lens` 指定不同的初始 prompt 长度。每个进程先预热一轮。
 
+实验室使用 `FULL_AND_PIECEWISE`，对符合条件的纯 Decode 批次捕获整图，对 Prefill 和混合批次捕获分段图。采集和计时均使用引擎默认图档位，不指定 `cudagraph_capture_sizes` 或 `max_cudagraph_capture_size`。设备、软件版本和调度上限会影响最终档位。切换模式或档位后新建编号重新采集和计时，避免与旧基线混用。
+
+启动后查看 `profile.graph.json` 和各计时进程的 `<arm>.graph.json`，其中记录引擎解析出的图模式、档位及上限。同一实验目录内，图配置与已有采集或 R0 不一致时停止。实际回放与填充量仍需核对调度和逐卡执行形状。
+
 **多长度 Decode 实验**默认分别采集 128、1024、4096 三档。下例生成 d02-kv128、d02-kv1024、d02-kv4096 三个独立实验，各自有 plan、原始数据和判定。若只指定一个长度，保留原编号，如上例的 d01。当前最大长度为 8128，需为输出保留 64 个 token。
 
 ```bash
@@ -362,7 +366,7 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 
 ```bash
 python -m tools.l4_capture <复验编号>
-# 以下解析器只适用于下述 GDN 首块场景
+# 以下解析器仅适用于 FULL_AND_PIECEWISE 的 GDN 首块场景
 python -m tools.gdn_prefill_l4 <复验编号>
 python -m tools.gdn_prefill_l4 <复验编号> --write
 ```
