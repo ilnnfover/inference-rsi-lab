@@ -61,6 +61,48 @@ python lab.py opp discover <run_id> --max 5 --no-publish
 
 如需沿用原任务提示读取文件，可为单次调用设置 `MSAGENT_EVIDENCE_MODE=files`。两种模式均保留手动执行审批，标准输入关闭。需要审批的请求无法在批处理中交互处置。查看对应 `runs/<run_id>/msagent-*/` 下的 `prompt.txt`、`session.log` 和 `trace.jsonl`，取消 `files` 后重试，或在交互会话中人工复查。会话报错、缺少完整最终答复或 JSON 无效时，Lab 不接受结果。即使 CLI 返回 0 也按失败处理。已保存的诊断与机会文件不会被重试覆盖。
 
+### msAgent 依赖检查
+
+在运行 Lab 的同一终端和项目目录设置好 `MSAGENT_BIN`（如需）、`MSAGENT_HOME` 和 PATH。以下检查独立于 `lab.py doctor` 的引擎检查，无需 NPU 和模型密钥。
+
+```bash
+python tools/check_msagent.py
+# 确认允许启动 MCP、访问文档服务及可能的 npm 下载后执行
+.msagent-venv/bin/python tools/check_msagent.py --probe
+```
+
+第一条只检查 msAgent CLI、msprof-mcp 与 ascend-doc-mcp 的本地配置和依赖，不启动服务、不联网、不安装软件。`installed` 只表示找到 CLI，`unverified` 表示尚未验证连接。第二条对已启用的标准 stdio 服务执行初始化和工具枚举，检查 `analyze_op_statistic`，并通过 `search_docs` 查询公开算子 `aclnnGroupedMatmul`，命中对应文档才将文档服务标为 `available`。检查失败返回非零退出码。自定义服务标为 `unsupported`，需要按自己的配置验证。此处检查的是 Profiler 的工具，独立运行的 [msprof.py](msprof.py) 仍可指定其他解释器。
+
+**准备文档工具。** 在 Linux 上为 msAgent 26.2.1 准备 Node.js 22 或更新版本，并满足所选 npm 包的版本要求。本次验证使用 Node.js 24 和 `@opencxd/ascend-doc-mcp@0.0.2-alpha-2`。从可信安装源安装与 CPU 架构匹配的 Node.js，确保 `node --version` 可用。以下两种方式任选其一。
+
+- **按需下载**。确保 `npx --version` 也可用。启动器可能联网选择 npm 源并下载包。内网优先选择下方本地安装方式。
+- **本地安装**。可用 npm 从获准的软件源安装到启动器默认目录，或从同平台环境迁移已核验的完整安装目录和依赖。确认 `package.json` 的 bin 入口存在。启动器优先用 Node 执行该入口，无需 npx。文档检索本身仍需访问文档服务。
+
+```bash
+npm install --prefix "$HOME/.msagent/ascend-doc-mcp" --ignore-scripts --no-audit --no-fund @opencxd/ascend-doc-mcp@0.0.2-alpha-2
+```
+
+**非默认目录或代理。** 编辑 `${MSAGENT_HOME:-$HOME/.msagent}/config/config.mcp.json`，保留其他服务。该版本按服务名整项覆盖默认配置。stdio 子进程默认继承 PATH、HOME 等少数变量。只在父 shell 导出自定义路径或代理可能无效。以下示例将两个绝对路径传给文档服务，分别指向包含 `bin/node` 和 `node_modules` 的目录。按需在此服务的 `env` 中设置 `HTTPS_PROXY` 或 `MSAGENT_NPM_REGISTRY`，不要填模型密钥，也不要提交本机配置。
+
+```json
+{
+  "mcpServers": {
+    "ascend-doc-mcp": {
+      "command": "msagent-ascend-doc-mcp",
+      "transport": "stdio",
+      "enabled": true,
+      "stateful": true,
+      "env": {
+        "MSAGENT_NODE_HOME": "/opt/node",
+        "MSAGENT_ASCEND_DOC_MCP_PREFIX": "/opt/ascend-doc-mcp"
+      }
+    }
+  }
+}
+```
+
+离线或暂不查文档时，将上例中的 `enabled` 改为 `false`，重启会话。此时检查显示 `disabled` 并跳过该服务。文档工具不可用不影响本地 msprof-mcp 或 `analyze --csv`。若某次会话载入工具失败，先检查对应的 `session.log`，再用相同环境重跑显式检查。
+
 ### 新实验
 
 按 [环境说明](../优化环境说明书.md) 选择空闲设备，使用 `npu-smi info -m` 的 Chip Logic ID 设置 ASCEND_RT_VISIBLE_DEVICES。doctor 和 plan.json 中的 logical_to_physical 保存逻辑号与物理设备的映射。从干净的引擎和宿主工作树开始。下例预先选定 Decode 的 TPOT 为主指标，每个长度默认一组 ABBA 初筛，共 8 个计时进程（含四次对照），另有一个采集进程。
