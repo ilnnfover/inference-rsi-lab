@@ -571,7 +571,7 @@ python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --sh
 
 ### 复验后发现数值错误
 
-保留原测量。先用 `note add --kind dead_end` 记录同一任务的实验编号、输入边界、差异及证据定位。确认归因到具体补丁后再登记反例。
+保留原测量。先用 `note add --kind dead_end` 记录同一任务的实验编号、输入边界、差异及证据定位。用 `--evidence patch_sha256=<完整摘要> <证据定位>` 同时指定补丁与反例。确认归因到具体补丁后再登记反例。
 
 ```bash
 python lab.py task counterexample <候选编号> --note <笔记编号>

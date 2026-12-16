@@ -1298,8 +1298,15 @@ class MultiAgentSystem(unittest.TestCase):
     def test_counterexample_blocks_same_patch_only(self):
         run = self._delivery_run(independent=True)
         sub, _ = hub.load_submission("fusion")
+        sha = "patch_sha256=" + sub["patch_sha256"]
+        other = "patch_sha256=" + "b" * 64
+        for i, refs in enumerate(([], [other], [sha, other])):
+            hub.add_note(f"bad{i}", kind="dead_end", title="state", body="wrong slot",
+                         task_id="fusion", run_id="regression", evidence_refs=["snapshot", *refs])
+            with self.assertRaisesRegex(ValueError, "patch_sha256"):
+                hub.record_counterexample("fusion", f"bad{i}")
         hub.add_note("failure", kind="dead_end", title="state", body="wrong slot",
-                     task_id="fusion", run_id="regression", evidence_refs=["sha256=" + "b" * 64])
+                     task_id="fusion", run_id="regression", evidence_refs=["snapshot", sha])
         self.assertEqual(hub.board()["tasks"][0]["stage"], "promote")
         with patch.object(lab, "_print_json") as output:
             lab._dispatch_hub(["task", "counterexample", "fusion", "--note", "failure"])
@@ -1325,10 +1332,12 @@ class MultiAgentSystem(unittest.TestCase):
         record = split_batch.research_record(run, lab.validate_result)
         for task in ("other", "fusion"):
             hub.add_note(task, kind="dead_end", title="state", body="mismatch",
-                         task_id=task, run_id="case", evidence_refs=["snapshot"])
+                         task_id=task, run_id="case",
+                         evidence_refs=["snapshot", "patch_sha256=" + record["provenance"]["patch_sha256"]])
         with self.assertRaisesRegex(ValueError, "同任务"):
             hub.record_counterexample("fusion", "other")
         hub.record_counterexample("fusion", "fusion")
+        self.assertEqual(hub.board()["tasks"][0]["stage"], "revise")
         with self.assertRaisesRegex(ValueError, "counterexample:fusion"):
             delivery.prepare(self.seed_engine, run, record)
 

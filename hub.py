@@ -1681,13 +1681,19 @@ def record_counterexample(submission_id, note_id, *, hub_root=None):
     nid = node.sanitize_id(note_id, "note_id")
     note = _read_json(base / "notes" / f"{nid}.json")
     scope = _patch_scope(sub)
+    refs = note.get("evidence_refs")
+    if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
+        raise ValueError("反例需要证据列表")
+    hashes = {ref.split("=", 1)[1] for ref in refs if ref.startswith("patch_sha256=")}
+    if hashes != {sub["patch_sha256"]}:
+        raise ValueError("反例笔记需要明确匹配唯一的 patch_sha256= 补丁摘要")
     if (
         not patch.stat().st_size
         or note.get("note_id") != nid
         or note.get("kind") != "dead_end"
         or note.get("task_id") != sub["task_id"]
         or not note.get("run_id")
-        or not note.get("evidence_refs")
+        or not any(ref.strip() and not ref.startswith("patch_sha256=") for ref in refs)
     ):
         raise ValueError("数值反例需要非空补丁和同任务带实验编号与证据的 dead_end 笔记")
     record = dict(scope, submission_id=submission_id, task_id=sub["task_id"], note_id=nid,
@@ -2938,12 +2944,17 @@ def board(hub_root=None):
     for s in subs:
         sid = s["submission_id"]
         task = by_id.get(s["task_id"])
-        if not task or task["status"] in ("promoted", "closed"):
+        if not task or task["status"] == "closed":
             continue
-        if task["mode"] == "solo" and sid != latest[s["task_id"]]:
+        if task["status"] == "promoted":
+            if sid != task.get("promoted_submission"):
+                continue
+        elif task["mode"] == "solo" and sid != latest[s["task_id"]]:
             continue
         assessment = _assessment(s, verifs_by_sub.get(sid, []), task, base)
         stage = assessment["stage"]
+        if task["status"] == "promoted" and stage not in ("revise", "inspect"):
+            continue
         if sid in leases:
             stage = "verifying"
         stages[sid] = stage
@@ -2987,7 +2998,7 @@ def board(hub_root=None):
         t_verifs = [v for v in verifs if v["task_id"] == tid and v["independent"]]
         stage = "develop" if t_claims else "claim"
         if t["status"] in ("promoted", "closed"):
-            stage = "done"
+            stage = stages.get(t.get("promoted_submission"), "done")
         elif t["mode"] == "competitive":
             stage = "compete"
         elif t_subs:
