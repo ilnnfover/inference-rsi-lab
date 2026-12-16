@@ -1120,6 +1120,17 @@ def _validate_quick_screening(quick, workload, files, patch_sha):
         quick["overlap_model_info"] is not True or quick.get("fast_start") is not True
     ):
         raise ValueError("并行检查模型描述需要快速预筛")
+    if "compact_graphs" in quick:
+        from tools.quick_graphs import DEFAULT, compact_sizes
+
+        # The exact union depends on the local control workloads. The portable
+        # record must at least cover the source batch, including its mixed tail.
+        sizes = quick["compact_graphs"]
+        if (quick.get("fast_start") is not True or not isinstance(sizes, list) or not sizes
+                or any(type(n) is not int or n not in DEFAULT for n in sizes)
+                or sizes != sorted(set(sizes)) or sizes == DEFAULT
+                or not set(compact_sizes([workload])).issubset(sizes)):
+            raise ValueError("Quick 精简图档位与快速预筛配置不符")
     if (not trial.startswith("trial-") or not re.fullmatch(r"[0-9a-f]{64}", str(quick.get("manifest_sha256")))
             or quick.get("primary") != workload["primary"] or quick.get("noise_floor") != workload["noise_floor"]
             or type(gain) not in (int, float) or not math.isfinite(gain) or gain <= workload["noise_floor"] + 1e-12

@@ -118,7 +118,7 @@ python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-step
 
 固定 Prefill 允许批次间出现空调度步，逐请求核对两卡的输入分块从位置 0 连续覆盖到提示末尾。分块有重叠、缺口或请求数不符时停止分析，保留原始采集和失败记录。成功时在 `prefill_coverage.json` 和 P 系列矩阵摘要的 `coverage` 中查看批次、请求与输入 token 数。指定 `--output-len` 大于 1 时，首批后会进入 Decode，纯 Prefill 只采集一批，计时轮数仍由 `--rounds` 控制。
 
-实验室使用 `FULL_AND_PIECEWISE`，对符合条件的纯 Decode 批次捕获整图，对 Prefill 和混合批次捕获分段图。采集和计时均使用引擎默认图档位，不指定 `cudagraph_capture_sizes` 或 `max_cudagraph_capture_size`。设备、软件版本和调度上限会影响最终档位。切换模式或档位后新建编号重新采集和计时，避免与旧基线混用。
+实验室使用 `FULL_AND_PIECEWISE`，对符合条件的纯 Decode 批次捕获整图，对 Prefill 和混合批次捕获分段图。采集和正式计时均使用引擎默认图档位，不指定 `cudagraph_capture_sizes` 或 `max_cudagraph_capture_size`。设备、软件版本和调度上限会影响最终档位。切换模式或档位后新建编号重新采集和计时，避免与旧基线混用。
 
 启动后查看 `profile.graph.json` 和各计时进程的 `<arm>.graph.json`，其中记录引擎解析出的图模式、档位及上限。同一实验目录内，图配置与已有采集或 R0 不一致时停止。实际回放与填充量仍需核对调度和逐卡执行形状。
 
@@ -280,7 +280,23 @@ python lab.py pipeline screen d01 d02
 批内要求阶段、基线、引擎配置、设备和采集环境一致。各臂按相同顺序执行所有场景的去重并集，
 `selected_as` 标出每个候选的原实验和所选对照。额外场景同样检查退化。
 `--fast-start` 启用纯文本、按需读取权重、关闭编译缓存，并在满足条件时复用本轮模型描述。
-图捕获沿用引擎默认档位，核对采集时保存的 `profile.graph.json`。缺少该证据或执行代码已变化时需重新采集。
+图捕获默认沿用引擎档位，核对采集时保存的 `profile.graph.json`。缺少该证据或执行代码已变化时需重新采集。
+
+固定纯文本预筛可另加 `--compact-graphs`，只捕获整批负载所需的图档位。先查看 `plan` 的
+`compact_graphs`。例如输入均为 1024，批量为 32、1、8，输出分别为 64、128、128 的三个
+Decode 场景合用 9 档。档位取决于所有候选及对照的负载，可与 `--overlap-model-info` 同时使用。
+
+```bash
+python lab.py pipeline plan d01 --fast-start --compact-graphs
+python lab.py pipeline screen d01 --fast-start --compact-graphs
+python lab.py pipeline report d01
+```
+
+预筛先验证原采集使用完整的默认图档位，在批次内保留其副本 `source-profile.json`。
+原实验目录保持不变。R0、每个 B1 和共享批次的 R1 须命中同一份精简计划。
+如实际调度需要已省略的档位，预筛会停止。移除 `--compact-graphs` 后重新运行即可。
+靠近噪声下限或对图配置敏感的候选建议用默认档位复查。`submit --from-quick` 保留档位列表，
+`pipeline verify` 和独立复验仍从原配置启动，预筛计时不进入正式结论。
 
 开发预筛可在 `--fast-start` 上加 `--overlap-model-info`，让干净 R0 在导入前端时并行检查模型类。
 R0 必须命中本轮生成的模型描述，未命中时会在候选启动前停止。共享批次的 R1 可使用同一份描述，
@@ -494,7 +510,9 @@ python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/
 
 #### 为固定负载精简 Quick 图捕获
 
-只在已提交补丁的纯文本预筛中，给 `tools.quick_submissions --fast-start` 加 `--compact-graphs`。所有候选和首尾基线使用同一份档位。可配合 `--shared-baseline`，不能同时指定 `--tp2-reference`。常规采集、开发 pipeline、正式验证和 L4 均保持引擎默认档位。
+开发预筛和已提交补丁的预筛均支持 `--fast-start --compact-graphs`。所有候选和首尾基线使用同一份档位。
+`tools.quick_submissions` 可配合 `--shared-baseline`，不能同时指定 `--tp2-reference`。
+常规采集、正式验证和 L4 均保持引擎默认档位。
 
 ```bash
 # 首次评估可先在干净基线上对照默认和精简档位，共两次独立启动
