@@ -142,7 +142,8 @@ def results(folder, plan, references=None):
         pair = compare_files(base / "R0.jsonl", base / "00-0-B1.jsonl", wl)
         key = wl["primary"]
         row = {
-            "submission_id": wl["submission_id"], "phase": wl["phase"], "primary": key,
+            **({"case": wl["case"]} if plan.get("pipeline") else {"submission_id": wl["submission_id"]}),
+            "phase": wl["phase"], "primary": key,
             "requests": pair["requests"], "planned": pair["planned"], "mismatches": pair["mismatches"],
             "gain_vs_R0": None,
         }
@@ -213,7 +214,7 @@ def measure(folder, groups, baseline, control, clean, shared, pair=None):
                         engine=groups[0].engine if is_ref else trial.engine)
         trial.check()
         lab.validate_files(folder, frozen)
-        if shared and trial is not control:
+        if (shared or trial.plan.get("pipeline")) and trial is not control:
             graph = trial.folder / f"{arm}.graph.json"
             frozen[graph.relative_to(folder).as_posix()] = lab.digest(graph)
         if pair is not None:
