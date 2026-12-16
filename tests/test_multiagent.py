@@ -17,7 +17,7 @@ import lab
 import node
 import split_batch
 from evidence import candidate, digest, save, schedule
-from tools import quick_submissions, startup, startup_probe
+from tools import pipeline, quick_submissions, startup, startup_probe
 
 
 GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 16],
@@ -610,6 +610,152 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(calls, ["R0"])
         self.assertEqual(len(list(folder.parent.glob("*/failures.jsonl"))), 1)
         self.assertEqual(node.inspect_locks(self.locks), {})
+
+    def _confirmation_screen(self, *, tpot=1.0, mismatch=False, drift=False, shared=False, ids=("gdn",), compact=True):
+        def execute(run, arm, plan, **kwargs):
+            on = candidate(arm)
+            graph = dict(plan["engine"]["compilation_config"], max_cudagraph_capture_size=512) if compact else GRAPH
+            save(run / f"{arm}.graph.json", graph)
+            tokens = (1, 3) if on and mismatch else (1, 2)
+            duration = tpot if on else 1.1 if arm == "R1" and drift else 1.
+            for i, wl in enumerate(plan["screen_workloads"]):
+                path = run / str(i) / f"{arm}.jsonl"
+                if wl["phase"] == "prefill":
+                    _write_arm(path, tokens=(1,), ttft=.97 if on else 1.)
+                else:
+                    _write_arm(path, tpot=duration, tokens=tokens)
+            save(run / f"{arm}.command.json", {"exit_code": 0, "devices": "0,1", "process_s": 0.001,
+                                               "source_kind": "candidate" if on else "clean",
+                                               "commit": plan["environment"]["commit"],
+                                               "arm": arm, "sweep": plan["sweep"]})
+            save(run / f"{arm}.timing.json", {"engine_init_s": .0005, "warmup_s": .0001, "measurement_s": .0001})
+            save(run / f"{arm}.settings.json", lab.read(run / "arms.json")["B1"] if on else plan["baseline"])
+
+        with patch.object(lab, "execute", execute):
+            return quick_submissions.screen(ids, "0,1", shared=shared, fast_start=compact, compact_graphs=compact)
+
+    def _confirmation_candidate(self):
+        self._use_local_lab()
+        Path(self.node_cfg["runtime_env"]).touch()
+        self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
+        self._candidate("gdn", workload={"blocks": 1, "input_len": 1024})
+
+    def test_confirmation_preview_and_defer_before_lease_then_audit_in_full(self):
+        self._confirmation_candidate()
+        root = self._confirmation_screen(tpot=.99)
+        args = ["pipeline", "confirm", "gdn", "--quick-batch", str(root), "--devices", "0,1", "--run", "audit"]
+        before = lab.evidence_files(self.hub_root)
+        with (
+            patch.object(hub, "verification_lease") as lease,
+            patch.object(node, "prepare_workspace") as prepare,
+            patch.object(node, "acquire_devices") as devices,
+            patch.object(lab, "_print_json") as output,
+        ):
+            lab._main([*args, "--preview"])
+            plan, = output.call_args.args
+            self.assertEqual((plan["recommendation"], plan["planned_starts"], plan["formal_starts"]), ("defer", 0, 12))
+            self.assertIsNone(plan["acceptance_passed"])
+            with self.assertRaisesRegex(ValueError, "暂缓"):
+                lab._main([*args, "--claim"])
+            lease.assert_not_called()
+            prepare.assert_not_called()
+            devices.assert_not_called()
+        self.assertFalse((self.runs / "audit").exists())
+        self.assertEqual(before, lab.evidence_files(self.hub_root))
+        with patch.object(lab, "execute", side_effect=self._simulate) as launch, patch.object(lab, "_print_json"):
+            lab._main([*args, "--audit", "--local-only", "--keep-workspace"])
+        self.assertEqual([call.args[1] for call in launch.call_args_list], schedule(2))
+        formal = lab.read(self.runs / "audit/plan.json")
+        self.assertEqual(formal["engine"], lab.engine_config())
+        self.assertNotIn("quick", formal)
+        self.assertTrue(node.workspace_engine(formal["workspace"], self.node_cfg).exists())
+
+    def test_confirmation_mixed_observations_keep_positive_and_reject_duplicate(self):
+        self._confirmation_candidate()
+        weak = self._confirmation_screen(tpot=1.2)
+        strong = self._confirmation_screen(tpot=.98, shared=True)
+        plan = pipeline.confirmation_plan("gdn", [weak, strong], "0,1")
+        self.assertEqual((plan["recommendation"], plan["planned_starts"]), ("confirm", 12))
+        with patch.object(lab, "_dispatch_hub") as dispatch:
+            lab._main(["pipeline", "confirm", "gdn", "--quick-batch", str(weak), "--claim",
+                       "--quick-batch", str(strong), "--run", "actual", "--devices", "0,1"])
+            dispatch.assert_called_once_with(["verify-submission", "gdn", "--claim", "--devices", "0,1",
+                                              "--run", "actual"])
+        copy = self.root / "copy"
+        shutil.copytree(weak, copy)
+        with self.assertRaisesRegex(ValueError, "不重复"):
+            pipeline.confirmation_plan("gdn", [weak, copy], "0,1")
+
+    def test_confirmation_same_patch_selects_only_the_requested_workload(self):
+        self._confirmation_candidate()
+        hub.create_task("prefill", title="prefill", phase="prefill")
+        hub.claim_task("prefill", author=node.identity(self.node_cfg))
+        self._make_dev_run("prefill", self.seed_engine, "qwen35_gdn", "ops/gdn.py", "prefill", "# qwen35_gdn\n",
+                           workload={"phase": "prefill", "primary": "ttft_s", "output_len": 1, "decode_steps": None})
+        lab.submit_run("prefill", task_id="prefill", submission_id="prefill", pre_verify=True)
+        root = self._confirmation_screen(ids=("prefill", "gdn"), compact=False)
+        prefill = pipeline.confirmation_plan("prefill", [root], "0,1")
+        decode = pipeline.confirmation_plan("gdn", [root], "0,1")
+        self.assertEqual(prefill["observations"][0]["batch_id"], decode["observations"][0]["batch_id"])
+        self.assertEqual(prefill["patch_sha256"], decode["patch_sha256"])
+        self.assertEqual((prefill["recommendation"], prefill["planned_starts"]), ("confirm", 24))
+        self.assertEqual((decode["recommendation"], decode["planned_starts"]), ("defer", 0))
+        (root / "R0.graph.json").unlink()
+        blocked = pipeline.confirmation_plan("prefill", [root], "0,1", audit=True)
+        self.assertEqual(blocked["observations"][0]["next"], "incomparable_graph")
+        self.assertEqual(blocked["planned_starts"], 0)
+
+    def test_confirmation_audit_cannot_override_mismatch_or_drift(self):
+        self._confirmation_candidate()
+        for options, reason in (({"mismatch": True}, "inspect_tokens"),
+                                ({"drift": True, "shared": True}, "unstable_reference")):
+            root = self._confirmation_screen(**options)
+            plan = pipeline.confirmation_plan("gdn", [root], "0,1", audit=True)
+            self.assertEqual((plan["recommendation"], plan["planned_starts"]), ("blocked", 0))
+            self.assertEqual(plan["observations"][0]["next"], reason)
+            with patch.object(lab, "_dispatch_hub") as dispatch, self.assertRaisesRegex(ValueError, "不可比"):
+                lab._main(["pipeline", "confirm", "gdn", "--quick-batch", str(root), "--claim",
+                           "--devices", "0,1", "--audit"])
+            dispatch.assert_not_called()
+
+    def test_confirmation_rejects_wrong_submission_environment_and_edited_summary(self):
+        self._confirmation_candidate()
+        self._candidate("moe")
+        root = self._confirmation_screen()
+        with self.assertRaisesRegex(ValueError, "未包含提交"):
+            pipeline.confirmation_plan("moe", [root], "0,1")
+        with self.assertRaisesRegex(ValueError, "设备"):
+            pipeline.confirmation_plan("gdn", [root], "1,0")
+        runtime = Path(self.node_cfg["runtime_env"])
+        runtime.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "脚本"):
+            pipeline.confirmation_plan("gdn", [root], "0,1")
+        runtime.write_text("")
+        model = self.model_dir / "tokenizer.json"
+        model.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "环境已变化"):
+            pipeline.confirmation_plan("gdn", [root], "0,1")
+        model.write_text("{}")
+        summary = lab.read(root / "quick.json")
+        summary["workloads"][0]["gain_vs_R0"] = .4
+        (root / "quick.json").write_text(json.dumps(summary))
+        with self.assertRaisesRegex(ValueError, "逐请求复算"):
+            pipeline.confirmation_plan("gdn", [root], "0,1", audit=True)
+
+    def test_confirmation_blocks_known_failure_and_wrong_source(self):
+        self._confirmation_candidate()
+        root = self._confirmation_screen(tpot=.95)
+        sub, _ = hub.load_submission("gdn")
+        hub.add_note("failure", kind="dead_end", title="state", body="wrong slot",
+                     task_id="gdn", run_id="regression", evidence_refs=["snapshot", "patch_sha256=" + sub["patch_sha256"]])
+        hub.record_counterexample("gdn", "failure")
+        plan = pipeline.confirmation_plan("gdn", [root], "0,1", audit=True)
+        self.assertEqual(plan["failures"], ["counterexample:failure"])
+        self.assertEqual((plan["recommendation"], plan["planned_starts"]), ("blocked", 0))
+        command = root / "R0.command.json"
+        command.write_text(json.dumps(dict(lab.read(command), source_kind="candidate")))
+        with self.assertRaisesRegex(ValueError, "源码"):
+            pipeline.confirmation_plan("gdn", [root], "0,1")
 
     def test_quick_checks_inline_submission_evidence(self):
         self._use_local_lab()
