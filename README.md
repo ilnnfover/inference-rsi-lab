@@ -488,6 +488,23 @@ python -m tools.quick_submissions --devices 0,1 \
 - 输出目录为 `runs/.quick/submissions/trial-*/`。按参数顺序从 `0/` 开始分存逐轮 JSONL，`quick.json` 按负载分别报告主指标和逐请求 token 分歧。有分歧的负载提前结束且增益为空。重复使用引擎可能引入顺序效应，单对结果仅供排错与排序。正式独立复验仍需对每份提交分别执行完整 `verify-submission`。
 - 对输出目录运行 `python -m tools.startup <目录>`。完整两臂的 `estimated_avoided_init_s` 按两次实测引擎初始化耗时之和乘以负载数减一估算，假定分开启动的初始化成本相同。该估算不含导入、退出和额外的默认配置对照。使用 `--check-text-only` 时，启动报告会将默认对照计入进程数和进程卡分钟一次。含对照和臂间检查的实际双卡占用见 `quick.json` 的 `total_card_minutes`。任一进程中断、计划或实测轮数缺失、轮数不符时均不估算。
 
+### 按固定场景复测已有优化
+
+确定下一轮研发基线值得在哪些负载复验时，可给同一组已提交补丁或上游开关安排相同顺序的 Prefill 和 Decode。先预览启动次数与完整形状，核对后在同一条命令末尾加 `--execute`。同一补丁和开关只选一个提交编号。上游优化用 `--switch gdn-output-norm` 等登记编号，取第一个开关。无开关的原生分派和诊断项不参与。
+
+```bash
+python -m tools.region_screen --devices 0,1 --cases P2 P1 P3 D1 D4 \
+  --submission gdn-prefill-v2-srv-a \
+  --submission coder-user-hust-lss-auto-88767b8df-nljjg-r-prefill-comm-01
+python -m tools.region_report runs/.regions/trial-实际编号
+```
+
+- 每个候选只开启自己的开关，在独立工作区启动一次，首尾各启动一次干净基线。两个候选五个场景共四次启动。全程持有 TP2 锁，默认保留完整图配置，各进程的编译缓存隔离。每个场景单独预热，再测七轮。各场景之间重置 KV 缓存，保留进程顺序影响。
+- 同机重复测固定文本，且权重已驻留系统页缓存时，可以添加 `--compact-text`。预览会列出按全部场景推算的图档位，包括分块预填充与解码交错时的尾步和 512 上限。首尾基线与每个候选均启用纯文本、按需读取权重，保留 AOT 编译，关闭 vLLM 编译缓存。上游开关可能改变进程环境，每次启动独立检查模型描述。各进程逐步检查实际调度，遇到缺失的图档位或实测图配置不符即停止。此时应去掉该参数，用完整配置重新筛查。报告中的 `compact_text` 标明本批配置，禁止把两种配置拼成对照。
+- 使用 `profile_matrix` 中的固定形状。P 类比较 TTFT，D 类比较生成 128 个 token 时的 TPOT。D 类的 `decode_steps` 只描述采集窗口，Quick 计时覆盖首 token 之后的全部输出。跨阶段对照用于检查回退与副作用，不证明命中。动态流量和表外形状需另测。
+- 报告离线核对清单、环境、开关、实测图、顺序、输入和输出，逐场景重算。基线主指标漂移超过 1% 时不计收益。相对 R0 和 R1 的逐轮比值中位数都改善超过 1% 且其他指标未退化超过 1% 时，标为 `retest`。其他指标出现退化标为 `tradeoff`，主指标对双方均退化超过 1% 标为 `regression`，其余可比结果标为 `inconclusive`。任一场景出现 token 分歧，报告中整个候选的收益和复测优先列表留空。用 `candidate_difference` 与 `reference_difference` 区分候选和基线分歧。首个不同 token 的轮次、请求和输出位置都从零开始。
+- 这些标记仅用于安排下一次实验，不插值、不自动启用。结果只保存在本机，不能用来提交、晋升或推进基线。进入滚动研发基线仍须通过原场景正式复验、晋升、组合验证与逐卡归因。服务验收另行执行。
+
 ### 为多个补丁安排可比的 Quick 批次
 
 当不同补丁覆盖的负载不同时，先用 `tools.quick_batches` 预览。预览不启动引擎。`--pending` 只读取待复验队列，执行时用 `--run`、`--devices` 和明确选定的提交编号。
@@ -567,6 +584,7 @@ python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/
 
 开发预筛和已提交补丁的预筛均支持 `--fast-start --compact-graphs`。所有候选和首尾基线使用同一份档位。
 `tools.quick_submissions` 可配合 `--shared-baseline`，不能同时指定 `--tp2-reference`。
+跨场景预筛可用 `tools.region_screen --compact-text`，沿用相同的档位推算和调度检查。
 常规采集、正式验证和 L4 均保持引擎默认档位。
 
 ```bash
