@@ -1810,7 +1810,7 @@ def _counterexamples(sub, base):
     return failures
 
 
-def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None):
+def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, formal_workload=None):
     """One evidence gate for ranking, promotion, planning and attribution of credit."""
     assert_workload_matches(task, sub["workload"], context="提交")
     if sub["base_commit"] != task["baseline_commit"] or sub["host_commit"] != task["host_commit"]:
@@ -1838,7 +1838,11 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None):
     independent = [v for v in samples if v["independent"]]
     gains = [v["gains"][primary] for v in independent]
     voting = independent or samples
-    latest = max(independent, key=lambda v: (v["verified_at"], v["verify_id"]), default=None)
+    # Only the scheduling hint is protocol-specific. Keep the full vote and all vetoes.
+    target = formal_workload if formal_workload is not None else confirmation(sub["workload"], task.get("confirmation"))
+    target_sha = workload_sha256(target)
+    latest = max((v for v in independent if v.get("workload_sha256") == target_sha),
+                 key=lambda v: (v["verified_at"], v["verify_id"]), default=None)
     signals = [v for v in voting if confirmation_signal(v, v["workload"]["blocks"])]
     hits = [v for v in signals if v.get("attribution_verdict") == "verified_faster"]
     level = None
@@ -3096,11 +3100,12 @@ def confirmation_budget(status, workload, observations=(), *, audit=False):
 
 
 def verification_status(sub, task, verifier, *, runs_dir, hub_root=None, lease_id=None, parallel=False,
-                        assessment=None):
+                        assessment=None, formal_workload=None):
     base = Path(hub_root or HUB)
     sid = sub["submission_id"]
     if assessment is None:
-        assessment = evaluate_submission(sub, list_verifications(sid, hub_root=base), task, hub_root=base)
+        assessment = evaluate_submission(sub, list_verifications(sid, hub_root=base), task, hub_root=base,
+                                         formal_workload=formal_workload)
     latest = latest_submissions(list_submissions(task["task_id"], base))
     current = active_verifications(base).get(sid)
     if lease_id and (not current or current.get("lease_id") != lease_id or current["owner"] != verifier):

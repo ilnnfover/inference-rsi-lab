@@ -233,9 +233,9 @@ class MultiAgentSystem(unittest.TestCase):
         self._make_dev_run(name, ws, flag, target, name, f"# {flag}\n", workload=workload)
         return lab.submit_run(name, task_id=name, submission_id=name, engine=ws, pre_verify=True)
 
-    def _verification(self, sub, name, verdict="review_signal", hit=None, gain=0.1):
+    def _verification(self, sub, name, verdict="review_signal", hit=None, gain=0.1, *, blocks=None):
         files = {"candidate.patch": sub["patch_sha256"], "manifest.json": "a" * 64, "result.json": "b" * 64}
-        plan = hub.confirmation(sub["workload"])
+        plan = hub.confirmation(sub["workload"], {"blocks": blocks})
         hub.record_verification(
             sub, verify_id=name, run_id=name, verifier={"node_id": "b", "agent_id": "verifier"},
             plan=plan,
@@ -801,6 +801,63 @@ class MultiAgentSystem(unittest.TestCase):
         ws.assert_not_called()
         devices.assert_not_called()
         self.assertFalse((self.runs / "cancelled").exists())
+
+    def test_confirmation_keeps_latest_independent_per_protocol(self):
+        sub = self._interrupted()
+        self._verification(sub, "two", "within_noise", gain=.001)
+        self.assertEqual(lab._verification_plan("gdn", blocks=4)[1]["planned_starts"], 20)
+        self._verification(sub, "four", "within_noise", gain=.002, blocks=4)
+        for blocks, expected in ((2, "two"), (4, "four")):
+            status = lab._verification_plan("gdn", blocks=blocks)[1]
+            self.assertEqual(status["latest_independent"]["verify_id"], expected)
+            self.assertEqual((status["stage"], status["planned_starts"]), ("retest", 0))
+        self.assertEqual(hub.board()["summary"]["retest_planned_starts"], 0)
+        self.assertEqual(self._next_retry()["stage"], "defer")
+        self.assertEqual(lab._verification_plan("gdn", rounds=7)[1]["planned_starts"], 12)
+        # A real failure remains a veto even when the run used another protocol.
+        self._verification(sub, "failure", "regression", gain=-.1, blocks=4)
+        self.assertEqual(lab._verification_plan("gdn", audit=True)[1]["recommendation"], "blocked")
+
+    def test_confirmation_requires_matching_quick_runtime(self):
+        from tools import quick_value
+
+        sub = self._interrupted()
+        self._verification(sub, "neutral", "within_noise", gain=.001)
+        with patch.dict(os.environ, HCCL_OP_EXPANSION_MODE="AIV"):
+            root = self._confirmation_screen(tpot=.96)
+            self.assertEqual(pipeline.confirmation_plan("gdn", [root], "0,1")["planned_starts"], 12)
+            for change in (patch.dict(lab.NODE_CFG, vllm_plugins="other"),
+                           patch.dict(os.environ, HCCL_OP_EXPANSION_MODE="CCU_SCHED")):
+                with change, self.assertRaisesRegex(ValueError, "运行环境"):
+                    lab._preflight_verification("gdn", batches=[root], audit=True)
+            # Older batches can still be replayed for cost accounting only.
+            plan = lab.read(root / "plan.json")
+            plan.pop("profile_runtime")
+            hub._write_atomic(root / "plan.json", plan)
+            self.assertEqual(quick_value.load_batch(root)["starts"], 2)
+            with self.assertRaisesRegex(ValueError, "运行环境"):
+                pipeline.confirmation_plan("gdn", [root], "0,1")
+
+    def test_confirmation_uses_requested_hub_for_quick_patch_check(self):
+        sub = self._interrupted()
+        root = self._confirmation_screen(tpot=.96)
+        other = self.root / "other-hub"
+        with patch.object(hub, "HUB", other):
+            hub.create_task("gdn", title="other", phase="decode", mode="solo", target="ops/gdn.py")
+            hub.claim_task("gdn", author=node.identity(self.node_cfg))
+            engine = node.prepare_workspace("other", catalog.read("baseline"), cfg=self.node_cfg,
+                                            seed_repo=self.seed_engine)
+            self._make_dev_run("other", engine, "qwen35_gdn", "ops/gdn.py", "gdn", "# other patch\n",
+                               workload={"blocks": 1, "input_len": 1024})
+            lab.submit_run("other", task_id="gdn", submission_id="gdn", engine=engine, pre_verify=True)
+            alt, _ = hub.load_submission("gdn")
+            self.assertNotEqual(sub["patch_sha256"], alt["patch_sha256"])
+            self._verification(alt, "neutral", "within_noise", gain=.001)
+            self.assertEqual(lab._preflight_verification("gdn", batches=[root],
+                                                         hub_root=self.hub_root)[-1]["planned_starts"], 12)
+        self.assertEqual(lab._verification_plan("gdn", hub_root=other)[1]["planned_starts"], 0)
+        with self.assertRaisesRegex(ValueError, "补丁或负载不匹配"):
+            lab._preflight_verification("gdn", hub_root=other, batches=[root])
 
     def test_noisy_retest_requires_audit_or_comparable_quick_and_preserves_formal_protocol(self):
         sub = self._interrupted()

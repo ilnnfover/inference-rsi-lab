@@ -597,12 +597,12 @@ def verify(name, trial=None, *, audit=False):
         return lab.validate_result(run)
 
 
-def _confirmation_row(root, sid, devices):
+def _confirmation_row(root, sid, devices, *, hub_root=None):
     """Recompute the specified submission only after validating its whole Quick batch."""
     if not (root / "quick.json").is_file():
         raise ValueError("请指定已完成的提交预筛批次目录")
     frozen = evidence_files(root)
-    batch = quick_value.load_batch(root)
+    batch = quick_value.load_batch(root, hub_root=hub_root)
     summary = lab.read(root / "quick.json")
     shared = summary.get("shared_baseline", False)
     plan = lab.read((root / "baseline" if shared else root) / "plan.json")
@@ -630,6 +630,8 @@ def _confirmation_row(root, sid, devices):
             or plan.get("screen_script_sha256") != digest(Path(quick.__file__))
             or plan.get("runtime_env_sha256") != digest(Path(lab.NODE_CFG["runtime_env"]))):
         raise ValueError("预筛设备、引擎、基线或脚本与当前配置不一致")
+    if plan.get("profile_runtime") != lab.profile_reuse.runtime_settings(lab.NODE_CFG):
+        raise ValueError("预筛运行环境摘要缺失或插件、继承开关已变化，请重新预筛")
     # The temporary checkout was removed after screening. Everything else must still match.
     current = lab.snapshot(plan)
     if current != dict(plan["environment"], source=current["source"]):
@@ -646,8 +648,8 @@ def _confirmation_row(root, sid, devices):
                 batch_card_minutes=batch["card_minutes"])
 
 
-def confirmation_rows(sid, batches, devices):
-    rows = [_confirmation_row(path.resolve(), sid, devices) for path in batches]
+def confirmation_rows(sid, batches, devices, *, hub_root=None):
+    rows = [_confirmation_row(path.resolve(), sid, devices, hub_root=hub_root) for path in batches]
     if not rows or len({row["batch_id"] for row in rows}) != len(rows):
         raise ValueError("请提供非空且启动记录不重复的预筛批次")
     return rows

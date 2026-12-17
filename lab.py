@@ -1008,12 +1008,13 @@ def _verification_plan(
         raise ValueError(f"本地实验目录已存在，请用 --run 指定新编号: {run}")
     hub.available_verification_path(submission_id, verify_id, verify_id, hub_root)
     status = hub.verification_status(sub, task, verifier, runs_dir=RUNS, hub_root=hub_root,
-                                     lease_id=lease_id, parallel=parallel)
+                                     lease_id=lease_id, parallel=parallel, formal_workload=wl)
     rows = []
     if batches is not None:
         from tools.pipeline import confirmation_rows
 
-        rows = confirmation_rows(submission_id, batches, devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"))
+        rows = confirmation_rows(submission_id, batches, devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"),
+                                 hub_root=hub_root)
     budget = hub.confirmation_budget(status, wl, rows, audit=audit)
     return (sub, patch_path, task, pin, wl, verifier, verify_id, run), dict(status, observations=rows, **budget)
 

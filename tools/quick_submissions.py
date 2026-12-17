@@ -76,6 +76,7 @@ class ArmSet:
             or lab.git(self.engine, "diff", "--binary", "HEAD") != self.patch
         ):
             raise ValueError("环境或补丁发生变化，停止预筛")
+        lab.profile_reuse.check_runtime(self.plan, lab.NODE_CFG)
 
 
 def can_reuse_model_info(engine, baseline, candidate):
@@ -322,6 +323,7 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         "baseline": lab.catalog.switches(), "sweep": folder.name,
         "screen_script_sha256": lab.digest(Path(__file__)),
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
+        "profile_runtime": lab.profile_reuse.runtime_settings(cfg),
     }
     if compact_graphs:
         workloads = [s["workload"] for subs, _ in batches for s in subs]

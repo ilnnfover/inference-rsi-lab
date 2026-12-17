@@ -423,12 +423,14 @@ python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$ba
 
 指定批次时按提交编号复算逐请求记录，同一补丁的不同场景分别决策。可重复传入 `--quick-batch` 指定多次观测，
 每批都须包含该提交。只使用明确指定的批次，请一并提供有冲突的观测。脚本、运行环境、设备顺序、
-提交补丁、负载和基线必须匹配。缺少原始记录、复制同一次启动或摘要与复算不符时停止。
+提交补丁、负载和基线必须匹配。按本次复验选定的 Hub 核对每个提交的补丁。缺少原始记录、复制同一次启动或摘要与复算不符时停止。
+Quick 批次还须提供匹配的插件配置与继承开关摘要。缺少这些信息的旧批次仍可离线核算历史成本，不能用于放行复验。
 
 - `confirm` 表示当前阶段允许复验。若指定预筛批次，还需至少一次可比收益超过预筛与正式噪声下限中的较小值。
 - `defer` 表示指定批次的可比观测均未超过阈值。未指定批次时，开发结果为 `within_noise` 或 `needs_retest` 的首次复验、最近一次有效独立复验在相同正式负载下为 `within_noise` 的复测也会暂缓。参考 `defer_reason`、`screening` 和 `latest_independent` 排查。补充可比的正向 `--quick-batch` 或显式加 `--audit` 抽检，可恢复完整复验。
 - `blocked` 表示当前阶段不适合复验，或存在输出分歧、图配置或顺序不可比、共享基线漂移或已知失败。`--audit` 只用于抽检 `defer`，不会绕过这些检查。
 
+`latest_independent` 只取与本次正式负载完全匹配的最近一次有效独立结果。不同 ABBA 组数、轮数或噪声下限的复验不会覆盖彼此的暂缓依据。原有失败否决和晋升投票仍检查全部相关记录。
 `formal_starts` 是原任务完整复验的启动数，`planned_starts` 是按本次建议和抽检选项安排的启动数。
 两个执行入口都支持 `--quick-batch` 和 `--audit`。复验计划的 `confirmation_decision` 保存调度依据。人工复测另记 `recheck_reason`。
 `board` 的 `mode_c_verification_queue` 只列可直接安排的独立验证。暂缓项仍见 `submission_actions`，首次复验与复测预算分列。

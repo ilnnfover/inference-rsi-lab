@@ -139,7 +139,7 @@ def inspection_digest(folder, overlap):
     return digest
 
 
-def load_batch(root):
+def load_batch(root, *, hub_root=None):
     summary = lab.read(root / "quick.json")
     if (summary["scope"] != "quick_screen" or summary["acceptance_passed"] is not None
             or "workloads" not in summary):
@@ -182,6 +182,7 @@ def load_batch(root):
         env = plan["environment"]
         if (plan["order"] != (["00-0-B1"] if shared else ["R0", "00-0-B1"])
                 or plan["engine"] != base["engine"] or plan["baseline"] != base["baseline"]
+                or plan.get("profile_runtime") != base.get("profile_runtime")
                 or plan.get("compact_graphs") != base.get("compact_graphs")
                 or plan.get("overlap_model_info") != base.get("overlap_model_info")
                 or env != dict(base["environment"], source=env["source"])):
@@ -194,7 +195,7 @@ def load_batch(root):
                 lab.validate_files(folder, {f"{i}/R0.jsonl": lab.digest(ref / "R0.jsonl")})
         # Historical quick.json may predate reference-order and drift fixes.
         for row, wl in zip(quick.results(folder, plan, refs), plan["screen_workloads"], strict=True):
-            sub, _ = lab.hub.load_submission(row["submission_id"])
+            sub, _ = lab.hub.load_submission(row["submission_id"], hub_root=hub_root)
             check_submission(sub, wl, plan)
             rows.append({"submission_id": row["submission_id"], "next": row["next"],
                          "gain": row["gain_vs_R0"], "noise_floor": wl["noise_floor"]})
