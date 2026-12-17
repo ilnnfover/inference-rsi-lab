@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -210,6 +211,28 @@ class Reuse(unittest.TestCase):
         self.profile("independent")
         self.assertEqual(self.launch.call_count, 2)
 
+    def test_inherited_switches_are_bound_but_overridden_paths_do_not_matter(self):
+        with patch.dict(os.environ, VLLM_USE_AOT_COMPILE="1", HCCL_OP_EXPANSION_MODE="AIV"):
+            self.profile("orig")
+            args = ["--reuse-profile", "auto", "--preview"]
+            runtime = lab.read(self.root / "orig/plan.json")["profile_runtime"]
+            self.assertNotIn("AIV", json.dumps(runtime))
+            with patch.dict(os.environ, ASCEND_QWEN_SOURCE="/other", VLLM_CACHE_ROOT="/other",
+                            VLLM_HUST_TEST="unused"):
+                row, = self.profile("new", *args)
+                self.assertEqual(row["profile_source"]["run"], "orig")
+            self.profile("bound", "--reuse-profile", "orig")
+            for flags in ({"VLLM_USE_AOT_COMPILE": "0"}, {"HCCL_OP_EXPANSION_MODE": "CCU_SCHED"}):
+                with self.subTest(flags=flags), patch.dict(os.environ, flags):
+                    row, = self.profile("new", *args)
+                    self.assertIsNone(row["profile_source"])
+                    self.assertEqual(row["planned_engine_starts"], 1)
+                    with self.assertRaisesRegex(ValueError, "profile_runtime"):
+                        self.profile("new", "--reuse-profile", "orig")
+                    with self.assertRaisesRegex(ValueError, "运行环境"):
+                        lab.proposal(self.root / "bound")
+        self.assertEqual(self.launch.call_count, 1)
+
     def test_invalid_evidence_and_resealed_wrong_context(self):
         self.profile("orig")
         source = self.root / "orig"
@@ -284,6 +307,52 @@ class Reuse(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inputs.json"):
             lab.complete_profile(self.root / "again", True)
         self.assertEqual(self.launch.call_count, 1)
+
+    def test_matrix_resume_rejects_runtime_drift_before_r0(self):
+        self.profile("orig")
+        for shared in (False, True):
+            prefix = f"trial-{shared}"
+            args = [prefix, "--cases", "P1", "--csv", "--devices", "0,1", "--reuse-profile", "--execute"]
+            if shared:
+                args.append("--reuse-r0")
+            with (self.subTest(shared=shared),
+                  patch.object(lab, "reference_source", side_effect=lambda _: nullcontext(self.root / "clean")),
+                  patch.object(lab, "execute", side_effect=InterruptedError("R0 stopped")) as start):
+                with self.assertRaises(InterruptedError):
+                    profile_matrix.main(args)
+                self.assertEqual(start.call_args.args[1], "R0")
+                plan = lab.read(self.root / f"{prefix}-P1/plan.json")
+                self.assertEqual(plan["profile_source"]["run"], "orig")
+                self.assertEqual(start.call_args.args[2]["profile_runtime"], plan["profile_runtime"])
+                start.reset_mock()
+                with patch.dict(lab.NODE_CFG, vllm_plugins="changed"), patch.object(node, "acquire_devices") as lease:
+                    for extra in ([], ["--execute"]):
+                        with self.assertRaisesRegex(ValueError, "运行环境"):
+                            profile_matrix.main([prefix, "--resume", *extra])
+                    lease.assert_not_called()
+                start.assert_not_called()
+                self.assertFalse((self.root / ".matrix" / prefix / "P1.json").exists())
+
+    def test_interrupted_matrix_capture_previews_without_archiving_or_launching(self):
+        for case in ("P1", "D1"):
+            prefix = f"retry-{case}"
+            args = [prefix, "--cases", case, "--csv", "--devices", "0,1", "--reuse-profile", "--execute"]
+            with self.subTest(case=case), patch.object(lab, "execute", side_effect=InterruptedError("stopped")):
+                with self.assertRaises(InterruptedError):
+                    profile_matrix.main(args)
+            run = self.root / f"{prefix}-{case}"
+            self.assertTrue((run / "scope.json").is_file())
+            before = lab.evidence_files(self.root)
+            self.launch.reset_mock()
+            with redirect_stdout(io.StringIO()) as out, patch.object(node, "acquire_devices") as lease:
+                profile_matrix.main([prefix, "--resume"])
+                lease.assert_not_called()
+            self.assertEqual(lab.evidence_files(self.root), before)
+            self.launch.assert_not_called()
+            with patch.object(lab, "reference_source", side_effect=lambda _: nullcontext(self.root / "clean")):
+                profile_matrix.main([prefix, "--resume", "--execute"])
+            self.assertEqual([c.args[1] for c in self.launch.call_args_list], ["profile", "R0"])
+            self.assertEqual(json.loads(out.getvalue())["planned_engine_starts"], self.launch.call_count)
 
     def test_matrix_reuses_only_fixed_capture_and_preserves_r0_and_resume(self):
         self.profile("orig")

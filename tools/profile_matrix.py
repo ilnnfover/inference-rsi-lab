@@ -171,6 +171,7 @@ def dynamic_capture(run, row, engine, devices, workspace=None, *, reuse_r0=False
         if workspace:
             lab._select_workspace(workspace)
         plan = dict(row, mode="dynamic_profile", devices=devices, engine=engine,
+                    profile_runtime=lab.profile_reuse.runtime_settings(lab.NODE_CFG),
                     baseline=lab.catalog.switches(), node=node.identity(lab.NODE_CFG))
         if workspace:
             plan["workspace"] = workspace
@@ -180,6 +181,7 @@ def dynamic_capture(run, row, engine, devices, workspace=None, *, reuse_r0=False
 
         def check():
             validate_files(run, frozen)
+            lab.profile_reuse.check_runtime(plan, lab.NODE_CFG)
             if (lab.git(lab.ENGINE, "status", "--porcelain").strip()
                     or lab.snapshot(plan) != plan["environment"]):
                 raise ValueError("动态采集需保持干净基线和相同运行环境")
@@ -218,13 +220,13 @@ def main(argv=None):
     spec = matrix_runner.specification(args)
     plans = spec["plans"]
     if not args.execute:
-        if spec.get("reuse_profile"):
+        if spec.get("reuse_profile") or spec["reuse_r0"]:
             sources, starts = matrix_runner.preview_sources(args.prefix, spec, args.resume)
         for row in plans:
             preview = dict(row)
             if spec["reuse_r0"]:
-                preview.update(reuse_r0=True, planned_engine_starts=len(plans) + 1)
-            if spec.get("reuse_profile"):
+                preview.update(reuse_r0=True)
+            if spec.get("reuse_profile") or spec["reuse_r0"]:
                 preview.update(sources.get(row["case"], {}), planned_engine_starts=starts)
             if "requests" in preview:
                 requests = preview.pop("requests")

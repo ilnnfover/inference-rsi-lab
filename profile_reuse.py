@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import node
@@ -15,15 +16,31 @@ LOCAL = ("profile.settings.json", "profile.graph.json", "profile-rounds.jsonl")
 REQUIRED = (*LOCAL, "plan.json", "profile.command.json", "alignment.json", "profile.json",
             "raw/anchors-0.json", "raw/anchors-1.json", "raw/step_map.json")
 
+# lab.runtime_env and launch.sh replace these values. Source paths may legitimately
+# differ between two clean checkouts, and the cache directory is unique per arm.
+_REPLACED = {"ASCEND_QWEN_SOURCE", "ASCEND_VLLM_HOST", "ASCEND_RT_VISIBLE_DEVICES",
+             "VLLM_WORKER_MULTIPROC_METHOD", "VLLM_PLUGINS", "VLLM_CACHE_ROOT"}
+_RUNTIME_PREFIXES = ("VLLM_", "ASCEND_", "HCCL_", "ACL_", "TORCH_NPU_", "PYTORCH_NPU_",
+                     "TORCHINDUCTOR_", "TORCHDYNAMO_", "TRITON_")
+
 
 def _read(path):
     return json.loads(path.read_bytes())
 
 
 def runtime_settings(cfg):
-    # Neither the launcher digest nor package versions identify the file launch.sh sources.
+    # Fingerprint inherited switches without storing their values in plans or reports.
+    inherited = {k: v for k, v in os.environ.items()
+                 if (k.startswith(_RUNTIME_PREFIXES) or k in {"DYNAMIC_EPLB", "TASK_QUEUE_ENABLE"})
+                 and k not in _REPLACED and not k.startswith("VLLM_HUST_")}
     env = Path(cfg["runtime_env"])
-    return {"runtime_env_sha256": digest(env) if env.is_file() else None, "vllm_plugins": cfg["vllm_plugins"]}
+    return {"runtime_env_sha256": digest(env) if env.is_file() else None, "vllm_plugins": cfg["vllm_plugins"],
+            "inherited_sha256": hashlib.sha256(json.dumps(inherited, sort_keys=True).encode()).hexdigest()}
+
+
+def check_runtime(plan, cfg):
+    if "profile_runtime" in plan and plan["profile_runtime"] != runtime_settings(cfg):
+        raise ValueError("采集运行环境、插件或继承的环境变量发生变化")
 
 
 def _capture_key(plan):

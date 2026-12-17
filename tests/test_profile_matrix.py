@@ -409,9 +409,13 @@ class Matrix(unittest.TestCase):
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab, "reference_source", return_value=contextlib.nullcontext(self.root / "clean")),
         ):
-            matrix.main(["diag", "--cases", "M1", "--execute", "--csv", "--devices", "0,1",
+            matrix.main(["diag", "--cases", "M1", "--execute", "--csv", "--devices", "0,1", "--reuse-profile",
                          "--workspace", "ws-dynamic"])
             select.assert_called_once_with("ws-dynamic")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                matrix.main(["diag", "--resume"])
+            self.assertEqual(json.loads(out.getvalue())["planned_engine_starts"], 0)
+            matrix.main(["diag", "--resume", "--execute"])
         self.assertEqual([c.args[1] for c in execute.call_args_list], ["profile", "R0"])
         root = self.root / ".matrix/diag"
         self.assertEqual(lab.read(root / "diag-M1/plan.json")["workspace"], "ws-dynamic")

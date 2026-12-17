@@ -216,6 +216,7 @@ def runtime_env(plan, source):
 
 
 def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
+    profile_reuse.check_runtime(plan, NODE_CFG)
     devices = _parse_tp2_devices(plan["devices"])
     active_engine = Path(engine) if engine else ENGINE
     is_ref = arm in ("R0", "R1")
@@ -460,8 +461,8 @@ def proposal(run):
         g["context"][0] == plan["phase"] for g in alignment["groups"]
     ):
         raise ValueError("缺少目标阶段的双卡调度锚点，先重新采集")
-    if (snapshot(plan) != plan["environment"] or
-            ("profile_runtime" in plan and plan["profile_runtime"] != profile_reuse.runtime_settings(NODE_CFG))):
+    profile_reuse.check_runtime(plan, NODE_CFG)
+    if snapshot(plan) != plan["environment"]:
         raise ValueError("基线提交、依赖或清单发生变化")
     decision = catalog.review(
         ENGINE, read(run / "diagnosis.json"), read(run / "change.json"), plan["phase"]
@@ -2206,7 +2207,7 @@ def main():
         _print_json(result)
 
 
-def _main(argv, *, capture_only=False):
+def _main(argv, *, capture_only=False, preview_retry=None):
     if argv[:1] == ["pipeline"]:
         from tools import pipeline
         return pipeline.main(argv[1:])
@@ -2267,6 +2268,8 @@ def _main(argv, *, capture_only=False):
     parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
     args = parser.parse_args(argv)
+    # A matrix can preview the exact unfinished directory it will archive on resume.
+    args.preview_retry = preview_retry if args.preview else None
     if (args.reuse_profile is not None or args.preview) and args.cmd != "profile":
         parser.error("--reuse-profile 和 --preview 仅用于 profile")
     if args.reuse_profile == "":
@@ -2363,7 +2366,7 @@ def _run_command(parser, args, capture_only):
             ):
                 parser.error(f"KV 长度必须唯一且在 1 到 {limit} 之间，采集步数为 1 到 {output_len - 1}")
             runs = [(args.name if len(lengths) == 1 else f"{args.name}-kv{n}", n) for n in lengths]
-            if any((RUNS / name).exists() for name, _ in runs):
+            if any((RUNS / name).exists() and RUNS / name != args.preview_retry for name, _ in runs):
                 parser.error("已有该编号，请使用新编号")
             sweep_devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
             sweep_owner = {
@@ -2416,7 +2419,7 @@ def _run_command(parser, args, capture_only):
     if args.kv_lens is not None or args.decode_steps is not None:
         parser.error("KV 长度和 Decode 采集步数仅适用于 profile --phase decode")
     if args.preview or args.reuse_profile:
-        if (RUNS / args.name).exists():
+        if (RUNS / args.name).exists() and RUNS / args.name != args.preview_retry:
             parser.error("已有该编号，请使用新编号")
         plan, preview = _plan_profile_request(args)
         if args.preview:
