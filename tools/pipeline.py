@@ -22,12 +22,13 @@ B1 = "00-0-B1"
 
 
 @contextmanager
-def workspace(name):
+def workspace(name, *, preview=False):
     previous = lab.ENGINE, catalog.REGISTRY
     try:
-        if name:
-            lab._select_workspace(name)
-        yield
+        with ExitStack() as stack:
+            if name:
+                lab._select_workspace(name, preview_stack=stack if preview else None)
+            yield
     finally:
         lab.ENGINE, catalog.REGISTRY = previous
 
@@ -622,17 +623,32 @@ def _confirmation_row(root, sid, devices):
 
 def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
     """Decide before creating a lease, run, workspace or device reservation."""
-    lab._parse_tp2_devices(devices)
-    sub, _, task, _, workload, *_ = lab._preflight_verification(sid, run_name=run_name)
+    sub, _, task, _, workload, verifier, verify_id, _ = lab._preflight_verification(
+        sid, run_name=run_name, devices=devices)
     evidence = hub.evaluate_submission(sub, hub.list_verifications(sid), task)
-    rows = [_confirmation_row(path.resolve(), sid, devices) for path in batches]
-    if not rows or len({row["batch_id"] for row in rows}) != len(rows):
+    latest = hub.latest_submissions(hub.list_submissions(task["task_id"]))
+    stage = hub.inactive_reason(task, sid, latest) or evidence["stage"]
+    independent = any(verifier[k] != sub["author"][k] for k in ("node_id", "agent_id"))
+    if sid in hub.active_verifications(hub.HUB):
+        stage = "verifying"
+    elif task["status"] == "promoted" and stage == "promote":
+        stage = "promoted"
+    # An independent measurement can upgrade a self result. A second self
+    # measurement cannot do that or replace pending attribution.
+    eligible = stage in ("verify", "retest") or (
+        independent and stage in ("attest_self", "promote_self", "self_verified"))
+    if batches is None and audit:
+        raise ValueError("--audit 需要指定 --quick-batch")
+    rows = [_confirmation_row(path.resolve(), sid, devices) for path in batches or ()]
+    if (batches is not None and not rows) or len({row["batch_id"] for row in rows}) != len(rows):
         raise ValueError("请提供非空且启动记录不重复的预筛批次")
     # A single positive observation keeps the candidate in contention. Never average
     # different launches or use a higher screening floor to hide a smaller formal target.
-    if evidence["failures"] or any(row["next"] != "needs_full_verify" for row in rows):
+    blockers = [] if eligible else [stage]
+    blockers.extend(row["next"] for row in rows if row["next"] != "needs_full_verify")
+    if blockers or evidence["failures"]:
         action = "blocked"
-    elif all(row["gain"] <= min(row["noise_floor"], workload["noise_floor"]) + 1e-12 for row in rows):
+    elif rows and all(row["gain"] <= min(row["noise_floor"], workload["noise_floor"]) + 1e-12 for row in rows):
         action = "defer"
     else:
         action = "confirm"
@@ -640,9 +656,10 @@ def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
     admitted = action == "confirm" or (audit and action == "defer")
     return {
         "scope": "confirmation_plan", "acceptance_passed": None, "submission_id": sid, "devices": devices,
+        "verify_id": verify_id, "stage": stage, "independent": independent,
         "flag": sub["flag"], "patch_sha256": sub["patch_sha256"], "formal_workload": workload,
         "screen_workload_sha256": sub["workload_sha256"], "observations": rows,
-        "failures": evidence["failures"], "recommendation": action, "audit": audit,
+        "failures": evidence["failures"], "blocked_by": blockers, "recommendation": action, "audit": audit,
         "formal_starts": starts, "planned_starts": starts if admitted else 0,
     }
 
@@ -677,27 +694,30 @@ def main(argv):
     cmd.add_argument("--quick-batch", type=Path, action="append", help="复算本机提交预筛目录，可重复指定")
     cmd.add_argument("--audit", action="store_true", help="抽检预筛建议暂缓的提交，仍须完整复验")
     lease = cmd.add_mutually_exclusive_group(required=True)
-    lease.add_argument("--preview", action="store_true", help="只读复算预筛并预览正式复验启动预算")
+    lease.add_argument("--preview", action="store_true", help="检查当前复验阶段、可选预筛证据与启动预算")
     lease.add_argument("--claim", action="store_true", help="通过 Git 认领复验")
     lease.add_argument("--local-only", action="store_true", help="离线复验，手动同步")
     args = parser.parse_args(argv)
     if args.stage == "confirm":
         if lab.NODE_CFG.get("local_parent") and args.claim:
             raise ValueError("本机父工作区仅支持 --local-only")
-        if not args.quick_batch:
-            if args.preview or args.audit:
-                parser.error("--preview 和 --audit 需要指定 --quick-batch")
-            return lab._dispatch_hub(["verify-submission", *argv[1:]])
+        if args.audit and not args.quick_batch:
+            parser.error("--audit 需要指定 --quick-batch")
         devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
-        with workspace(args.workspace):
+        with workspace(args.workspace, preview=True):
             plan = confirmation_plan(args.submission_id, args.quick_batch, devices,
                                      run_name=args.run, audit=args.audit)
         if args.preview:
             return lab._print_json(plan)
         if plan["recommendation"] == "blocked":
-            raise ValueError("预筛不可比或已有失败证据，请用 --preview 排查")
+            reasons = ", ".join(plan["blocked_by"] + plan["failures"])
+            if plan["stage"] in plan["blocked_by"]:
+                raise ValueError(f"当前复验阶段为 {plan['stage']}，本次不启动，请用 --preview 查看原因")
+            raise ValueError(f"预筛不可比或已有失败证据 ({reasons})，请用 --preview 排查")
         if not plan["planned_starts"]:
             raise ValueError("预筛收益未超过噪声下限，暂缓正式复验，抽检请加 --audit")
+        if not args.quick_batch:
+            return lab._dispatch_hub(["verify-submission", *argv[1:]])
         command = ["verify-submission", args.submission_id, "--claim" if args.claim else "--local-only",
                    "--devices", devices]
         if args.run:
