@@ -1269,7 +1269,7 @@ def submit_run(
         if not (run / "candidate.patch").is_file():
             raise ValueError(
                 f"提交补丁必须绑定已完成的 verify 实验结果（缺少 {run / 'candidate.patch'}）；"
-                "请先执行 `python lab.py verify`，或仅在模式 C 纯代码交接时显式加 `--pre-verify`"
+                "轻量流程请用 pipeline screen 预筛，达标后为 submit 加 --from-quick，跳过开发 ABBA"
             )
         patch_bytes = (run / "candidate.patch").read_bytes()
 

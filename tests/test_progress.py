@@ -65,9 +65,9 @@ class LocalProgress(unittest.TestCase):
         with node.acquire_devices(["2", "3"], {"run": "busy"}, self.locks):
             self.assertEqual(self.status()["stage"], "waiting")
         ready = self.status()
-        self.assertEqual(ready["stage"], "verify")
+        self.assertEqual(ready["stage"], "screen")
         self.assertTrue(ready["needs_npu"])
-        self.assertEqual(ready["command"], "python lab.py verify d1 --workspace w1")
+        self.assertEqual(ready["command"], "python lab.py pipeline screen d1")
         save(self.run / "arms.json", {})
         with node.acquire_devices(["2", "3"], {"run": "d1"}, self.locks):
             self.assertEqual(self.status()["stage"], "running")

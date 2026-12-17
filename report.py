@@ -343,6 +343,11 @@ def render_markdown(report):
             ]
         )
     elif quick:
+        if "mean_e2e" in quick:
+            latency = quick["mean_e2e"]
+            threshold = f"，预设门槛 > {_fmt_pct(latency['min_gain'])}" if "min_gain" in latency else ""
+            lines.append(f"- 原场景进程内平均整请求耗时从 {latency['r0_s'] * 1000:.2f} ms "
+                         f"变为 {latency['b1_s'] * 1000:.2f} ms，降幅 {_fmt_pct(latency['gain'])}{threshold}。")
         lines.append(f"- Quick 预筛 `{quick['trial']}` 覆盖 {quick['cases']} 个场景，原场景 "
                      f"`{quick['primary']}` 相对 R0 增益 {_fmt_pct(quick['gain_vs_R0'])}，"
                      f"噪声下限 {_fmt_pct(quick['noise_floor'])}。已跳过开发 ABBA，收益以独立复验为准。")
