@@ -257,6 +257,33 @@ class RegionTests(unittest.TestCase):
         self.trial(("gdn-unpack",))
         self.assertEqual(len(region_report.pending(self.root, subs)["target"]), 1)
 
+    def test_damaged_headers_keep_matching_token_alerts_blocked(self):
+        self.bad_tokens = "D1"
+        root = self.trial()
+        report = region_report.report(root)
+        entry, = report["candidates"]
+        sub = dict(submission_id="target", base_commit=report["engine_commit"], host_commit=report["host_commit"],
+                   flag=entry["flag"], patch_sha256=entry["patch_sha256"])
+        subs = [sub, dict(sub, submission_id="unrelated", flag="other"),
+                dict(sub, submission_id="other_host", host_commit="other")]
+        self.assertEqual(region_report.pending(self.root, subs)["target"][0]["cases"][0]["case"], "D1")
+        batch = root / "batch.json"
+        changed = lab.read(batch)
+        changed["candidates"][0]["flag"] = "other"
+        for name, contents in (("batch.json", b"{"), ("batch.json", json.dumps(changed).encode()),
+                               ("baseline/plan.json", b"{"), ("summary.json", b"{"), ("manifest.json", b"{")):
+            path = root / name
+            saved = path.read_bytes()
+            path.write_bytes(contents)
+            with self.subTest(file=name, contents=contents[:8]):
+                alerts = region_report.pending(self.root, subs)
+                self.assertEqual(list(alerts), ["target"])
+                self.assertIn("integrity_error", alerts["target"][0])
+            path.write_bytes(saved)
+        batch.unlink()
+        (root / "candidate-00/plan.json").unlink()
+        self.assertIn("integrity_error", region_report.pending(self.root, subs)["target"][0])
+
     def test_only_candidate_difference_can_hold_a_patch_across_tasks(self):
         self.bad_tokens = "D1"
         self.bad_arm = "R1"

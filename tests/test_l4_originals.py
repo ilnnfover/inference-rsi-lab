@@ -104,6 +104,45 @@ class RankOriginals(unittest.TestCase):
     def check(self):
         return lab._attribution_verdict(self.run, self.proof / "l4.json", self.result, self.record, self.flag)
 
+    def test_partial_activation_must_balance_each_step(self):
+        path = self.proof / "0.csv"
+        doc = lab.read(path)
+        arm = doc["B1"]
+        row = self.record["ranks"]["0"]
+        arm["steps"][0].update(hits=29, fallback=1)
+        arm["totals"].update(hits=119, fallback=1)
+        doc["summary"].update(B1=119, fallback=1)
+        row.update(B1=119, fallback=1)
+        path.write_text(json.dumps(doc))
+        row["sha256"] = digest(path)
+        self.assertEqual(self.check(), "not_activated")
+        arm["steps"][0]["fallback"], arm["steps"][1]["fallback"] = 0, 1
+        path.write_text(json.dumps(doc))
+        row["sha256"] = digest(path)
+        with self.assertRaisesRegex(ValueError, "GDN"):
+            self.check()
+
+    def test_step_errors_cannot_cancel_at_intake_or_export(self):
+        path = self.proof / "0.csv"
+        original = lab.read(path)
+        for case in ("offset_hits", "missing_steps", "different_rank"):
+            doc = copy.deepcopy(original)
+            if case == "offset_hits":
+                doc["B1"]["steps"][0]["hits"] = 29
+                doc["B1"]["steps"][1]["hits"] = 31
+            else:
+                doc["B1"]["steps"] = [dict(expected_layers=120, hits=120, fallback=0)]
+                if case == "different_rank":
+                    doc["B0"]["steps"] = [dict(expected_layers=120, hits=0)]
+            path.write_text(json.dumps(doc))
+            self.record["ranks"]["0"]["sha256"] = digest(path)
+            with self.subTest(case=case, stage="intake"), self.assertRaisesRegex(ValueError, "GDN"):
+                self.check()
+            saved = {"verdict": "verified_faster", "evidence": self.record}
+            (self.run / "attribution.json").write_text(json.dumps(saved))
+            with self.subTest(case=case, stage="export"), self.assertRaisesRegex(ValueError, "GDN"):
+                split_batch.attribution(self.run, self.result, self.flag, self.proof)
+
     def test_rank_swap_summary_and_export(self):
         self.assertEqual(self.check(), "verified_faster")
         rows = self.record["ranks"]

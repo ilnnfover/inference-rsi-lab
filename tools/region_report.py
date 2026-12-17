@@ -189,6 +189,34 @@ def resolve(root, flag, reason):
     raise ValueError("需要有候选首差的开关和非空复核依据")
 
 
+def _recover_scopes(root):
+    """Use redundant, manifest-bound identities only to hold a damaged trial for review."""
+    try:
+        files = lab.read(root / "manifest.json")
+    except (ValueError, OSError):
+        return set()
+    try:
+        names = ("baseline/plan.json", "summary.json")
+        lab.validate_files(root, {name: files[name] for name in names})
+        env = lab.read(root / "baseline/plan.json")["environment"]
+        return {_scope(env["commit"], env["host_commit"], entry)
+                for entry in lab.read(root / "summary.json")["candidates"]}
+    except (KeyError, TypeError, ValueError, OSError):
+        pass
+
+    scopes = set()
+    for path in root.glob("candidate-*/plan.json"):
+        name = path.relative_to(root).as_posix()
+        try:
+            lab.validate_files(root, {name: files[name]})
+            plan = lab.read(path)
+            env = plan["environment"]
+            scopes.add(_scope(env["commit"], env["host_commit"], plan["origin"]))
+        except (KeyError, TypeError, ValueError, OSError):
+            continue
+    return scopes
+
+
 def pending(runs, submissions):
     """Recompute matching local anomalies. No device, Hub or archive writes on read."""
     targets = {}
@@ -201,6 +229,7 @@ def pending(runs, submissions):
         # Use only the small headers to select archives for full replay. A damaged
         # trial must not prevent the board from displaying unrelated submissions.
         matching = set()
+        headers_valid = False
         try:
             env = lab.read(root / "baseline/plan.json")["environment"]
             entries = lab.read(root / "batch.json")["candidates"]
@@ -209,6 +238,7 @@ def pending(runs, submissions):
                 matching.update(targets.get(key, []))
             files = lab.read(manifest)
             lab.validate_files(root, {name: files[name] for name in ("baseline/plan.json", "batch.json")})
+            headers_valid = True
             if not matching:
                 continue
             lab.validate_files(root, {"summary.json": files["summary.json"]})
@@ -235,7 +265,9 @@ def pending(runs, submissions):
                 for sid in targets[key]:
                     alerts.setdefault(sid, []).append(alert)
         except (KeyError, TypeError, ValueError, OSError, IndexError) as exc:
-            if not matching:
+            if not headers_valid and (scopes := _recover_scopes(root)):
+                matching = {sid for key in scopes for sid in targets.get(key, [])}
+            elif not matching:
                 warnings.warn(f"无法关联区域预筛 {root.name}，请检查原件 {exc}", stacklevel=2)
             for sid in matching:
                 alerts.setdefault(sid, []).append({"trial": root.name, "integrity_error": str(exc)})

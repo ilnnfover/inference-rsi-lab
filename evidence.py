@@ -422,6 +422,28 @@ def _gdn_rank_context(run, manifest_sha256, flag):
     return [dict(identity, rank=i, physical_device=device) for i, device in enumerate(devices)], reference
 
 
+def _gdn_step_layout(block, arm):
+    steps = block["steps"]
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("GDN 缺少逐步记录")
+    layout = []
+    hits = fallback = 0
+    for step in steps:
+        expected, active = step["expected_layers"], step["hits"]
+        missed = step["fallback"] if arm == "B1" else 0
+        if (any(type(n) is not int or n < 0 for n in (expected, active, missed))
+                or not expected or active > expected or (arm == "B1" and active + missed != expected)):
+            raise ValueError("GDN 单步命中或回退计数与预期层数不一致")
+        layout.append(expected)
+        hits += active
+        fallback += missed
+    totals = block["totals"]
+    if (sum(layout) != totals["expected"] or hits != totals["hits"]
+            or (arm == "B1" and fallback != totals["fallback"])):
+        raise ValueError("GDN 逐步计数与逐卡总数不一致")
+    return layout
+
+
 def _check_gdn_rank(path, identity, reference, row, numerical_passed):
     doc = json.loads(path.read_bytes())
     if any(type(data[k]) is not type(v) or data[k] != v
@@ -435,19 +457,15 @@ def _check_gdn_rank(path, identity, reference, row, numerical_passed):
     if (any(type(n) is not int for n in counts)
             or counts != (row["expected"], row["expected"], row["B0"], row["B1"], row["fallback"])):
         raise ValueError("GDN 逐卡原件计数不一致")
-    for arm in ("B0", "B1"):
-        fields = {"expected": "expected_layers", "hits": "hits"}
-        if arm == "B1":
-            fields["fallback"] = "fallback"
-        for key, field in fields.items():
-            values = [step[field] for step in doc[arm]["steps"]]
-            if any(type(n) is not int or n < 0 for n in values) or sum(values) != doc[arm]["totals"][key]:
-                raise ValueError("GDN 逐步计数与逐卡总数不一致")
+    layout = _gdn_step_layout(doc["B0"], "B0")
+    if layout != _gdn_step_layout(doc["B1"], "B1"):
+        raise ValueError("GDN 两臂的步数或逐步预期层数不一致")
     numerical = doc["numerical"]
     counts = [numerical[k] for k in ("formal_mismatches", "B0_vs_R0", "B1_vs_R0", "B1_vs_B0")]
     if numerical_passed and (numerical["change_numerical_passed"] is not True
                              or any(type(n) is not int or n != 0 for n in counts)):
         raise ValueError("GDN 逐卡原件数值检查不通过")
+    return layout
 
 
 def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None, saved_verdict=None, run_dir=None):
@@ -461,6 +479,7 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
     hit = True
     files = set()
     gdn = evidence_dir is not None and flag == "qwen35_gdn_prefill_fused"
+    gdn_layout = None
     if gdn:
         try:
             identities, reference = _gdn_rank_context(Path(run_dir or evidence_dir), manifest_sha256, flag)
@@ -497,7 +516,10 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
             positive(r["duration_us"])
         if gdn:
             try:
-                _check_gdn_rank(path, identities[int(rank)], reference, r, record["numerical_passed"])
+                layout = _check_gdn_rank(path, identities[int(rank)], reference, r, record["numerical_passed"])
+                if gdn_layout is not None and layout != gdn_layout:
+                    raise ValueError("GDN 两卡的步数或逐步预期层数不一致")
+                gdn_layout = layout
             except (KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise ValueError("GDN 逐卡原件缺少必需字段或格式无效") from exc
         hit &= r["B0"] == 0 and r["B1"] == r["expected"] and r["fallback"] == 0
