@@ -5,6 +5,7 @@ import os
 from contextlib import nullcontext
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -92,7 +93,11 @@ class Pipeline(unittest.TestCase):
         else:
             settings = lab.read(folder / "arms.json")["B1" if candidate(arm) else "B0"]
         save(folder / f"{arm}.settings.json", settings)
-        save(folder / f"{arm}.graph.json", self.graph if candidate(arm) else GRAPH)
+        if "compact_graphs" in plan:
+            config = SimpleNamespace(**plan["engine"]["compilation_config"], max_cudagraph_capture_size=512)
+            worker.record_graph_config(folder, arm, config)
+        else:
+            save(folder / f"{arm}.graph.json", self.graph if candidate(arm) else GRAPH)
         save(folder / f"{arm}.command.json", {"exit_code": 0, "devices": plan["devices"], "process_s": .00005})
         save(folder / f"{arm}.timing.json", {"before_engine_s": .00002, "engine_init_s": .00001, "warmup_s": .00001,
                                             "measurement_s": .00001, "rounds": plan["rounds"]})
@@ -638,6 +643,151 @@ class Pipeline(unittest.TestCase):
         self.assertLess(row["cases"][1]["gain_vs_R0"], 0)
         with self.assertRaisesRegex(ValueError, "review_tradeoff"):
             pipeline.verify("one")
+
+    def full_grid(self):
+        self.enterContext(patch.dict(GRAPH, cudagraph_capture_sizes=pipeline.quick_graphs.DEFAULT,
+                                     max_cudagraph_capture_size=512))
+
+    def test_compact_cli_retains_source_and_fresh_formal_default(self):
+        self.full_grid()
+        run = self.create(batch=32, output_len=64)
+        before = evidence_files(run)
+        args = ["one", "--fast-start", "--compact-graphs"]
+        expected = [1, 2, 4, 8, 16, 24, 32, 80, 512]
+        with patch.object(lab, "_print_json") as output:
+            lab._main(["pipeline", "plan", *args])
+            self.assertEqual(output.call_args.args[0]["compact_graphs"], expected)
+            self.assertFalse(self.calls)
+            lab._main(["pipeline", "screen", *args])
+        result = pipeline.report("one")
+        self.assertEqual(result["compact_graphs"], expected)
+        self.assertEqual(result["quick"]["starts"], 2)
+        self.assertEqual(result["candidates"][0]["recommendation"], "verify")
+        self.assertEqual(before, evidence_files(run))
+        dest = self.root / ".pipeline" / result["trial"] / "candidate-0"
+        self.assertEqual(digest(dest / "source-profile.json"), digest(run / "profile.graph.json"))
+        for arm, _, plan in self.calls:
+            self.assertEqual(plan["engine"]["worker_cls"], pipeline.quick_graphs.WORKER)
+            self.assertEqual(lab.read(dest / f"{arm}.graph.json")["cudagraph_capture_sizes"], expected)
+            self.assertEqual(set(plan["compact_graphs"]), {"quick_graphs.py", "quick_graph_worker.py"})
+        self.assertEqual(pipeline.verify("one")["verdict"], "review_signal")
+        self.assertEqual([arm for arm, *_ in self.calls[2:]], lab.schedule(1))
+        for _, _, plan in self.calls[2:]:
+            self.assertNotIn("compact_graphs", plan)
+            self.assertEqual(plan["engine"], lab.engine_config())
+
+    def test_compact_shared_includes_all_tails_and_checks_r1(self):
+        self.full_grid()
+        self.create(batch=32, output_len=64)
+        self.create("two", batch=32, input_len=2048)
+        batch = pipeline.plan_batch(["one", "two"], limit=1, fast_start=True, compact_graphs=True)
+        expected = [1, 2, 4, 8, 16, 24, 32, 80, 144, 512]
+        self.assertEqual(batch["compact_graphs"], expected)
+        trial = pipeline.screen(batch)
+        self.assertEqual([arm for arm, *_ in self.calls], ["R0", pipeline.B1, pipeline.B1, "R1"])
+        for _, _, plan in self.calls:
+            self.assertEqual(plan["engine"]["compilation_config"]["cudagraph_capture_sizes"], expected)
+        with pipeline.workspace("two"):
+            _, handoff = pipeline.handoff("two")
+        self.assertEqual(handoff["compact_graphs"], expected)
+        self.assertIsNone(handoff["acceptance_passed"])
+        # The 144 bucket covers a mixed step from the second source. A
+        # portable record may add controls but cannot silently omit that step.
+        entry = lab.read(trial / "pipeline.json")["candidates"][1]
+        inputs = entry["binding"]
+        source = entry["workloads"][0]
+        hub._validate_quick_screening(handoff, source, inputs, inputs["patch_sha256"])
+        without_tail = dict(handoff, compact_graphs=[n for n in expected if n != 144])
+        with self.assertRaisesRegex(ValueError, "精简图档位"):
+            hub._validate_quick_screening(without_tail, source, inputs, inputs["patch_sha256"])
+        path = trial / "baseline/R1.graph.json"
+        path.write_text(json.dumps(GRAPH))
+        summary = lab.read(trial / "quick.json")
+        summary["graph_sha256"]["baseline/R1.graph.json"] = digest(path)
+        (trial / "quick.json").write_text(json.dumps(summary))
+        with self.assertRaisesRegex(ValueError, "实测图档位"):
+            pipeline.recompute(trial)
+        with self.assertRaisesRegex(ValueError, "证据已变化"):
+            pipeline.verify("two", audit=True)
+
+    def test_compact_rejects_incompatible_input_before_devices(self):
+        self.create()
+        self.create("short", input_len=128)
+        self.create("custom", engine=dict(lab.engine_config(), worker_cls="custom"))
+        for name, fast in (("one", False), ("short", True), ("custom", True)):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                pipeline.plan_batch([name], fast_start=fast, compact_graphs=True)
+        with patch.object(node, "acquire_devices") as devices:
+            # A well-formed but non-default profile must not pass as a full source.
+            with self.assertRaisesRegex(ValueError, "实测图档位"):
+                pipeline.screen(pipeline.plan_batch(["one"], fast_start=True, compact_graphs=True))
+            devices.assert_not_called()
+        self.assertFalse(self.calls)
+
+    def test_compact_mismatch_stops_before_candidate_and_invalidates_latest_attempt(self):
+        self.full_grid()
+        self.create(batch=8)
+        batch = pipeline.plan_batch(["one"], fast_start=True, compact_graphs=True)
+        original = worker.record_graph_config
+
+        def unexpected_grid(folder, arm, config):
+            original(folder, arm, SimpleNamespace(**GRAPH))
+
+        with (patch.object(worker, "record_graph_config", side_effect=unexpected_grid),
+              self.assertRaisesRegex(ValueError, "实测图档位")):
+            pipeline.screen(batch)
+        self.assertEqual([arm for arm, *_ in self.calls], ["R0"])
+        with self.assertRaisesRegex(ValueError, "未完成"):
+            pipeline.verify("one", audit=True)
+
+    def test_compact_and_overlap_handoff_binds_grid_without_developer_abba(self):
+        self.full_grid()
+        run = self.create(batch=32, phase="prefill")
+        hub.create_task("compact", title="compact", phase="prefill")
+        hub.claim_task("compact", author=node.identity(self.cfg))
+        with patch.object(lab, "_print_json"):
+            lab._main(["pipeline", "screen", "one", "--fast-start", "--compact-graphs",
+                       "--overlap-model-info", "--min-e2e-gain", "0.03"])
+        before = evidence_files(run)
+        with pipeline.workspace("one"):
+            lab.submit_run("one", task_id="compact", submission_id="compact", from_quick=True)
+        self.assertEqual([arm for arm, *_ in self.calls], ["R0", pipeline.B1])
+        self.assertEqual(before, evidence_files(run))
+        sub, path = hub.load_submission("compact")
+        quick = sub["evidence_digests"]["quick_screening"]
+        self.assertTrue(quick["overlap_model_info"])
+        self.assertEqual(quick["compact_graphs"], [1, 2, 4, 8, 16, 24, 32, 512])
+        self.assertEqual(quick["mean_e2e"]["min_gain"], .03)
+        self.assertAlmostEqual(quick["mean_e2e"]["gain"], .10)
+        self.assertIn("共 8 档", (path.parent / "REPORT.md").read_text())
+        self.assertEqual(lab._preflight_verification("compact", agent="independent")[4]["blocks"], 2)
+        for bad in ([], [1, 512], [1, 2, 4, 8, 16, 24, 32, 32, 512], pipeline.quick_graphs.DEFAULT):
+            quick["compact_graphs"] = bad
+            sub["binding_sha256"] = hub.submission_binding_sha256(sub)
+            (path.parent / "submission.json").write_text(json.dumps(sub))
+            with self.assertRaisesRegex(ValueError, "精简图档位"):
+                hub.load_submission("compact")
+
+    def test_compact_recompute_rejects_missing_evidence_and_changed_workload(self):
+        self.full_grid()
+        self.create(batch=32)
+        trial = pipeline.screen(pipeline.plan_batch(["one"], fast_start=True, compact_graphs=True, limit=1))
+        summary = lab.read(trial / "quick.json")
+        files = summary["graph_sha256"]
+        self.assertEqual(set(files), {"candidate-0/R0.graph.json", f"candidate-0/{pipeline.B1}.graph.json"})
+        del files["candidate-0/R0.graph.json"]
+        (trial / "quick.json").write_text(json.dumps(summary))
+        with self.assertRaisesRegex(ValueError, "图配置摘要不完整"):
+            pipeline.recompute(trial)
+        files["candidate-0/R0.graph.json"] = digest(trial / "candidate-0/R0.graph.json")
+        (trial / "quick.json").write_text(json.dumps(summary))
+        for name, field in (("pipeline.json", "workloads"), ("candidate-0/plan.json", "screen_workloads")):
+            path = trial / name
+            plan = lab.read(path)
+            plan[field][0]["input_len"] = 2048
+            path.write_text(json.dumps(plan))
+        with self.assertRaisesRegex(ValueError, "精简图档位"):
+            pipeline.recompute(trial)
 
     def test_resolved_graph_shift_invalidates_screen(self):
         run = self.create()

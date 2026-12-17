@@ -351,6 +351,8 @@ def render_markdown(report):
         lines.append(f"- Quick 预筛 `{quick['trial']}` 覆盖 {quick['cases']} 个场景，原场景 "
                      f"`{quick['primary']}` 相对 R0 增益 {_fmt_pct(quick['gain_vs_R0'])}，"
                      f"噪声下限 {_fmt_pct(quick['noise_floor'])}。已跳过开发 ABBA，收益以独立复验为准。")
+        if "compact_graphs" in quick:
+            lines.append(f"- 预筛使用精简图捕获，共 {len(quick['compact_graphs'])} 档。正式复验使用默认图档位。")
     else:
         lines.append("- 本提交为 `--pre-verify` 模式 C 代码交接，尚未运行本机计时，等待独立验证。")
 

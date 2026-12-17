@@ -32,12 +32,20 @@ def compact_engine(engine, workloads, *, legacy=False):
             or engine.get("enforce_eager") or engine.get("speculative_config") or engine.get("worker_cls")
             or engine.get("performance_mode") or not workloads):
         raise ValueError("精简图档位仅支持默认 TP2 配置的固定纯文本 Quick")
+    sizes = compact_sizes(workloads, max_model_len=engine["max_model_len"], legacy=legacy)
+    return dict(engine, worker_cls=WORKER, compilation_config=dict(config, cudagraph_capture_sizes=sizes))
+
+
+def compact_sizes(workloads, *, max_model_len=8192, legacy=False):
+    """Compute capture requirements without constructing an engine or importing vLLM."""
+    if not workloads:
+        raise ValueError("精简图档位需要固定负载")
     limit = 1
     tails = set()
     for wl in workloads:
         batch, length, output = wl["batch"], wl["input_len"], wl["output_len"]
         if (wl["phase"] not in ("prefill", "decode") or type(batch) is not int or not 1 <= batch <= 1024
-                or type(length) is not int or not 512 <= length <= engine["max_model_len"] or length % 512
+                or type(length) is not int or not 512 <= length <= max_model_len or length % 512
                 or type(output) is not int or output < 1):
             raise ValueError("精简图档位需要固定负载且输入长度为 512 的正整数倍")
         if legacy:
@@ -55,13 +63,16 @@ def compact_engine(engine, workloads, *, legacy=False):
     sizes = sorted(set(DEFAULT[:end + 1]) | tails | {DEFAULT[-1]})
     if len(sizes) >= len(DEFAULT):
         raise ValueError("负载需要完整图档位，请移除 --compact-graphs")
-    return dict(engine, worker_cls=WORKER, compilation_config=dict(config, cudagraph_capture_sizes=sizes))
+    return sizes
 
 
 def check_resolved(engine, graph):
-    expected = engine["compilation_config"].get("cudagraph_capture_sizes", DEFAULT)
-    if graph != {"cudagraph_mode": "FULL_AND_PIECEWISE", "cudagraph_capture_sizes": expected,
-                 "max_cudagraph_capture_size": DEFAULT[-1]}:
+    """An archived source profile always uses the pinned default grid."""
+    expected = DEFAULT if engine is None else engine["compilation_config"].get("cudagraph_capture_sizes", DEFAULT)
+    target = {"cudagraph_mode": "FULL_AND_PIECEWISE", "cudagraph_capture_sizes": expected,
+              "max_cudagraph_capture_size": DEFAULT[-1]}
+    if (graph != target or type(graph["max_cudagraph_capture_size"]) is not int
+            or any(type(n) is not int for n in graph["cudagraph_capture_sizes"])):
         raise ValueError("实测图档位与启动计划不符")
 
 

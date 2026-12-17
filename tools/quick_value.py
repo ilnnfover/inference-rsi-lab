@@ -108,7 +108,9 @@ def check_graphs(root, summary, base, groups):
         expected = {"baseline/R0.graph.json", "baseline/R1.graph.json"}
         expected.update(f"{group.name}/00-0-B1.graph.json" for group in groups)
     else:
-        expected = {"R0.graph.json", "00-0-B1.graph.json"}
+        # Development Quick keeps the pair in candidate-0, submitted Quick at root.
+        expected = {(groups[0] / f"{arm}.graph.json").relative_to(root).as_posix()
+                    for arm in ("R0", "00-0-B1")}
     if set(summary.get("graph_sha256", {})) != expected:
         raise ValueError("预筛的图配置摘要不完整")
     lab.validate_files(root, summary["graph_sha256"])

@@ -33,11 +33,13 @@ def workspace(name):
 
 
 def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=False,
-               overlap_model_info=False, min_e2e_gain=None):
+               overlap_model_info=False, compact_graphs=False, min_e2e_gain=None):
     if not names or len(names) != len(set(names)):
         raise ValueError("需要不重复的实验编号")
     if overlap_model_info and not fast_start:
         raise ValueError("--overlap-model-info 需要 --fast-start")
+    if compact_graphs and not fast_start:
+        raise ValueError("--compact-graphs 需要 --fast-start")
     entries = []
     for name in names:
         run = lab.RUNS / node.sanitize_id(name, "run")
@@ -63,13 +65,33 @@ def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=Fals
         entries.append(entry)
     workloads = matrix.combine(entries)
     shared = len(entries) > 1
-    return {
+    batch = {
         "scope": "pipeline_screen", "acceptance_passed": None, "candidates": entries,
         "workloads": workloads, "fast_start": fast_start, "skip_replay": skip_replay,
         **({"overlap_model_info": True} if overlap_model_info else {}),
         "shared_baseline": shared, "quick_starts": len(entries) + 1 + int(shared),
         "stages": ["check", "optional_replay", "quick", "submit --from-quick", "confirm", "attest"],
     }
+    if compact_graphs:
+        # All candidates share the same engine. Plan once over the *union* of
+        # measured shapes, including controls selected for other candidates.
+        engine = quick_graphs.compact_engine(dict(plan["engine"], language_model_only=True), workloads)
+        batch["compact_graphs"] = engine["compilation_config"]["cudagraph_capture_sizes"]
+    return batch
+
+
+def _profile_name(batch):
+    # The worker compares profile.graph.json to each arm in its directory.
+    # A full-grid source profile is separate evidence, never a compact arm.
+    return "source-profile.json" if "compact_graphs" in batch else "profile.graph.json"
+
+
+def _compact_options(batch):
+    if "compact_graphs" not in batch:
+        return {}
+    if batch.get("fast_start") is not True:
+        raise ValueError("--compact-graphs 需要 --fast-start")
+    return {"compact_graphs": batch["compact_graphs"]}
 
 
 def _inspection_options(batch):
@@ -92,7 +114,8 @@ def prepare_local(dest, entry, batch, sweep):
             raise ValueError("采集配置与当前基线不一致")
         if plan["engine"]["enable_prefix_caching"]:
             raise ValueError("批量 Quick 要求禁用前缀缓存")
-        if "profile.graph.json" not in lab.read(run / "inputs.json"):
+        inputs = lab.read(run / "inputs.json")
+        if "profile.graph.json" not in inputs:
             raise ValueError("缺少绑定的采集图配置，请重新采集")
         entry["binding"] = dict(frozen, patch_sha256=hashlib.sha256(patch).hexdigest())
         arms = {"reference": plan["baseline"], "B1": catalog.switches(entry["flag"], True)}
@@ -108,13 +131,21 @@ def prepare_local(dest, entry, batch, sweep):
             work["engine"] = dict(work["engine"], language_model_only=True, safetensors_load_strategy="lazy")
             work.update(quick_compile_cache=False,
                         reuse_model_info=quick.can_reuse_model_info(lab.ENGINE, arms["reference"], arms["B1"]))
+        if _compact_options(batch):
+            quick_graphs.check_resolved(plan["engine"], lab.read(run / "profile.graph.json"))
+            entry["source_profile_sha256"] = inputs["profile.graph.json"]
+            work["engine"] = quick_graphs.compact_engine(work["engine"], workloads)
+            if batch["compact_graphs"] != work["engine"]["compilation_config"]["cudagraph_capture_sizes"]:
+                raise ValueError("精简图档位与预筛计划不一致")
+            work["compact_graphs"] = {name: digest(Path(quick_graphs.__file__).with_name(name))
+                                      for name in ("quick_graphs.py", "quick_graph_worker.py")}
         dest.mkdir()
         for i in range(len(workloads)):
             (dest / str(i)).mkdir()
         save(dest / "plan.json", work)
         save(dest / "arms.json", arms)
         (dest / "candidate.patch").write_bytes(patch)
-        (dest / "profile.graph.json").write_bytes((run / "profile.graph.json").read_bytes())
+        (dest / _profile_name(batch)).write_bytes((run / "profile.graph.json").read_bytes())
         return quick.ArmSet(dest, lab.ENGINE, work, patch)
 
 
@@ -190,7 +221,7 @@ def measure_batch(folder, batch, groups):
     return dict(scope="pipeline_screen", acceptance_passed=None, engine_starts=batch["quick_starts"],
                 shared_baseline=shared, workloads=rows, graph_sha256=graphs,
                 pair_wall_s=wall, total_wall_s=occupied, total_card_minutes=occupied / 30,
-                **_inspection_options(batch))
+                fast_start=batch["fast_start"], **_inspection_options(batch), **_compact_options(batch))
 
 
 @contextmanager
@@ -266,7 +297,7 @@ def screen(batch):
         if len({(g.plan["flag"], g.plan["patch_sha256"]) for g in groups}) != len(groups):
             raise ValueError("重复的开关和补丁，请在同一个候选上增加场景")
         with workspace(entries[0]["workspace"]):
-            if not matching_graphs(*(g.folder / "profile.graph.json" for g in groups)):
+            if not matching_graphs(*(g.folder / _profile_name(batch) for g in groups)):
                 raise ValueError("采集图配置缺失或不一致")
             for entry, trial in zip(entries, groups, strict=True):
                 validate_candidate(entry, trial)
@@ -341,13 +372,15 @@ def recompute(folder):
     base_plan = lab.read(base / "plan.json")
     options = _inspection_options(batch)
     overlap = options.get("overlap_model_info")
+    compact = _compact_options(batch)
     if summary.get("overlap_model_info") is not overlap or base_plan.get("overlap_model_info") is not overlap:
         raise ValueError("并行检查模型描述与预筛计划不一致")
-    if overlap:
+    if overlap or compact:
         engine = base_plan["engine"]
         if (base_plan.get("pipeline") is not True or base_plan.get("quick_compile_cache") is not False
                 or not engine.get("language_model_only") or engine.get("safetensors_load_strategy") != "lazy"):
-            raise ValueError("并行检查模型描述需要快速预筛")
+            raise ValueError("并行检查模型描述或精简图档位需要快速预筛")
+    if overlap:
         seed_sha = quick_value.inspection_digest(base, True)
     if (lab.read(folder / "runs.json") != [e["run"] for e in entries]
             or batch["scope"] != "pipeline_screen" or summary["scope"] != batch["scope"]
@@ -357,7 +390,15 @@ def recompute(folder):
             or base_plan["order"] != ["R0", "R1" if shared else B1]):
         raise ValueError("Quick 计划与启动记录不符")
     billing = quick_value.cost(folder, summary, ([base] if shared else []) + groups, entries[0]["devices"])
-    validate_files(folder, summary["graph_sha256"])
+    if (compact != _compact_options(summary) or bool(compact) != ("compact_graphs" in base_plan)):
+        raise ValueError("精简图档位与预筛批次不一致")
+    if compact:
+        scripts = base_plan["compact_graphs"]
+        if not isinstance(scripts, dict) or set(scripts) != {"quick_graphs.py", "quick_graph_worker.py"}:
+            raise ValueError("精简图脚本摘要不完整")
+        quick_value.check_graphs(folder, summary, base_plan, groups)
+    else:
+        validate_files(folder, summary["graph_sha256"])
     graphs = [base / "R0.graph.json"]
     refs = None
     if shared:
@@ -370,12 +411,21 @@ def recompute(folder):
         if (plan["screen_workloads"] != workloads or plan["flag"] != entry["flag"]
                 or plan["order"] != ([B1] if shared else ["R0", B1])
                 or plan.get("overlap_model_info") is not overlap
+                or plan.get("compact_graphs") != base_plan.get("compact_graphs")
                 or plan["engine"] != base_plan["engine"] or plan["baseline"] != base_plan["baseline"]
                 or plan["patch_sha256"] != entry["binding"]["patch_sha256"]
                 or digest(dest / "candidate.patch") != plan["patch_sha256"]
                 or arms["reference"] != plan["baseline"] or arms["B1"] != lab.read(dest / f"{B1}.settings.json")):
             raise ValueError("候选计划、补丁或开关不匹配")
-        if not matching_graphs(*graphs, dest / f"{B1}.graph.json", dest / "profile.graph.json"):
+        profile = dest / _profile_name(batch)
+        if compact:
+            validate_files(dest, {profile.name: entry["source_profile_sha256"]})
+            # No override is permitted on the source. Use the pinned grid
+            # rather than this machine's current engine configuration.
+            quick_graphs.check_resolved(None, lab.read(profile))
+            if plan.get("pipeline") is not True or plan.get("quick_compile_cache") is not False:
+                raise ValueError("候选的精简图配置与基线不一致")
+        elif not matching_graphs(*graphs, dest / f"{B1}.graph.json", profile):
             raise ValueError("采集、基线和候选的实测图配置不一致")
         if shared:
             validate_files(dest, {f"{i}/R0.jsonl": digest(base / str(i) / "R0.jsonl")
@@ -393,7 +443,7 @@ def recompute(folder):
     replay_minutes = sum(e["replay"].get("card_minutes", 0) for e in entries)
     return dict(trial=folder.name, scope=batch["scope"], acceptance_passed=None, fast_start=batch["fast_start"],
                 workloads=workloads, candidates=results, quick=billing, replay_card_minutes=replay_minutes,
-                total_card_minutes=billing["card_minutes"] + replay_minutes, **options)
+                total_card_minutes=billing["card_minutes"] + replay_minutes, **options, **compact)
 
 
 def load_trial(name, trial=None):
@@ -506,7 +556,7 @@ def handoff(name):
         manifest_sha256=digest(dest.parent / "manifest.json"),
         candidate_sha256=hub.canonical_sha256(binding), fast_start=result["fast_start"],
         primary=plan["primary"], gain_vs_R0=source["gain_vs_R0"], noise_floor=source["noise_floor"],
-        cases=len(row["cases"]), acceptance_passed=None, **_inspection_options(result),
+        cases=len(row["cases"]), acceptance_passed=None, **_inspection_options(result), **_compact_options(result),
     )
 
 
@@ -608,6 +658,7 @@ def main(argv):
         choice.add_argument("--limit", type=int, default=3, help="每个候选的自动场景上限，含原实验")
         choice.add_argument("--cases", nargs="+", help="在原实验外指定固定场景")
         cmd.add_argument("--skip-replay", action="store_true")
+        cmd.add_argument("--compact-graphs", action="store_true", help="按整批固定负载精简图捕获，需 --fast-start")
         cmd.add_argument("--fast-start", action="store_true", help="仅为本次 Quick 启用快速启动")
         cmd.add_argument("--overlap-model-info", action="store_true",
                          help="在干净 R0 导入前端时并行检查模型描述，需 --fast-start")
@@ -659,7 +710,7 @@ def main(argv):
     if args.stage in ("plan", "screen"):
         batch = plan_batch(args.runs, cases=args.cases, limit=args.limit, min_e2e_gain=args.min_e2e_gain,
                            fast_start=args.fast_start, skip_replay=args.skip_replay,
-                           overlap_model_info=args.overlap_model_info)
+                           overlap_model_info=args.overlap_model_info, compact_graphs=args.compact_graphs)
         output = batch if args.stage == "plan" else lab.read(screen(batch) / "report.json")
     elif args.stage == "report":
         output = report(args.run, args.trial)
