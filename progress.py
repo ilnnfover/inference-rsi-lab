@@ -93,6 +93,11 @@ def _retry_command(run, plan):
         args.extend(["--profile-rounds", str(plan["profile_rounds"])])
     if plan.get("task_id"):
         args.extend(["--task", plan["task_id"]])
+    if plan.get("profile_source"):
+        args.extend(["--reuse-profile", node.sanitize_id(plan["profile_source"]["run"])])
+    elif (run.name != "auto" and (run / "profile.command.json").is_file() and (run / "inputs.json").is_file()
+          and "profile_runtime" in plan):
+        args.extend(["--reuse-profile", node.sanitize_id(run.name)])
     return args
 
 
@@ -227,11 +232,15 @@ def _next(run, locks_dir, verifications, cfg):
                     or sub["flag"] != part["flag"]):
                 return step("inspect", "组合中的晋升版本或开关已变化，请核对后重新规划")
     if measurement_started(run):
-        return step("interrupted", "计时已开始但缺少完整结案记录，保留现场并使用新编号",
-                    _retry_command(run, plan), True)
+        retry = _retry_command(run, plan)
+        if "--reuse-profile" in retry:
+            return step("interrupted", "保留中断现场，先在干净基线上复用原始采集，计时须重新完整执行", retry)
+        return step("interrupted", "计时已开始但缺少完整结案记录，保留现场并使用新编号", retry, True)
     if plan.get("verification_of") or plan.get("combination"):
         return step("retry", "隔离工作区实验未进入计时，用新编号重试", _retry_command(run, plan), True)
     if not (run / "inputs.json").is_file() and plan:
+        if plan.get("profile_source"):
+            return step("retry", "采集复用交接中断，以原来源重新检查，不启动引擎", _retry_command(run, plan))
         return step("retry", "尚未完成采集交接，检查运行环境并保留原始数据", _retry_command(run, plan), True)
     if not plan and not (run / "ask-msagent.md").is_file():
         return step("inspect", "实验计划未生成，检查失败记录", ["learn", run.name, "--draft"])

@@ -11,13 +11,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 import analyst
 import catalog
 import hub
 import node
+import profile_reuse
 import progress
 import report as report_mod
 import split_batch
@@ -215,6 +216,7 @@ def runtime_env(plan, source):
 
 
 def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
+    profile_reuse.check_runtime(plan, NODE_CFG)
     devices = _parse_tp2_devices(plan["devices"])
     active_engine = Path(engine) if engine else ENGINE
     is_ref = arm in ("R0", "R1")
@@ -320,7 +322,7 @@ def engine_config():
     return cfg
 
 
-def start(run, args, *, capture_only=False):
+def _profile_plan(args):
     replay = args.cmd == "demo"
     phase = "prefill" if replay else args.phase
     default_in = 1024 if phase == "prefill" else getattr(args, "kv_len", 1024)
@@ -336,7 +338,6 @@ def start(run, args, *, capture_only=False):
         "output_len": default_out if output_len is None else output_len,
     }
     if replay:
-        raw = EXAMPLE
         plan.update(batch=2, rounds=3, source="双卡采集表 + 合成 A/B 测试，非模型实测")
     else:
         devices = getattr(args, "devices", None) or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
@@ -385,15 +386,37 @@ def start(run, args, *, capture_only=False):
         )
         if task is not None:
             hub.assert_workload_matches(task, plan, context="profile")
-        save(run / "inventory.json", catalog.audit(ENGINE, HOST))
+        _parse_tp2_devices(devices)
+        plan["profile_runtime"] = profile_reuse.runtime_settings(NODE_CFG)
         plan["environment"] = snapshot(plan)
-        raw = run / "raw"
+    return plan
+
+
+def _plan_profile_request(args):
+    plan = _profile_plan(args)
+    source, skipped = profile_reuse.select(RUNS, plan, args.reuse_profile) if args.reuse_profile else (None, {})
+    if source:
+        plan["profile_source"] = source
+    preview = {"run": args.name, "phase": args.phase, "input_len": plan["input_len"], "profile_source": source,
+               "planned_engine_starts": int(not source), "skipped": skipped}
+    if not args.preview:
+        print(json.dumps(preview, ensure_ascii=False), flush=True)
+    return plan, preview
+
+
+def start(run, args, *, capture_only=False, prepared=None):
+    plan = prepared or _profile_plan(args)
+    if plan["mode"] == "live":
+        save(run / "inventory.json", catalog.audit(ENGINE, HOST))
     save(run / "plan.json", plan)
-    if replay:
-        analyze(raw, run, None if args.csv else MCP)
+    if plan["mode"] == "replay":
+        analyze(EXAMPLE, run, None if args.csv else MCP)
         for name in ("B0.jsonl", "B1.jsonl", "diagnosis.json", "change.json"):
             shutil.copyfile(EXAMPLE / name, run / name)
         finish(run, plan)
+        return
+    if "profile_source" in plan:
+        profile_reuse.materialize(run, plan)
     else:
         exp_owner = {
             "node_id": plan["node"]["node_id"],
@@ -406,12 +429,15 @@ def start(run, args, *, capture_only=False):
             exp_owner["sweep"] = plan["sweep"]
         with node.acquire_devices(_parse_tp2_devices(plan["devices"]), exp_owner, NODE_CFG["locks_dir"]):
             execute(run, "profile", plan)
-        if not capture_only:
-            complete_profile(run, args.csv)
+    if not capture_only:
+        complete_profile(run, args.csv)
 
 
 def complete_profile(run, csv_only):
-    handoff(run, run / "raw", csv_only)
+    plan = read(run / "plan.json")
+    source = profile_reuse.bound_source(run, plan) if "profile_source" in plan else run
+    handoff(run, source / "raw", csv_only)
+    profile_reuse.check_binding(run, plan)
     inputs = evidence_files(run)
     save(run / "inputs.json", {k: v for k, v in inputs.items() if k != "diagnosis.json"})
     save(
@@ -425,6 +451,7 @@ def proposal(run):
     plan = read(run / "plan.json")
     inputs = read(run / "inputs.json")
     validate_files(run, inputs)
+    profile_reuse.check_binding(run, plan)
     if any(p.is_file() and p.relative_to(run).as_posix() not in inputs for p in (run / "raw").rglob("*")):
         raise ValueError("原始采集目录出现新增证据")
     if plan["mode"] != "live" or progress.measurement_started(run):
@@ -434,6 +461,7 @@ def proposal(run):
         g["context"][0] == plan["phase"] for g in alignment["groups"]
     ):
         raise ValueError("缺少目标阶段的双卡调度锚点，先重新采集")
+    profile_reuse.check_runtime(plan, NODE_CFG)
     if snapshot(plan) != plan["environment"]:
         raise ValueError("基线提交、依赖或清单发生变化")
     decision = catalog.review(
@@ -550,6 +578,7 @@ def verify(run, *, screen=None, expected=None):
                 break
     validate_files(run, read(run / "inputs.json"))
     validate_files(run, review["agent_files"])
+    profile_reuse.check_binding(run, plan)
     finish(run, plan)
 
 
@@ -1159,6 +1188,7 @@ def validate_result(run):
         ):
             raise ValueError(f"采集证据出现未登记文件 {name}")
     plan = read(run / "plan.json")
+    profile_reuse.check_binding(run, plan)
     result = evaluate(run, plan)
     if result != read(run / "result.json"):
         raise ValueError("复算不一致")
@@ -2170,11 +2200,14 @@ def main():
         ):
             raise ValueError("用法：lab.py local <本机父工作区> <实验命令>，不支持远端操作")
         with local_parent(argv[1]):
-            return _main(argv[2:])
-    return _main(argv)
+            result = _main(argv[2:])
+    else:
+        result = _main(argv)
+    if isinstance(result, list):
+        _print_json(result)
 
 
-def _main(argv, *, capture_only=False):
+def _main(argv, *, capture_only=False, preview_retry=None):
     if argv[:1] == ["pipeline"]:
         from tools import pipeline
         return pipeline.main(argv[1:])
@@ -2210,6 +2243,8 @@ def _main(argv, *, capture_only=False):
     parser.add_argument("--draft", action="store_true", help="learn 仅生成本地复盘草稿")
     parser.add_argument("--save-review", action="store_true", help="learn 将已复核的草稿保存到当前 Hub 的 notes")
     parser.add_argument("--rule", help="已复核的诊断建议")
+    parser.add_argument("--reuse-profile", metavar="RUN|auto", help="复用本机原始采集，只有 auto 在未命中时新采集")
+    parser.add_argument("--preview", action="store_true", help="只检查 profile 来源与启动预算，不创建实验或锁卡")
     parser.add_argument("--profile-rounds", type=int, help="Prefill 采集请求批次，默认 5，多 token 输出限 1 批")
     parser.add_argument("--input-len", type=int, help="Prefill 输入长度（默认 1024）；Decode 可替代单档 --kv-lens")
     parser.add_argument("--output-len", type=int, help="输出长度（Prefill 默认 1，Decode 默认 64）")
@@ -2233,6 +2268,12 @@ def _main(argv, *, capture_only=False):
     parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
     args = parser.parse_args(argv)
+    # A matrix can preview the exact unfinished directory it will archive on resume.
+    args.preview_retry = preview_retry if args.preview else None
+    if (args.reuse_profile is not None or args.preview) and args.cmd != "profile":
+        parser.error("--reuse-profile 和 --preview 仅用于 profile")
+    if args.reuse_profile == "":
+        parser.error("请指定采集编号或 auto")
     if args.quick and args.cmd != "verify":
         parser.error("--quick 仅适用于 verify")
     if args.draft:
@@ -2249,8 +2290,21 @@ def _main(argv, *, capture_only=False):
     if args.cmd == "next":
         _print_json(progress.next_runs(RUNS, args.name, NODE_CFG["locks_dir"], hub.list_verifications(), cfg=NODE_CFG))
         return
+    if args.preview and args.workspace:
+        global ENGINE
+        previous = ENGINE, catalog.REGISTRY
+        try:
+            with ExitStack() as stack:
+                _select_workspace(args.workspace, preview_stack=stack)
+                return _run_command(parser, args, capture_only)
+        finally:
+            ENGINE, catalog.REGISTRY = previous
     if args.workspace:
         _select_workspace(args.workspace)
+    return _run_command(parser, args, capture_only)
+
+
+def _run_command(parser, args, capture_only):
     if args.cmd in ("doctor", "inventory"):
         _print_json(doctor() if args.cmd == "doctor" else catalog.audit(ENGINE, HOST))
         return
@@ -2312,7 +2366,7 @@ def _main(argv, *, capture_only=False):
             ):
                 parser.error(f"KV 长度必须唯一且在 1 到 {limit} 之间，采集步数为 1 到 {output_len - 1}")
             runs = [(args.name if len(lengths) == 1 else f"{args.name}-kv{n}", n) for n in lengths]
-            if any((RUNS / name).exists() for name, _ in runs):
+            if any((RUNS / name).exists() and RUNS / name != args.preview_retry for name, _ in runs):
                 parser.error("已有该编号，请使用新编号")
             sweep_devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
             sweep_owner = {
@@ -2322,19 +2376,25 @@ def _main(argv, *, capture_only=False):
                 "scope": "experiment_sweep",
                 "stage": "profile",
             }
+            if len(runs) > 1 and args.reuse_profile not in (None, "auto"):
+                parser.error("指定采集编号时只能选择一个 KV 长度，多档请用 --reuse-profile auto")
             captured = []
             errors = []
-            with (
-                node.workspace_guard(ENGINE, NODE_CFG),
-                node.acquire_devices(_parse_tp2_devices(sweep_devices), sweep_owner, NODE_CFG["locks_dir"]),
-            ):
-                for name, n in runs:
-                    run = RUNS / name
+            singles = [argparse.Namespace(**(vars(args) | {"input_len": n, "name": name, "sweep": args.name}))
+                       for name, n in runs]
+            prepared = [_plan_profile_request(s) for s in singles] if args.reuse_profile or args.preview else []
+            if args.preview:
+                return [row for _, row in prepared]
+            needs_devices = not prepared or any(row["planned_engine_starts"] for _, row in prepared)
+            lease = (node.acquire_devices(_parse_tp2_devices(sweep_devices), sweep_owner, NODE_CFG["locks_dir"])
+                     if needs_devices else nullcontext())
+            with node.workspace_guard(ENGINE, NODE_CFG), lease:
+                for i, single in enumerate(singles):
+                    run = RUNS / single.name
                     _create_run(run)
                     print(run, flush=True)
-                    single = argparse.Namespace(**(vars(args) | {"input_len": n, "name": name, "sweep": args.name}))
                     with record_failure(run, "profile", errors):
-                        start(run, single, capture_only=True)
+                        start(run, single, capture_only=True, prepared=prepared[i][0] if prepared else None)
                         captured.append(run)
                     if errors:
                         break
@@ -2358,10 +2418,17 @@ def _main(argv, *, capture_only=False):
             parser.error("多 token 输出会在批次间进入 Decode，纯 Prefill 采集请使用 --profile-rounds 1")
     if args.kv_lens is not None or args.decode_steps is not None:
         parser.error("KV 长度和 Decode 采集步数仅适用于 profile --phase decode")
+    if args.preview or args.reuse_profile:
+        if (RUNS / args.name).exists() and RUNS / args.name != args.preview_retry:
+            parser.error("已有该编号，请使用新编号")
+        plan, preview = _plan_profile_request(args)
+        if args.preview:
+            return [preview]
+        return dispatch(parser, args, capture_only=capture_only, prepared=plan)
     dispatch(parser, args, capture_only=capture_only)
 
 
-def dispatch(parser, args, *, capture_only=False):
+def dispatch(parser, args, *, capture_only=False, prepared=None):
     run = RUNS / args.name
     if args.cmd == "learn":
         learn(
@@ -2401,7 +2468,7 @@ def dispatch(parser, args, *, capture_only=False):
         elif args.cmd == "verify":
             verify(run)
         else:
-            start(run, args, capture_only=capture_only)
+            start(run, args, capture_only=capture_only, prepared=prepared)
         if capture_only:
             return
         run_analysis_agents(run, args)

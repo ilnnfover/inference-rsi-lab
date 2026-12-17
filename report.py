@@ -79,6 +79,10 @@ def extract_profile_context(run_dir):
     if not run.is_dir():
         return None
     ctx = {}
+    if (run / "plan.json").is_file():
+        source = _read_json(run / "plan.json").get("profile_source")
+        if source:
+            ctx["profile_source"] = {k: source[k] for k in ("run", "inputs_sha256", "captured_at")}
     if (run / "profile.json").is_file():
         prof = _read_json(run / "profile.json")
         ctx["backend"] = prof.get("backend")
@@ -277,6 +281,8 @@ def render_markdown(report):
         lines.append(f"- **查重与路径差异**：{why['dedup_review']}")
     if why.get("profile_context"):
         pctx = why["profile_context"]
+        if source := pctx.get("profile_source"):
+            lines.append(f"- 复用原始采集 `{source['run']}`（{source['captured_at']}），不计为新的独立样本。")
         step = pctx.get("step_summary")
         if step:
             lines.append(
