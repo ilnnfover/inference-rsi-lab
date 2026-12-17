@@ -11,7 +11,7 @@ from pathlib import Path
 import catalog
 import hub
 import lab
-from tools import profile_matrix
+from tools import profile_matrix, quick_graphs
 from tools import quick_submissions as quick
 
 
@@ -61,16 +61,24 @@ def candidates(ids, switches):
     return entries, pin
 
 
-def screen(ids, switches, cases, devices, execute=False):
+def screen(ids, switches, cases, devices, execute=False, *, compact_text=False):
     device_ids = lab._parse_tp2_devices(devices)
     engine = lab.engine_config()
     matrix = workloads(cases, engine)
     entries, pin = candidates(ids, switches)
+    if compact_text:
+        if engine.get("safetensors_load_strategy") or engine.get("model_loader_extra_config"):
+            raise ValueError("精简纯文本预筛需要默认的 Safetensors 加载配置")
+        engine = quick_graphs.compact_engine(
+            dict(engine, language_model_only=True, safetensors_load_strategy="lazy"), matrix)
     batch = {
         "scope": "region_screen", "acceptance_passed": None, "devices": devices, "engine": engine,
         "baseline": catalog.switches(), "workloads": matrix, "candidates": [e for e, _ in entries],
         "engine_starts": len(entries) + 2, "shared_baseline": True, "comparisons": len(entries) * len(matrix),
     }
+    if compact_text:
+        batch.update(fast_start=True, quick_compile_cache=False,
+                     compact_graphs=engine["compilation_config"]["cudagraph_capture_sizes"])
     if not execute:
         return batch
     cfg = lab.NODE_CFG
@@ -85,6 +93,11 @@ def screen(ids, switches, cases, devices, execute=False):
         "region_script_sha256": lab.digest(Path(__file__)),
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
     }
+    if compact_text:
+        # Switches may alter the process environment. Inspect the model in each arm.
+        common["quick_compile_cache"] = False
+        common["compact_graphs"] = {name: lab.digest(Path(__file__).with_name(name))
+                                    for name in ("quick_graphs.py", "quick_graph_worker.py")}
     with lab.record_failure(folder, "region-screen"), ExitStack() as stack:
         lab.save(folder / "batch.json", batch)
         groups = []
@@ -125,8 +138,11 @@ def main():
     parser.add_argument("--devices", required=True)
     parser.add_argument("--cases", nargs="+", choices=profile_matrix.FIXED, required=True)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--compact-text", action="store_true",
+                        help="固定纯文本预筛使用按需加载、无磁盘编译缓存和按负载精简的图档位")
     args = parser.parse_args()
-    result = screen(args.submission, args.switch, args.cases, args.devices, args.execute)
+    result = screen(args.submission, args.switch, args.cases, args.devices, args.execute,
+                    compact_text=args.compact_text)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

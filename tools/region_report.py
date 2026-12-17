@@ -12,7 +12,7 @@ from tools import quick_graphs, quick_value, region_screen
 from tools import quick_submissions as quick
 
 
-def check_launches(base, groups):
+def check_launches(base, groups, compact):
     previous = None
     for folder, arm in [(base, "R0"), *((g, "00-0-B1") for g in groups), (base, "R1")]:
         cmd = lab.read(folder / f"{arm}.command.json")
@@ -23,6 +23,28 @@ def check_launches(base, groups):
                 or start >= end or (previous is not None and start < previous)):
             raise ValueError("实测进程顺序或源码与计划不匹配")
         previous = end
+        if compact:
+            lines = (folder / f"{arm}.log").read_text(errors="replace").splitlines()
+            records = [line for line in lines if line.startswith(("Quick AOT compile", "Quick JIT compile"))]
+            if records != ["Quick AOT compile enabled, compile cache enabled False"]:
+                raise ValueError("缺少精简纯文本预筛的 AOT 与编译缓存关闭记录")
+
+
+def check_startup(batch, plan):
+    engine = plan["engine"]
+    compact = "compact_graphs" in batch
+    if compact:
+        if (batch.get("fast_start") is not True or batch.get("quick_compile_cache") is not False
+                or plan.get("quick_compile_cache") is not False or plan.get("reuse_model_info")
+                or plan.get("overlap_model_info") or engine.get("language_model_only") is not True
+                or engine.get("safetensors_load_strategy") != "lazy" or engine.get("model_loader_extra_config")
+                or set(plan.get("compact_graphs", {})) != {"quick_graphs.py", "quick_graph_worker.py"}):
+            raise ValueError("精简纯文本启动配置不匹配")
+    elif ("compact_graphs" in plan or "quick_compile_cache" in plan or "fast_start" in batch
+          or "quick_compile_cache" in batch or engine.get("worker_cls") == quick_graphs.WORKER
+          or "cudagraph_capture_sizes" in engine["compilation_config"]):
+        raise ValueError("默认启动配置中存在精简图或编译缓存覆盖")
+    return compact
 
 
 def first_difference(reference, trial, mismatches):
@@ -99,7 +121,8 @@ def report(root):
         raise ValueError("注册表与基线不匹配")
     groups = [root / f"candidate-{i:02d}" for i in range(len(entries))]
     billing = quick_value.cost(root, summary, [base, *groups], batch["devices"])
-    check_launches(base, groups)
+    compact = check_startup(batch, plan)
+    check_launches(base, groups, compact)
     quick_value.check_graphs(root, summary, plan, groups)
     quick_graphs.check_resolved(plan["engine"], lab.read(base / "R0.graph.json"))
     refs = {hub.workload_sha256(wl): base / str(i) for i, wl in enumerate(matrix)}
@@ -127,7 +150,7 @@ def report(root):
         raise ValueError("场景摘要与原始记录复算不一致")
     return dict(trial=root.name, scope="region_screen", acceptance_passed=None, default_on=False,
                 manifest_sha256=lab.digest(root / "manifest.json"), engine_commit=pin["development"],
-                host_commit=pin["host"], graph=lab.read(base / "R0.graph.json"), workloads=matrix,
+                host_commit=pin["host"], compact_text=compact, graph=lab.read(base / "R0.graph.json"), workloads=matrix,
                 candidates=results, comparisons=batch["comparisons"], billing=billing, **cost)
 
 

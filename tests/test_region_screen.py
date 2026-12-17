@@ -61,7 +61,12 @@ class RegionTests(unittest.TestCase):
         })
         lab.save(folder / f"{arm}.timing.json", {"engine_init_s": .00001, "warmup_s": .00001, "measurement_s": .00001})
         mode = "NONE" if self.bad_graph and not source else "FULL_AND_PIECEWISE"
-        lab.save(folder / f"{arm}.graph.json", {"cudagraph_mode": mode, "cudagraph_capture_sizes": quick_graphs.DEFAULT,
+        sizes = plan["engine"]["compilation_config"].get("cudagraph_capture_sizes", quick_graphs.DEFAULT)
+        if "compact_graphs" in plan:
+            self.assertNotIn("reuse_model_info", plan)
+            self.assertIs(plan["quick_compile_cache"], False)
+            (folder / f"{arm}.log").write_text("Quick AOT compile enabled, compile cache enabled False\n")
+        lab.save(folder / f"{arm}.graph.json", {"cudagraph_mode": mode, "cudagraph_capture_sizes": sizes,
                                                 "max_cudagraph_capture_size": quick_graphs.DEFAULT[-1]})
         for i, wl in enumerate(plan["screen_workloads"]):
             first, step = self.times.get((arm, wl["case"]), (1, 1) if source else (.96, .96))
@@ -74,14 +79,17 @@ class RegionTests(unittest.TestCase):
                                       "prompt_sha256": str(n), "elapsed_s": end,
                                       "output_tokens_per_s": wl["batch"] * wl["output_len"] / end}), file=out)
 
-    def trial(self, switches=("gdn-unpack",), cases=("P1", "D1")):
-        result = region_screen.screen([], switches, cases, "0,1", execute=True)
+    def trial(self, switches=("gdn-unpack",), cases=("P1", "D1"), **options):
+        result = region_screen.screen([], switches, cases, "0,1", execute=True, **options)
         self.assertFalse(node._HELD_LOCKS)
         return Path(result["trial"])
 
     def test_preview_checks_before_workspaces(self):
         batch = region_screen.screen([], ["gdn-decode-preprocess"], ["P2", "D4"], "0,1")
         self.assertEqual(batch["candidates"][0]["flag"], "qwen35_gdn_decode_preprocess")
+        self.assertNotIn("compact_graphs", batch)
+        self.assertNotIn("quick_compile_cache", batch)
+        self.assertNotIn("worker_cls", batch["engine"])
         self.assertEqual([w["primary"] for w in batch["workloads"]], ["ttft_s", "tpot_s"])
         self.assertEqual(batch["engine_starts"], 3)
         for flags, cases in [([], ["P2"]), (["gdn-unpack"] * 2, ["P1"]), (["conv-update"], ["D1"]),
@@ -121,6 +129,51 @@ class RegionTests(unittest.TestCase):
         for row in result["candidates"]:
             self.assertEqual(row["priority_cases"], ["P1"])
             self.assertEqual(row["cases"][1]["signal"], "regression")
+
+    def test_compact_text_preview_and_replay(self):
+        cases = ("P2", "D1", "D4")
+        switches = ("gdn-unpack", "moe-epilogue")
+        preview = region_screen.screen([], switches, cases, "0,1", compact_text=True)
+        self.assertEqual(self.engines, [])
+        # D4's mixed final prompt step needs the 80-token bucket, too.
+        self.assertEqual(preview["compact_graphs"], [1, 2, 4, 8, 16, 24, 32, 80, 512])
+        self.assertTrue(preview["engine"]["language_model_only"])
+        self.assertEqual(preview["engine"]["safetensors_load_strategy"], "lazy")
+        root = self.trial(switches, cases, compact_text=True)
+        self.assertEqual(lab.read(root / "batch.json"), preview)
+        result = region_report.report(root)
+        self.assertTrue(result["compact_text"])
+        self.assertEqual(result["billing"]["starts"], 4)
+        self.assertEqual(result["graph"]["cudagraph_capture_sizes"], preview["compact_graphs"])
+        self.assertIsNone(result["acceptance_passed"])
+        self.assertFalse(result["default_on"])
+        for item in result["candidates"]:
+            self.assertEqual(item["priority_cases"], list(cases))
+
+    def test_compact_rejects_loader_overrides_and_graph_drift(self):
+        for key in ("safetensors_load_strategy", "model_loader_extra_config"):
+            config = {**lab.engine_config(), key: "custom"}
+            with patch.object(lab, "engine_config", return_value=config), self.assertRaisesRegex(ValueError, "Safetensors"):
+                self.trial(compact_text=True)
+        self.assertEqual(self.engines, [])
+        self.bad_graph = True
+        with self.assertRaisesRegex(ValueError, "图档位"):
+            self.trial(compact_text=True)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_compact_offline_requires_startup_evidence(self):
+        root = self.trial(compact_text=True)
+        batch = lab.read(root / "batch.json")
+        plan = lab.read(root / "baseline/plan.json")
+        for override in ({"quick_compile_cache": True}, {"reuse_model_info": True}, {"compact_graphs": {}}):
+            with self.assertRaisesRegex(ValueError, "启动配置"):
+                region_report.check_startup(batch, dict(plan, **override))
+        (root / "baseline/R1.log").write_text("Quick JIT compile enabled, compile cache enabled False\n")
+        manifest = root / "manifest.json"
+        manifest.unlink()
+        lab.save(manifest, lab.evidence_files(root))
+        with self.assertRaisesRegex(ValueError, "AOT"):
+            region_report.report(root)
 
     def test_both_endpoints_and_secondary_metrics(self):
         self.times["R1", "P1"] = (.993, .993)
