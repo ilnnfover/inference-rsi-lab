@@ -146,6 +146,24 @@ raw/step_map.json 保存逻辑步、每请求实际已计算的 KV 长度和推�
 
 无校时证据时使用两卡 Stage 较大值作代理。外部 step_map.json 可按 `ranks[rank][本地Step]` 提供 logical_step、phase、batch、tokens、graph、request_hash，并用 evidence 注明来源。仅当 clock_aligned 为 true 且各步有同一时基的 start_us、end_us 时计算跨卡时间跨度。只有 CSV 步号时标为 step_id_only，仅供初筛。check 要求目标阶段存在 anchored 配对。
 
+### 复用本机已有的双卡采集
+
+同一基线和输入上换一个优化假设时，可以先预览。普通 `profile` 仍会重新采集，适合独立重复实验。
+
+```bash
+# 查看可用原件、跳过原因和本次需要的采集启动次数
+python lab.py profile d03 --phase decode --kv-lens 1024 --reuse-profile auto --preview
+# 只接受指定的 d01 原件，不符合条件就停止
+python lab.py profile d03 --phase decode --kv-lens 1024 --reuse-profile d01
+# 每个 KV 长度分别匹配，仅启动缺失的档位
+python lab.py profile d04 --phase decode --kv-lens 128 1024 4096 --reuse-profile auto
+```
+
+- `--preview` 读取本机环境快照和证据，不创建轮次、不锁卡、不调用模型。每行计划包含 `profile_source`、`skipped` 和 `planned_engine_starts`。实际执行会重新检查。需要保证零启动时，用预览给出的原始编号替代 `auto`，每次指定一个长度。
+- `auto` 只查本机 `runs/` 下有完整 `inputs.json` 的原始开发采集。引擎和宿主版本、父基线、开关、模型、运行环境、采集代码、设备及映射、批量、输入输出长度、Prefill 批次或 Decode 窗口必须匹配。还会复核实测图、输入摘要、逐请求输出长度、双卡锚点和原始文件清单。缺少图、没有记录运行环境脚本摘要与插件配置或采集程序变化的旧证据不适用。无匹配时会申请设备重新采集。
+- 可以跨任务、Agent 和同版本干净工作区复用。仍须通过当前任务的认领和负载检查。计时轮数、ABBA 组数、主指标及噪声门槛由新计划决定。只复用诊断证据，不能作为新的独立观测、Quick、正式计时或 L4 归因。
+- 新轮次在 `plan.json` 记录原编号、采集时间和原始清单摘要。`profile.json` 的 `raw` 指向原始目录。保留来源目录，不要移动、删除或改写。新轮次独立生成对齐分析、诊断提示和候选文件。查重、验证和结果复算会检查原件。需要直接读取原始核时间线的工具使用原始采集目录。开发计时中断后，`next` 会建议先在干净工作区复用可用的原始采集，正式计时须重新完整执行。
+
 ### 按场景采集双卡性能
 
 用 [profile_matrix](tools/profile_matrix.py) 比较同一引擎在不同批量、上下文和到达方式下的行为。只给前缀时打印全部计划，不创建目录、不占卡。正式运行沿用上文的环境、设备映射和干净基线要求。新建矩阵时使用新前缀，恢复时沿用原前缀。
@@ -164,6 +182,12 @@ python -m tools.profile_matrix dynamic01 --cases M1 M2 --devices 0,1 --csv --exe
 | D7 | 16 | 4096 | 128 | 同上，检查长上下文 |
 | M1 | 16 | 128 至 4096 | 上限 8 至 128 | 先提交 8 个请求，收到首个 token 后再提交 8 个 |
 | M2 | 32 | 128 至 2048 | 上限 8 至 128 | 共 96 个请求，每完成一个就补入下一个，直至排空 |
+
+矩阵加 `--reuse-profile` 时，P、D 场景自动匹配本机原件，M1、M2 仍重新采集。预览显示每个场景的来源和整个矩阵的预计启动次数。可以与 `--reuse-r0` 叠加。即使固定场景全部命中，也要用新的无插桩 R0 计时。报告列出复用来源，恢复时沿用已绑定的采集。
+
+```bash
+python -m tools.profile_matrix next01 --cases P1 P2 D1 --reuse-profile --reuse-r0 --devices 0,1 --csv
+```
 
 默认每项独立启动采集和无插桩 R0 计时，全部 12 项需要 24 次引擎启动。加 `--reuse-r0` 后，先独立采集各项，再用一个新的干净 R0 进程按原顺序计时，完整矩阵共 13 次启动。每项使用独立的请求编号和预热，切换时检查 KV 是否释放。要求关闭前缀缓存，各项的设备、基线、环境和实际图配置必须一致。跨场景仍可能受缓存和执行顺序影响。此选项仅用于诊断，正式验证保持独立进程。
 

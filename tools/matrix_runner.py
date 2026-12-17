@@ -32,11 +32,42 @@ def specification(args):
         reuse_r0=args.reuse_r0 or old.get("reuse_r0", False), runner_version=1,
         runner_sha256=digest(Path(matrix.__file__)), stages_sha256=digest(Path(__file__)),
         code={p.name: digest(p) for p in lab.ROOT.glob("*.py")}, node=node.identity(lab.NODE_CFG))
+    if args.reuse_profile or old.get("reuse_profile"):
+        spec["reuse_profile"] = True
     if old and spec != old:
         raise ValueError("场景、顺序、设备、工作区或代码与原矩阵不一致")
     if spec["reuse_r0"] and engine.get("enable_prefix_caching", True):
         raise ValueError("共享矩阵 R0 要求关闭前缀缓存")
     return spec
+
+
+def profile_args(row, spec):
+    args = matrix.fixed_args(row, spec["devices"], spec["csv"], spec["workspace"])
+    if spec.get("reuse_profile"):
+        args.extend(["--reuse-profile", "auto"])
+    return args
+
+
+def preview_sources(prefix, spec, resume):
+    """Only fixed captures can be skipped. Independent R0 launches are still required."""
+    progress = lab.RUNS / ".matrix" / prefix / "progress"
+    sources = {}
+    starts = 0
+    for row in spec["plans"]:
+        case = row["case"]
+        if resume and (progress / case / "captured.json").exists():
+            sources[case] = {"resume_capture": True}
+        elif case in matrix.DYNAMIC:
+            starts += 1
+        else:
+            item, = lab._main([*profile_args(row, spec), "--preview"])
+            sources[case] = {"profile_source": item["profile_source"]}
+            starts += item["planned_engine_starts"]
+        if not spec["reuse_r0"] and not (resume and (progress / f"{case}-r0.json").exists()):
+            starts += 1
+    if spec["reuse_r0"] and not (resume and (progress / "shared-r0.json").exists()):
+        starts += 1
+    return sources, starts
 
 
 def run_path(root, row):
@@ -122,8 +153,7 @@ def capture(root, spec, row):
                 matrix.dynamic_capture(run, row, spec["engine"], spec["devices"], spec["workspace"],
                                        reuse_r0=spec["reuse_r0"])
             else:
-                lab._main(matrix.fixed_args(row, spec["devices"], spec["csv"], spec["workspace"]),
-                          capture_only=True)
+                lab._main(profile_args(row, spec), capture_only=True)
             lab.hub._write_atomic(raw, evidence_files(run))
         else:
             restore_capture(root, run, lab.read(raw))
@@ -163,6 +193,8 @@ def baseline(root, spec, rows):
         inputs = lab.read(run / "inputs.json")
         validate_files(run, {k: inputs[k] for k in ("plan.json", "profile.graph.json", "alignment.json")})
     plans = [lab.read(r / "plan.json") for r in runs]
+    for run, original in zip(runs, plans, strict=True):
+        lab.profile_reuse.check_binding(run, original)
     plan = shared_plan(rows, plans) if shared else plans[0]
     ref = root / "baseline" / ("shared" if shared else runs[0].name)
     marker = root / "progress" / f"{key}-r0.json"

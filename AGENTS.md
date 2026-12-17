@@ -55,6 +55,8 @@ python lab.py workspace create <ws_id>
 
 ### 模式 C：一个 Agent 开发，另一个 Agent 独立验证
 
+同机同工况换候选时，先用 `python lab.py profile <新编号> --task <任务> --use-task-workload --reuse-profile auto --preview` 查本机原件。命中后用 `--reuse-profile <原编号>` 并去掉 `--preview`，未命中时用 `auto` 允许新采集。保留来源目录。需要独立重复观测时省略复用选项，不能用复用记录增加样本数。
+
 1. **开发 Agent**：在隔离工作区完成 `profile` → `diagnose` → `check` → 编码与独立数值测试（`numerical_passed: true`）。
    - **默认用 Quick 直接交接**。用 `python lab.py pipeline screen <run_id>`，只需 R0 和 B1 两次启动。若原场景要求平均整请求耗时降幅严格超过 3%，在预筛前加 `--min-e2e-gain 0.03`。服务窗口另按任务验收。仅当最近一次预筛建议为 `verify` 且达到任务约定的收益条件时，执行 `python lab.py submit <run_id> --task <task_id> --from-quick`。这里的 `verify` 表示交给独立验证者。无需再运行开发 `verify` 或重复预筛。弱信号先停，输出分歧先排查。
    - 仅在任务明确要求开发计时或确需抽检时做开发 ABBA。弱信号或权衡抽检用 `pipeline verify <run_id> --audit`。已开始开发计时的实验，完成后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result`、校验 `arms.json` 与逐臂 JSONL，并用 `binding_sha256` 强绑定补丁、环境、证据摘要链与实测结果。

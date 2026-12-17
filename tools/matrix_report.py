@@ -170,11 +170,17 @@ def case_report(root, spec, row):
     for p in pairs:
         phases[p["ranks"]["0"]["anchor"]["phase"]].append(p)
     profile = lab.read(run / "profile.json")
+    source = run
+    if "profile_source" in plan:
+        lab.profile_reuse.check_binding(run, plan)
+        source = lab.profile_reuse.bound_source(run, plan)
+        manifest = lab.read(source / "inputs.json")
+        result["profile_source"] = plan["profile_source"]
     result.update(
         run=run.name, inputs_sha256=record["inputs_sha256"], workload=workload,
         duration_source=aligned["duration_source"],
         phases={k: rank_summary(v) for k, v in phases.items()},
-        projection=projection_padding(run, manifest, pairs),
+        projection=projection_padding(source, manifest, pairs),
         operators={r: profile["ranks"][r]["top"][:5] for r in ("0", "1")},
     )
     identity = hub.canonical_sha256([plan["environment"], plan["baseline"], result["graph"]])
@@ -255,6 +261,10 @@ def markdown(report):
     ]
     if report.get("reuse_r0"):
         lines.insert(3, "全部场景顺序复用一个 R0 引擎。每场景重新预热，可能存在缓存及执行顺序影响。")
+    reused = [f"{name} ← {case['profile_source']['run']}" for name, case in report["cases"].items()
+              if case.get("profile_source")]
+    if reused:
+        lines.insert(3, "复用本机采集 " + "，".join(reused) + "。R0 单独计时。")
     for name, case in report["cases"].items():
         b = case["baseline"]
         if not b:
