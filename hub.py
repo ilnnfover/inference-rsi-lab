@@ -1106,16 +1106,49 @@ def validate_submission_change(change):
         raise ValueError("提交前需完整记录 change 和 test")
 
 
+def quick_e2e_floor(value):
+    if type(value) not in (int, float) or not 0 <= value < 1:
+        raise ValueError("Quick 整请求降幅门槛必须在 [0, 1) 内，如 0.03")
+    return value
+
+
 def _validate_quick_screening(quick, workload, files, patch_sha):
     """Verify the portable summary against the submitted workload and candidate files."""
     if not isinstance(quick, dict):
         raise ValueError("Quick 预筛摘要格式错误")
+    if "mean_e2e" in quick:
+        latency = quick["mean_e2e"]
+        if not isinstance(latency, dict) or any(
+            type(latency.get(k)) not in (int, float) or not math.isfinite(latency[k])
+            for k in ("r0_s", "b1_s", "gain")
+        ):
+            raise ValueError("Quick 整请求耗时摘要缺失或无效")
+        if (min(latency["r0_s"], latency["b1_s"]) <= 0
+                or latency["gain"] != 1 - latency["b1_s"] / latency["r0_s"]):
+            raise ValueError("Quick 整请求耗时与降幅不一致")
+        if "min_gain" in latency and latency["gain"] <= quick_e2e_floor(latency["min_gain"]) + 1e-12:
+            raise ValueError("Quick 整请求降幅未超过预设门槛")
     binding = {name: files.get(name) for name in CANDIDATE_FILES}
     binding["patch_sha256"] = patch_sha
     if (not all(binding.values()) or quick.get("candidate_sha256") != canonical_sha256(binding)):
         raise ValueError("提交内容与 Quick 预筛不一致")
     trial = node.sanitize_id(quick.get("trial"), "trial")
     gain = quick.get("gain_vs_R0")
+    if "overlap_model_info" in quick and (
+        quick["overlap_model_info"] is not True or quick.get("fast_start") is not True
+    ):
+        raise ValueError("并行检查模型描述需要快速预筛")
+    if "compact_graphs" in quick:
+        from tools.quick_graphs import DEFAULT, compact_sizes
+
+        # The exact union depends on the local control workloads. The portable
+        # record must at least cover the source batch, including its mixed tail.
+        sizes = quick["compact_graphs"]
+        if (quick.get("fast_start") is not True or not isinstance(sizes, list) or not sizes
+                or any(type(n) is not int or n not in DEFAULT for n in sizes)
+                or sizes != sorted(set(sizes)) or sizes == DEFAULT
+                or not set(compact_sizes([workload])).issubset(sizes)):
+            raise ValueError("Quick 精简图档位与快速预筛配置不符")
     if (not trial.startswith("trial-") or not re.fullmatch(r"[0-9a-f]{64}", str(quick.get("manifest_sha256")))
             or quick.get("primary") != workload["primary"] or quick.get("noise_floor") != workload["noise_floor"]
             or type(gain) not in (int, float) or not math.isfinite(gain) or gain <= workload["noise_floor"] + 1e-12
@@ -1206,7 +1239,7 @@ def publish_submission(
             if not (run / req).is_file():
                 raise ValueError(
                     f"提交补丁必须绑定完整实验结果（缺少 {run / req}）；"
-                    "请先完成 `python lab.py verify`，或仅在模式 C 纯代码交接时显式加 `--pre-verify`"
+                    "轻量流程请用 pipeline screen 预筛，达标后为 submit 加 --from-quick，跳过开发 ABBA"
                 )
         if validate_run_fn is None:
             raise ValueError("内部错误：缺少 validate_run_fn 以核验实验证据完整性")
@@ -1441,6 +1474,22 @@ def validate_verification_record(record, submission):
             raise ValueError(f"验证记录 {record['verify_id']} 的 L4 归因绑定校验失败（疑似归因被篡改）")
 
 
+def available_verification_path(submission_id, verify_id, run_id, hub_root=None):
+    """Both the immutable record and the later L4 lookup must be unique per submission."""
+    base = Path(hub_root) if hub_root else HUB
+    sid = node.sanitize_id(submission_id, "submission_id")
+    vid = node.sanitize_id(verify_id, "verify_id")
+    path = base / "verifications" / f"{sid}__{vid}.json"
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"验证记录已存在: {sid}__{vid}，复测请用 --run 指定新编号")
+    # Imported records can have different verify_id and run_id. Attribution
+    # looks up the latter, regardless of the filename or the verifier's node.
+    for previous in list_verifications(sid, hub_root=base):
+        if previous.get("verify_id") == vid or previous.get("run_id") == run_id:
+            raise ValueError(f"验证记录已存在: {sid} 的复验或实验编号重复，复测请用 --run 指定新编号")
+    return path
+
+
 def record_verification(
     submission,
     *,
@@ -1493,9 +1542,7 @@ def record_verification(
     if scenario(wl) != scenario(submission["workload"]):
         raise ValueError("复验场景与提交不一致")
 
-    path = base / "verifications" / f"{sid}__{vid}.json"
-    if path.exists():
-        raise ValueError(f"验证记录已存在: {sid}__{vid}")
+    path = available_verification_path(sid, vid, run_id, base)
     author = _normalize_identity(submission["author"])
     verifier = _normalize_identity(verifier)
     independent = (verifier["node_id"] != author["node_id"]) or (
@@ -2962,6 +3009,22 @@ def _screening(sub):
     }
 
 
+def latest_submissions(submissions):
+    """Select one current submission per task, breaking timestamp ties by ID."""
+    return {s["task_id"]: s["submission_id"]
+            for s in sorted(submissions, key=lambda s: (s["submitted_at"], s["submission_id"]))}
+
+
+def inactive_reason(task, sid, latest):
+    if task["status"] == "closed":
+        return "closed"
+    if task["status"] == "promoted":
+        return None if sid == task.get("promoted_submission") else "superseded"
+    if task["mode"] == "solo" and sid != latest[task["task_id"]]:
+        return "superseded"
+    return None
+
+
 def board(hub_root=None):
     """Situational awareness across all servers, opportunities, tasks, claims, conflicts, and Mode C queue."""
     base = Path(hub_root) if hub_root else HUB
@@ -2983,19 +3046,12 @@ def board(hub_root=None):
     pending_independent = []
     actions = []
     stages = {}
-    latest = {}
-    for sub in sorted(subs, key=lambda s: (s["submitted_at"], s["submission_id"])):
-        latest[sub["task_id"]] = sub["submission_id"]
+    latest = latest_submissions(subs)
     by_id = {t["task_id"]: t for t in tasks}
     for s in subs:
         sid = s["submission_id"]
         task = by_id.get(s["task_id"])
-        if not task or task["status"] == "closed":
-            continue
-        if task["status"] == "promoted":
-            if sid != task.get("promoted_submission"):
-                continue
-        elif task["mode"] == "solo" and sid != latest[s["task_id"]]:
+        if not task or inactive_reason(task, sid, latest):
             continue
         assessment = _assessment(s, verifs_by_sub.get(sid, []), task, base)
         stage = assessment["stage"]

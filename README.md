@@ -118,7 +118,7 @@ python lab.py profile d01 --phase decode --batch 32 --kv-lens 1024 --decode-step
 
 固定 Prefill 允许批次间出现空调度步，逐请求核对两卡的输入分块从位置 0 连续覆盖到提示末尾。分块有重叠、缺口或请求数不符时停止分析，保留原始采集和失败记录。成功时在 `prefill_coverage.json` 和 P 系列矩阵摘要的 `coverage` 中查看批次、请求与输入 token 数。指定 `--output-len` 大于 1 时，首批后会进入 Decode，纯 Prefill 只采集一批，计时轮数仍由 `--rounds` 控制。
 
-实验室使用 `FULL_AND_PIECEWISE`，对符合条件的纯 Decode 批次捕获整图，对 Prefill 和混合批次捕获分段图。采集和计时均使用引擎默认图档位，不指定 `cudagraph_capture_sizes` 或 `max_cudagraph_capture_size`。设备、软件版本和调度上限会影响最终档位。切换模式或档位后新建编号重新采集和计时，避免与旧基线混用。
+实验室使用 `FULL_AND_PIECEWISE`，对符合条件的纯 Decode 批次捕获整图，对 Prefill 和混合批次捕获分段图。采集和正式计时均使用引擎默认图档位，不指定 `cudagraph_capture_sizes` 或 `max_cudagraph_capture_size`。设备、软件版本和调度上限会影响最终档位。切换模式或档位后新建编号重新采集和计时，避免与旧基线混用。
 
 启动后查看 `profile.graph.json` 和各计时进程的 `<arm>.graph.json`，其中记录引擎解析出的图模式、档位及上限。同一实验目录内，图配置与已有采集或 R0 不一致时停止。实际回放与填充量仍需核对调度和逐卡执行形状。
 
@@ -227,13 +227,9 @@ python lab.py check d01
 
 ## 4. 无插桩验证
 
-```bash
-python lab.py verify d01
-cat runs/d01/result.json
-cat runs/d01/lesson.md
-```
-
-verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。失败记录见 failures.jsonl。已开始计时的编号不可重跑。
+默认先做 Quick，达到任务条件后直接交接给独立验证者。新任务只在确需额外开发对照时要求开发 ABBA。
+已有任务遵守冻结的约定。单候选从首次采集算起，弱信号可在 3 次启动后停止，默认独立复验完成共
+15 次，正向结果再做两次 L4 采集，共 17 次。单独的服务实验、重试和额外复验组另计。
 
 ### 从研发补丁到独立复验
 
@@ -244,7 +240,7 @@ verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和
 python lab.py pipeline plan d01
 python lab.py pipeline screen d01
 python lab.py pipeline report d01
-# 仅当原实验的 recommendation 为 verify，且确认要交给独立验证者时执行
+# recommendation 为 verify 且任务约定的收益条件通过时，直接提交
 python lab.py submit d01 --task "$task_id" --from-quick
 ```
 
@@ -257,6 +253,21 @@ python lab.py submit d01 --task "$task_id" --from-quick
 | `pipeline verify`（可选） | 需要开发验证或抽检时，按原实验计划重新启动全部对照 | 一组 ABBA 共 8 次引擎启动。完成后用普通 `submit` 绑定实测结果 |
 | `confirm` | 调用 `verify-submission`，使用已提交的补丁和任务复验配置 | 默认两组 ABBA 共 12 次引擎启动，归因仍需逐卡证据 |
 
+若要筛选原场景进程内平均整请求耗时降幅严格超过 3% 的候选，给上述 `plan` 和 `screen` 加
+`--min-e2e-gain 0.03`。在测量前选定门槛，无需再跑一次。原始请求逐条等权，取
+`1 - mean(B1.e2e_s) / mean(R0.e2e_s)`，结果见 `mean_e2e`。等于或低于门槛时暂缓，
+原有主指标、输入、输出、对照和漂移检查仍须通过。省略选项时仅报告整请求结果，不加新门槛。
+任务若以服务或其他场景验收，仍须独立核对具体场景。Quick 不能证明服务达标。
+
+预筛建议 `verify` 表示可以交给独立验证者。查看 `next_step` 和 `python lab.py next d01`，
+`submit --from-quick` 无需启动引擎。`optional_development_starts` 只计可选的开发验证。
+已归档的旧预筛保留 `formal_starts`，该字段当时统计的是开发验证，独立复验以任务参数为准。
+
+明确要求开发验证时可单独运行 `python lab.py verify d01`。该命令保存 candidate.patch、arms.json、
+每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，
+B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。
+失败记录见 failures.jsonl。已开始开发计时的编号不可重跑。
+
 自动矩阵使用 P1–P3、D1–D7 的固定形状。注意力优先对比相同批量下的初始 KV，
 MoE 和集合通信优先看高并发，GDN 和归一化会结合阶段选择小批量或 Prefill 分块对照。
 原实验保留输出长度、轮数、主指标和噪声阈值。新增对照沿用该实验的指标和轮数。
@@ -267,6 +278,10 @@ MoE 和集合通信优先看高并发，GDN 和归一化会结合阶段选择小
 python lab.py pipeline screen d01 --limit 1
 # 在原实验外指定对照，快速启动只影响本次 Quick
 python lab.py pipeline screen d01 --cases D3 D7 --fast-start
+# 有空闲 CPU 时，先预览再在干净 R0 上并行检查模型描述
+python lab.py pipeline plan d01 --limit 1 --fast-start --overlap-model-info
+python lab.py pipeline screen d01 --limit 1 --fast-start --overlap-model-info
+python lab.py pipeline report d01
 # 两个工作区内的不同补丁共享首尾基线
 python lab.py pipeline plan d01 d02
 python lab.py pipeline screen d01 d02
@@ -276,7 +291,38 @@ python lab.py pipeline screen d01 d02
 批内要求阶段、基线、引擎配置、设备和采集环境一致。各臂按相同顺序执行所有场景的去重并集，
 `selected_as` 标出每个候选的原实验和所选对照。额外场景同样检查退化。
 `--fast-start` 启用纯文本、按需读取权重、关闭编译缓存，并在满足条件时复用本轮模型描述。
-图捕获沿用引擎默认档位，核对采集时保存的 `profile.graph.json`。缺少该证据或执行代码已变化时需重新采集。
+图捕获默认沿用引擎档位，核对采集时保存的 `profile.graph.json`。缺少该证据或执行代码已变化时需重新采集。
+
+固定纯文本预筛可另加 `--compact-graphs`，只捕获整批负载所需的图档位。先查看 `plan` 的
+`compact_graphs`。例如输入均为 1024，批量为 32、1、8，输出分别为 64、128、128 的三个
+Decode 场景合用 9 档。档位取决于所有候选及对照的负载，可与 `--overlap-model-info` 同时使用。
+
+```bash
+python lab.py pipeline plan d01 --fast-start --compact-graphs
+python lab.py pipeline screen d01 --fast-start --compact-graphs
+python lab.py pipeline report d01
+```
+
+预筛先验证原采集使用完整的默认图档位，在批次内保留其副本 `source-profile.json`。
+原实验目录保持不变。R0、每个 B1 和共享批次的 R1 须命中同一份精简计划。
+如实际调度需要已省略的档位，预筛会停止。移除 `--compact-graphs` 后重新运行即可。
+靠近噪声下限或对图配置敏感的候选建议用默认档位复查。`submit --from-quick` 保留档位列表，
+`pipeline verify` 和独立复验仍从原配置启动，预筛计时不进入正式结论。
+
+开发预筛可在 `--fast-start` 上加 `--overlap-model-info`，让干净 R0 在导入前端时并行检查模型类。
+R0 必须命中本轮生成的模型描述，未命中时会在候选启动前停止。共享批次的 R1 可使用同一份描述，
+每个候选仍按补丁路径和进程环境单独判断能否复用。复算会核对 R0 日志、描述文件及候选副本。
+`submit --from-quick` 记录该选项，开发验证和独立复验均使用原配置。
+
+查看 `pipeline report` 的 `r0_startup.frontend_to_ready_s`，比较从前端导入到引擎就绪的时间。
+其中 `before_engine_s` 已包含导入结束后等待模型检查的时间，`engine_init_s` 已包含模型注册表查询时间。
+旧记录缺少完整计时时不显示该项。可用下面的独立诊断对照两次干净启动，保留默认图档位。
+将诊断名换为 `pipeline-model-info-reverse` 可先并行再串行。对照只测启动成本，不能替代候选复验。
+
+```bash
+python -m tools.startup_probe --devices 0,1 --diagnostic pipeline-model-info \
+  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
+```
 
 算子回放当前覆盖 BF16 TP2 的 `qwen35_mm_allreduce_fused`。缺少匹配的双卡轨迹时记录原因并进入
 Quick，也可用 `--skip-replay` 跳过。已启动的回放若遇到执行、数值、命中或回退检查失败会停止本批。
@@ -313,26 +359,37 @@ python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim 
 python lab.py attest v01 --evidence runs/v01/l4.json
 ```
 
-### 在认领独立复验前复算本机 Quick
+### 在认领前检查复验状态和启动预算
 
-如果验证节点已有 `tools.quick_submissions` 生成的批次，可给 `pipeline confirm` 传入
-`--quick-batch`。先用 `--preview` 查看建议和启动预算。预览只读本机数据和设备信息，
-不认领、不建实验目录、不启动引擎。不传批次时，原有 `--claim` 和 `--local-only` 流程保持不变。
+`pipeline confirm` 在申请租约、创建复验目录或占卡前检查当前提交、验证者身份及 Hub 记录。
+先同步最新状态，再用 `--preview` 查看建议。预览只读本机快照，不保留租约或修改原工作区。
+执行时重新检查，远端并发认领仍由 `--claim` 的 Git 推送仲裁。
 
 ```bash
+python lab.py sync --pull
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --preview
+# 如果验证节点已有 tools.quick_submissions 生成的批次，再加 --quick-batch 复算
 # batch 为提交预筛打印的完整批次目录，共享批次也传顶层目录
-python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --preview
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --quick-batch "$batch" --preview
 # 执行时会重新核对证据。若建议暂缓，可显式加 --audit 抽检
 python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --claim --run v01
 ```
 
-按提交编号复算逐请求记录，同一补丁的不同场景分别决策。可重复传入 `--quick-batch` 指定多次观测，
+`stage` 显示任务当前阶段，`independent` 表示当前验证者能否提供独立结果。首次验证和需要复测的任务可继续。
+已有自验正向信号时，其他验证者仍可独立复验。被替代的独占任务提交、已关闭任务、正在复验、
+等待独立结果归因、等待晋升、已独立晋升或需排查的提交会列出 `blocked_by` 并将本次预算置零。
+多方案竞争任务分别判断每个提交。需要在排查后手动复测时可用 `verify-submission` 和新的 `--run` 编号。
+
+所有复验入口都会检查本地目录以及同一提交在 Hub 中的验证编号和实验编号。即使本机没有原始实验目录，
+也不能覆盖远端同步来的记录或让 L4 归因对应多个结果。编号冲突时请先核对已有结果。
+
+指定批次时按提交编号复算逐请求记录，同一补丁的不同场景分别决策。可重复传入 `--quick-batch` 指定多次观测，
 每批都须包含该提交。只使用明确指定的批次，请一并提供有冲突的观测。脚本、运行环境、设备顺序、
 提交补丁、负载和基线必须匹配。缺少原始记录、复制同一次启动或摘要与复算不符时停止。
 
-- `confirm` 表示至少一次可比收益超过预筛与正式噪声下限中的较小值，执行完整独立复验。
+- `confirm` 表示当前阶段允许复验。若指定预筛批次，还需至少一次可比收益超过预筛与正式噪声下限中的较小值。
 - `defer` 表示所有可比观测都未超过该阈值。默认在申请租约前停止，加 `--audit` 可执行完整复验。
-- `blocked` 表示存在输出分歧、图配置或顺序不可比、共享基线漂移或已知失败。先排查，`--audit` 不会绕过。
+- `blocked` 表示当前阶段不适合复验，或存在输出分歧、图配置或顺序不可比、共享基线漂移或已知失败。`--audit` 只用于抽检 `defer`，不会绕过这些检查。
 
 `formal_starts` 是原任务完整复验的启动数，`planned_starts` 是按本次建议和抽检选项安排的启动数。
 例如同一补丁两个场景共用 2 次 Quick 启动，若一项进入两组 ABBA 复验、一项暂缓，共计划 14 次启动。
@@ -448,6 +505,39 @@ python -m tools.region_report runs/.regions/trial-实际编号
 - 报告离线核对清单、环境、开关、实测图、顺序、输入和输出，逐场景重算。基线主指标漂移超过 1% 时不计收益。相对 R0 和 R1 的逐轮比值中位数都改善超过 1% 且其他指标未退化超过 1% 时，标为 `retest`。其他指标出现退化标为 `tradeoff`，主指标对双方均退化超过 1% 标为 `regression`，其余可比结果标为 `inconclusive`。任一场景出现 token 分歧，报告中整个候选的收益和复测优先列表留空。用 `candidate_difference` 与 `reference_difference` 区分候选和基线分歧。首个不同 token 的轮次、请求和输出位置都从零开始。
 - 这些标记仅用于安排下一次实验，不插值、不自动启用。结果只保存在本机，不能用来提交、晋升或推进基线。进入滚动研发基线仍须通过原场景正式复验、晋升、组合验证与逐卡归因。服务验收另行执行。
 
+### 为多个补丁安排可比的 Quick 批次
+
+当不同补丁覆盖的负载不同时，先用 `tools.quick_batches` 预览。预览不启动引擎。`--pending` 只读取待复验队列，执行时用 `--run`、`--devices` 和明确选定的提交编号。
+
+```bash
+python -m tools.quick_batches --pending
+
+prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
+ids=("$prefix-prefill-comm-01" "$prefix-hccl-aiv-dec-02" opt01-d4-gdn-preprocess \
+     "$prefix-bf16-nz-01" "$prefix-decode-mmar-01")
+python -m tools.quick_batches --fast-start --compact-graphs "${ids[@]}"
+python -m tools.quick_batches --run --devices 0,1 --fast-start --compact-graphs "${ids[@]}"
+```
+
+预览中 `as_given_shared.order_conflicts` 列出按原顺序直接共享基线会失去可比性的提交。上例逐份预筛需启动 10 次，按补丁合并需 8 次，直接全共享需 6 次但有 3 份顺序不符。排批后共 7 次。第一批先测输出 64 个 token 的 Decode，再测 Prefill，三个补丁共享首尾基线。输出 128 个 token 的 Decode 在第二批独立测量。基线合计仍为 35 轮。
+
+工具按完整负载摘要排列顺序，每个候选都从共享基线的第一项开始，且无需增加候选负载。同一补丁组不拆分。含重复负载的组独立执行，保留原顺序。工具优先最小化启动次数，次数相同时最小化基线测量轮数。长短负载每轮耗时不同，预览里的启动数和轮数不能直接换算为节省的卡分钟。需要固定顺序时继续使用 `tools.quick_submissions`。
+
+每批复用原有预筛、设备锁和证据复算流程。图差异、输出分歧及首尾基线漂移仍可能导致结果不可比。执行结束时，`time_to_first_batch_s` 和 `time_to_result_s` 分别为首批与整组反馈耗时。`card_minutes_per_comparable` 用全部批次实测卡分钟除以可比提交数，没有可比结果时为空。预筛不自动启动正式复验，也不改变晋升条件。
+
+#### 重试中断或丢失回执的预筛
+
+第一次执行时给这组实验指定本机唯一的 `--request-id`。重试时原样执行同一条命令。要获取新的独立观测，请换编号或省略该参数。
+
+```bash
+python -m tools.quick_batches --run --request-id decode-round-01 \
+  --devices 0,1 --fast-start --compact-graphs "${ids[@]}"
+```
+
+同编号的调用在申请设备前排队。每批完整结束并复算通过后，工具会原子更新 `runs/.quick/requests/<编号>/state.json`。重试会校验原始文件并重新计算已记录的批次，只启动剩余批次。在一批中途退出或记录尚未写入时，该批从头执行，保留同一批内的基线和测量顺序。提交及其顺序、设备、启动选项、相关代码或环境发生变化时要用新编号。已记录的证据缺失或被改写时会报错。
+
+顶层 `engine_starts` 和 `card_minutes` 汇总这组完整批次，每批只计一次。`this_invocation` 给出此次复用的批次数和新增的启动数、卡分钟，全部复用时新增成本为零。两处都不含此前失败的半批开销。复算结果保留原 `batch_id`，不能当作另一次测量。
+
 ### 多补丁共享首尾基线与纯文本预筛
 
 `--shared-baseline` 按补丁、开关和基线把指定的提交分组，每组有独立工作区、进程和编译缓存。所有组在同一对卡上依次执行。干净基线在开头和末尾各启动一次，用完整的负载 SHA256 去重并配对。每份候选只测自己的负载。G 组共启动 G+2 次，分组单独预筛要 2G 次。三组以上才会减少启动次数。
@@ -492,7 +582,10 @@ python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/
 
 #### 为固定负载精简 Quick 图捕获
 
-已提交补丁的纯文本预筛可给 `tools.quick_submissions --fast-start` 加 `--compact-graphs`。所有候选和首尾基线使用同一份档位。可配合 `--shared-baseline`，不能同时指定 `--tp2-reference`。多场景预筛通过 `tools.region_screen --compact-text` 使用同一套档位推算和调度检查。常规采集、开发 pipeline、正式验证和 L4 均保持引擎默认档位。
+开发预筛和已提交补丁的预筛均支持 `--fast-start --compact-graphs`。所有候选和首尾基线使用同一份档位。
+`tools.quick_submissions` 可配合 `--shared-baseline`，不能同时指定 `--tp2-reference`。
+跨场景预筛可用 `tools.region_screen --compact-text`，沿用相同的档位推算和调度检查。
+常规采集、正式验证和 L4 均保持引擎默认档位。
 
 ```bash
 # 首次评估可先在干净基线上对照默认和精简档位，共两次独立启动
@@ -912,8 +1005,9 @@ python lab.py task conflicts
 python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 --target ops/fused_moe/shared_experts.py
 python lab.py task claim t-moe-epi --approach triton-fused --workspace ws-b1 --devices 2,3
 python lab.py profile s1-d01 --task t-moe-epi --use-task-workload --workspace ws-b1 --devices 2,3
-# 完成 verify 后提交（记录真实模型身份、分阶段贡献者与全字段绑定研发报告）
-python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --workspace ws-b1 \
+# 通过数值测试后预筛，达标后交接
+python lab.py pipeline screen s1-d01
+python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --from-quick \
   --model-provider openai --model-name gpt-5.4 --agent-harness codex \
   --failed "FP16中间累加 -> 误差超 1e-2 导致 token 分歧" \
   --takeaways "BF16 融合 epilogue 须保留 FP32 累加"
@@ -926,8 +1020,9 @@ python lab.py capabilities
 python lab.py task compare t-moe-epi
 python lab.py task promote <winning_submission_id> --reject-others
 
-# 模式 C：Agent 1 开发提交（默认需已 verify；纯代码交接显式加 --pre-verify），Agent 2 独立复验
-python lab.py submit s1-d02 --task t-gdn-unpack --workspace ws-a --pre-verify
+# 模式 C，开发者预筛后交接，验证者独立复验
+python lab.py pipeline screen s1-d02
+python lab.py submit s1-d02 --task t-gdn-unpack --from-quick
 python lab.py verify-submission <submission_id> --devices 4,5
 
 # 沉淀跨 Agent 共享经验与死胡同
@@ -964,7 +1059,7 @@ python lab.py task compare <任务编号>
 
 参考 [Split-Batch 算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 进行同工况配对比较。两组是 Lab 为控制双卡成本采用的研发门槛。默认四对主指标增益都要为正，跨对中位收益必须超过波动带，其他指标不得超限退化。收益接近噪声或跨机器结论冲突时，先排查差异，再另起预先指定更多组的实验。已有归因结论不会自动升级。
 
-`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认一组初筛（8 次计时启动），独立复验另起两组（12 次计时启动），两次实验各自校准，不能拼接。复验默认沿用初筛的轮数和噪声下限，组数取初筛组数和 2 的较大值。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。已有锁定任务沿用原定复验参数。
+`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认用两次启动的 Quick 交接。若选择开发验证，默认一组 ABBA（8 次计时启动）。独立复验默认另起两组（12 次计时启动），开发与复验数据不能拼接。复验默认沿用初筛的轮数和噪声下限，组数取初筛组数和 2 的较大值。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。已有锁定任务沿用原定复验参数。
 
 ```bash
 python lab.py task create t-gdn --title "GDN" --mode competitive --phase decode --blocks 1 \

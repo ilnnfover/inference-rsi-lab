@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "claim_id": "opt03b-codex",
+  "task_id": "opt03-moe-single-stream",
+  "mode": "solo",
+  "owner": {
+    "node_id": "coder-user-hust-lss-auto-78f756d5f7-mtxwp",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2"
+  },
+  "approach": "固定未捕图路径，压缩同一 stream 的冗余事件与主机包装，保留原始算术和 TP 次序",
+  "workspace": "ws-opt03b",
+  "devices": "0,1",
+  "status": "transferred",
+  "claimed_at": "2026-12-16T21:27:20.676877+00:00",
+  "updated_at": "2026-12-17T02:31:09.240162+00:00",
+  "expires_at": "2026-12-17T21:27:20.676877+00:00",
+  "transferred_from": {
+    "claim_id": "opt03-codex",
+    "owner": {
+      "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+      "agent_id": "coder_50-auto",
+      "hardware_tag": "Ascend910B2",
+      "model_provider": "openai",
+      "model_name": "gpt-6",
+      "agent_harness": "codex",
+      "model_declared": true,
+      "identity_key": "openai/gpt-6@codex"
+    },
+    "transferred_at": "2026-12-16T21:27:20.676877+00:00",
+    "note": "工作区所在实例已更换，物理设备 0,5 改为 0,7。保留旧实测，仅用新节点重新采集、对照和复验。"
+  },
+  "transferred_to": {
+    "claim_id": "opt03-tail-codex",
+    "owner": {
+      "node_id": "coder-user-hust-lss-auto-7ccc789768-8frnf",
+      "agent_id": "coder_50-auto",
+      "hardware_tag": "Ascend910B2"
+    },
+    "transferred_at": "2026-12-17T02:31:09.240162+00:00",
+    "note": "原节点 0/7 已完成单流 MoE 四臂服务 ABBA，4K 整请求下降 2.42%，16K 下降 0.21%，均未入选。实例更替后只在 5/6 单独复核小行数假设与归档，保留原工作区和冻结补丁，禁止跨机拼接。"
+  },
+  "handoff_history": [
+    {
+      "from_claim_id": "opt03-codex",
+      "from_owner": {
+        "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+        "agent_id": "coder_50-auto",
+        "hardware_tag": "Ascend910B2",
+        "model_provider": "openai",
+        "model_name": "gpt-6",
+        "agent_harness": "codex",
+        "model_declared": true,
+        "identity_key": "openai/gpt-6@codex"
+      },
+      "to_claim_id": "opt03b-codex",
+      "to_owner": {
+        "node_id": "coder-user-hust-lss-auto-78f756d5f7-mtxwp",
+        "agent_id": "coder_50-auto",
+        "hardware_tag": "Ascend910B2"
+      },
+      "transferred_at": "2026-12-16T21:27:20.676877+00:00",
+      "note": "工作区所在实例已更换，物理设备 0,5 改为 0,7。保留旧实测，仅用新节点重新采集、对照和复验。"
+    }
+  ],
+  "note": "原节点 0/7 已完成单流 MoE 四臂服务 ABBA，4K 整请求下降 2.42%，16K 下降 0.21%，均未入选。实例更替后只在 5/6 单独复核小行数假设与归档，保留原工作区和冻结补丁，禁止跨机拼接。"
+}

@@ -899,7 +899,7 @@ def local_parent(workspace):
         ENGINE, NODE_CFG, catalog.REGISTRY, hub.HUB = previous
 
 
-def _select_workspace(workspace):
+def _select_workspace(workspace, *, preview_stack=None):
     global ENGINE
     if NODE_CFG.get("local_parent") and workspace != NODE_CFG["local_parent"]:
         raise ValueError("不能切换到其他父工作区")
@@ -919,6 +919,13 @@ def _select_workspace(workspace):
             if item.get("base_commit") == pin["development"] and item.get("patch_only"):
                 merged[item["id"]] = item
         if list(merged.values()) != local:
+            if preview_stack is not None:
+                # Evaluate the same registry that execution would materialize,
+                # without refreshing the caller's saved workspace during preview.
+                temp = Path(preview_stack.enter_context(tempfile.TemporaryDirectory()))
+                for path in overlay.glob("*.json"):
+                    shutil.copyfile(path, temp / path.name)
+                overlay = temp
             hub._write_atomic(overlay / "local.json", list(merged.values()))
     catalog.REGISTRY = overlay
     if pin.get("version") and hub.canonical_sha256(catalog.switches()) != recipe["switches_sha256"]:
@@ -929,12 +936,14 @@ def _preflight_verification(
     submission_id,
     *,
     run_name=None,
+    devices=None,
     blocks=None,
     rounds=None,
     agent=None,
     hub_root=None,
 ):
     """Validate submission, baseline, locked workload and local run path before acquiring a remote lease."""
+    _parse_tp2_devices(devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"))
     sub, patch_path = hub.load_submission(submission_id, hub_root)
     task = hub.get_task(sub["task_id"], hub_root)
     pin = catalog.read("baseline")
@@ -962,8 +971,9 @@ def _preflight_verification(
         default = default[:47] + "-" + hashlib.sha256(default.encode()).hexdigest()[:16]
     verify_id = node.sanitize_id(run_name or default, "verify_id")
     run = RUNS / verify_id
-    if run.exists():
+    if run.exists() or run.is_symlink():
         raise ValueError(f"本地实验目录已存在，请用 --run 指定新编号: {run}")
+    hub.available_verification_path(submission_id, verify_id, verify_id, hub_root)
     return sub, patch_path, task, pin, wl, verifier, verify_id, run
 
 
@@ -982,6 +992,7 @@ def verify_submission(
     sub, patch_path, task, pin, wl, verifier, verify_id, run = _preflight_verification(
         submission_id,
         run_name=run_name,
+        devices=devices,
         blocks=blocks,
         rounds=rounds,
         agent=agent,
@@ -1269,7 +1280,7 @@ def submit_run(
         if not (run / "candidate.patch").is_file():
             raise ValueError(
                 f"提交补丁必须绑定已完成的 verify 实验结果（缺少 {run / 'candidate.patch'}）；"
-                "请先执行 `python lab.py verify`，或仅在模式 C 纯代码交接时显式加 `--pre-verify`"
+                "轻量流程请用 pipeline screen 预筛，达标后为 submit 加 --from-quick，跳过开发 ABBA"
             )
         patch_bytes = (run / "candidate.patch").read_bytes()
 
@@ -2022,6 +2033,7 @@ def _dispatch_hub(argv):
             _preflight_verification(
                 args.submission_id,
                 run_name=args.run_name,
+                devices=args.devices,
                 blocks=args.blocks,
                 rounds=args.rounds,
                 agent=args.agent,

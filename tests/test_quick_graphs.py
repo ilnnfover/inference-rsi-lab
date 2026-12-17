@@ -151,6 +151,11 @@ class CompactGraphs(unittest.TestCase):
         self.assertEqual(forward[0][1:], forward[1][1:])
         self.assertEqual(forward[0][1:], variants("compact-graphs")[1][1:])
         self.assertEqual(variants("overlap-model-info-reverse"), forward[::-1])
+        development = variants("pipeline-model-info")
+        self.assertEqual([arm[0] for arm in development], ["serial", "overlap"])
+        self.assertEqual(development[0][1:], development[1][1:])
+        self.assertEqual(development[0][1:], variants("compact-graphs")[0][1:])
+        self.assertEqual(variants("pipeline-model-info-reverse"), development[::-1])
 
     def test_probe_pairs_fresh_engines_and_requires_the_resolved_grid(self):
         first, second = startup_probe.variants(

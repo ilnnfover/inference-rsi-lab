@@ -3,8 +3,10 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
+import statistics
 import tempfile
 import time
 
@@ -12,34 +14,45 @@ import catalog
 import hub
 import lab
 import node
-from evidence import digest, evidence_files, matching_graphs, save, validate_files
+from evidence import digest, evidence_files, matching_graphs, positive, save, validate_files
 from tools import operator_replay as replay, pipeline_matrix as matrix
-from tools import quick_graphs, quick_submissions as quick, quick_value
+from tools import quick_graphs, quick_submissions as quick, quick_value, startup
 
 B1 = "00-0-B1"
 
 
 @contextmanager
-def workspace(name):
+def workspace(name, *, preview=False):
     previous = lab.ENGINE, catalog.REGISTRY
     try:
-        if name:
-            lab._select_workspace(name)
-        yield
+        with ExitStack() as stack:
+            if name:
+                lab._select_workspace(name, preview_stack=stack if preview else None)
+            yield
     finally:
         lab.ENGINE, catalog.REGISTRY = previous
 
 
-def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=False):
+def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=False,
+               overlap_model_info=False, compact_graphs=False, min_e2e_gain=None):
     if not names or len(names) != len(set(names)):
         raise ValueError("需要不重复的实验编号")
+    if overlap_model_info and not fast_start:
+        raise ValueError("--overlap-model-info 需要 --fast-start")
+    if compact_graphs and not fast_start:
+        raise ValueError("--compact-graphs 需要 --fast-start")
     entries = []
     for name in names:
         run = lab.RUNS / node.sanitize_id(name, "run")
         plan = lab.read(run / "plan.json")
         if run.is_symlink() or lab.progress._review_parent(run, plan) != lab.NODE_CFG.get("local_parent"):
             raise ValueError("请在原采集的父工作区运行")
+        if overlap_model_info and (plan["engine"].get("worker_cls")
+                                   or "cudagraph_capture_sizes" in plan["engine"].get("compilation_config", {})):
+            raise ValueError("开发预筛并行检查需要默认图配置与快速启动")
         entry = matrix.select(run, plan, cases, limit)
+        if min_e2e_gain is not None:
+            entry["min_e2e_gain"] = hub.quick_e2e_floor(min_e2e_gain)
         lab._parse_tp2_devices(plan["devices"])
         env = plan["environment"]
         identity = hub.canonical_sha256([
@@ -53,12 +66,42 @@ def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=Fals
         entries.append(entry)
     workloads = matrix.combine(entries)
     shared = len(entries) > 1
-    return {
+    batch = {
         "scope": "pipeline_screen", "acceptance_passed": None, "candidates": entries,
         "workloads": workloads, "fast_start": fast_start, "skip_replay": skip_replay,
+        **({"overlap_model_info": True} if overlap_model_info else {}),
         "shared_baseline": shared, "quick_starts": len(entries) + 1 + int(shared),
         "stages": ["check", "optional_replay", "quick", "submit --from-quick", "confirm", "attest"],
     }
+    if compact_graphs:
+        # All candidates share the same engine. Plan once over the *union* of
+        # measured shapes, including controls selected for other candidates.
+        engine = quick_graphs.compact_engine(dict(plan["engine"], language_model_only=True), workloads)
+        batch["compact_graphs"] = engine["compilation_config"]["cudagraph_capture_sizes"]
+    return batch
+
+
+def _profile_name(batch):
+    # The worker compares profile.graph.json to each arm in its directory.
+    # A full-grid source profile is separate evidence, never a compact arm.
+    return "source-profile.json" if "compact_graphs" in batch else "profile.graph.json"
+
+
+def _compact_options(batch):
+    if "compact_graphs" not in batch:
+        return {}
+    if batch.get("fast_start") is not True:
+        raise ValueError("--compact-graphs 需要 --fast-start")
+    return {"compact_graphs": batch["compact_graphs"]}
+
+
+def _inspection_options(batch):
+    # Keep the old serialized report and handoff format when the option is absent.
+    if "overlap_model_info" not in batch:
+        return {}
+    if batch["overlap_model_info"] is not True or batch.get("fast_start") is not True:
+        raise ValueError("--overlap-model-info 需要 --fast-start")
+    return {"overlap_model_info": True}
 
 
 def prepare_local(dest, entry, batch, sweep):
@@ -72,7 +115,8 @@ def prepare_local(dest, entry, batch, sweep):
             raise ValueError("采集配置与当前基线不一致")
         if plan["engine"]["enable_prefix_caching"]:
             raise ValueError("批量 Quick 要求禁用前缀缓存")
-        if "profile.graph.json" not in lab.read(run / "inputs.json"):
+        inputs = lab.read(run / "inputs.json")
+        if "profile.graph.json" not in inputs:
             raise ValueError("缺少绑定的采集图配置，请重新采集")
         entry["binding"] = dict(frozen, patch_sha256=hashlib.sha256(patch).hexdigest())
         arms = {"reference": plan["baseline"], "B1": catalog.switches(entry["flag"], True)}
@@ -81,20 +125,28 @@ def prepare_local(dest, entry, batch, sweep):
                     rounds=sum(w["rounds"] for w in workloads), order=[B1] if batch["shared_baseline"] else ["R0", B1],
                     flag=entry["flag"], patch_sha256=entry["binding"]["patch_sha256"],
                     screen_script_sha256=digest(Path(quick.__file__)),
-                    runtime_env_sha256=digest(Path(lab.NODE_CFG["runtime_env"])))
+                    runtime_env_sha256=digest(Path(lab.NODE_CFG["runtime_env"])), **_inspection_options(batch))
         if batch["fast_start"]:
             if work["engine"].get("safetensors_load_strategy") or work["engine"].get("model_loader_extra_config"):
                 raise ValueError("快速启动需要默认的 Safetensors 配置")
             work["engine"] = dict(work["engine"], language_model_only=True, safetensors_load_strategy="lazy")
             work.update(quick_compile_cache=False,
                         reuse_model_info=quick.can_reuse_model_info(lab.ENGINE, arms["reference"], arms["B1"]))
+        if _compact_options(batch):
+            quick_graphs.check_resolved(plan["engine"], lab.read(run / "profile.graph.json"))
+            entry["source_profile_sha256"] = inputs["profile.graph.json"]
+            work["engine"] = quick_graphs.compact_engine(work["engine"], workloads)
+            if batch["compact_graphs"] != work["engine"]["compilation_config"]["cudagraph_capture_sizes"]:
+                raise ValueError("精简图档位与预筛计划不一致")
+            work["compact_graphs"] = {name: digest(Path(quick_graphs.__file__).with_name(name))
+                                      for name in ("quick_graphs.py", "quick_graph_worker.py")}
         dest.mkdir()
         for i in range(len(workloads)):
             (dest / str(i)).mkdir()
         save(dest / "plan.json", work)
         save(dest / "arms.json", arms)
         (dest / "candidate.patch").write_bytes(patch)
-        (dest / "profile.graph.json").write_bytes((run / "profile.graph.json").read_bytes())
+        (dest / _profile_name(batch)).write_bytes((run / "profile.graph.json").read_bytes())
         return quick.ArmSet(dest, lab.ENGINE, work, patch)
 
 
@@ -154,7 +206,9 @@ def measure_batch(folder, batch, groups):
             for key in ("flag", "patch_sha256"):
                 common.pop(key)
             if batch["fast_start"]:
-                common["reuse_model_info"] = any(group.plan["reuse_model_info"] for group in groups)
+                # R1 uses the same clean source as R0 even when no candidate is eligible.
+                common["reuse_model_info"] = bool(batch.get("overlap_model_info")) or any(
+                    group.plan["reuse_model_info"] for group in groups)
             baseline = quick.reference(folder / "baseline", common, clean, batch["workloads"], ["R0", "R1"])
             if baseline.plan["environment"] != dict(first.plan["environment"], source=str(clean)):
                 raise ValueError("共享基线与采集环境不一致")
@@ -167,7 +221,8 @@ def measure_batch(folder, batch, groups):
                 save(folder / "cost.json", {"locked_s": occupied, "card_minutes": occupied / 30})
     return dict(scope="pipeline_screen", acceptance_passed=None, engine_starts=batch["quick_starts"],
                 shared_baseline=shared, workloads=rows, graph_sha256=graphs,
-                pair_wall_s=wall, total_wall_s=occupied, total_card_minutes=occupied / 30)
+                pair_wall_s=wall, total_wall_s=occupied, total_card_minutes=occupied / 30,
+                fast_start=batch["fast_start"], **_inspection_options(batch), **_compact_options(batch))
 
 
 @contextmanager
@@ -202,20 +257,22 @@ def _register_attempt(root, runs):
         return folder, len(records)
 
 
-def _latest_attempt(root, name):
+def latest_attempt(root, name, *, required=True):
     records = _attempts(root)
     for i in range(len(records) - 1, -1, -1):
         record = records[i]
         if name in record["runs"]:
             return root / node.sanitize_id(record["trial"], "trial"), i + 1
-    raise ValueError("未找到该实验的预筛登记，请重新预筛或用 --trial 查看历史批次")
+    if required:
+        raise ValueError("未找到该实验的预筛登记，请重新预筛或用 --trial 查看历史批次")
+    return None
 
 
 @contextmanager
 def publishing_handoff(name, quick):
     root = lab.RUNS / ".pipeline"
     with _attempt_lock(root):
-        folder, sequence = _latest_attempt(root, name)
+        folder, sequence = latest_attempt(root, name)
         if (folder.name != quick["trial"] or sequence != quick["attempt"]
                 or digest(folder / "manifest.json") != quick["manifest_sha256"]):
             raise ValueError("最新预筛已变化，请重新核对后提交")
@@ -241,7 +298,7 @@ def screen(batch):
         if len({(g.plan["flag"], g.plan["patch_sha256"]) for g in groups}) != len(groups):
             raise ValueError("重复的开关和补丁，请在同一个候选上增加场景")
         with workspace(entries[0]["workspace"]):
-            if not matching_graphs(*(g.folder / "profile.graph.json" for g in groups)):
+            if not matching_graphs(*(g.folder / _profile_name(batch) for g in groups)):
                 raise ValueError("采集图配置缺失或不一致")
             for entry, trial in zip(entries, groups, strict=True):
                 validate_candidate(entry, trial)
@@ -260,22 +317,49 @@ def screen(batch):
     return folder
 
 
-def recommend(entry, rows, workloads):
+def _request_latency(folder, index):
+    """Only called after quick.results validated the paired inputs, tokens and timing."""
+    def mean(arm):
+        with (folder / str(index) / f"{arm}.jsonl").open() as stream:
+            return statistics.fmean(positive(req["e2e_s"]) for line in stream
+                                    for req in json.loads(line)["requests"])
+
+    ref, candidate = mean("R0"), mean(B1)
+    return {"r0_s": ref, "b1_s": candidate, "gain": 1 - candidate / ref}
+
+
+def recommend(entry, rows, workloads, folder):
     selected = {w["index"]: w["case"] for w in entry["workloads"]}
     cases = [dict(row, selected_as=selected.get(i), noise_floor=workloads[i]["noise_floor"])
              for i, row in enumerate(rows)]
-    source = cases[entry["workloads"][0]["index"]]
+    index = entry["workloads"][0]["index"]
+    source = cases[index]
+    extra = {}
+    if "optional_development_order" in entry:
+        extra.update(handoff_starts=0, optional_development_starts=len(entry["optional_development_order"]))
+        if source["next"] == "needs_full_verify" and source["requests"] == source["planned"]:
+            latency = _request_latency(folder, index)
+            if "min_e2e_gain" in entry:
+                latency["min_gain"] = hub.quick_e2e_floor(entry["min_e2e_gain"])
+            extra["mean_e2e"] = latency
+    else:
+        # Keep the exact frozen report format for pre-handoff-budget archives.
+        extra["formal_starts"] = len(entry["formal_order"])
     if any(r["next"] != "needs_full_verify" or r["requests"] != r["planned"] for r in cases):
         action = "blocked"
     elif source["gain_vs_R0"] <= source["noise_floor"] + 1e-12:
         action = "defer"
     elif any(r["gain_vs_R0"] < -r["noise_floor"] - 1e-12 for r in cases):
         action = "review_tradeoff"
+    elif "min_e2e_gain" in entry and extra["mean_e2e"]["gain"] <= entry["min_e2e_gain"] + 1e-12:
+        action = "defer"
     else:
         action = "verify"
+    if "optional_development_order" in entry:
+        extra["next_step"] = {"verify": "submit --from-quick", "blocked": "inspect"}.get(action, "defer")
     return dict(run=entry["run"], flag=entry["flag"], patch_sha256=entry["binding"]["patch_sha256"],
                 replay=entry["replay"], cases=cases, recommendation=action,
-                formal_starts=len(entry["formal_order"]), acceptance_passed=None)
+                acceptance_passed=None, **extra)
 
 
 def recompute(folder):
@@ -287,6 +371,18 @@ def recompute(folder):
     shared = len(entries) > 1
     base = folder / "baseline" if shared else groups[0]
     base_plan = lab.read(base / "plan.json")
+    options = _inspection_options(batch)
+    overlap = options.get("overlap_model_info")
+    compact = _compact_options(batch)
+    if summary.get("overlap_model_info") is not overlap or base_plan.get("overlap_model_info") is not overlap:
+        raise ValueError("并行检查模型描述与预筛计划不一致")
+    if overlap or compact:
+        engine = base_plan["engine"]
+        if (base_plan.get("pipeline") is not True or base_plan.get("quick_compile_cache") is not False
+                or not engine.get("language_model_only") or engine.get("safetensors_load_strategy") != "lazy"):
+            raise ValueError("并行检查模型描述或精简图档位需要快速预筛")
+    if overlap:
+        seed_sha = quick_value.inspection_digest(base, True)
     if (lab.read(folder / "runs.json") != [e["run"] for e in entries]
             or batch["scope"] != "pipeline_screen" or summary["scope"] != batch["scope"]
             or summary["acceptance_passed"] is not None or summary["shared_baseline"] != shared
@@ -295,7 +391,15 @@ def recompute(folder):
             or base_plan["order"] != ["R0", "R1" if shared else B1]):
         raise ValueError("Quick 计划与启动记录不符")
     billing = quick_value.cost(folder, summary, ([base] if shared else []) + groups, entries[0]["devices"])
-    validate_files(folder, summary["graph_sha256"])
+    if (compact != _compact_options(summary) or bool(compact) != ("compact_graphs" in base_plan)):
+        raise ValueError("精简图档位与预筛批次不一致")
+    if compact:
+        scripts = base_plan["compact_graphs"]
+        if not isinstance(scripts, dict) or set(scripts) != {"quick_graphs.py", "quick_graph_worker.py"}:
+            raise ValueError("精简图脚本摘要不完整")
+        quick_value.check_graphs(folder, summary, base_plan, groups)
+    else:
+        validate_files(folder, summary["graph_sha256"])
     graphs = [base / "R0.graph.json"]
     refs = None
     if shared:
@@ -307,28 +411,40 @@ def recompute(folder):
         arms = lab.read(dest / "arms.json")
         if (plan["screen_workloads"] != workloads or plan["flag"] != entry["flag"]
                 or plan["order"] != ([B1] if shared else ["R0", B1])
+                or plan.get("overlap_model_info") is not overlap
+                or plan.get("compact_graphs") != base_plan.get("compact_graphs")
                 or plan["engine"] != base_plan["engine"] or plan["baseline"] != base_plan["baseline"]
                 or plan["patch_sha256"] != entry["binding"]["patch_sha256"]
                 or digest(dest / "candidate.patch") != plan["patch_sha256"]
                 or arms["reference"] != plan["baseline"] or arms["B1"] != lab.read(dest / f"{B1}.settings.json")):
             raise ValueError("候选计划、补丁或开关不匹配")
-        if not matching_graphs(*graphs, dest / f"{B1}.graph.json", dest / "profile.graph.json"):
+        profile = dest / _profile_name(batch)
+        if compact:
+            validate_files(dest, {profile.name: entry["source_profile_sha256"]})
+            # No override is permitted on the source. Use the pinned grid
+            # rather than this machine's current engine configuration.
+            quick_graphs.check_resolved(None, lab.read(profile))
+            if plan.get("pipeline") is not True or plan.get("quick_compile_cache") is not False:
+                raise ValueError("候选的精简图配置与基线不一致")
+        elif not matching_graphs(*graphs, dest / f"{B1}.graph.json", profile):
             raise ValueError("采集、基线和候选的实测图配置不一致")
         if shared:
             validate_files(dest, {f"{i}/R0.jsonl": digest(base / str(i) / "R0.jsonl")
                                   for i in range(len(workloads))})
+            if overlap and plan["reuse_model_info"]:
+                validate_files(dest, {"R0.modelinfo.json": seed_sha})
         if (entry["replay"]["status"] == "measured"
                 and replay_result(dest / "replay", plan["patch_sha256"]) != entry["replay"]):
             raise ValueError("算子回放复算不一致")
         rows = quick.results(dest, plan, refs)
         all_rows.extend(rows)
-        results.append(recommend(entry, rows, workloads))
+        results.append(recommend(entry, rows, workloads, dest))
     if all_rows != summary["workloads"]:
         raise ValueError("Quick 结果复算不一致")
     replay_minutes = sum(e["replay"].get("card_minutes", 0) for e in entries)
     return dict(trial=folder.name, scope=batch["scope"], acceptance_passed=None, fast_start=batch["fast_start"],
                 workloads=workloads, candidates=results, quick=billing, replay_card_minutes=replay_minutes,
-                total_card_minutes=billing["card_minutes"] + replay_minutes)
+                total_card_minutes=billing["card_minutes"] + replay_minutes, **options, **compact)
 
 
 def load_trial(name, trial=None):
@@ -337,7 +453,7 @@ def load_trial(name, trial=None):
     if trial:
         folder = root / node.sanitize_id(trial, "trial")
     else:
-        folder, sequence = _latest_attempt(root, name)
+        folder, sequence = latest_attempt(root, name)
     if folder.is_symlink() or not folder.name.startswith("trial-") or not (folder / "manifest.json").is_file():
         raise ValueError(f"预筛未完成，请检查 {folder}")
     files = evidence_files(folder)
@@ -362,6 +478,14 @@ def load_trial(name, trial=None):
 
 def report(name, trial=None):
     dest, entry, result = load_trial(name, trial)
+    # Compare old and new runs without changing the frozen report. Waiting
+    # for inspection is part of frontend startup, outside the engine timer.
+    base = dest.parent / "baseline" if len(result["candidates"]) > 1 else dest
+    r0 = startup.single_report(base)["arms"][0]
+    if r0["status"] == "complete" and r0["before_engine_s"] is not None:
+        result["r0_startup"] = {key: r0[key] for key in (
+            "before_engine_s", "engine_init_s", "model_info_wait_s", "registry_inspect_s")}
+        result["r0_startup"]["frontend_to_ready_s"] = r0["before_engine_s"] + r0["engine_init_s"]
     run = lab.RUNS / name
     screen_sha = digest(dest.parent / "manifest.json")
     candidate_sha = hub.canonical_sha256(entry["binding"])
@@ -428,11 +552,12 @@ def handoff(name):
             or hub.workload_sha256(result["workloads"][index]) != hub.workload_sha256(plan)):
         raise ValueError("预筛与提交的原始负载不一致")
     return patch, dict(
+        **({"mean_e2e": row["mean_e2e"]} if "mean_e2e" in row else {}),
         trial=result["trial"], attempt=lab.read(dest.parent / "pipeline.json")["attempt"],
         manifest_sha256=digest(dest.parent / "manifest.json"),
         candidate_sha256=hub.canonical_sha256(binding), fast_start=result["fast_start"],
         primary=plan["primary"], gain_vs_R0=source["gain_vs_R0"], noise_floor=source["noise_floor"],
-        cases=len(row["cases"]), acceptance_passed=None,
+        cases=len(row["cases"]), acceptance_passed=None, **_inspection_options(result), **_compact_options(result),
     )
 
 
@@ -498,17 +623,32 @@ def _confirmation_row(root, sid, devices):
 
 def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
     """Decide before creating a lease, run, workspace or device reservation."""
-    lab._parse_tp2_devices(devices)
-    sub, _, task, _, workload, *_ = lab._preflight_verification(sid, run_name=run_name)
+    sub, _, task, _, workload, verifier, verify_id, _ = lab._preflight_verification(
+        sid, run_name=run_name, devices=devices)
     evidence = hub.evaluate_submission(sub, hub.list_verifications(sid), task)
-    rows = [_confirmation_row(path.resolve(), sid, devices) for path in batches]
-    if not rows or len({row["batch_id"] for row in rows}) != len(rows):
+    latest = hub.latest_submissions(hub.list_submissions(task["task_id"]))
+    stage = hub.inactive_reason(task, sid, latest) or evidence["stage"]
+    independent = any(verifier[k] != sub["author"][k] for k in ("node_id", "agent_id"))
+    if sid in hub.active_verifications(hub.HUB):
+        stage = "verifying"
+    elif task["status"] == "promoted" and stage == "promote":
+        stage = "promoted"
+    # An independent measurement can upgrade a self result. A second self
+    # measurement cannot do that or replace pending attribution.
+    eligible = stage in ("verify", "retest") or (
+        independent and stage in ("attest_self", "promote_self", "self_verified"))
+    if batches is None and audit:
+        raise ValueError("--audit 需要指定 --quick-batch")
+    rows = [_confirmation_row(path.resolve(), sid, devices) for path in batches or ()]
+    if (batches is not None and not rows) or len({row["batch_id"] for row in rows}) != len(rows):
         raise ValueError("请提供非空且启动记录不重复的预筛批次")
     # A single positive observation keeps the candidate in contention. Never average
     # different launches or use a higher screening floor to hide a smaller formal target.
-    if evidence["failures"] or any(row["next"] != "needs_full_verify" for row in rows):
+    blockers = [] if eligible else [stage]
+    blockers.extend(row["next"] for row in rows if row["next"] != "needs_full_verify")
+    if blockers or evidence["failures"]:
         action = "blocked"
-    elif all(row["gain"] <= min(row["noise_floor"], workload["noise_floor"]) + 1e-12 for row in rows):
+    elif rows and all(row["gain"] <= min(row["noise_floor"], workload["noise_floor"]) + 1e-12 for row in rows):
         action = "defer"
     else:
         action = "confirm"
@@ -516,9 +656,10 @@ def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
     admitted = action == "confirm" or (audit and action == "defer")
     return {
         "scope": "confirmation_plan", "acceptance_passed": None, "submission_id": sid, "devices": devices,
+        "verify_id": verify_id, "stage": stage, "independent": independent,
         "flag": sub["flag"], "patch_sha256": sub["patch_sha256"], "formal_workload": workload,
         "screen_workload_sha256": sub["workload_sha256"], "observations": rows,
-        "failures": evidence["failures"], "recommendation": action, "audit": audit,
+        "failures": evidence["failures"], "blocked_by": blockers, "recommendation": action, "audit": audit,
         "formal_starts": starts, "planned_starts": starts if admitted else 0,
     }
 
@@ -529,11 +670,15 @@ def main(argv):
     for stage in ("plan", "screen"):
         cmd = stages.add_parser(stage, help="预览矩阵和预算" if stage == "plan" else "可选算子回放与批量 Quick")
         cmd.add_argument("runs", nargs="+")
+        cmd.add_argument("--min-e2e-gain", type=float, help="原场景平均整请求耗时降幅须严格超过该比例，如 0.03")
         choice = cmd.add_mutually_exclusive_group()
         choice.add_argument("--limit", type=int, default=3, help="每个候选的自动场景上限，含原实验")
         choice.add_argument("--cases", nargs="+", help="在原实验外指定固定场景")
         cmd.add_argument("--skip-replay", action="store_true")
+        cmd.add_argument("--compact-graphs", action="store_true", help="按整批固定负载精简图捕获，需 --fast-start")
         cmd.add_argument("--fast-start", action="store_true", help="仅为本次 Quick 启用快速启动")
+        cmd.add_argument("--overlap-model-info", action="store_true",
+                         help="在干净 R0 导入前端时并行检查模型描述，需 --fast-start")
     for stage in ("report", "verify"):
         cmd = stages.add_parser(stage, help="复算预筛证据" if stage == "report" else "在原实验上完整验证")
         cmd.add_argument("run")
@@ -549,27 +694,30 @@ def main(argv):
     cmd.add_argument("--quick-batch", type=Path, action="append", help="复算本机提交预筛目录，可重复指定")
     cmd.add_argument("--audit", action="store_true", help="抽检预筛建议暂缓的提交，仍须完整复验")
     lease = cmd.add_mutually_exclusive_group(required=True)
-    lease.add_argument("--preview", action="store_true", help="只读复算预筛并预览正式复验启动预算")
+    lease.add_argument("--preview", action="store_true", help="检查当前复验阶段、可选预筛证据与启动预算")
     lease.add_argument("--claim", action="store_true", help="通过 Git 认领复验")
     lease.add_argument("--local-only", action="store_true", help="离线复验，手动同步")
     args = parser.parse_args(argv)
     if args.stage == "confirm":
         if lab.NODE_CFG.get("local_parent") and args.claim:
             raise ValueError("本机父工作区仅支持 --local-only")
-        if not args.quick_batch:
-            if args.preview or args.audit:
-                parser.error("--preview 和 --audit 需要指定 --quick-batch")
-            return lab._dispatch_hub(["verify-submission", *argv[1:]])
+        if args.audit and not args.quick_batch:
+            parser.error("--audit 需要指定 --quick-batch")
         devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
-        with workspace(args.workspace):
+        with workspace(args.workspace, preview=True):
             plan = confirmation_plan(args.submission_id, args.quick_batch, devices,
                                      run_name=args.run, audit=args.audit)
         if args.preview:
             return lab._print_json(plan)
         if plan["recommendation"] == "blocked":
-            raise ValueError("预筛不可比或已有失败证据，请用 --preview 排查")
+            reasons = ", ".join(plan["blocked_by"] + plan["failures"])
+            if plan["stage"] in plan["blocked_by"]:
+                raise ValueError(f"当前复验阶段为 {plan['stage']}，本次不启动，请用 --preview 查看原因")
+            raise ValueError(f"预筛不可比或已有失败证据 ({reasons})，请用 --preview 排查")
         if not plan["planned_starts"]:
             raise ValueError("预筛收益未超过噪声下限，暂缓正式复验，抽检请加 --audit")
+        if not args.quick_batch:
+            return lab._dispatch_hub(["verify-submission", *argv[1:]])
         command = ["verify-submission", args.submission_id, "--claim" if args.claim else "--local-only",
                    "--devices", devices]
         if args.run:
@@ -580,8 +728,9 @@ def main(argv):
             command.append("--keep-workspace")
         return lab._dispatch_hub(command)
     if args.stage in ("plan", "screen"):
-        batch = plan_batch(args.runs, cases=args.cases, limit=args.limit,
-                           fast_start=args.fast_start, skip_replay=args.skip_replay)
+        batch = plan_batch(args.runs, cases=args.cases, limit=args.limit, min_e2e_gain=args.min_e2e_gain,
+                           fast_start=args.fast_start, skip_replay=args.skip_replay,
+                           overlap_model_info=args.overlap_model_info, compact_graphs=args.compact_graphs)
         output = batch if args.stage == "plan" else lab.read(screen(batch) / "report.json")
     elif args.stage == "report":
         output = report(args.run, args.trial)

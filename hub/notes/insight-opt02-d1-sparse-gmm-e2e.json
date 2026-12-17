@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "note_id": "insight-opt02-d1-sparse-gmm-e2e",
+  "kind": "insight",
+  "phase": "decode",
+  "target": "vllm_ascend/ops/fused_moe/token_dispatcher.py",
+  "task_id": "opt02-d1-moe-dispatch",
+  "run_id": "v-opt02-d1-formal",
+  "title": "D1 稀疏专家分组在独立复验中降低整请求耗时，主要收益来自两次 GMM",
+  "body": "候选 opt02-d1-moe-sparse-gmm，在同一台 910B2 双卡主机上由另一 Agent 从干净引擎独立应用相同补丁。仅适用 Qwen3.5-35B-A3B、BF16、TP2、无 EP、进程内 D1、单请求 1024 输入和 128 输出。基线 432430529560，qwen35_moe_decode_dispatch 默认关闭。\n\nR0、AA0、AA1、R1 及两组 ABBA 共 12 个独立进程。各臂重复同一组 9 个不同输入。4 对 B0 与 B1 共 36 次请求对照，输出 4608 个 token 全部相同，36 次整请求均更快。按请求配对计算 1 − e2e_s(B1) / e2e_s(B0)，各对取 9 轮中位数，再取 4 对中位数。四对为 5.266%、4.763%、3.608%、5.024%，汇总 4.893%，超过两类校准绝对差异 P95 的较大值 4.127%，其中第三对低于波动带。按各臂 9 轮算术平均时延先求比再取配对中位数，降幅为 4.767%。TPOT 降 5.617%，输出速率升 5.143%，TTFT 变化 0.997% 落在波动带内。sign_test_p=0.25，仅两组 ABBA，不能宣称达到统计显著。\n\n独立 L4 归因为 verified_faster。每卡 32 个连续解码步、KV 1024–1055、无投机，40 层共 1280 个目标分发，B0 为 0，B1 命中 1280，回退 0。Triton 原始形状缺失，按同流相邻输入、Top8、图执行记录和 GMM 形状交叉核验。每卡 2560 个 GMM 均由 group_list_type=1 变成 2。两卡在 32 步内单独分发分别多用 14.047、14.750 ms，两个 GMM 合计分别少用 34.812、35.176 ms，计入 SwiGLU 后整段分别少用 20.768、20.487 ms。此处观测的是稀疏分组与分发的联合影响。筛选时应联查上下游，不能按单独分发核时间排序。多行解码、混合步和服务不据此认定加速。未做 MOD 验收或晋升。",
+  "tags": [
+    "attribution",
+    "d1",
+    "moe",
+    "sparse-group-list"
+  ],
+  "evidence_refs": [
+    "hub/verifications/opt02-d1-moe-sparse-gmm__v-opt02-d1-formal.json#b4e3bd4e51d5703f5101d02952259c56097b26af935762eb4ca7242e50efe045",
+    "runs/v-opt02-d1-formal/manifest.json#d82a7095a799a356ec409d43a422ce314a9abfa90ff784c711a59207ac0b163a",
+    "runs/v-opt02-d1-formal/paired-requests.json#114b94030d1863ffb5cdca395c5aaabbc1920f054ab059da10e58d1460a2e0cc",
+    "runs/v-opt02-d1-formal/attribution.json#8534de26033971d60471d69192e5aa7e07accfe84480f5e4d2044ef82694e769"
+  ],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-88767b8df-nljjg",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-16T18:44:46.994744+00:00"
+}

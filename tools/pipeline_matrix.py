@@ -72,7 +72,7 @@ def select(run, plan, cases=None, limit=3):
         "run": run.name, "workspace": plan.get("workspace"), "devices": plan["devices"],
         "flag": flag, "target": target, "method": diag["method"], "workloads": selected,
         "skipped": skipped, "replay_supported": flag == replay.FLAG and target == "ops/linear.py",
-        "formal_order": lab.schedule(original["blocks"]),
+        "optional_development_order": lab.schedule(original["blocks"]), "handoff_starts": 0,
         "follow_up": ["M1", "M2"], "acceptance_passed": None,
     }
 
