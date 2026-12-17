@@ -157,6 +157,120 @@ class Pipeline(unittest.TestCase):
         with self.assertRaises(ValueError):
             pipeline.plan_batch(["small"], cases=["D6"])
 
+    def _light_step(self, name="one"):
+        before = evidence_files(self.root)
+        with patch.object(node, "acquire_devices", side_effect=AssertionError("next must be read-only")):
+            row, = lab.progress.next_runs(self.root, name, self.cfg["locks_dir"], [])
+        self.assertEqual(before, evidence_files(self.root))
+        return row
+
+    def _screen_cli(self, *args):
+        with patch.object(lab, "_print_json") as output:
+            lab._main(["pipeline", "screen", "one", "--limit", "1", "--min-e2e-gain", *args])
+        return output.call_args.args[0]["candidates"][0]
+
+    def test_quick_gate_and_read_only_next_skip_developer_measurements(self):
+        self.create(task_id="test")
+        hub.create_task("test", title="quick", phase="decode")
+        hub.claim_task("test", author=node.identity(self.cfg))
+        self.assertEqual(self._light_step()["command"], "python lab.py pipeline screen one")
+        row = self._screen_cli("0.03")
+        self.assertAlmostEqual(row["mean_e2e"]["gain"], .10)
+        self.assertEqual(row["next_step"], "submit --from-quick")
+        self.assertEqual((row["handoff_starts"], row["optional_development_starts"]), (0, 8))
+        step = self._light_step()
+        self.assertEqual(step["command"], "python lab.py submit one --task test --from-quick")
+        self.assertFalse(step["needs_npu"])
+        with patch.object(lab, "_print_json"):
+            lab._main(["submit", "one", "--task", "test", "--from-quick", "--id", "light"])
+        sub, path = hub.load_submission("light")
+        summary = sub["evidence_digests"]["quick_screening"]
+        self.assertEqual(summary["mean_e2e"], row["mean_e2e"])
+        self.assertIsNone(sub["dev_result"])
+        self.assertIn("平均整请求耗时", (path.parent / "REPORT.md").read_text())
+        self.assertEqual(self._light_step()["stage"], "submitted")
+        self.assertEqual([arm for arm, *_ in self.calls], ["R0", pipeline.B1])
+        for invalid in ({"min_gain": .10}, {"gain": .30}, {"b1_s": 0}, {"r0_s": True}):
+            changed = dict(summary, mean_e2e=dict(summary["mean_e2e"], **invalid))
+            with self.assertRaisesRegex(ValueError, "整请求"):
+                hub._validate_quick_screening(changed, sub["workload"], sub["evidence_digests"]["files"],
+                                              sub["patch_sha256"])
+
+    def test_released_or_submitted_work_is_not_recommended_again(self):
+        self.create(task_id="test")
+        hub.create_task("test", title="quick", phase="decode")
+        owner = node.identity(self.cfg)
+        claim = hub.claim_task("test", author=owner)
+        self._screen_cli("0.03")
+        hub.update_claim("test", claim["claim_id"], status="released", author=owner, note="service gate")
+        row = self._light_step()
+        self.assertEqual(row["stage"], "inspect")
+        self.assertEqual(row["command"], "python lab.py board")
+        hub.claim_task("test", author=owner)
+        pipeline.verify("one")
+        with pipeline.workspace("one"):
+            lab.submit_run("one", task_id="test", submission_id="audited")
+        self.assertEqual(self._light_step()["stage"], "submitted")
+        self.assertEqual(len(self.calls), 10)
+
+    def test_e2e_gate_uses_arithmetic_mean_and_rejects_equality(self):
+        self.create(task_id="test")
+        for value in ("nan", "inf", "-0.1", "1", "3"):
+            with self.assertRaisesRegex(ValueError, "门槛"):
+                self._screen_cli(value)
+        self.assertFalse(self.calls)
+        self.assertFalse((self.root / ".pipeline").exists())
+        self.speed = .97
+        self.assertEqual(self._screen_cli("0.03")["recommendation"], "defer")
+        self.speed = .96
+        # Two of three requests improve by 4%, the third regresses by 1%.
+        def outlier(folder, arm, plan, **kwargs):
+            self.execute(folder, arm, plan, **kwargs)
+            if arm == pipeline.B1:
+                path = folder / "0" / f"{arm}.jsonl"
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                last = rows[-1]
+                last["requests"][0].update(ttft_s=1.01, e2e_s=128 * 1.01)
+                last["elapsed_s"] = 130
+                last.update(output_tokens_per_s=128 / 130, input_tokens_per_s=1024 / 130)
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        with patch.object(lab, "execute", outlier):
+            row = self._screen_cli("0.03")
+        self.assertAlmostEqual(row["cases"][0]["gain_vs_R0"], .04)
+        self.assertAlmostEqual(row["mean_e2e"]["gain"], .07 / 3)
+        self.assertEqual(row["recommendation"], "defer")
+        self.assertEqual(self._light_step()["stage"], "defer")
+        with self.assertRaisesRegex(ValueError, "defer"):
+            pipeline.handoff("one")
+        self.assertEqual(len(self.calls), 4)
+
+    def test_latest_incomplete_or_incomparable_never_suggests_a_new_measurement(self):
+        self.create(task_id="test")
+        self._screen_cli("0.03")
+        self.mismatch = True
+        row = self._screen_cli("0.03")
+        self.assertEqual(row["recommendation"], "blocked")
+        self.assertNotIn("mean_e2e", row)
+        self.assertEqual(self._light_step()["stage"], "inspect")
+        trial, _ = pipeline._register_attempt(self.root / ".pipeline", ["one"])
+        with node.acquire_devices(["0", "1"], dict(run=trial.name, stage="pipeline-quick"), self.cfg["locks_dir"]):
+            self.assertEqual(self._light_step()["stage"], "running")
+        self.assertEqual(self._light_step()["stage"], "inspect")
+        self.assertIsNone(self._light_step()["command"])
+
+    def test_older_reports_replay_with_original_budget(self):
+        self.create()
+        batch = pipeline.plan_batch(["one"], limit=1)
+        entry, = batch["candidates"]
+        entry["formal_order"] = entry.pop("optional_development_order")
+        del entry["handoff_starts"]
+        folder = pipeline.screen(batch)
+        row, = pipeline.report("one", folder.name)["candidates"]
+        self.assertEqual(row["formal_starts"], 8)
+        self.assertNotIn("mean_e2e", row)
+        self.assertNotIn("next_step", row)
+
     def test_single_then_fresh_formal(self):
         run = self.create()
         before = evidence_files(run)

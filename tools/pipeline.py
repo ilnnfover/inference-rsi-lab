@@ -3,8 +3,10 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
+import statistics
 import tempfile
 import time
 
@@ -12,7 +14,7 @@ import catalog
 import hub
 import lab
 import node
-from evidence import digest, evidence_files, matching_graphs, save, validate_files
+from evidence import digest, evidence_files, matching_graphs, positive, save, validate_files
 from tools import operator_replay as replay, pipeline_matrix as matrix
 from tools import quick_graphs, quick_submissions as quick, quick_value, startup
 
@@ -30,7 +32,8 @@ def workspace(name):
         lab.ENGINE, catalog.REGISTRY = previous
 
 
-def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=False, overlap_model_info=False):
+def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=False,
+               overlap_model_info=False, min_e2e_gain=None):
     if not names or len(names) != len(set(names)):
         raise ValueError("需要不重复的实验编号")
     if overlap_model_info and not fast_start:
@@ -45,6 +48,8 @@ def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=Fals
                                    or "cudagraph_capture_sizes" in plan["engine"].get("compilation_config", {})):
             raise ValueError("开发预筛并行检查需要默认图配置与快速启动")
         entry = matrix.select(run, plan, cases, limit)
+        if min_e2e_gain is not None:
+            entry["min_e2e_gain"] = hub.quick_e2e_floor(min_e2e_gain)
         lab._parse_tp2_devices(plan["devices"])
         env = plan["environment"]
         identity = hub.canonical_sha256([
@@ -220,20 +225,22 @@ def _register_attempt(root, runs):
         return folder, len(records)
 
 
-def _latest_attempt(root, name):
+def latest_attempt(root, name, *, required=True):
     records = _attempts(root)
     for i in range(len(records) - 1, -1, -1):
         record = records[i]
         if name in record["runs"]:
             return root / node.sanitize_id(record["trial"], "trial"), i + 1
-    raise ValueError("未找到该实验的预筛登记，请重新预筛或用 --trial 查看历史批次")
+    if required:
+        raise ValueError("未找到该实验的预筛登记，请重新预筛或用 --trial 查看历史批次")
+    return None
 
 
 @contextmanager
 def publishing_handoff(name, quick):
     root = lab.RUNS / ".pipeline"
     with _attempt_lock(root):
-        folder, sequence = _latest_attempt(root, name)
+        folder, sequence = latest_attempt(root, name)
         if (folder.name != quick["trial"] or sequence != quick["attempt"]
                 or digest(folder / "manifest.json") != quick["manifest_sha256"]):
             raise ValueError("最新预筛已变化，请重新核对后提交")
@@ -278,22 +285,49 @@ def screen(batch):
     return folder
 
 
-def recommend(entry, rows, workloads):
+def _request_latency(folder, index):
+    """Only called after quick.results validated the paired inputs, tokens and timing."""
+    def mean(arm):
+        with (folder / str(index) / f"{arm}.jsonl").open() as stream:
+            return statistics.fmean(positive(req["e2e_s"]) for line in stream
+                                    for req in json.loads(line)["requests"])
+
+    ref, candidate = mean("R0"), mean(B1)
+    return {"r0_s": ref, "b1_s": candidate, "gain": 1 - candidate / ref}
+
+
+def recommend(entry, rows, workloads, folder):
     selected = {w["index"]: w["case"] for w in entry["workloads"]}
     cases = [dict(row, selected_as=selected.get(i), noise_floor=workloads[i]["noise_floor"])
              for i, row in enumerate(rows)]
-    source = cases[entry["workloads"][0]["index"]]
+    index = entry["workloads"][0]["index"]
+    source = cases[index]
+    extra = {}
+    if "optional_development_order" in entry:
+        extra.update(handoff_starts=0, optional_development_starts=len(entry["optional_development_order"]))
+        if source["next"] == "needs_full_verify" and source["requests"] == source["planned"]:
+            latency = _request_latency(folder, index)
+            if "min_e2e_gain" in entry:
+                latency["min_gain"] = hub.quick_e2e_floor(entry["min_e2e_gain"])
+            extra["mean_e2e"] = latency
+    else:
+        # Keep the exact frozen report format for pre-handoff-budget archives.
+        extra["formal_starts"] = len(entry["formal_order"])
     if any(r["next"] != "needs_full_verify" or r["requests"] != r["planned"] for r in cases):
         action = "blocked"
     elif source["gain_vs_R0"] <= source["noise_floor"] + 1e-12:
         action = "defer"
     elif any(r["gain_vs_R0"] < -r["noise_floor"] - 1e-12 for r in cases):
         action = "review_tradeoff"
+    elif "min_e2e_gain" in entry and extra["mean_e2e"]["gain"] <= entry["min_e2e_gain"] + 1e-12:
+        action = "defer"
     else:
         action = "verify"
+    if "optional_development_order" in entry:
+        extra["next_step"] = {"verify": "submit --from-quick", "blocked": "inspect"}.get(action, "defer")
     return dict(run=entry["run"], flag=entry["flag"], patch_sha256=entry["binding"]["patch_sha256"],
                 replay=entry["replay"], cases=cases, recommendation=action,
-                formal_starts=len(entry["formal_order"]), acceptance_passed=None)
+                acceptance_passed=None, **extra)
 
 
 def recompute(folder):
@@ -353,7 +387,7 @@ def recompute(folder):
             raise ValueError("算子回放复算不一致")
         rows = quick.results(dest, plan, refs)
         all_rows.extend(rows)
-        results.append(recommend(entry, rows, workloads))
+        results.append(recommend(entry, rows, workloads, dest))
     if all_rows != summary["workloads"]:
         raise ValueError("Quick 结果复算不一致")
     replay_minutes = sum(e["replay"].get("card_minutes", 0) for e in entries)
@@ -368,7 +402,7 @@ def load_trial(name, trial=None):
     if trial:
         folder = root / node.sanitize_id(trial, "trial")
     else:
-        folder, sequence = _latest_attempt(root, name)
+        folder, sequence = latest_attempt(root, name)
     if folder.is_symlink() or not folder.name.startswith("trial-") or not (folder / "manifest.json").is_file():
         raise ValueError(f"预筛未完成，请检查 {folder}")
     files = evidence_files(folder)
@@ -467,6 +501,7 @@ def handoff(name):
             or hub.workload_sha256(result["workloads"][index]) != hub.workload_sha256(plan)):
         raise ValueError("预筛与提交的原始负载不一致")
     return patch, dict(
+        **({"mean_e2e": row["mean_e2e"]} if "mean_e2e" in row else {}),
         trial=result["trial"], attempt=lab.read(dest.parent / "pipeline.json")["attempt"],
         manifest_sha256=digest(dest.parent / "manifest.json"),
         candidate_sha256=hub.canonical_sha256(binding), fast_start=result["fast_start"],
@@ -568,6 +603,7 @@ def main(argv):
     for stage in ("plan", "screen"):
         cmd = stages.add_parser(stage, help="预览矩阵和预算" if stage == "plan" else "可选算子回放与批量 Quick")
         cmd.add_argument("runs", nargs="+")
+        cmd.add_argument("--min-e2e-gain", type=float, help="原场景平均整请求耗时降幅须严格超过该比例，如 0.03")
         choice = cmd.add_mutually_exclusive_group()
         choice.add_argument("--limit", type=int, default=3, help="每个候选的自动场景上限，含原实验")
         choice.add_argument("--cases", nargs="+", help="在原实验外指定固定场景")
@@ -621,7 +657,7 @@ def main(argv):
             command.append("--keep-workspace")
         return lab._dispatch_hub(command)
     if args.stage in ("plan", "screen"):
-        batch = plan_batch(args.runs, cases=args.cases, limit=args.limit,
+        batch = plan_batch(args.runs, cases=args.cases, limit=args.limit, min_e2e_gain=args.min_e2e_gain,
                            fast_start=args.fast_start, skip_replay=args.skip_replay,
                            overlap_model_info=args.overlap_model_info)
         output = batch if args.stage == "plan" else lab.read(screen(batch) / "report.json")

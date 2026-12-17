@@ -227,13 +227,9 @@ python lab.py check d01
 
 ## 4. 无插桩验证
 
-```bash
-python lab.py verify d01
-cat runs/d01/result.json
-cat runs/d01/lesson.md
-```
-
-verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。失败记录见 failures.jsonl。已开始计时的编号不可重跑。
+默认先做 Quick，达到任务条件后直接交接给独立验证者。新任务只在确需额外开发对照时要求开发 ABBA。
+已有任务遵守冻结的约定。单候选从首次采集算起，弱信号可在 3 次启动后停止，默认独立复验完成共
+15 次，正向结果再做两次 L4 采集，共 17 次。单独的服务实验、重试和额外复验组另计。
 
 ### 从研发补丁到独立复验
 
@@ -244,7 +240,7 @@ verify 保存 candidate.patch、arms.json、每个进程的 settings、日志和
 python lab.py pipeline plan d01
 python lab.py pipeline screen d01
 python lab.py pipeline report d01
-# 仅当原实验的 recommendation 为 verify，且确认要交给独立验证者时执行
+# recommendation 为 verify 且任务约定的收益条件通过时，直接提交
 python lab.py submit d01 --task "$task_id" --from-quick
 ```
 
@@ -256,6 +252,21 @@ python lab.py submit d01 --task "$task_id" --from-quick
 | `submit --from-quick` | 复算最近一次预筛，核对原实验、补丁、开关和环境后打包 | 无额外启动。只接收 `verify` 建议，不要求开发 ABBA |
 | `pipeline verify`（可选） | 需要开发验证或抽检时，按原实验计划重新启动全部对照 | 一组 ABBA 共 8 次引擎启动。完成后用普通 `submit` 绑定实测结果 |
 | `confirm` | 调用 `verify-submission`，使用已提交的补丁和任务复验配置 | 默认两组 ABBA 共 12 次引擎启动，归因仍需逐卡证据 |
+
+若要筛选原场景进程内平均整请求耗时降幅严格超过 3% 的候选，给上述 `plan` 和 `screen` 加
+`--min-e2e-gain 0.03`。在测量前选定门槛，无需再跑一次。原始请求逐条等权，取
+`1 - mean(B1.e2e_s) / mean(R0.e2e_s)`，结果见 `mean_e2e`。等于或低于门槛时暂缓，
+原有主指标、输入、输出、对照和漂移检查仍须通过。省略选项时仅报告整请求结果，不加新门槛。
+任务若以服务或其他场景验收，仍须独立核对具体场景。Quick 不能证明服务达标。
+
+预筛建议 `verify` 表示可以交给独立验证者。查看 `next_step` 和 `python lab.py next d01`，
+`submit --from-quick` 无需启动引擎。`optional_development_starts` 只计可选的开发验证。
+已归档的旧预筛保留 `formal_starts`，该字段当时统计的是开发验证，独立复验以任务参数为准。
+
+明确要求开发验证时可单独运行 `python lab.py verify d01`。该命令保存 candidate.patch、arms.json、
+每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，
+B0 和 B1 只差目标开关。检查提交、补丁、清单、运行器、配置及扩展是否漂移。权重分片仅记录大小和修改时间。
+失败记录见 failures.jsonl。已开始开发计时的编号不可重跑。
 
 自动矩阵使用 P1–P3、D1–D7 的固定形状。注意力优先对比相同批量下的初始 KV，
 MoE 和集合通信优先看高并发，GDN 和归一化会结合阶段选择小批量或 Prefill 分块对照。
@@ -914,8 +925,9 @@ python lab.py task conflicts
 python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 --target ops/fused_moe/shared_experts.py
 python lab.py task claim t-moe-epi --approach triton-fused --workspace ws-b1 --devices 2,3
 python lab.py profile s1-d01 --task t-moe-epi --use-task-workload --workspace ws-b1 --devices 2,3
-# 完成 verify 后提交（记录真实模型身份、分阶段贡献者与全字段绑定研发报告）
-python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --workspace ws-b1 \
+# 通过数值测试后预筛，达标后交接
+python lab.py pipeline screen s1-d01
+python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --from-quick \
   --model-provider openai --model-name gpt-5.4 --agent-harness codex \
   --failed "FP16中间累加 -> 误差超 1e-2 导致 token 分歧" \
   --takeaways "BF16 融合 epilogue 须保留 FP32 累加"
@@ -928,8 +940,9 @@ python lab.py capabilities
 python lab.py task compare t-moe-epi
 python lab.py task promote <winning_submission_id> --reject-others
 
-# 模式 C：Agent 1 开发提交（默认需已 verify；纯代码交接显式加 --pre-verify），Agent 2 独立复验
-python lab.py submit s1-d02 --task t-gdn-unpack --workspace ws-a --pre-verify
+# 模式 C，开发者预筛后交接，验证者独立复验
+python lab.py pipeline screen s1-d02
+python lab.py submit s1-d02 --task t-gdn-unpack --from-quick
 python lab.py verify-submission <submission_id> --devices 4,5
 
 # 沉淀跨 Agent 共享经验与死胡同
@@ -966,7 +979,7 @@ python lab.py task compare <任务编号>
 
 参考 [Split-Batch 算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 进行同工况配对比较。两组是 Lab 为控制双卡成本采用的研发门槛。默认四对主指标增益都要为正，跨对中位收益必须超过波动带，其他指标不得超限退化。收益接近噪声或跨机器结论冲突时，先排查差异，再另起预先指定更多组的实验。已有归因结论不会自动升级。
 
-`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认一组初筛（8 次计时启动），独立复验另起两组（12 次计时启动），两次实验各自校准，不能拼接。复验默认沿用初筛的轮数和噪声下限，组数取初筛组数和 2 的较大值。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。已有锁定任务沿用原定复验参数。
+`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认用两次启动的 Quick 交接。若选择开发验证，默认一组 ABBA（8 次计时启动）。独立复验默认另起两组（12 次计时启动），开发与复验数据不能拼接。复验默认沿用初筛的轮数和噪声下限，组数取初筛组数和 2 的较大值。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。已有锁定任务沿用原定复验参数。
 
 ```bash
 python lab.py task create t-gdn --title "GDN" --mode competitive --phase decode --blocks 1 \
