@@ -300,6 +300,11 @@ def outcome(sid):
     target = lab.hub.confirmation(sub["workload"], task.get("confirmation"))
     records = lab.hub.list_verifications(submission_id=sid)
     evidence = lab.hub.evaluate_submission(sub, records, task)
+    # An old L4 hit remains in the evidence trail even after a counterexample or a disputed vote.
+    if evidence.get("failures") or evidence.get("stage") == "revise":
+        return "invalidated"
+    if evidence.get("stage") == "inspect":
+        return "disputed"
     matching = [r for r in records if r.get("schema_version", 1) >= 3 and r["independent"]
                 and r["workload_sha256"] == lab.hub.workload_sha256(target)]
     if any(r in evidence["confirmed"] for r in matching):
@@ -351,8 +356,10 @@ def analyze(paths, *, pairs=(), audit_count=0, verify_minutes=None):
     for name, sign in (("at_or_below_negative_noise_floor", -1), ("not_above_noise_floor", 1)):
         deferred = []
         for sid, rows in observed.items():
-            # Unknown, unstable, token mismatches and conflicting repeats
-            # always retain full verification. Never average across machines.
+            # Do not credit the screen for confirmations already blocked by the evidence gate.
+            if outcomes[sid] in ("invalidated", "disputed"):
+                continue
+            # Never average across machines or infer savings from incomparable screens.
             if all(r["next"] == "needs_full_verify" and r["gain"] is not None
                    and r["gain"] <= sign * r["noise_floor"] for r in rows):
                 deferred.append(sid)
@@ -364,6 +371,8 @@ def analyze(paths, *, pairs=(), audit_count=0, verify_minutes=None):
         "observations": sum(map(len, observed.values())), "unique_submissions": len(observed),
         "screen_card_minutes": minutes, "measured_net_card_minutes_saved": None,
         "confirmed_count": sum(label == "verified_faster" for label in outcomes.values()),
+        "without_formal_count": sum(label == "no_formal" for label in outcomes.values()),
+        "excluded_from_savings": sorted(s for s, label in outcomes.items() if label in ("invalidated", "disputed")),
         "outcomes": outcomes, "assumed_verification_card_minutes": verify_minutes,
         "scenarios": scenarios,
     }

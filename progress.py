@@ -222,6 +222,10 @@ def _next(run, locks_dir, verifications, cfg):
         status = _retry_status(run, plan, cfg)
         if not status["eligible"]:
             return current_stage(status)
+        previous = plan.get("confirmation_decision") or {}
+        if (previous.get("recommendation") == "defer"
+                or hub.confirmation_budget(status, plan)["recommendation"] == "defer"):
+            return step("defer", "历史信号不足，先检查预筛或安排抽检，不能自动重试", ["board"])
     if plan.get("combination"):
         if parent != (cfg or {}).get("local_parent"):
             return step("inspect", "请在原父工作区复核组合", ["next", run.name])

@@ -972,6 +972,8 @@ def _verification_plan(
     hub_root=None,
     lease_id=None,
     parallel=False,
+    batches=None,
+    audit=False,
 ):
     """Read the same inputs for previews, pre-lease and post-lease checks."""
     _parse_tp2_devices(devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"))
@@ -1007,7 +1009,13 @@ def _verification_plan(
     hub.available_verification_path(submission_id, verify_id, verify_id, hub_root)
     status = hub.verification_status(sub, task, verifier, runs_dir=RUNS, hub_root=hub_root,
                                      lease_id=lease_id, parallel=parallel)
-    return (sub, patch_path, task, pin, wl, verifier, verify_id, run), status
+    rows = []
+    if batches is not None:
+        from tools.pipeline import confirmation_rows
+
+        rows = confirmation_rows(submission_id, batches, devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"))
+    budget = hub.confirmation_budget(status, wl, rows, audit=audit)
+    return (sub, patch_path, task, pin, wl, verifier, verify_id, run), dict(status, observations=rows, **budget)
 
 
 def _preflight_verification(submission_id, *, recheck_reason=None, **kwargs):
@@ -1016,10 +1024,15 @@ def _preflight_verification(submission_id, *, recheck_reason=None, **kwargs):
     if recheck_reason is not None and (not recheck_reason.strip() or not kwargs.get("run_name")):
         raise ValueError("人工复测须指定新的 --run 和非空 --recheck-reason")
     manual = (recheck_reason and status["stage"] in ("paused", "inspect")
-              and not status["failures"] and not status["token_alerts"])
+              and not status["failures"] and not status["token_alerts"]
+              and not status["observations"] and not status["audit"])
     if not status["eligible"] and not manual:
         raise ValueError(f"当前复验阶段为 {status['stage']}，本次不启动，请用 pipeline confirm --preview 查看原因")
-    return inputs
+    if not manual and status["recommendation"] == "blocked":
+        raise ValueError(f"预筛不可比或已有失败证据 {status['blocked_by']}，请用 pipeline confirm --preview 排查")
+    if not manual and not status["planned_starts"]:
+        raise ValueError(f"暂缓正式复验 ({status['defer_reason']})，可补充 --quick-batch 或显式抽检 --audit")
+    return (*inputs, status)
 
 
 def verify_submission(
@@ -1035,9 +1048,11 @@ def verify_submission(
     lease_id=None,
     parallel=False,
     recheck_reason=None,
+    batches=None,
+    audit=False,
 ):
     """Mode C: independently verify a portable submission on this server's own NPUs and clean baseline."""
-    sub, patch_path, task, pin, wl, verifier, verify_id, run = _preflight_verification(
+    sub, patch_path, task, pin, wl, verifier, verify_id, run, decision = _preflight_verification(
         submission_id,
         run_name=run_name,
         devices=devices,
@@ -1048,6 +1063,8 @@ def verify_submission(
         lease_id=lease_id,
         parallel=parallel,
         recheck_reason=recheck_reason,
+        batches=batches,
+        audit=audit,
     )
     _create_run(run)
 
@@ -1081,6 +1098,8 @@ def verify_submission(
             "baseline": catalog.switches(),
             "order": schedule(chosen_blocks),
         }
+        if decision["eligible"]:
+            plan["confirmation_decision"] = decision
         if recheck_reason:
             plan["recheck_reason"] = recheck_reason.strip()
         if wl.get("decode_steps") is not None:
@@ -1669,6 +1688,8 @@ def _dispatch_hub(argv):
     p_vs.add_argument("--workspace")
     p_vs.add_argument("--blocks", type=int, help="复验 ABBA 组数（至少 2，锁定任务沿用预设）")
     p_vs.add_argument("--rounds", type=int)
+    p_vs.add_argument("--quick-batch", type=Path, action="append", help="复算本机提交预筛目录，可重复指定")
+    p_vs.add_argument("--audit", action="store_true", help="抽检暂缓候选，仍须完整复验")
     p_vs.add_argument("--recheck-reason", help="连续噪声或有效票数存疑时人工复测，说明条件变化")
     leases = p_vs.add_mutually_exclusive_group()
     leases.add_argument("--claim", action="store_true", help="通过 Git 认领复验（默认）")
@@ -2086,25 +2107,21 @@ def _dispatch_hub(argv):
         orig_cfg = NODE_CFG
         try:
             globals()["NODE_CFG"] = ver_cfg
-            _preflight_verification(
-                args.submission_id,
-                run_name=args.run_name,
-                devices=args.devices,
-                blocks=args.blocks,
-                rounds=args.rounds,
-                agent=args.agent,
-                parallel=args.parallel,
-                recheck_reason=args.recheck_reason,
-            )
-            lease = nullcontext({}) if args.local_only or args.parallel else hub.verification_lease(
-                args.submission_id, node.identity(ver_cfg, agent=args.agent), hours=args.lease_hours
-            )
-            with lease as result:
-                record = verify_submission(
-                    args.submission_id, run_name=args.run_name, devices=args.devices, blocks=args.blocks,
-                    rounds=args.rounds, agent=args.agent, keep_workspace=args.keep_workspace,
-                    lease_id=result.get("lease_id"), parallel=args.parallel, recheck_reason=args.recheck_reason,
+            options = {
+                "run_name": args.run_name, "devices": args.devices, "blocks": args.blocks, "rounds": args.rounds,
+                "agent": args.agent, "parallel": args.parallel, "recheck_reason": args.recheck_reason,
+                "batches": args.quick_batch, "audit": args.audit,
+            }
+            lease = nullcontext({})
+            if not (args.local_only or args.parallel):
+                _preflight_verification(args.submission_id, **options)
+                lease = hub.verification_lease(
+                    args.submission_id, node.identity(ver_cfg, agent=args.agent), hours=args.lease_hours
                 )
+            # Always evaluate the final evidence immediately before creating the run.
+            with lease as result:
+                record = verify_submission(args.submission_id, **options, keep_workspace=args.keep_workspace,
+                                           lease_id=result.get("lease_id"))
                 result["verify_id"] = record["verify_id"]
             _print_json(record)
         finally:

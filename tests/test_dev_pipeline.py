@@ -148,6 +148,27 @@ class Pipeline(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertFalse((self.root / ".pipeline").exists())
 
+    def test_budget_charges_shared_screen_once_and_respects_separate_formal_blocks(self):
+        self.create()
+        run = self.create("two", task_id="task")
+        hub.create_task("task", title="quick", phase="decode", workload=lab.read(run / "plan.json"),
+                        lock_workload=True, confirm_settings={"blocks": 5})
+        with patch.object(lab, "_print_json") as output:
+            lab._main(["pipeline", "plan", "one", "two"])
+        budget = output.call_args.args[0]["budget"]
+        self.assertEqual(budget["formal_starts_by_run"], {"one": 12, "two": 24})
+        self.assertEqual(budget["quick_starts"], 4)
+        self.assertEqual(budget["total_starts_if_all_advance"], 40)
+        self.assertEqual(budget["break_even_fraction_of_formal_starts"], 4 / 36)
+        self.assertEqual((budget["handoff_starts"], budget["optional_development_starts"]), (0, 16))
+        self.assertFalse(self.calls)
+        self.assertFalse((self.root / ".pipeline").exists())
+        frozen = pipeline.plan_batch(["two"])
+        self.assertNotIn("budget", frozen)
+        (run / "plan.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "变化"):
+            pipeline.preview_budget(frozen)
+
     def test_reject_incompatible_or_dynamic(self):
         self.create()
         self.create("other", devices="2,3")

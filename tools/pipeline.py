@@ -81,6 +81,31 @@ def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=Fals
     return batch
 
 
+def preview_budget(batch):
+    """Count one shared screen, then each separate formal schedule if all candidates advance."""
+    formal = {}
+    development = 0
+    for entry in batch["candidates"]:
+        run = lab.RUNS / entry["run"]
+        plan = lab.read(run / "plan.json")
+        validate_files(run, {"plan.json": entry["plan_sha256"]})
+        settings = None
+        if plan.get("task_id"):
+            task = hub.get_task(plan["task_id"])
+            hub.assert_workload_matches(task, plan, context="预算")
+            settings = task.get("confirmation")
+        workload = hub.confirmation(plan, settings)
+        formal[entry["run"]] = len(lab.schedule(workload["blocks"]))
+        development += len(entry["optional_development_order"])
+    count = sum(formal.values())
+    return {
+        "quick_starts": batch["quick_starts"], "handoff_starts": 0, "optional_development_starts": development,
+        "formal_starts_by_run": formal, "formal_starts_if_all_advance": count,
+        "total_starts_if_all_advance": batch["quick_starts"] + count,
+        "break_even_fraction_of_formal_starts": batch["quick_starts"] / count,
+    }
+
+
 def _profile_name(batch):
     # The worker compares profile.graph.json to each arm in its directory.
     # A full-grid source profile is separate evidence, never a compact arm.
@@ -621,36 +646,26 @@ def _confirmation_row(root, sid, devices):
                 batch_card_minutes=batch["card_minutes"])
 
 
-def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
-    """Decide before creating a lease, run, workspace or device reservation."""
-    inputs, status = lab._verification_plan(sid, run_name=run_name, devices=devices)
-    sub, _, _, _, workload, _, verify_id, _ = inputs
-    stage = status["stage"]
-    if batches is None and audit:
-        raise ValueError("--audit 需要指定 --quick-batch")
-    rows = [_confirmation_row(path.resolve(), sid, devices) for path in batches or ()]
-    if (batches is not None and not rows) or len({row["batch_id"] for row in rows}) != len(rows):
+def confirmation_rows(sid, batches, devices):
+    rows = [_confirmation_row(path.resolve(), sid, devices) for path in batches]
+    if not rows or len({row["batch_id"] for row in rows}) != len(rows):
         raise ValueError("请提供非空且启动记录不重复的预筛批次")
-    # A single positive observation keeps the candidate in contention. Never average
-    # different launches or use a higher screening floor to hide a smaller formal target.
-    blockers = [] if status["eligible"] else [stage]
-    blockers.extend(row["next"] for row in rows if row["next"] != "needs_full_verify")
-    if blockers:
-        action = "blocked"
-    elif rows and all(row["gain"] <= min(row["noise_floor"], workload["noise_floor"]) + 1e-12 for row in rows):
-        action = "defer"
-    else:
-        action = "confirm"
-    starts = len(lab.schedule(workload["blocks"]))
-    admitted = action == "confirm" or (audit and action == "defer")
+    return rows
+
+
+def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
+    """Preview the same budget used before and after acquiring the verification lease."""
+    inputs, status = lab._verification_plan(sid, run_name=run_name, devices=devices, batches=batches, audit=audit)
+    sub, _, _, _, workload, _, verify_id, _ = inputs
+    # One charge per distinct batch, even when a baseline covers several submissions.
+    rows = status["observations"]
+    status["stage_eligible"] = status.pop("eligible")
     return {
         "scope": "confirmation_plan", "acceptance_passed": None, "submission_id": sid, "devices": devices,
-        "verify_id": verify_id, "stage": stage, "independent": status["independent"],
-        "token_alerts": status["token_alerts"],
-        "flag": sub["flag"], "patch_sha256": sub["patch_sha256"], "formal_workload": workload,
-        "screen_workload_sha256": sub["workload_sha256"], "observations": rows,
-        "failures": status["failures"], "blocked_by": blockers, "recommendation": action, "audit": audit,
-        "formal_starts": starts, "planned_starts": starts if admitted else 0,
+        "observed_batch_starts": sum(r["batch_starts"] for r in rows),
+        "observed_batch_card_minutes": sum(r["batch_card_minutes"] for r in rows),
+        "verify_id": verify_id, "flag": sub["flag"], "patch_sha256": sub["patch_sha256"],
+        "formal_workload": workload, "screen_workload_sha256": sub["workload_sha256"], **status,
     }
 
 
@@ -691,37 +706,20 @@ def main(argv):
     if args.stage == "confirm":
         if lab.NODE_CFG.get("local_parent") and args.claim:
             raise ValueError("本机父工作区仅支持 --local-only")
-        if args.audit and not args.quick_batch:
-            parser.error("--audit 需要指定 --quick-batch")
-        devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
-        with workspace(args.workspace, preview=True):
-            plan = confirmation_plan(args.submission_id, args.quick_batch, devices,
-                                     run_name=args.run, audit=args.audit)
         if args.preview:
+            devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
+            with workspace(args.workspace, preview=True):
+                plan = confirmation_plan(args.submission_id, args.quick_batch, devices,
+                                         run_name=args.run, audit=args.audit)
             return lab._print_json(plan)
-        if plan["recommendation"] == "blocked":
-            reasons = ", ".join(plan["blocked_by"] + plan["failures"])
-            if plan["stage"] in plan["blocked_by"]:
-                raise ValueError(f"当前复验阶段为 {plan['stage']}，本次不启动，请用 --preview 查看原因")
-            raise ValueError(f"预筛不可比或已有失败证据 ({reasons})，请用 --preview 排查")
-        if not plan["planned_starts"]:
-            raise ValueError("预筛收益未超过噪声下限，暂缓正式复验，抽检请加 --audit")
-        if not args.quick_batch:
-            return lab._dispatch_hub(["verify-submission", *argv[1:]])
-        command = ["verify-submission", args.submission_id, "--claim" if args.claim else "--local-only",
-                   "--devices", devices]
-        if args.run:
-            command.extend(["--run", args.run])
-        if args.workspace:
-            command.extend(["--workspace", args.workspace])
-        if args.keep_workspace:
-            command.append("--keep-workspace")
-        return lab._dispatch_hub(command)
+        return lab._dispatch_hub(["verify-submission", *argv[1:]])
     if args.stage in ("plan", "screen"):
         batch = plan_batch(args.runs, cases=args.cases, limit=args.limit, min_e2e_gain=args.min_e2e_gain,
                            fast_start=args.fast_start, skip_replay=args.skip_replay,
                            overlap_model_info=args.overlap_model_info, compact_graphs=args.compact_graphs)
-        output = batch if args.stage == "plan" else lab.read(screen(batch) / "report.json")
+        # Keep cost projections out of the frozen Quick protocol and historical replay.
+        output = (dict(batch, budget=preview_budget(batch)) if args.stage == "plan"
+                  else lab.read(screen(batch) / "report.json"))
     elif args.stage == "report":
         output = report(args.run, args.trial)
     else:
