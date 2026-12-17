@@ -391,8 +391,67 @@ def evaluate(run, plan):
     }
 
 
-def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None, saved_verdict=None):
-    """Recompute the L4 decision. Only the original attest call has the source directory."""
+def _gdn_rank_context(run, manifest_sha256, flag):
+    # Keep the workload identity identical to the one used by the L4 producer.
+    from hub import workload_sha256
+
+    validate_files(run, {"manifest.json": manifest_sha256})
+    manifest = json.loads((run / "manifest.json").read_bytes())
+    validate_files(run, {k: manifest[k] for k in ("plan.json", "result.json", "candidate.patch", "R0.jsonl")})
+    plan = json.loads((run / "plan.json").read_bytes())
+    with (run / "R0.jsonl").open() as source:
+        ref = json.loads(source.readline())
+    tokens = [r["tokens"] for r in ref["requests"]]
+    if ref["round"] != 0 or len(tokens) != plan["batch"]:
+        raise ValueError("GDN 归因需要正式 R0 首轮完整请求")
+    reference = {"l4_round": 0, "requests_per_arm": len(tokens), "prompt_sha256": ref["prompt_sha256"],
+                 "ordered_token_lists_sha256": hashlib.sha256(json.dumps(tokens).encode()).hexdigest()}
+    env = plan["environment"]
+    mapping = env["runtime"]["logical_to_physical"]
+    devices = [mapping[d] for d in plan["devices"].split(",")]
+    if len(devices) != 2 or len(set(devices)) != 2:
+        raise ValueError("GDN 逐卡设备映射无效")
+    if plan.get("combination"):
+        (submission,) = [part["id"] for part in plan["combination"] if part["flag"] == flag]
+    else:
+        submission = plan["verification_of"]
+    identity = {"run_id": run.name, "submission_id": submission, "flag": flag,
+                "manifest_sha256": manifest_sha256, "result_sha256": manifest["result.json"],
+                "patch_sha256": manifest["candidate.patch"], "workload_sha256": workload_sha256(plan),
+                "model_config_sha256": env["model_files"]["config.json"]}
+    return [dict(identity, rank=i, physical_device=device) for i, device in enumerate(devices)], reference
+
+
+def _check_gdn_rank(path, identity, reference, row, numerical_passed):
+    doc = json.loads(path.read_bytes())
+    if any(type(data[k]) is not type(v) or data[k] != v
+           for data, expected in ((doc, identity), (doc["numerical"], reference)) for k, v in expected.items()):
+        raise ValueError("GDN 逐卡原件身份不匹配")
+    summary = {k: row[k] for k in ("shape", "expected", "B0", "B1", "fallback", "duration_us")}
+    if json.dumps(doc["summary"], sort_keys=True) != json.dumps(summary, sort_keys=True):
+        raise ValueError("GDN 逐卡摘要与原件不一致")
+    off, on = doc["B0"]["totals"], doc["B1"]["totals"]
+    counts = (off["expected"], on["expected"], off["hits"], on["hits"], on["fallback"])
+    if (any(type(n) is not int for n in counts)
+            or counts != (row["expected"], row["expected"], row["B0"], row["B1"], row["fallback"])):
+        raise ValueError("GDN 逐卡原件计数不一致")
+    for arm in ("B0", "B1"):
+        fields = {"expected": "expected_layers", "hits": "hits"}
+        if arm == "B1":
+            fields["fallback"] = "fallback"
+        for key, field in fields.items():
+            values = [step[field] for step in doc[arm]["steps"]]
+            if any(type(n) is not int or n < 0 for n in values) or sum(values) != doc[arm]["totals"][key]:
+                raise ValueError("GDN 逐步计数与逐卡总数不一致")
+    numerical = doc["numerical"]
+    counts = [numerical[k] for k in ("formal_mismatches", "B0_vs_R0", "B1_vs_R0", "B1_vs_B0")]
+    if numerical_passed and (numerical["change_numerical_passed"] is not True
+                             or any(type(n) is not int or n != 0 for n in counts)):
+        raise ValueError("GDN 逐卡原件数值检查不通过")
+
+
+def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None, saved_verdict=None, run_dir=None):
+    """Recompute L4. Intake, advancement and export have originals; historical stats may not."""
     if result["mode"] != "live" or result["mismatches"]:
         raise ValueError("未得到有效实机测量")
     if record["manifest_sha256"] != manifest_sha256 or record["flag"] != flag:
@@ -401,7 +460,13 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
         raise ValueError("需要两卡证据")
     hit = True
     files = set()
-    for r in record["ranks"].values():
+    gdn = evidence_dir is not None and flag == "qwen35_gdn_prefill_fused"
+    if gdn:
+        try:
+            identities, reference = _gdn_rank_context(Path(run_dir or evidence_dir), manifest_sha256, flag)
+        except (KeyError, TypeError, OSError) as exc:
+            raise ValueError("缺少 GDN 正式测量清单或设备身份") from exc
+    for rank, r in record["ranks"].items():
         if not isinstance(r.get("file"), str) or not r["file"]:
             raise ValueError("无效逐卡文件名")
         relative = Path(r["file"])
@@ -430,6 +495,11 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
             raise ValueError("无效归因证据")
         if r["B1"]:
             positive(r["duration_us"])
+        if gdn:
+            try:
+                _check_gdn_rank(path, identities[int(rank)], reference, r, record["numerical_passed"])
+            except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                raise ValueError("GDN 逐卡原件缺少必需字段或格式无效") from exc
         hit &= r["B0"] == 0 and r["B1"] == r["expected"] and r["fallback"] == 0
     verdict = result["verdict"] if hit else "not_activated"
     if verdict == "review_signal":

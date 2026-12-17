@@ -1176,7 +1176,7 @@ def learn(run, rule, *, share_note=False, note_kind="insight", task_id="", agent
 
 def _attribution_verdict(run, file, result, record, flag):
     verdict, _ = assess_attribution(
-        result, record, digest(run / "manifest.json"), flag, evidence_dir=file.parent
+        result, record, digest(run / "manifest.json"), flag, evidence_dir=file.parent, run_dir=run
     )
     return verdict
 
