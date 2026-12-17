@@ -846,6 +846,31 @@ class MultiAgentSystem(unittest.TestCase):
         self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
         return [name for name, _, _ in targets], execute, launches, before
 
+    def test_planned_quick_graph_count_matches_confirmation_on_single_batches(self):
+        from tools import quick_batches
+
+        self._confirmation_candidate()
+        folder = self._confirmation_screen(tpot=.9, compact=False)
+        path = folder / "00-0-B1.graph.json"
+        for graph in (GRAPH, dict(GRAPH, cudagraph_capture_sizes=[1, 2, 4, 8, 16]), None):
+            with self.subTest(graph=graph):
+                if graph is None:
+                    path.unlink()
+                else:
+                    path.write_text(json.dumps(graph))
+                with patch.object(quick_submissions, "screen", return_value=folder):
+                    result = quick_batches.run(["gdn"], "0,1")
+                preview = pipeline.confirmation_plan("gdn", [folder], "0,1")
+                row, = result["batches"][0]["rows"]
+                self.assertEqual(row["next"], preview["observations"][0]["next"])
+                self.assertEqual(result["comparable"], int(graph == GRAPH))
+                self.assertGreater(result["card_minutes"], 0)
+                if graph != GRAPH:
+                    self.assertEqual(row["next"], "incomparable_graph")
+                    self.assertIsNone(row["gain"])
+                    self.assertIsNone(result["card_minutes_per_comparable"])
+                    self.assertEqual(preview["planned_starts"], 0)
+
     def test_planned_quick_uses_only_requested_workloads_and_replays_both_batches(self):
         from tools import quick_batches
 

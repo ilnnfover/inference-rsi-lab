@@ -6,6 +6,7 @@ import time
 from contextlib import nullcontext
 
 import lab
+from evidence import matching_graphs
 from tools import quick_graphs, quick_requests, quick_value
 from tools import quick_submissions as quick
 
@@ -155,9 +156,18 @@ def _execute(schedule, devices, fast_start, compact_graphs, started, request):
         if (result["starts"] != batch["engine_starts"]
                 or [row["submission_id"] for row in result["rows"]] != batch["submissions"]):
             raise ValueError("实测启动次数或提交顺序与排批计划不一致")
+        # Ordinary single-patch trials can lack a graph digest. Apply the same
+        # check as confirmation, without changing the archived request evidence.
+        graphs_match = batch["shared_baseline"] or matching_graphs(
+            folder / "R0.graph.json", folder / "00-0-B1.graph.json")
         if request:
             request.verify(index, folder, result, digest)
             result["reused"] = reused
+        if not graphs_match:
+            result["rows"] = [
+                dict(row, next="incomparable_graph", gain=None) if row["next"] == "needs_full_verify" else row
+                for row in result["rows"]
+            ]
         results.append(dict(result, elapsed_to_result_s=time.monotonic() - started))
     comparable = sum(row["next"] == "needs_full_verify" for b in results for row in b["rows"])
     minutes = sum(b["card_minutes"] for b in results)

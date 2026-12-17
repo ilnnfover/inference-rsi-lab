@@ -166,6 +166,7 @@ class BatchPlanner(unittest.TestCase):
             {"starts": 2, "card_minutes": 14, "rows": [{"submission_id": "2-0", "next": "needs_full_verify"}]},
         ]
         with (fixture(rows), patch.object(quick, "screen", side_effect=folders) as screen,
+              patch.object(batches, "matching_graphs", return_value=True),
               patch.object(batches.quick_value, "load_batch", side_effect=reports), redirect_stdout(io.StringIO())):
             result = batches.run(ids(rows), "0,1", fast_start=True, compact_graphs=True)
         self.assertEqual([call.kwargs["shared"] for call in screen.call_args_list], [True, False])
