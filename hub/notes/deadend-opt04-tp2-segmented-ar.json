@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-opt04-tp2-segmented-ar",
+  "kind": "dead_end",
+  "phase": "prefill",
+  "target": "vllm_ascend/ops/fused_moe/fused_moe.py",
+  "task_id": "",
+  "run_id": "",
+  "title": "TP2 分段路由改变专家选择，保留整块路由后预计节省仍不足",
+  "body": "适用范围为 Qwen3.5-35B-A3B、BF16 TP2、无 EP、8192 行长输入混合步。引擎 432430529560，宿主 f18cf803c5f6，双卡 Ascend 910B2 HCCS，物理 5/6，torch_npu 2.13.0.rc1，matmul HF32 关闭。仅做双进程算子微基准，用真实分片权重和确定性合成激活。未启动完整引擎，未测服务收益，未提交候选。\n\n避免直接切分 FP32 gate。对层 3 的 o_proj 输入用 CPU torch.randn 生成每卡 8192×2048，种子 111+rank，乘 0.125 后转 BF16。残差用种子 101、系数 0.4。执行整块输出投影、TP SUM 与 AddRmsNormBias，再把相同输入的 FP32 gate 从 8192 行改为 6144+2048 或 4096+4096。两次独立进程组及两个 rank 均在从零计数第 3542 行将 Top8 末位专家 114 换为 0。整块重算逐位一致。另测 2048+6144 行的 BF16 输出投影，层 0、3 的两卡共 2992 个元素与整块不同。不要把分段路由当作等价替换，此反例不代表已观察到服务 token 漂移。\n\n保留完整 MoE 输出及整块 FP32 路由后，两种局部方案通过本次逐位对照。每种方案采用同卡整块串行、分段串行和异步分段归约，各 12 轮、每窗 4 次，取较慢 rank 的配对净省中位数。对半切注意力输出投影与归约，MoE 后按 4608+2304+1280 行归约并分段执行下一层归一化与 QKVZ 或 QKV，BA 仍整块。按 30/10/29/10 个边界加权，实时与预排队窗口分别估算净省 19.81 和 19.58 ms/满段。输出投影也整块的对照方案为 16.51 和 16.78 ms/满段。\n\n原 16K 输入、256 输出、并发 8 的历史 B0 只用于估算门槛。固定 192 条时平均整请求耗时降幅超过 3% 需每满段净省超过 23.74 ms，窗口再补一波的保守门槛约 26.77 ms。现有方案停止在微基准。若能保证路由和所有投影逐位一致，并给出足够新增收益依据，可重新评估。结论仅限上述切法和形状。",
+  "tags": [
+    "8192",
+    "hccl",
+    "microbenchmark",
+    "opt04",
+    "routing",
+    "segmented-allreduce",
+    "tp2"
+  ],
+  "evidence_refs": [
+    "runs/.rounds/opt04/REPORT.md#853c4a3cbb7e7a1214a3998936716514a556c695718842b97119fd81a9f69e18",
+    "runs/.rounds/opt04/verify.py#5a3c51fabad2d16a0c40d7055e703c058ec51a700b8ee857c34dcae25cc6037c",
+    "runs/.rounds/opt04/stats.py#9e9a5095e19263e5a561e71113f96c8c8acfab8b04efca05610311eef055d3e2",
+    "runs/.rounds/opt04/check-ufhona_o/manifest.json#6d351bc015fa425a936eb1d86f4bc20331b55fc188000307bba05cae3b9d4983",
+    "runs/.rounds/opt04/bench-ddwrnhj_/manifest.json#4d287c2160be4c06e68e7306711033e4bd20cb4deeb10f2851befea56c67d182",
+    "runs/.rounds/opt04/half-21rr7k_t/manifest.json#faef17a23cf2e9183e2a13a92f7509245a8c846ccc651a4130c67f267118ad04",
+    "runs/.rounds/opt04/bench-final.json#d9de7524942adc35be087f94f764b4821221a408923b81fea6cddbf3532107e4",
+    "runs/.rounds/opt04/half-final.json#549197ed2c6d466fd16817ef8dfcfac55890c28250b3cf1c378daf32e286fac5",
+    "runs/.rounds/opt03-scout/new-long/ars-formal/exposure.json#413a52c8a4b141774ab0e61111b81d6114869268eaabaa8c6c2821e013dd361f"
+  ],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-7ccc789768-8frnf",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-17T03:24:20.090324+00:00"
+}
