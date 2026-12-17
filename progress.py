@@ -121,7 +121,24 @@ def _review_parent(run, plan):
     return node.sanitize_id(parent, "父工作区") if parent is not None else None
 
 
-def _next(run, locks_dir, verifications):
+def _retry_status(run, plan, cfg):
+    """Check the current submission, not just the old local run's progress."""
+    sub, _ = hub.load_submission(plan["verification_of"])
+    if (plan.get("submission_patch_sha256", sub["patch_sha256"]) != sub["patch_sha256"]
+            or plan.get("task_id", sub["task_id"]) != sub["task_id"]):
+        raise ValueError("中断实验与当前提交不匹配")
+    task = hub.get_task(sub["task_id"])
+    hub.check_baseline(task)
+    verifier = node.identity(cfg, agent=(plan.get("node") or {}).get("agent_id"))
+    status = hub.verification_status(sub, task, verifier, runs_dir=run.parent)
+    if status["eligible"]:
+        hub.assert_workload_matches(task, plan, context="中断复验", formal=True)
+        if hub.scenario(plan) != hub.scenario(sub["workload"]):
+            raise ValueError("中断复验与提交场景不一致")
+    return status
+
+
+def _next(run, locks_dir, verifications, cfg):
     plan = _read(run / "plan.json")
     change = _read(run / "change.json")
     diagnosis = _read(run / "diagnosis.json")
@@ -135,6 +152,12 @@ def _next(run, locks_dir, verifications):
             "run": run.name, "stage": stage, "reason": reason, "needs_npu": npu,
             "command": shlex.join(["python", "lab.py", *prefix, *args]) if args else None,
         }
+
+    def current_stage(status):
+        stage = status["stage"]
+        item = step(stage, f"当前提交阶段为 {stage}，不再按旧计划重试，请查看 board")
+        item.update(failures=status["failures"], token_alerts=status["token_alerts"])
+        return item
 
     if plan.get("mode") == "replay":
         return step("done", "离线回放结束")
@@ -160,6 +183,12 @@ def _next(run, locks_dir, verifications):
             if (record["attribution_verdict"] != attribution["verdict"]
                     or record["attribution_sha256"] != digest(run / "attribution.json")):
                 return step("inspect", "本机与共享归因不一致")
+        if plan.get("verification_of") and plan.get("submission_patch_sha256") and record:
+            if parent != (cfg or {}).get("local_parent"):
+                return step("inspect", "请在原父工作区核对复验状态", ["next", run.name])
+            status = _retry_status(run, plan, cfg)
+            if status["stage"] not in ("attest", "attest_self"):
+                return current_stage(status)
         if attribution or record.get("attribution_verdict"):
             decision = attribution.get("verdict") or record["attribution_verdict"]
             draft = ["learn", run.name, "--draft"] if decision in ("not_activated", "correctness_failed") else None
@@ -182,6 +211,21 @@ def _next(run, locks_dir, verifications):
     holder = _device_owner(plan, locks_dir)
     if holder.get("run") == run.name:
         return step("running", "本轮正在占用设备，等待当前进程结束")
+    if plan.get("verification_of"):
+        if parent != (cfg or {}).get("local_parent"):
+            return step("inspect", "请在原父工作区核对复验状态", ["next", run.name])
+        status = _retry_status(run, plan, cfg)
+        if not status["eligible"]:
+            return current_stage(status)
+    if plan.get("combination"):
+        if parent != (cfg or {}).get("local_parent"):
+            return step("inspect", "请在原父工作区复核组合", ["next", run.name])
+        for part in plan["combination"]:
+            sub, task, _, _ = hub.promotion_evidence(part["id"], hub.HUB, runs_dir=run.parent,
+                                                      allow_self=len(plan["combination"]) == 1)
+            if (task.get("promoted_submission") != part["id"] or sub["patch_sha256"] != part["patch_sha256"]
+                    or sub["flag"] != part["flag"]):
+                return step("inspect", "组合中的晋升版本或开关已变化，请核对后重新规划")
     if measurement_started(run):
         return step("interrupted", "计时已开始但缺少完整结案记录，保留现场并使用新编号",
                     _retry_command(run, plan), True)
@@ -239,7 +283,7 @@ def _next(run, locks_dir, verifications):
     return step("screen", "先做 Quick。若任务要求整请求收益，预筛前指定 --min-e2e-gain", command, True)
 
 
-def next_runs(root, name, locks_dir, records):
+def next_runs(root, name, locks_dir, records, *, cfg=None):
     paths = [root / node.sanitize_id(name, "run")] if name else sorted(root.glob("*"))
     verifications = {(v.get("submission_id"), v["run_id"]): v for v in records if v.get("run_id")}
     rows = []
@@ -249,7 +293,7 @@ def next_runs(root, name, locks_dir, records):
         if not any((run / f).is_file() for f in ("plan.json", "ask-msagent.md", "failures.jsonl")):
             continue
         try:
-            item = _next(run, locks_dir, verifications)
+            item = _next(run, locks_dir, verifications, cfg)
             if item["stage"] in ("retry", "interrupted", "inspect"):
                 category = _last_error(run).get("category")
                 if category:

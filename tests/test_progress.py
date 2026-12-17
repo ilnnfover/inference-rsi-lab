@@ -80,11 +80,16 @@ class LocalProgress(unittest.TestCase):
         save(self.run / "arms.json", {})
         plan = dict(self.plan, verification_of="sub", blocks=6, rounds=9, node={"agent_id": "v"})
         hub._write_atomic(self.run / "plan.json", plan)
-        self.assertEqual(self.status()["command"], "python lab.py verify-submission sub --run d1-retry "
-                         "--devices 2,3 --blocks 6 --rounds 9 --agent v")
+        missing = self.status()
+        self.assertEqual((missing["stage"], missing["command"], missing["needs_npu"]), ("inspect", None, False))
+        with patch.object(lab.progress, "_retry_status", return_value={"eligible": True}):
+            self.assertEqual(self.status()["command"], "python lab.py verify-submission sub --run d1-retry "
+                             "--devices 2,3 --blocks 6 --rounds 9 --agent v")
         (self.runs / "d1-retry").mkdir()
         hub._write_atomic(self.run / "plan.json", dict(self.plan, combination=[{"id": "a"}, {"id": "b"}]))
-        self.assertEqual(self.status()["command"], "python lab.py combine a b --run d1-retry2 --devices 2,3")
+        self.assertEqual(self.status()["stage"], "inspect")
+        self.assertEqual(lab.progress._retry_command(self.run, lab.read(self.run / "plan.json")),
+                         ["combine", "a", "b", "--run", "d1-retry2", "--devices", "2,3"])
 
     def test_screen_does_not_request_premature_attribution(self):
         hub._write_atomic(self.run / "plan.json", dict(self.plan, blocks=1))
