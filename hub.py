@@ -1106,10 +1106,28 @@ def validate_submission_change(change):
         raise ValueError("提交前需完整记录 change 和 test")
 
 
+def quick_e2e_floor(value):
+    if type(value) not in (int, float) or not 0 <= value < 1:
+        raise ValueError("Quick 整请求降幅门槛必须在 [0, 1) 内，如 0.03")
+    return value
+
+
 def _validate_quick_screening(quick, workload, files, patch_sha):
     """Verify the portable summary against the submitted workload and candidate files."""
     if not isinstance(quick, dict):
         raise ValueError("Quick 预筛摘要格式错误")
+    if "mean_e2e" in quick:
+        latency = quick["mean_e2e"]
+        if not isinstance(latency, dict) or any(
+            type(latency.get(k)) not in (int, float) or not math.isfinite(latency[k])
+            for k in ("r0_s", "b1_s", "gain")
+        ):
+            raise ValueError("Quick 整请求耗时摘要缺失或无效")
+        if (min(latency["r0_s"], latency["b1_s"]) <= 0
+                or latency["gain"] != 1 - latency["b1_s"] / latency["r0_s"]):
+            raise ValueError("Quick 整请求耗时与降幅不一致")
+        if "min_gain" in latency and latency["gain"] <= quick_e2e_floor(latency["min_gain"]) + 1e-12:
+            raise ValueError("Quick 整请求降幅未超过预设门槛")
     binding = {name: files.get(name) for name in CANDIDATE_FILES}
     binding["patch_sha256"] = patch_sha
     if (not all(binding.values()) or quick.get("candidate_sha256") != canonical_sha256(binding)):
@@ -1221,7 +1239,7 @@ def publish_submission(
             if not (run / req).is_file():
                 raise ValueError(
                     f"提交补丁必须绑定完整实验结果（缺少 {run / req}）；"
-                    "请先完成 `python lab.py verify`，或仅在模式 C 纯代码交接时显式加 `--pre-verify`"
+                    "轻量流程请用 pipeline screen 预筛，达标后为 submit 加 --from-quick，跳过开发 ABBA"
                 )
         if validate_run_fn is None:
             raise ValueError("内部错误：缺少 validate_run_fn 以核验实验证据完整性")

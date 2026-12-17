@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-opt03-single-stream-moe-c8",
+  "kind": "dead_end",
+  "phase": "both",
+  "target": "vllm_ascend/ops/fused_moe/fused_moe.py",
+  "task_id": "opt03-moe-single-stream",
+  "run_id": "opt03b",
+  "title": "单流 MoE 缩短首 token，4K 并发 8 完整请求仅快 2.42%，未过线",
+  "body": "适用范围为 Qwen3.5-35B-A3B、BF16、TP2、无 EP、双卡 910B2，基线 432430529560。opt03b 在物理 0/7 上完成全部实测。实例更换后复算原始 SSE 和证据摘要，未拼接不同机器的计时。\n\n默认关闭的 qwen35_moe_single_stream 仅对大于 512 行、未捕图的常规单流路径缩减事件和主机调度。真实权重双卡 13 个形状的分支及归约后输出逐位一致。新增 40 个单测和 5 个单卡用例通过。原有 13 项测试替身缺少配置的失败在干净基线上同样出现，外部补齐测试配置后两组均通过。Quick 四组共 630 对请求均输出一致。只生成一个 token 时，单请求输入 4115 和 1024 的整请求均值分别降低 18.38% 和 13.92%。32×1024 的第 10、15 轮有长尾，保留全部请求后均值增加 6.92%，8×4096 仅降低 0.46%。长尾原因未定。\n\n四次独立起服 B0 B1 B1 B0，同一补丁分别关闭和开启，图档 1/2/4/8/16，关闭前缀缓存。四臂均跳过自动绑核，隔离服务进程未找到 npu-smi，外层设备检查通过。各窗并发 8，预热 60 秒，正式发起 300 秒后排空，保留 EOS。按每臂全部请求的算术均值计算 1−B1/B0，再取两对中位数。4115 输入共 1344 条，时延两对降低 2.282%、2.562%，汇总 2.422%，TTFT 降 6.251%，TPOT 降 1.502%，吞吐增 2.475%。16407 输入共 768 条，时延降低 0.222%、0.193%，汇总 0.207%，TTFT 增 2.572%，TPOT 降 1.199%，吞吐增 0.206%。计时请求全部成功且均为 256 输出，16 条固定贪心对照四臂 token 一致。连续窗口同一输入在不同批次可产生不同文本，未做五数据集质量验收。\n\n4K 预注册主场景整请求降幅未严格超过 3%，不提交候选，不进入独立正式复验或晋升。复盘时应先检查真实并发下成组补位、满批及短尾的比例。服务图上限 16 低于当前 512 行门槛，小尾段的触发和收益仍是待验证假设。收尾时未在后续节点启动任何小行数或新方向试验。",
+  "tags": [
+    "abba",
+    "c8",
+    "opt03",
+    "qwen35_moe_single_stream",
+    "service",
+    "single-stream-moe-dispatch"
+  ],
+  "evidence_refs": [
+    "runs/opt03b/plan.json#b48a84e94369b5809b2270c90f985f951156164af190338e07cad7761164dac0",
+    "runs/opt03b/review.json#77fc2009bb9cbea56b91bda0c538c0df2f7c57f65d4386ff77c7554462a3745f",
+    "runs/opt03b/diagnosis.json#9e284ae29f4739d0bad0c5fad66cc60c59a1429b45d19ecceb9b33df5bc797ef",
+    "runs/.rounds/opt03b/protocol.md#35c60e4fcd58f97c57beaddf780f65cfd85e1a8304de040d4f1376feb3570882",
+    "runs/.rounds/opt03b/tests-receipt.json#c42c72a040b8e274987d1c0cabf4639df7b8483492d0f00be84074768ea382d3",
+    "runs/.rounds/opt03b/pilot.json#a7b0458111237623d416881a7008daad543aeb398b2cdb0e7f14409a62b94c0f",
+    "runs/.pipeline/trial-f9d3054y/manifest.json#6daa70e50ad9b14b5ca868e570f35d04b42ab5787145f28700bc6a17dfb92752",
+    "runs/.pipeline/trial-f9d3054y/candidate-0/candidate.patch#b0ca548fecede19537dbf5e42a9d0977ecea20cdb113a5c29ffbeb7b3a6f14b4",
+    "runs/.rounds/opt03-scout/contract/ab03b/plan.json#e0623d3b8d0e937dc6ca84884517fcf63f266bd1e9a346b12950c96e74def51e",
+    "runs/.rounds/opt03-scout/contract/ab03b/paired.json#0ec08dad314ce8b877064122f08724ebe2790cc9e6f33a58e6e2d64a310f6e56",
+    "runs/.rounds/opt03-scout/contract/ab03b/length-diagnostic.json#8fd1f256ba0f39676f1e21e892e135591d97000e067a2dacb7622c3ee4a3b2ee",
+    "runs/.rounds/opt03-scout/contract/ab03b/cross-check.json#9aae095d66063bd91b42e594e0913e8204f2c9a8883a8eb011469bcb477c6df8",
+    "runs/.rounds/opt03-scout/contract/ab03b/00-B0/files.json#829cc768000130012b49f8f5354329043711d3ebb0bfbee0e1a3f19159e8148b",
+    "runs/.rounds/opt03-scout/contract/ab03b/01-B1/files.json#eb9d781800852292f04afadd33e4dc7d645b4a5af3f50cdc077273d224a51a54",
+    "runs/.rounds/opt03-scout/contract/ab03b/02-B1/files.json#0505a14c5f0f950f6611332b1b490b0cde3cb71903f0ece5b4f2a3607c66c5bd",
+    "runs/.rounds/opt03-scout/contract/ab03b/03-B0/files.json#77ec6a495926074243d71493d09348835501bc4e5864e55dda04ba389650c756"
+  ],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-7ccc789768-8frnf",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-17T02:31:50.213977+00:00"
+}

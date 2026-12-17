@@ -221,7 +221,30 @@
     "mismatches_count": 0,
     "requests": 18
   },
-  "independent_verifications": [],
+  "independent_verifications": [
+    {
+      "verify_id": "v-opt02-d1-formal",
+      "verifier": "coder-user-hust-lss-auto-88767b8df-nljjg/opt02-verifier",
+      "verifier_identity": "openai/gpt-6@codex",
+      "independent": true,
+      "hardware_tag": "Ascend910B2",
+      "verified_at": "2026-12-16T18:26:34.684926+00:00",
+      "verdict": "review_signal",
+      "primary": "tpot_s",
+      "primary_gain": 0.05617153995640023,
+      "gains": {
+        "output_tokens_per_s": 0.051425339602825915,
+        "ttft_s": 0.009967173641111993,
+        "tpot_s": 0.05617153995640023
+      },
+      "baseline_check_verdict": "within_noise",
+      "sign_test_p": 0.25,
+      "mismatches_count": 0,
+      "attribution_verdict": "verified_faster",
+      "manifest_sha256": "d82a7095a799a356ec409d43a422ce314a9abfa90ff784c711a59207ac0b163a",
+      "binding_sha256": "be319477107291b7c773faaef8a2e4c0141758086e3d5aef4a012f4d4f08da10"
+    }
+  ],
   "code_reviews": [],
   "takeaways": "Quick 共 369 个配对请求，47232 个输出 token 全相同。单请求耗时降幅 3.255%，TPOT 降幅 3.990%。8 路完整请求耗时增加 0.582%，TPOT 增加 0.617%。32 路完整请求耗时增加 0.135%，TPOT 增加 0.092%。8 路九轮均略慢，保留此观察。开发端无插桩，一组 ABBA，每个进程 9 轮，18 对请求共 2304 个输出 token 一致。00-0-B0 对 00-0-B1 的完整请求耗时降幅 4.462%，TPOT 降幅 5.681%，00-1-B0 对 00-1-B1 的完整请求耗时降幅 5.958%，TPOT 降幅 7.066%。两对的降幅取中位数，完整请求耗时降幅 5.210%，TPOT 降幅 6.374%，对应实测波动带为 4.573% 和 5.442%。合并 18 个样本展示 B0 到 B1 的中位数，完整请求耗时 2060.774 → 1956.520 ms，TPOT 13.319 → 12.514 ms。均用逐轮同输入比值先求臂对中位数，不按两个总体中位数相除。TTFT 增加 1.018%，输出速率变化 5.502%。开发证据清单 af91b19251fa7ac1f73fbd3c82e7617afab14c79b46ca1964ed634bd6409ec4a。 开发采集及校准使用实验仓 65595fe549b4，校验完成后同步至 318cbe1e755c 提交。",
   "limitations": "仅覆盖 Qwen3.5-35B-A3B，910B2 两卡，BF16 非 EP，D1 进程内单请求 1024→128，固定 token IDs、忽略 EOS。完整请求耗时从提交到收完输出，含首 token，排除模型加载和 HTTP 传输。两类校准均保留全部 9 轮，绝对差异的 P95 与 1% 取最大值。8 路和 32 路 只做回退轻筛，无并发提速结论。多路连续窗口只能在单行时受益，不能推算五数据集、4K/16K 服务或 MOD 结果。正式复验须由独立验证者完成两组 ABBA 并逐卡核实实际命中。",
@@ -260,5 +283,6 @@
   },
   "acceptance_passed": null,
   "report_binding_sha256": "ea13d28a9c2cb797f25d46691f13967ca48acb80fcf96deca20204389886fff4",
-  "live_binding_sha256": "8f9a363c6f78c0435eb4b90b87b18720e9c4bc8af53ad28975040c2af95aa434"
+  "live_binding_sha256": "ecca4dc4ee74458a90631fd5eb714ec4f8f5a6ec727978b7e945174424fe4568",
+  "refreshed_at": "2026-12-16T18:43:54.554685+00:00"
 }
