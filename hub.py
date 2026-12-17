@@ -1134,6 +1134,10 @@ def _validate_quick_screening(quick, workload, files, patch_sha):
         raise ValueError("提交内容与 Quick 预筛不一致")
     trial = node.sanitize_id(quick.get("trial"), "trial")
     gain = quick.get("gain_vs_R0")
+    if "overlap_model_info" in quick and (
+        quick["overlap_model_info"] is not True or quick.get("fast_start") is not True
+    ):
+        raise ValueError("并行检查模型描述需要快速预筛")
     if (not trial.startswith("trial-") or not re.fullmatch(r"[0-9a-f]{64}", str(quick.get("manifest_sha256")))
             or quick.get("primary") != workload["primary"] or quick.get("noise_floor") != workload["noise_floor"]
             or type(gain) not in (int, float) or not math.isfinite(gain) or gain <= workload["noise_floor"] + 1e-12
