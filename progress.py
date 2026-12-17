@@ -135,7 +135,7 @@ def _retry_status(run, plan, cfg):
     task = hub.get_task(sub["task_id"])
     hub.check_baseline(task)
     verifier = node.identity(cfg, agent=(plan.get("node") or {}).get("agent_id"))
-    status = hub.verification_status(sub, task, verifier, runs_dir=run.parent)
+    status = hub.verification_status(sub, task, verifier, runs_dir=run.parent, formal_workload=plan)
     if status["eligible"]:
         hub.assert_workload_matches(task, plan, context="中断复验", formal=True)
         if hub.scenario(plan) != hub.scenario(sub["workload"]):
@@ -222,6 +222,10 @@ def _next(run, locks_dir, verifications, cfg):
         status = _retry_status(run, plan, cfg)
         if not status["eligible"]:
             return current_stage(status)
+        previous = plan.get("confirmation_decision") or {}
+        if (previous.get("recommendation") == "defer"
+                or hub.confirmation_budget(status, plan)["recommendation"] == "defer"):
+            return step("defer", "历史信号不足，先检查预筛或安排抽检，不能自动重试", ["board"])
     if plan.get("combination"):
         if parent != (cfg or {}).get("local_parent"):
             return step("inspect", "请在原父工作区复核组合", ["next", run.name])

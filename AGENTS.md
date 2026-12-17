@@ -61,7 +61,7 @@ python lab.py workspace create <ws_id>
    - **默认用 Quick 直接交接**。用 `python lab.py pipeline screen <run_id>`，只需 R0 和 B1 两次启动。若原场景要求平均整请求耗时降幅严格超过 3%，在预筛前加 `--min-e2e-gain 0.03`。服务窗口另按任务验收。仅当最近一次预筛建议为 `verify` 且达到任务约定的收益条件时，执行 `python lab.py submit <run_id> --task <task_id> --from-quick`。这里的 `verify` 表示交给独立验证者。无需再运行开发 `verify` 或重复预筛。弱信号先停，输出分歧先排查。
    - 仅在任务明确要求开发计时或确需抽检时做开发 ABBA。弱信号或权衡抽检用 `pipeline verify <run_id> --audit`。已开始开发计时的实验，完成后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result`、校验 `arms.json` 与逐臂 JSONL，并用 `binding_sha256` 强绑定补丁、环境、证据摘要链与实测结果。
    - 仅当开发机无空闲 NPU 做纯代码交接时，可显式使用 `python lab.py submit <run_id> --task <task_id> --pre-verify`（标记 `submission_kind: pre_verify_patch`，不附带 `dev_result`）。
-2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，优先验证有明确初筛信号的候选。`paused` 表示相同条件连续两次收益在噪声内，先排查波动再决定是否手动复测。`inspect` 需先检查证据或复验冲突。`inspect_tokens` 时按 README 的区域预筛流程核对首差，不直接重跑正式实验。仅连续噪声或有效票数冲突允许说明条件变化后用新 `--run` 和 `--recheck-reason` 手动复测。独立复验命令如下。
+2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，先用 `python lab.py pipeline confirm <submission_id> --preview` 核对本次启动预算。纯代码交接可先预筛，已有正向 Quick 交接无需重复采集。`submission_actions` 中 `defer` 表示暂缓，先复查噪声或顺序影响，需要时带可比的 `--quick-batch` 或用 `--audit` 抽检。两者均不能覆盖 `blocked`。`paused` 表示相同条件连续两次收益在噪声内，先排查波动再决定是否手动复测。`inspect` 需先检查证据或复验冲突。`inspect_tokens` 时按 README 的区域预筛流程核对首差，不直接重跑正式实验。仅连续噪声或有效票数冲突允许说明条件变化后用新 `--run` 和 `--recheck-reason` 手动复测。独立复验命令如下。
    ```bash
    python lab.py verify-submission <submission_id> --devices 0,1
    ```

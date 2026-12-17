@@ -16,7 +16,7 @@ from pathlib import Path
 import catalog
 import node
 from evidence import (
-    MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, assess_attribution, confirmation_signal, digest, positive, save, validate_files,
+    MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, assess_attribution, confirmation_signal, digest, positive, save, schedule, validate_files,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -1810,7 +1810,7 @@ def _counterexamples(sub, base):
     return failures
 
 
-def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None):
+def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, formal_workload=None):
     """One evidence gate for ranking, promotion, planning and attribution of credit."""
     assert_workload_matches(task, sub["workload"], context="提交")
     if sub["base_commit"] != task["baseline_commit"] or sub["host_commit"] != task["host_commit"]:
@@ -1838,6 +1838,11 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None):
     independent = [v for v in samples if v["independent"]]
     gains = [v["gains"][primary] for v in independent]
     voting = independent or samples
+    # Only the scheduling hint is protocol-specific. Keep the full vote and all vetoes.
+    target = formal_workload if formal_workload is not None else confirmation(sub["workload"], task.get("confirmation"))
+    target_sha = workload_sha256(target)
+    latest = max((v for v in independent if v.get("workload_sha256") == target_sha),
+                 key=lambda v: (v["verified_at"], v["verify_id"]), default=None)
     signals = [v for v in voting if confirmation_signal(v, v["workload"]["blocks"])]
     hits = [v for v in signals if v.get("attribution_verdict") == "verified_faster"]
     level = None
@@ -1859,9 +1864,15 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None):
     return {
         "stage": stage,
         "failures": failures,
+        "screening": _screening(sub),
         "signals": [v for v in signals if v["independent"] or allow_self],
         "verification_level": level,
         "confirmed": hits if independent or allow_self else [],
+        "latest_independent": {
+            "verify_id": latest["verify_id"], "verdict": latest["verdict"], "primary": primary,
+            "gain": latest["gains"][primary], "noise": (latest.get("noise") or {}).get(primary),
+            "workload_sha256": latest["workload_sha256"],
+        } if latest else None,
         "gains": gains,
     }
 
@@ -2496,8 +2507,7 @@ def _assessment(sub, records, task, base):
     try:
         # Pending candidates already influence the queue, even before a first verification.
         checked, _ = load_submission(sub["submission_id"], base)
-        result = evaluate_submission(checked, records, task, hub_root=base)
-        return dict(result, screening=_screening(checked))
+        return evaluate_submission(checked, records, task, hub_root=base)
     except (ValueError, KeyError, TypeError, OSError, OverflowError):
         return {"stage": "inspect", "gains": [], "signals": [], "confirmed": [], "screening": None,
                 "failures": ["invalid_evidence"]}
@@ -3054,15 +3064,48 @@ def _verification_decision(sub, task, assessment, latest, leased, alerts, verifi
     eligible = stage in ("verify", "retest") or (
         independent and stage in ("attest_self", "promote_self", "self_verified"))
     return {"stage": stage, "independent": independent, "eligible": eligible and not assessment["failures"],
-            "failures": assessment["failures"], "token_alerts": alerts}
+            "failures": assessment["failures"], "token_alerts": alerts,
+            "screening": assessment["screening"],
+            "latest_independent": assessment.get("latest_independent")}
+
+
+def confirmation_budget(status, workload, observations=(), *, audit=False):
+    """Decide whether to spend a full run. This never changes the eligibility or the measured verdict."""
+    stage = status["stage"]
+    screen = status["screening"]
+    latest = status["latest_independent"]
+    blockers = [] if status["eligible"] else [stage]
+    blockers.extend(r["next"] for r in observations if r["next"] != "needs_full_verify")
+    reason = None
+    # Any comparable positive Quick retains the candidate. Never average across launches.
+    if blockers:
+        action = "blocked"
+    else:
+        if observations:
+            if all(r["gain"] <= min(r["noise_floor"], workload["noise_floor"]) + 1e-12 for r in observations):
+                reason = "quick_within_floor"
+        elif (stage == "retest" and latest and latest["verdict"] == "within_noise"
+              and latest["workload_sha256"] == workload_sha256(workload)):
+            reason = "independent_within_noise"
+        elif stage == "verify" and screen and screen["verdict"] in ("within_noise", "needs_retest"):
+            reason = "development_" + screen["verdict"]
+        action = "defer" if reason else "confirm"
+    starts = len(schedule(workload["blocks"]))
+    admitted = action == "confirm" or (audit and action == "defer")
+    return {
+        "recommendation": action, "defer_reason": reason, "blocked_by": blockers,
+        "audit": audit, "formal_starts": starts, "planned_starts": starts if admitted else 0,
+        "quick_suggested": action == "confirm" and stage == "verify" and not screen and not observations,
+    }
 
 
 def verification_status(sub, task, verifier, *, runs_dir, hub_root=None, lease_id=None, parallel=False,
-                        assessment=None):
+                        assessment=None, formal_workload=None):
     base = Path(hub_root or HUB)
     sid = sub["submission_id"]
     if assessment is None:
-        assessment = evaluate_submission(sub, list_verifications(sid, hub_root=base), task, hub_root=base)
+        assessment = evaluate_submission(sub, list_verifications(sid, hub_root=base), task, hub_root=base,
+                                         formal_workload=formal_workload)
     latest = latest_submissions(list_submissions(task["task_id"], base))
     current = active_verifications(base).get(sid)
     if lease_id and (not current or current.get("lease_id") != lease_id or current["owner"] != verifier):
@@ -3117,10 +3160,16 @@ def board(hub_root=None, *, runs_dir=None):
             priority = "high" if screening["verdict"] == "review_signal" else "low"
         if stage in ("retest", "paused"):
             priority = "low"
+        if "invalid_evidence" in status["failures"]:
+            budget = {"recommendation": "blocked", "planned_starts": 0, "formal_starts": None}
+        else:
+            workload = confirmation(s["workload"], task.get("confirmation"))
+            budget = confirmation_budget(status, workload)
         actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage,
                         "screening": screening, "priority": priority, "failures": status["failures"],
-                        "token_alerts": status["token_alerts"]})
-        if status["eligible"] and stage != "retest":
+                        "token_alerts": status["token_alerts"], "latest_independent": status["latest_independent"],
+                        **budget})
+        if budget["recommendation"] == "confirm" and stage != "retest":
             pending_independent.append(
                 {
                     "submission_id": sid,
@@ -3134,6 +3183,7 @@ def board(hub_root=None, *, runs_dir=None):
                     "screening": screening,
                     "phase": s["phase"],
                     "dev_verdict": screening["verdict"] if screening else "pre_verify",
+                    **budget,
                 }
             )
 
@@ -3208,6 +3258,12 @@ def board(hub_root=None, *, runs_dir=None):
             "submissions": len(subs),
             "verifications": len(verifs),
             "pending_independent_verification": len(pending_independent),
+            "pending_formal_starts": sum(r["planned_starts"] for r in pending_independent),
+            "deferred_formal_starts": sum(r["formal_starts"] for r in actions
+                                          if r["recommendation"] == "defer" and r["stage"] != "retest"),
+            "retest_planned_starts": sum(r["planned_starts"] for r in actions if r["stage"] == "retest"),
+            "retest_deferred_starts": sum(r["formal_starts"] for r in actions
+                                          if r["recommendation"] == "defer" and r["stage"] == "retest"),
             "notes": len(notes),
         },
         "claim_conflicts": conflicts,
@@ -3294,7 +3350,8 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
             }
         )
     for stage, action, detail in (
-        ("verify", "verify-submission", "可独立复验或同身份自复验，先检查初筛噪声"),
+        ("verify", "pipeline confirm --preview", "先核对正式启动预算，纯代码交接建议补 Quick，已有正向证据无需重复预筛"),
+        ("defer", "pipeline confirm --preview", "暂缓正式复验，先检查噪声或顺序影响，可补可比 Quick 或显式抽检"),
         ("attest_self", "attest", "自复验信号达标，在原节点补充双卡归因"),
         ("self_verified", "verify-submission", "已有自验晋升，仅其他身份可补充独立结果"),
         ("promote_self", "task promote --allow-self", "可显式自晋升，仅计自复验，仍可独立复验"),
@@ -3307,7 +3364,8 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
         ("paused", "inspect", "相同条件连续两次收益落在噪声内，暂停推荐复验。条件变化后可手动复测"),
     ):
         ids = [a["submission_id"] for a in overview["submission_actions"]
-               if a["stage"] == stage and (a["task_id"] in task_ids or a["submission_id"] in sub_ids)]
+               if ("defer" if a["recommendation"] == "defer" else a["stage"]) == stage
+               and (a["task_id"] in task_ids or a["submission_id"] in sub_ids)]
         if ids:
             screening = {a["submission_id"]: a["screening"] for a in overview["submission_actions"]
                          if a["submission_id"] in ids and a["screening"]}

@@ -82,9 +82,15 @@ class LocalProgress(unittest.TestCase):
         hub._write_atomic(self.run / "plan.json", plan)
         missing = self.status()
         self.assertEqual((missing["stage"], missing["command"], missing["needs_npu"]), ("inspect", None, False))
-        with patch.object(lab.progress, "_retry_status", return_value={"eligible": True}):
+        status = {"eligible": True, "stage": "verify", "screening": None, "latest_independent": None}
+        with patch.object(lab.progress, "_retry_status", return_value=status):
             self.assertEqual(self.status()["command"], "python lab.py verify-submission sub --run d1-retry "
                              "--devices 2,3 --blocks 6 --rounds 9 --agent v")
+            # A one-off Quick audit must not silently become an unscreened, automatic retry.
+            decision = {"recommendation": "defer", "audit": True, "defer_reason": "quick_within_floor"}
+            hub._write_atomic(self.run / "plan.json", dict(plan, confirmation_decision=decision))
+            retry = self.status()
+            self.assertEqual((retry["stage"], retry["needs_npu"]), ("defer", False))
         (self.runs / "d1-retry").mkdir()
         hub._write_atomic(self.run / "plan.json", dict(self.plan, combination=[{"id": "a"}, {"id": "b"}]))
         self.assertEqual(self.status()["stage"], "inspect")

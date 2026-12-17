@@ -82,6 +82,18 @@ class QuickHistory(unittest.TestCase):
         with self.assertRaises(ValueError):
             quick_history.summarize([row, row])
 
+    def test_bound_inline_documents_are_recomputed_for_current_submissions(self):
+        docs = {name: {"text": name} for name in lab.hub.SUBMISSION_DOCUMENTS}
+        for name, doc in docs.items():
+            lab.save(self.run_dir / f"{name}.json", doc)
+        bound = lab.hub.collect_evidence_digests(self.run_dir)
+        bound["inline_sha256"] = lab.hub.canonical_sha256(docs)
+        self.sub["evidence_digests"] = bound
+        self.assertAlmostEqual(self.read()["proxy_gain"], .2)
+        bound["inline_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "摘要"):
+            self.read()
+
     def test_reject_changed_timing_or_wrong_submission(self):
         path = self.run_dir / "R0.timing.json"
         path.write_text(path.read_text() + " ")

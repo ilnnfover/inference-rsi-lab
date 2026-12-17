@@ -273,7 +273,7 @@ python lab.py submit d01 --task "$task_id" --from-quick
 
 | 阶段 | 运行内容 | 如何使用结果 |
 |---|---|---|
-| `plan` | 只读预览形状、选择原因、容量限制和 Quick 启动数 | 默认保留原实验，再选最多两个同阶段对照 |
+| `plan` | 只读预览形状、选择原因、容量限制、Quick 和独立复验启动预算 | 默认保留原实验，再选最多两个同阶段对照 |
 | `screen` | 复用 `verify` 的候选检查，按覆盖情况回放算子，再运行多负载 Quick | 比较各场景的主指标、逐请求 token 和基线稳定性 |
 | `report` | 从双卡回放记录、启动计时和逐臂 JSONL 复算，整批卡分钟只计一次 | 有正式结果时，按清单摘要关联该实验的提交、独立复验和 L4 归因 |
 | `submit --from-quick` | 复算最近一次预筛，核对原实验、补丁、开关和环境后打包 | 无额外启动。只接收 `verify` 建议，不要求开发 ABBA |
@@ -289,6 +289,13 @@ python lab.py submit d01 --task "$task_id" --from-quick
 预筛建议 `verify` 表示可以交给独立验证者。查看 `next_step` 和 `python lab.py next d01`，
 `submit --from-quick` 无需启动引擎。`optional_development_starts` 只计可选的开发验证。
 已归档的旧预筛保留 `formal_starts`，该字段当时统计的是开发验证，独立复验以任务参数为准。
+
+先用 `python lab.py pipeline plan d01 d02` 查看 `budget`。同批 Quick 只计一套对照。
+`formal_starts_by_run` 按各实验关联任务的正式 ABBA 组数分别计算，尚未绑定任务时用默认设置。
+`total_starts_if_all_advance` 假设全部交接并完成独立复验，不含可选开发验证、算子回放和后续归因。
+暂缓的正式启动占比超过 `break_even_fraction_of_formal_starts` 时，整批的总启动次数才会下降。
+例如两个候选共享 4 次 Quick，正式计划分别需要 12 和 24 次。若暂缓前者，总启动数从 36 次降至 28 次。
+实际卡分钟还取决于各臂时长，预览不推算节省时间。
 
 明确要求开发验证时可单独运行 `python lab.py verify d01`。该命令保存 candidate.patch、arms.json、
 每个进程的 settings、日志和 JSONL。清除继承的 VLLM_HUST_*，显式设置环境变量及 additional_config，
@@ -402,11 +409,11 @@ python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --quick-
 python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --claim --run v01
 ```
 
-`stage` 显示任务当前阶段，`independent` 表示当前验证者能否提供独立结果。首次验证和需要复测的任务可继续。
+`stage` 显示任务当前阶段，`independent` 表示当前验证者能否提供独立结果。是否安排本轮看 `recommendation` 和 `planned_starts`。
 已有自验正向信号时，其他验证者仍可独立复验。被替代的独占任务提交、已关闭任务、正在复验、
 等待独立结果归因、等待晋升、已独立晋升或需排查的提交会列出 `blocked_by` 并将本次预算置零。
-多方案竞争任务分别判断每个提交。看板、`next`、预览和直接复验使用同一份提交状态。直接复验在申请租约前、
-实际创建实验目录前各核对一次。已经进入归因或晋升的独立结果不再重复计时，自验可由其他验证者补足独立证据。
+多方案竞争任务分别判断每个提交。看板、`next`、预览和直接复验使用同一份提交状态。认领时在申请租约前、
+实际创建实验目录前各核对一次。离线与显式并行模式无需认领，只在创建前核对一次。已经进入归因或晋升的独立结果不再重复计时，自验可由其他验证者补足独立证据。
 `paused` 或有效复验票数冲突的 `inspect` 经排查后，可用 `verify-submission` 配合新 `--run` 和
 `--recheck-reason '条件变化及依据'` 做人工复测，原因写入正式计划。该选项不能覆盖数值异常、损坏的证据、
 失败记录、已关闭或被替代的提交。显式 `--parallel` 只允许不同验证者并行，仍检查提交状态。
@@ -416,13 +423,20 @@ python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$ba
 
 指定批次时按提交编号复算逐请求记录，同一补丁的不同场景分别决策。可重复传入 `--quick-batch` 指定多次观测，
 每批都须包含该提交。只使用明确指定的批次，请一并提供有冲突的观测。脚本、运行环境、设备顺序、
-提交补丁、负载和基线必须匹配。缺少原始记录、复制同一次启动或摘要与复算不符时停止。
+提交补丁、负载和基线必须匹配。按本次复验选定的 Hub 核对每个提交的补丁。缺少原始记录、复制同一次启动或摘要与复算不符时停止。
+Quick 批次还须提供匹配的插件配置与继承开关摘要。缺少这些信息的旧批次仍可离线核算历史成本，不能用于放行复验。
 
 - `confirm` 表示当前阶段允许复验。若指定预筛批次，还需至少一次可比收益超过预筛与正式噪声下限中的较小值。
-- `defer` 表示所有可比观测都未超过该阈值。默认在申请租约前停止，加 `--audit` 可执行完整复验。
+- `defer` 表示指定批次的可比观测均未超过阈值。未指定批次时，开发结果为 `within_noise` 或 `needs_retest` 的首次复验、最近一次有效独立复验在相同正式负载下为 `within_noise` 的复测也会暂缓。参考 `defer_reason`、`screening` 和 `latest_independent` 排查。补充可比的正向 `--quick-batch` 或显式加 `--audit` 抽检，可恢复完整复验。
 - `blocked` 表示当前阶段不适合复验，或存在输出分歧、图配置或顺序不可比、共享基线漂移或已知失败。`--audit` 只用于抽检 `defer`，不会绕过这些检查。
 
+`latest_independent` 只取与本次正式负载完全匹配的最近一次有效独立结果。不同 ABBA 组数、轮数或噪声下限的复验不会覆盖彼此的暂缓依据。原有失败否决和晋升投票仍检查全部相关记录。
 `formal_starts` 是原任务完整复验的启动数，`planned_starts` 是按本次建议和抽检选项安排的启动数。
+两个执行入口都支持 `--quick-batch` 和 `--audit`。复验计划的 `confirmation_decision` 保存调度依据。人工复测另记 `recheck_reason`。
+`board` 的 `mode_c_verification_queue` 只列可直接安排的独立验证。暂缓项仍见 `submission_actions`，首次复验与复测预算分列。
+纯代码交接提示 `quick_suggested`，可按预算直接复验。已有有效 Quick 交接无需再跑 Quick。
+`observed_batch_starts` 和 `observed_batch_card_minutes` 只汇总传入的整批历史成本，不计入本轮新增预算。
+
 例如同一补丁两个场景共用 2 次 Quick 启动，若一项进入两组 ABBA 复验、一项暂缓，共计划 14 次启动。
 两个场景直接完整复验共需 24 次。若两项都复验，连同预筛则需 26 次。同一批次的 `batch_card_minutes`
 按 `batch_id` 只计一次。预筛信号可能漏检，需结合抽检检查，不能作为正式结论或修改晋升票数。
@@ -702,7 +716,7 @@ python -m tools.quick_value runs/.quick/shared/trial-o5r9u6j7 --audit-count 1
 - `screen_card_minutes` 按整个批次持锁时间计费，包含额外配置对照。多批重复实测分别收费，同一份提交最多计一次潜在节省。旧版双臂记录只有 `pair_card_minutes` 时使用该值。不要重复传入同一份记录的副本。只统计提供的完整批次，失败重跑、额外采集等开销需另计。
 - 从原始 JSONL 重算顺序、首尾漂移和逐请求 token。只有每次观测都满足条件的提交才计入假设暂缓名单。分别模拟收益不高于负噪声阈值和不高于正噪声阈值，保留不可比、基线不稳和 token 分歧的候选。工具不改变实际复验安排。
 - `--audit-count N` 表示暂缓名单中仍做完整复验的数量。每个情景的 `break_even_card_minutes_per_avoided` 是回本所需的每次复验平均成本。可用 `--verify-minutes` 输入一次复验的假设卡分钟估算净收益。没有直接对照时，实测净节省留空。
-- 仅将与正式负载一致、通过仓库独立复验和归因判定的 `verified_faster` 作为已知有效样本。`miss_rate_before_audit` 表示其中会在抽查前被暂缓的比例。无有效样本时留空，不能据此判定漏检率为零。
+- 仅将与正式负载一致、通过仓库独立复验和归因判定的 `verified_faster` 作为已知有效样本。`miss_rate_before_audit` 表示其中会在抽查前被暂缓的比例。无有效样本时留空，不能据此判定漏检率为零。`without_formal_count` 单列未取得对应独立复验的提交。有已知失败或数值反例的 `invalidated`、票数冲突的 `disputed` 均列入 `excluded_from_savings`，不计成功或潜在节省，历史预筛费用照计。
 
 ### 在同一批 Quick 预筛中复用模型描述
 
