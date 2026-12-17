@@ -653,7 +653,7 @@ def _combination(ids, hub_root, *, local_only=False):
     for sid in ids:
         item = local.get(sid, {})
         allow_self = local_only and len(ids) == 1
-        sub, task, passed, path = hub.promotion_evidence(sid, hub_root, allow_self=allow_self)
+        sub, task, passed, path = hub.promotion_evidence(sid, hub_root, allow_self=allow_self, runs_dir=RUNS)
         independent = [v for v in passed if v["independent"]]
         passed = independent or [v for v in passed if v["verifier"]["node_id"] == NODE_CFG["node_id"]]
         flag = sub["flag"]
@@ -932,7 +932,7 @@ def _select_workspace(workspace, *, preview_stack=None):
         raise ValueError("工作区开关与共享基线不一致")
 
 
-def _preflight_verification(
+def _verification_plan(
     submission_id,
     *,
     run_name=None,
@@ -941,8 +941,10 @@ def _preflight_verification(
     rounds=None,
     agent=None,
     hub_root=None,
+    lease_id=None,
+    parallel=False,
 ):
-    """Validate submission, baseline, locked workload and local run path before acquiring a remote lease."""
+    """Read the same inputs for previews, pre-lease and post-lease checks."""
     _parse_tp2_devices(devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"))
     sub, patch_path = hub.load_submission(submission_id, hub_root)
     task = hub.get_task(sub["task_id"], hub_root)
@@ -974,7 +976,21 @@ def _preflight_verification(
     if run.exists() or run.is_symlink():
         raise ValueError(f"本地实验目录已存在，请用 --run 指定新编号: {run}")
     hub.available_verification_path(submission_id, verify_id, verify_id, hub_root)
-    return sub, patch_path, task, pin, wl, verifier, verify_id, run
+    status = hub.verification_status(sub, task, verifier, runs_dir=RUNS, hub_root=hub_root,
+                                     lease_id=lease_id, parallel=parallel)
+    return (sub, patch_path, task, pin, wl, verifier, verify_id, run), status
+
+
+def _preflight_verification(submission_id, *, recheck_reason=None, **kwargs):
+    inputs, status = _verification_plan(submission_id, **kwargs)
+    # Only an inconclusive vote or repeated noise is open to a manual retest.
+    if recheck_reason is not None and (not recheck_reason.strip() or not kwargs.get("run_name")):
+        raise ValueError("人工复测须指定新的 --run 和非空 --recheck-reason")
+    manual = (recheck_reason and status["stage"] in ("paused", "inspect")
+              and not status["failures"] and not status["token_alerts"])
+    if not status["eligible"] and not manual:
+        raise ValueError(f"当前复验阶段为 {status['stage']}，本次不启动，请用 pipeline confirm --preview 查看原因")
+    return inputs
 
 
 def verify_submission(
@@ -987,6 +1003,9 @@ def verify_submission(
     agent=None,
     keep_workspace=False,
     hub_root=None,
+    lease_id=None,
+    parallel=False,
+    recheck_reason=None,
 ):
     """Mode C: independently verify a portable submission on this server's own NPUs and clean baseline."""
     sub, patch_path, task, pin, wl, verifier, verify_id, run = _preflight_verification(
@@ -997,6 +1016,9 @@ def verify_submission(
         rounds=rounds,
         agent=agent,
         hub_root=hub_root,
+        lease_id=lease_id,
+        parallel=parallel,
+        recheck_reason=recheck_reason,
     )
     _create_run(run)
 
@@ -1030,6 +1052,8 @@ def verify_submission(
             "baseline": catalog.switches(),
             "order": schedule(chosen_blocks),
         }
+        if recheck_reason:
+            plan["recheck_reason"] = recheck_reason.strip()
         if wl.get("decode_steps") is not None:
             plan["decode_steps"] = wl["decode_steps"]
         hub.assert_workload_matches(task, plan, context="独立验证", formal=True)
@@ -1615,6 +1639,7 @@ def _dispatch_hub(argv):
     p_vs.add_argument("--workspace")
     p_vs.add_argument("--blocks", type=int, help="复验 ABBA 组数（至少 2，锁定任务沿用预设）")
     p_vs.add_argument("--rounds", type=int)
+    p_vs.add_argument("--recheck-reason", help="连续噪声或有效票数存疑时人工复测，说明条件变化")
     leases = p_vs.add_mutually_exclusive_group()
     leases.add_argument("--claim", action="store_true", help="通过 Git 认领复验（默认）")
     leases.add_argument("--parallel", action="store_true", help="显式允许独立并行复验，手工同步结果")
@@ -1969,6 +1994,7 @@ def _dispatch_hub(argv):
                 hub.promote_submission(
                     args.submission_id,
                     allow_self=args.allow_self,
+                    runs_dir=RUNS,
                     guard=args.guard,
                     reject_others=args.reject_others,
                     reason=args.reason,
@@ -2037,6 +2063,8 @@ def _dispatch_hub(argv):
                 blocks=args.blocks,
                 rounds=args.rounds,
                 agent=args.agent,
+                parallel=args.parallel,
+                recheck_reason=args.recheck_reason,
             )
             lease = nullcontext({}) if args.local_only or args.parallel else hub.verification_lease(
                 args.submission_id, node.identity(ver_cfg, agent=args.agent), hours=args.lease_hours
@@ -2045,6 +2073,7 @@ def _dispatch_hub(argv):
                 record = verify_submission(
                     args.submission_id, run_name=args.run_name, devices=args.devices, blocks=args.blocks,
                     rounds=args.rounds, agent=args.agent, keep_workspace=args.keep_workspace,
+                    lease_id=result.get("lease_id"), parallel=args.parallel, recheck_reason=args.recheck_reason,
                 )
                 result["verify_id"] = record["verify_id"]
             _print_json(record)
@@ -2104,10 +2133,10 @@ def _dispatch_hub(argv):
         elif args.action == "list":
             _print_json(hub.list_notes(kind=args.kind, phase=args.phase, target=args.target, query=args.query))
     elif args.cmd == "board":
-        _print_json(hub.board())
+        _print_json(hub.board(runs_dir=RUNS))
     elif args.cmd == "explore":
         filters = {"phase": args.phase, "target": args.target, "query": args.query}
-        data = hub.explore(skill_dir=SKILL, **filters)
+        data = hub.explore(skill_dir=SKILL, runs_dir=RUNS, **filters)
         if NODE_CFG.get("evidence_dir"):
             data["split_batch"] = split_batch.lookup(*split_batch.checkout(NODE_CFG), **filters)
         _print_json(data)
@@ -2121,7 +2150,7 @@ def _dispatch_hub(argv):
                 raise ValueError("当前协作仓存在未提交改动，请先提交或暂存后再 --pull")
             subprocess.run(["git", "-C", ROOT, "pull", "--rebase"], check=True)
         status = git(ROOT, "status", "-sb").decode().splitlines()
-        overview = hub.board()
+        overview = hub.board(runs_dir=RUNS)
         _print_json(
             {
                 "git_status": status,
@@ -2218,7 +2247,7 @@ def _main(argv, *, capture_only=False):
         print(progress.save_review(run, node.identity(NODE_CFG, agent=args.agent), NODE_CFG.get("local_parent")))
         return
     if args.cmd == "next":
-        _print_json(progress.next_runs(RUNS, args.name, NODE_CFG["locks_dir"], hub.list_verifications()))
+        _print_json(progress.next_runs(RUNS, args.name, NODE_CFG["locks_dir"], hub.list_verifications(), cfg=NODE_CFG))
         return
     if args.workspace:
         _select_workspace(args.workspace)

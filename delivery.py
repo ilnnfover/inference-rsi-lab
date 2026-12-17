@@ -126,7 +126,7 @@ def prepare(engine, run, record):
     sid = plan.get("verification_of")
     if not sid or plan["environment"].get("local_parent") or record["verdict"] != "verified_faster":
         raise ValueError("宿主交付需要共享基线上的正式复验与逐卡归因")
-    sub, task, passing, path = hub.promotion_evidence(sid, hub.HUB, allow_self=True)
+    sub, task, passing, path = hub.promotion_evidence(sid, hub.HUB, allow_self=True, runs_dir=run.parent)
     pin = catalog.read("baseline")
     item = catalog.promotions().get(sid, {})
     flag = sub["flag"]

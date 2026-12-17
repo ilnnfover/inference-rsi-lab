@@ -1,7 +1,9 @@
 """Replay a completed region screen from local evidence, without an engine or Hub lookup."""
 
 import argparse
+import hashlib
 import json
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -154,11 +156,102 @@ def report(root):
                 candidates=results, comparisons=batch["comparisons"], billing=billing, **cost)
 
 
+def _scope(engine, host, entry):
+    # Upstream switches all have the empty patch, so the switch is part of their identity.
+    patch = entry["patch_sha256"]
+    return (engine, host, patch, entry["flag"] if patch == hashlib.sha256(b"").hexdigest() else None)
+
+
+def _alert(result, candidate):
+    # A divergence in the references alone is not evidence against every candidate.
+    cases = [dict(case=row["case"], **row["candidate_difference"]) for row in candidate["cases"]
+             if row.get("candidate_difference") and not row.get("reference_difference")]
+    if cases:
+        return {"trial": result["trial"], "manifest_sha256": result["manifest_sha256"], "flag": candidate["flag"],
+                "patch_sha256": candidate["patch_sha256"], "cases": cases}
+
+
+def _review_path(root, alert):
+    return root.parent / ".reviews" / (hub.canonical_sha256(alert) + ".json")
+
+
+def resolve(root, flag, reason):
+    """A local, explicit disposition of this exact observation. Never clears a Hub counterexample."""
+    result = report(root)
+    for candidate in result["candidates"]:
+        if candidate["flag"] == flag and (alert := _alert(result, candidate)) and reason.strip():
+            path = _review_path(root, alert)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            receipt = {"alert": alert, "reason": reason.strip(), "reviewer": lab.node.identity(lab.NODE_CFG),
+                       "reviewed_at": lab.node.utc_now()}
+            lab.save(path, receipt)
+            return receipt
+    raise ValueError("需要有候选首差的开关和非空复核依据")
+
+
+def pending(runs, submissions):
+    """Recompute matching local anomalies. No device, Hub or archive writes on read."""
+    targets = {}
+    for sub in submissions:
+        key = _scope(sub["base_commit"], sub["host_commit"], sub)
+        targets.setdefault(key, []).append(sub["submission_id"])
+    alerts = {}
+    for manifest in sorted((Path(runs) / ".regions").glob("trial-*/manifest.json")):
+        root = manifest.parent
+        # Use only the small headers to select archives for full replay. A damaged
+        # trial must not prevent the board from displaying unrelated submissions.
+        matching = set()
+        try:
+            env = lab.read(root / "baseline/plan.json")["environment"]
+            entries = lab.read(root / "batch.json")["candidates"]
+            for entry in entries:
+                key = _scope(env["commit"], env["host_commit"], entry)
+                matching.update(targets.get(key, []))
+            files = lab.read(manifest)
+            lab.validate_files(root, {name: files[name] for name in ("baseline/plan.json", "batch.json")})
+            if not matching:
+                continue
+            lab.validate_files(root, {"summary.json": files["summary.json"]})
+            if not any(row["mismatches"] for row in lab.read(root / "summary.json")["rows"]):
+                continue
+            result = report(root)
+            for entry in result["candidates"]:
+                key = _scope(result["engine_commit"], result["host_commit"], entry)
+                alert = _alert(result, entry)
+                if key not in targets or not alert:
+                    continue
+                review = _review_path(root, alert)
+                if review.is_symlink() or review.exists():
+                    try:
+                        if review.is_symlink():
+                            raise ValueError("区域预筛复核凭据不能使用符号链接")
+                        receipt = lab.read(review)
+                        if (receipt["alert"] != alert or not isinstance(receipt["reason"], str)
+                                or not receipt["reason"].strip() or not receipt["reviewer"] or not receipt["reviewed_at"]):
+                            raise ValueError("区域预筛复核凭据不一致")
+                        continue
+                    except (KeyError, TypeError, ValueError, OSError) as exc:
+                        alert = dict(alert, integrity_error=str(exc))
+                for sid in targets[key]:
+                    alerts.setdefault(sid, []).append(alert)
+        except (KeyError, TypeError, ValueError, OSError, IndexError) as exc:
+            if not matching:
+                warnings.warn(f"无法关联区域预筛 {root.name}，请检查原件 {exc}", stacklevel=2)
+            for sid in matching:
+                alerts.setdefault(sid, []).append({"trial": root.name, "integrity_error": str(exc)})
+    return alerts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trial", type=Path)
+    parser.add_argument("--resolve", metavar="FLAG", help="人工复核候选首差后，仅解除本批次该开关的本机待核状态")
+    parser.add_argument("--reason", help="复核证据及解除原因，不会清除 Hub 已确认反例")
     args = parser.parse_args()
-    print(json.dumps(report(args.trial), indent=2, ensure_ascii=False, allow_nan=False))
+    if (args.resolve is None) != (args.reason is None):
+        parser.error("--resolve 和 --reason 需要同时指定")
+    result = report(args.trial) if args.resolve is None else resolve(args.trial, args.resolve, args.reason)
+    print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
 
 
 if __name__ == "__main__":

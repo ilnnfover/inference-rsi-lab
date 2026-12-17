@@ -20,6 +20,10 @@ def bound_result(run):
     sub, _ = hub.load_submission(sid)
     rec = read(hub.HUB / "verifications" / f"{sid}__{run.name}.json")
     hub.validate_verification_record(rec, sub)
+    if rec["attribution_verdict"] is None:
+        status = hub.verification_status(sub, hub.get_task(sub["task_id"]), plan["node"], runs_dir=run.parent)
+        if status["stage"] != "attest":
+            raise ValueError(f"当前阶段 {status['stage']}，暂停归因采集，请先核对已知失败记录 {status['failures']}")
     result = lab.validate_result(run)
     if "R0.graph.json" not in read(run / "manifest.json") or not evidence.matching_graphs(run / "R0.graph.json"):
         raise ValueError("正式复验缺少已绑定的 R0 图配置")

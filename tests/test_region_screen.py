@@ -226,6 +226,64 @@ class RegionTests(unittest.TestCase):
             self.assertEqual(row["priority_cases"], [])
             self.assertTrue(all(case["gain_vs_R0"] is None for case in row["cases"]))
 
+    def test_pending_scopes_empty_switch_and_local_disposition(self):
+        self.bad_tokens = "D1"
+        root = self.trial(("gdn-unpack", "gdn-output-norm"))
+        result = region_report.report(root)
+        a, b = result["candidates"]
+        sub = {"submission_id": "target", "base_commit": result["engine_commit"], "host_commit": result["host_commit"],
+                   "flag": a["flag"], "patch_sha256": a["patch_sha256"]}
+        subs = [sub, dict(sub, submission_id="other", flag=b["flag"])]
+        before = lab.evidence_files(root)
+        alerts = region_report.pending(self.root, subs)
+        self.assertEqual(list(alerts), ["target"])
+        alert, = alerts["target"]
+        self.assertEqual(alert["manifest_sha256"], result["manifest_sha256"])
+        self.assertEqual([(c["case"], c["token_offset"]) for c in alert["cases"]], [("D1", 0)])
+        with self.assertRaises(ValueError):
+            region_report.resolve(root, a["flag"], " ")
+        with self.assertRaises(ValueError):
+            region_report.resolve(root, b["flag"], "no difference")
+        region_report.resolve(root, a["flag"], "same prompt diverged in the B0 control")
+        self.assertEqual(region_report.pending(self.root, subs), {})
+        self.assertEqual(lab.evidence_files(root), before)
+        review = region_report._review_path(root, alert)
+        original = review.read_text()
+        review.write_text(json.dumps(dict(json.loads(original), reason=42)))
+        damaged = region_report.pending(self.root, subs)
+        self.assertEqual(list(damaged), ["target"])
+        self.assertIn("integrity_error", damaged["target"][0])
+        review.write_text(original)
+        self.trial(("gdn-unpack",))
+        self.assertEqual(len(region_report.pending(self.root, subs)["target"]), 1)
+
+    def test_only_candidate_difference_can_hold_a_patch_across_tasks(self):
+        self.bad_tokens = "D1"
+        self.bad_arm = "R1"
+        root = self.trial()
+        baseline = region_report.report(root)
+        item = baseline["candidates"][0]
+        sub = {"submission_id": "first", "base_commit": baseline["engine_commit"], "host_commit": baseline["host_commit"],
+                   "flag": item["flag"], "patch_sha256": item["patch_sha256"]}
+        self.assertEqual(region_report.pending(self.root, [sub]), {})
+        self.bad_arm = "candidate-00"
+        patch_file = self.root / "candidate.patch"
+        patch_file.write_bytes(b"patch")
+        sub["patch_sha256"] = lab.digest(patch_file)
+        entry = {k: sub[k] for k in ("flag", "patch_sha256", "submission_id")}
+        with (patch.object(region_screen, "candidates", return_value=([(entry, patch_file)], catalog.read("baseline"))),
+              patch.object(lab, "_apply_patch", return_value=b"patch"),
+              patch.object(lab, "git", side_effect=lambda repo, *args: b"" if repo == self.clean else b"patch")):
+            trial = self.trial()
+        subs = [sub, dict(sub, submission_id="second", flag="other")]
+        for key in ("base_commit", "host_commit", "patch_sha256"):
+            subs.append(dict(sub, submission_id=key, **{key: "changed"}))
+        self.assertEqual(sorted(region_report.pending(self.root, subs)), ["first", "second"])
+        (trial / "candidate-00/1/00-0-B1.jsonl").write_text("tampered")
+        damaged = region_report.pending(self.root, subs)
+        self.assertEqual(sorted(damaged), ["first", "second"])
+        self.assertIn("证据已变化", damaged["first"][0]["integrity_error"])
+
     def test_digest_and_recomputed_summary(self):
         root = self.trial()
         path = root / "summary.json"

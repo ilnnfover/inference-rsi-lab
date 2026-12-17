@@ -276,6 +276,13 @@ class MultiAgentSystem(unittest.TestCase):
         self.enterContext(patch.dict(lab.NODE_CFG, agent_id="other"))
         plan, rec, result = l4_capture.bound_result(run)
         self.assertEqual(rec, v)
+        with (patch.object(hub, "_region_alerts", return_value={"gdn": [{"trial": "test"}]}),
+              patch.object(node, "acquire_devices") as devices):
+            with self.assertRaisesRegex(ValueError, "inspect_tokens"):
+                l4_capture.capture(run)
+            devices.assert_not_called()
+            row, = lab.progress.next_runs(self.runs, "review", self.locks, [rec], cfg=lab.NODE_CFG)
+            self.assertEqual((row["stage"], row["command"]), ("inspect_tokens", None))
         engine = node.workspace_engine(plan["workspace"], lab.NODE_CFG)
         config = engine / "vllm_ascend/ascend_config.py"
         original = config.read_bytes()
@@ -585,7 +592,8 @@ class MultiAgentSystem(unittest.TestCase):
         self.assertEqual(before, lab.evidence_files(self.hub_root))
         self.assertFalse((self.runs / "from-other-node").exists())
         self.assertEqual(lab._preflight_verification("moe", run_name="from-other-node")[6], "from-other-node")
-        self.assertEqual(lab._preflight_verification("gdn", run_name="fresh")[6], "fresh")
+        with self.assertRaisesRegex(ValueError, "attest"):
+            lab._preflight_verification("gdn", run_name="fresh")
 
     def test_imported_run_id_is_reserved_for_unambiguous_attribution(self):
         self._use_local_lab()
@@ -687,6 +695,88 @@ class MultiAgentSystem(unittest.TestCase):
         Path(self.node_cfg["runtime_env"]).touch()
         self.enterContext(patch.object(lab, "doctor", return_value={"extensions": {}}))
         self._candidate("gdn", workload={"blocks": 1, "input_len": 1024})
+
+    def _interrupted(self):
+        self._confirmation_candidate()
+        sub, _ = hub.load_submission("gdn")
+        run = self.runs / "interrupted"
+        run.mkdir()
+        plan = dict(hub.confirmation(sub["workload"]), mode="live", devices="0,1", verification_of="gdn",
+                    submission_patch_sha256=sub["patch_sha256"], node={"agent_id": "other"})
+        save(run / "plan.json", plan)
+        save(run / "arms.json", {})
+        return sub
+
+    def _next_retry(self):
+        return lab.progress.next_runs(self.runs, "interrupted", self.locks, hub.list_verifications(),
+                                      cfg=self.node_cfg)[0]
+
+    def _assert_blocked_before_resources(self, stage):
+        before = lab.evidence_files(self.hub_root)
+        with (patch.object(hub, "verification_lease") as lease, patch.object(node, "temporary_workspace") as ws,
+              patch.object(node, "acquire_devices") as devices, patch.object(lab, "execute") as launch):
+            row = self._next_retry()
+            self.assertEqual((row["stage"], row["command"], row["needs_npu"]), (stage, None, False))
+            preview = pipeline.confirmation_plan("gdn", None, "0,1", run_name="should-not-run")
+            self.assertEqual((preview["stage"], preview["planned_starts"]), (stage, 0))
+            for mode in ("--claim", "--local-only", "--parallel"):
+                with self.assertRaisesRegex(ValueError, stage):
+                    lab._main(["verify-submission", "gdn", "--run", "should-not-run", "--agent", "other",
+                               mode, "--recheck-reason", "cannot override a veto"])
+            with self.assertRaisesRegex(ValueError, stage):
+                lab.verify_submission("gdn", run_name="should-not-run")
+            for mocked in (lease, ws, devices, launch):
+                mocked.assert_not_called()
+        self.assertFalse((self.runs / "should-not-run").exists())
+        self.assertEqual(before, lab.evidence_files(self.hub_root))
+
+    def test_interrupted_verification_consults_current_evidence(self):
+        sub = self._interrupted()
+        self.assertIn("verify-submission gdn --run interrupted-retry", self._next_retry()["command"])
+        self._verification(sub, "finished")
+        self._assert_blocked_before_resources("attest")
+        hub.add_note("failure", kind="dead_end", title="state", body="wrong slot", task_id="gdn",
+                     run_id="failure", evidence_refs=["snapshot", "patch_sha256=" + sub["patch_sha256"]])
+        hub.record_counterexample("gdn", "failure")
+        self._assert_blocked_before_resources("revise")
+        self.assertEqual(self._next_retry()["failures"], ["counterexample:failure"])
+        hub.claim_task("gdn", author=node.identity(self.node_cfg))
+        lab.submit_run("gdn", task_id="gdn", submission_id="newer", engine=node.workspace_engine("gdn", self.node_cfg),
+                       pre_verify=True)
+        self._assert_blocked_before_resources("superseded")
+        self.assertEqual(pipeline.confirmation_plan("newer", None, "0,1")["stage"], "revise")
+
+    def test_region_alert_blocks_dispatch_without_changing_formal_verdict(self):
+        sub = self._interrupted()
+        alerts = {"gdn": [{"trial": "trial-a", "cases": [{"case": "P1", "token_offset": 3}]}]}
+        with patch.object(hub, "_region_alerts", return_value=alerts):
+            self._assert_blocked_before_resources("inspect_tokens")
+            self.assertEqual(hub.board()["mode_c_verification_queue"], [])
+            self.assertEqual(self._next_retry()["token_alerts"], alerts["gdn"])
+            self.assertEqual(hub.explore()["suggested_next_actions"][0]["stage"], "inspect_tokens")
+            self.assertEqual(hub.evaluate_submission(sub, [], hub.get_task("gdn"))["stage"], "verify")
+        self.assertTrue(self._next_retry()["needs_npu"])
+        self._verification(sub, "finished", hit="verified_faster")
+        with patch.object(hub, "_region_alerts", return_value=alerts), self.assertRaisesRegex(ValueError, "inspect_tokens"):
+            hub.promote_submission("gdn")
+        self.assertEqual(catalog.read("local"), [])
+
+    def test_post_lease_rechecks_decision_and_lease_identity(self):
+        sub = self._interrupted()
+        claim = self.hub_root / "verification_claims/gdn__a.json"
+        owner = node.identity(self.node_cfg)
+        hub._write_atomic(claim, {"submission_id": "gdn", "expires_at": "2099-01-01T00:00:00+00:00",
+                                  "owner": owner, "lease_id": "gdn__a"})
+        with self.assertRaisesRegex(ValueError, "verifying"):
+            lab._preflight_verification("gdn")
+        self.assertEqual(self._next_retry()["stage"], "verifying")
+        with self.assertRaisesRegex(ValueError, "租约"):
+            lab._preflight_verification("gdn", lease_id="old")
+        self.assertTrue(lab._preflight_verification("gdn", lease_id="gdn__a"))
+        self._verification(sub, "late", hit="verified_faster")
+        with self.assertRaisesRegex(ValueError, "promote"):
+            lab.verify_submission("gdn", lease_id="gdn__a", run_name="cancelled")
+        self.assertFalse((self.runs / "cancelled").exists())
 
     def test_confirmation_preview_and_defer_before_lease_then_audit_in_full(self):
         self._confirmation_candidate()
@@ -1693,7 +1783,8 @@ class MultiAgentSystem(unittest.TestCase):
         # One neutral and one positive require inspection before recording Decode.
         with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", self._simulate):
             for name in ("d2", "d3"):
-                lab.verify_submission("gdn", agent="other", run_name=name)
+                reason = "resolve conflicting votes" if name == "d3" else None
+                lab.verify_submission("gdn", agent="other", run_name=name, recheck_reason=reason)
                 trial = self.runs / name
                 lab.attest(trial, self._proofs(trial, [flag])[0])
                 if name == "d2":
@@ -1786,7 +1877,10 @@ class MultiAgentSystem(unittest.TestCase):
         records = hub.list_verifications("gdn")
         other = dict(records[-1], devices="2,3")
         self.assertFalse(hub._repeated_noise([records[-2], other]))
-        self.assertEqual(lab._preflight_verification("gdn", run_name="explicit")[4]["blocks"], 2)
+        with self.assertRaisesRegex(ValueError, "paused"):
+            lab._preflight_verification("gdn", run_name="automatic")
+        manual = lab._preflight_verification("gdn", run_name="explicit", recheck_reason="new device pair")
+        self.assertEqual(manual[4]["blocks"], 2)
         self._verification(sub, "outlier", hit="verified_faster", gain=0.035)
         row, = hub.compare_task("gdn")["leaderboard"]
         self.assertEqual((row["stage"], row["gain_samples"], row["median_independent_gain"]),
@@ -2224,6 +2318,7 @@ class MultiAgentSystem(unittest.TestCase):
             self.assertEqual(len(hub.board()["mode_c_verification_queue"]), 1)
             registered = hub.promote_submission("gdn", allow_self=True)["promoted"]
             self.assertEqual(registered["verification_level"], "self")
+            self.assertEqual(hub.board()["mode_c_verification_queue"][0]["stage"], "self_verified")
             with patch.dict(self.node_cfg, agent_id="independent"):
                 upgrade = pipeline.confirmation_plan("gdn", None, "0,1")
                 self.assertEqual((upgrade["stage"], upgrade["planned_starts"]), ("self_verified", 12))

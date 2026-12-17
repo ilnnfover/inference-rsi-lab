@@ -641,7 +641,7 @@ def verification_lease(submission_id, owner, *, hours=6, remote="origin", hub_ro
         if current:
             raise ValueError(f"{sid} 正在复验，持有至 {current['expires_at']}")
         expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
-        claim = {"submission_id": sid, "owner": owner, "expires_at": expiry.isoformat()}
+        claim = {"submission_id": sid, "owner": owner, "expires_at": expiry.isoformat(), "lease_id": path.stem}
         _write_atomic(path, claim)
         return claim, [path]
 
@@ -652,7 +652,7 @@ def verification_lease(submission_id, owner, *, hours=6, remote="origin", hub_ro
         commit_message=lambda _: f"Claim verification {sid}",
         remote=remote,
     )
-    result = {}
+    result = {"lease_id": lease["lease_id"]}
     body_exc = None
     try:
         yield result
@@ -1866,7 +1866,7 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None):
     }
 
 
-def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True):
+def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True, runs_dir=None):
     sub, patch = load_submission(submission_id, base)
     task = get_task(sub["task_id"], base)
     records = list_verifications(submission_id=submission_id, hub_root=base)
@@ -1880,6 +1880,10 @@ def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True
         requirement = "verified_faster（含 L4 归因）" if require_l4 else "review_signal"
         raise ValueError(f"提交 {submission_id} 未满足晋升门槛：需要独立的 {requirement}")
 
+    status = verification_status(sub, task, None, runs_dir=runs_dir or Path(base or HUB).parent / "runs",
+                                 hub_root=base, assessment=result)
+    if status["token_alerts"] or status["stage"] in ("closed", "superseded", "verifying"):
+        raise ValueError(f"提交 {submission_id} 当前阶段为 {status['stage']}，暂停晋升或组合")
     return sub, task, passing, patch
 
 
@@ -1932,6 +1936,7 @@ def promote_submission(
     hub_root=None,
     allow_self=False,
     require_l4=True,
+    runs_dir=None,
     guard="",
     reject_others=False,
     reason="",
@@ -1940,7 +1945,8 @@ def promote_submission(
     """Promote a verified submission into registry/local.json and mark the task promoted."""
     base = Path(hub_root) if hub_root else HUB
     reg = Path(registry_dir) if registry_dir else catalog.REGISTRY
-    sub, task, passing, _ = promotion_evidence(submission_id, base, allow_self=allow_self, require_l4=require_l4)
+    sub, task, passing, _ = promotion_evidence(submission_id, base, allow_self=allow_self, require_l4=require_l4,
+                                             runs_dir=runs_dir)
     hits = [v for v in passing if v.get("attribution_verdict") == "verified_faster"]
     independent = any(v["independent"] for v in hits)
     level = "independent" if independent else "self" if hits else "screen"
@@ -3025,7 +3031,52 @@ def inactive_reason(task, sid, latest):
     return None
 
 
-def board(hub_root=None):
+def _region_alerts(runs_dir, subs):
+    if not (Path(runs_dir) / ".regions").is_dir():
+        return {}
+    from tools import region_report
+
+    return region_report.pending(runs_dir, subs)
+
+
+def _verification_decision(sub, task, assessment, latest, leased, alerts, verifier=None):
+    """Apply scheduling rules without changing the measured verdict or promotion votes."""
+    sid = sub["submission_id"]
+    independent = verifier is None or any(verifier[k] != sub["author"][k] for k in ("node_id", "agent_id"))
+    stage = inactive_reason(task, sid, latest) or assessment["stage"]
+    if stage == "promote" and task["status"] == "promoted":
+        stage = "promoted"
+    if stage not in ("closed", "superseded", "revise") and not assessment["failures"]:
+        if alerts:
+            stage = "inspect" if any("integrity_error" in a for a in alerts) else "inspect_tokens"
+        elif leased:
+            stage = "verifying"
+    eligible = stage in ("verify", "retest") or (
+        independent and stage in ("attest_self", "promote_self", "self_verified"))
+    return {"stage": stage, "independent": independent, "eligible": eligible and not assessment["failures"],
+            "failures": assessment["failures"], "token_alerts": alerts}
+
+
+def verification_status(sub, task, verifier, *, runs_dir, hub_root=None, lease_id=None, parallel=False,
+                        assessment=None):
+    base = Path(hub_root or HUB)
+    sid = sub["submission_id"]
+    if assessment is None:
+        assessment = evaluate_submission(sub, list_verifications(sid, hub_root=base), task, hub_root=base)
+    latest = latest_submissions(list_submissions(task["task_id"], base))
+    current = active_verifications(base).get(sid)
+    if lease_id and (not current or current.get("lease_id") != lease_id or current["owner"] != verifier):
+        raise ValueError("复验租约已失效或持有者变化")
+    # Parallel is an explicit exception for a different verifier, never a way
+    # for the holder to schedule the same interrupted run a second time.
+    leased = bool(current and not lease_id)
+    if leased and parallel and current.get("owner"):
+        leased = all(current["owner"].get(k) == verifier[k] for k in ("node_id", "agent_id"))
+    alerts = _region_alerts(runs_dir, [sub]).get(sid, [])
+    return _verification_decision(sub, task, assessment, latest, leased, alerts, verifier)
+
+
+def board(hub_root=None, *, runs_dir=None):
     """Situational awareness across all servers, opportunities, tasks, claims, conflicts, and Mode C queue."""
     base = Path(hub_root) if hub_root else HUB
     opps = list_opportunities(base)
@@ -3043,6 +3094,7 @@ def board(hub_root=None):
         verifs_by_sub.setdefault(v["submission_id"], []).append(v)
 
     leases = active_verifications(base)
+    alerts = _region_alerts(runs_dir or base.parent / "runs", subs)
     pending_independent = []
     actions = []
     stages = {}
@@ -3054,11 +3106,10 @@ def board(hub_root=None):
         if not task or inactive_reason(task, sid, latest):
             continue
         assessment = _assessment(s, verifs_by_sub.get(sid, []), task, base)
-        stage = assessment["stage"]
-        if task["status"] == "promoted" and stage not in ("revise", "inspect"):
+        status = _verification_decision(s, task, assessment, latest, sid in leases, alerts.get(sid, []))
+        stage = status["stage"]
+        if stage == "promoted":
             continue
-        if sid in leases and stage != "inspect":
-            stage = "verifying"
         stages[sid] = stage
         screening = assessment["screening"]
         priority = "medium"
@@ -3067,8 +3118,9 @@ def board(hub_root=None):
         if stage in ("retest", "paused"):
             priority = "low"
         actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage,
-                        "screening": screening, "priority": priority, "failures": assessment.get("failures", [])})
-        if stage in ("verify", "attest_self", "promote_self"):
+                        "screening": screening, "priority": priority, "failures": status["failures"],
+                        "token_alerts": status["token_alerts"]})
+        if status["eligible"] and stage != "retest":
             pending_independent.append(
                 {
                     "submission_id": sid,
@@ -3191,7 +3243,7 @@ def board(hub_root=None):
     }
 
 
-def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=None):
+def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=None, runs_dir=None):
     """Unified view of the shared optimization space to guide next agent actions."""
     base = Path(hub_root) if hub_root else HUB
     q = query.casefold() if query else None
@@ -3223,7 +3275,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
                 ref["source"] = "local"
             refs.append(ref)
 
-    overview = board(base)
+    overview = board(base, runs_dir=runs_dir)
     task_stages = {x["task_id"]: x["stage"] for x in overview["tasks"]}
     task_ids = {x["task_id"] for x in tasks}
     sub_ids = {x["submission_id"] for x in subs}
@@ -3244,12 +3296,14 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
     for stage, action, detail in (
         ("verify", "verify-submission", "可独立复验或同身份自复验，先检查初筛噪声"),
         ("attest_self", "attest", "自复验信号达标，在原节点补充双卡归因"),
+        ("self_verified", "verify-submission", "已有自验晋升，仅其他身份可补充独立结果"),
         ("promote_self", "task promote --allow-self", "可显式自晋升，仅计自复验，仍可独立复验"),
         ("retest", "verify-submission", "信号不足，换新 run 复测"),
         ("attest", "attest", "在复验机器补充双卡归因"),
         ("promote", "task promote", "复核后可晋升"),
         ("revise", "revise", "存在失败记录，检查后提交修订版"),
         ("inspect", "inspect", "复验证据或收益结论不一致，检查全部记录"),
+        ("inspect_tokens", "inspect", "本机区域预筛有候选 token 首差，先复核同输入参考与 B0，再判断补丁影响"),
         ("paused", "inspect", "相同条件连续两次收益落在噪声内，暂停推荐复验。条件变化后可手动复测"),
     ):
         ids = [a["submission_id"] for a in overview["submission_actions"]

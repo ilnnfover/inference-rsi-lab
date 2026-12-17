@@ -623,20 +623,9 @@ def _confirmation_row(root, sid, devices):
 
 def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
     """Decide before creating a lease, run, workspace or device reservation."""
-    sub, _, task, _, workload, verifier, verify_id, _ = lab._preflight_verification(
-        sid, run_name=run_name, devices=devices)
-    evidence = hub.evaluate_submission(sub, hub.list_verifications(sid), task)
-    latest = hub.latest_submissions(hub.list_submissions(task["task_id"]))
-    stage = hub.inactive_reason(task, sid, latest) or evidence["stage"]
-    independent = any(verifier[k] != sub["author"][k] for k in ("node_id", "agent_id"))
-    if sid in hub.active_verifications(hub.HUB):
-        stage = "verifying"
-    elif task["status"] == "promoted" and stage == "promote":
-        stage = "promoted"
-    # An independent measurement can upgrade a self result. A second self
-    # measurement cannot do that or replace pending attribution.
-    eligible = stage in ("verify", "retest") or (
-        independent and stage in ("attest_self", "promote_self", "self_verified"))
+    inputs, status = lab._verification_plan(sid, run_name=run_name, devices=devices)
+    sub, _, _, _, workload, _, verify_id, _ = inputs
+    stage = status["stage"]
     if batches is None and audit:
         raise ValueError("--audit 需要指定 --quick-batch")
     rows = [_confirmation_row(path.resolve(), sid, devices) for path in batches or ()]
@@ -644,9 +633,9 @@ def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
         raise ValueError("请提供非空且启动记录不重复的预筛批次")
     # A single positive observation keeps the candidate in contention. Never average
     # different launches or use a higher screening floor to hide a smaller formal target.
-    blockers = [] if eligible else [stage]
+    blockers = [] if status["eligible"] else [stage]
     blockers.extend(row["next"] for row in rows if row["next"] != "needs_full_verify")
-    if blockers or evidence["failures"]:
+    if blockers:
         action = "blocked"
     elif rows and all(row["gain"] <= min(row["noise_floor"], workload["noise_floor"]) + 1e-12 for row in rows):
         action = "defer"
@@ -656,10 +645,11 @@ def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
     admitted = action == "confirm" or (audit and action == "defer")
     return {
         "scope": "confirmation_plan", "acceptance_passed": None, "submission_id": sid, "devices": devices,
-        "verify_id": verify_id, "stage": stage, "independent": independent,
+        "verify_id": verify_id, "stage": stage, "independent": status["independent"],
+        "token_alerts": status["token_alerts"],
         "flag": sub["flag"], "patch_sha256": sub["patch_sha256"], "formal_workload": workload,
         "screen_workload_sha256": sub["workload_sha256"], "observations": rows,
-        "failures": evidence["failures"], "blocked_by": blockers, "recommendation": action, "audit": audit,
+        "failures": status["failures"], "blocked_by": blockers, "recommendation": action, "audit": audit,
         "formal_starts": starts, "planned_starts": starts if admitted else 0,
     }
 
