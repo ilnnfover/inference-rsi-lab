@@ -11,6 +11,7 @@ import tempfile
 import time
 
 import catalog
+import experience
 import hub
 import lab
 import node
@@ -339,6 +340,9 @@ def screen(batch):
         result = recompute(folder)
         save(folder / "report.json", result)
         save(folder / "manifest.json", evidence_files(folder))
+    for candidate in result["candidates"]:
+        experience.remember(lab.RUNS / candidate["run"], pipeline=(folder, result, candidate),
+                            parent=lab.NODE_CFG.get("local_parent"))
     return folder
 
 

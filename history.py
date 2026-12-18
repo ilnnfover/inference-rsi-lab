@@ -6,12 +6,13 @@ import re
 from pathlib import Path
 
 import catalog
+import experience
 import hub
 
 LIMIT = 240
 # Reserve 0..7 for the original phase, hotspot and file tie-breakers.
 LINK, METHOD, OPERATOR = 24, 16, 8
-INVALID = (OSError, ValueError, KeyError, TypeError, AttributeError)
+INVALID = experience.INVALID
 SWITCH = re.compile(r"(?:qwen35|vllm_hust)_[a-z0-9_]+", re.I)
 OP_NAMES = (
     ("GroupedMatmul", "Grouped-Matmul", "GMM"),
@@ -156,16 +157,16 @@ def _results(sub, task, base):
         nid = failures[0].removeprefix("counterexample:")
         note = json.loads((base / "notes" / f"{nid}.json").read_text())
         text = f"{note['phase']} 数值反例 patch={sub['patch_sha256'][:8]} base={sub['base_commit'][:8]} {note['title']}"
-        yield 5, note["created_at"], "notes/" + nid, text[:LIMIT]
+        yield 5, note["created_at"], False, "notes/" + nid, text[:LIMIT]
         return
     dev = sub.get("dev_result")
     quick = sub["evidence_digests"].get("quick_screening")
     if quick:
         _, text = _summary(sub, quick, "Quick 预筛", wl, quick=True)
-        yield 1, sub["submitted_at"], "submissions/" + sid, text
+        yield 1, sub["submitted_at"], False, "submissions/" + sid, text
     elif sub["submission_kind"] == "verified_run" and dev and (dev.get("primary") == wl["primary"] or hub._failed(dev)):
         failed, text = _summary(sub, dev, "开发初筛", wl)
-        yield 4 if failed else 2, sub["submitted_at"], "submissions/" + sid, text
+        yield 4 if failed else 2, sub["submitted_at"], False, "submissions/" + sid, text
     for path in (base / "verifications").glob(f"{sid}__*.json"):
         try:
             v = json.loads(path.read_text())
@@ -181,29 +182,59 @@ def _results(sub, task, base):
             failed, text = _summary(sub, v, stage, actual)
             if failed or hub._measured(v, wl["primary"]):
                 rank = 4 if failed else (3 if v["independent"] else 2)
-                yield rank, v["verified_at"], "verifications/" + path.stem, text
+                yield rank, v["verified_at"], bool(v.get("attribution_verdict")), "verifications/" + path.stem, text
         except INVALID:
             continue
 
 
-def _measurements(phase, base, ids, names, ops):
-    if not (ids or names or ops):
-        return
+def _score(plan, item, context):
+    ids, targets, names, ops, hot = context
+    keys = _names([item.get("method"), item.get("flag")])
+    wl = item["workload"]
+    env = plan.get("environment", {})
+    model = experience.model_key(plan)
+    if model and item.get("model_config_sha256") and model != item["model_config_sha256"]:
+        return 0
+    hardware = plan.get("node", {}).get("hardware_tag")
+    same_machine = hardware and hardware == item.get("hardware_tag")
+    same_base = (env.get("commit") == item["base_commit"] and env.get("host_commit") == item["host_commit"])
+    fields = ("batch", "input_len", "output_len", "decode_steps", "primary")
+    same_case = all(wl.get(k) == plan.get(k) for k in fields)
+    if ids & _names([item.get("task_id"), item.get("opportunity_id")]):
+        score = LINK
+    elif names & keys:
+        score = METHOD
+    elif ((ops | hot) & keys
+          or (item.get("target", "").removeprefix("vllm_ascend/") in targets and not names)
+          or (not (ids or names or targets or ops) and same_case and same_machine and same_base)):
+        # Older Hub submissions have no model fingerprint. Only fall back on
+        # a fully identified problem, never just "decode" or a batch size.
+        score = OPERATOR
+    elif ops & _names(item.get("hot_ops", [])) or len(hot & _names(item.get("hot_ops", []))) >= 2:
+        score = 2
+    else:
+        return 0
+    return score + int(same_case) * 2 + int(bool(same_machine)) + int(same_base)
+
+
+def _key(item):
+    # A Quick copy and an attested verification of that same build occupy one slot.
+    return (item["base_commit"], item["host_commit"], item["patch_sha256"], item["flag"],
+            item.get("hardware_tag"), hub.canonical_sha256(item["workload"]))
+
+
+def _measurements(plan, base, context):
+    phase = plan["phase"]
     for path in (base / "submissions").glob("*/submission.json"):
         try:
-            # Only hash patch files for plausible matches, especially across a large matrix.
             sub = json.loads(path.read_text())
             if sub.get("schema_version", 1) < 3 or sub["workload"]["phase"] != phase:
                 continue
             task = hub.get_task(sub["task_id"], base)
-            keys = _names([sub["method"], sub["flag"]])
-            if ids & _names([sub["task_id"], task.get("opportunity_id")]):
-                score = LINK
-            elif names & keys:
-                score = METHOD
-            elif ops & keys:
-                score = OPERATOR
-            else:
+            item = dict(sub, opportunity_id=task.get("opportunity_id"), workload=hub.scenario(sub["workload"]),
+                        hardware_tag=sub["author"].get("hardware_tag"))
+            score = _score(plan, item, context)
+            if not score:
                 continue
             checked, _ = hub.load_submission(path.parent.name, base)
             if (checked != sub or sub["base_commit"] != task["baseline_commit"]
@@ -211,30 +242,116 @@ def _measurements(phase, base, ids, names, ops):
                 continue
             hub.assert_workload_matches(task, sub["workload"])
             result = max(_results(sub, task, base), default=None)
-            if result:
-                yield (score + 6, *result)
+            if result and isinstance(result[1], str):
+                yield (score + 6, *result, _key(item))
         except INVALID:  # Invalid or incomplete history must not prevent a new capture.
             continue
 
 
-def references(plan, profile, hub_root, rules):
+def _observations(plan, base, context, current_run):
+    for key, row in experience.observations(base, plan["phase"]):
+        try:
+            if current_run and row["run"] == current_run:
+                continue
+            score = _score(plan, row, context)
+            if not score:
+                continue
+            wl = row["workload"]
+            case = f"{wl['phase']} batch={wl['batch']} in={wl['input_len']} out={wl['output_len']}"
+            rank = 0
+            if row["stage"] == "failure":
+                text = f"执行失败 {case} {row['operation']} {row['verdict']}，无性能结论"
+                identity = ("failure", key)
+            elif row["stage"] == "quick":
+                text = f"Quick 预筛 {case} {wl['primary']} {row['verdict']} {row['recommendation']}"
+                if row["verdict"] == "screen" and row["gain_vs_R0"] is not None:
+                    text += f" gain_vs_R0={row['gain_vs_R0']:+.2%}"
+                elif row["mismatches_count"]:
+                    rank = 4
+                    text += f" mismatches={row['mismatches_count']}"
+                identity = _key(row)
+            elif row["stage"] == "measurement":
+                sub = dict(row, author={"hardware_tag": row["hardware_tag"]})
+                failed, text = _summary(sub, row, "本机测量", wl)
+                rank = 4 if failed else 2
+                identity = _key(row)
+            else:
+                continue
+            if row["stage"] != "measurement":
+                text += f" {row['hardware_tag']} {row['flag']} {row['target']}"
+            if row.get("operator_replay_gain_by_rows"):
+                gains = row["operator_replay_gain_by_rows"].values()
+                text += f" 算子回放 {min(gains):+.2%} 至 {max(gains):+.2%}（仅局部）"
+            yield (score + 5, rank, row["recorded_at"], bool(row.get("attribution_verdict")),
+                   "experience/" + key, text[:LIMIT], identity)
+        except INVALID:
+            continue
+
+
+def _review_text(note):
+    """Quote reviewed choices as observations, never as automated prescriptions."""
+    review = note["rsi"]
+    parts = []
+    for row in review.get("history_refs", []):
+        if row.get("action") in ("adopted", "modified", "ignored", "retried") and row.get("reason"):
+            parts.append(f"{row['action']} ({row.get('outcome') or 'pending'}) {row['reason']} {row.get('changed', '')}")
+    item = review.get("improvement")
+    if item and item.get("problem"):
+        parts.append(f"改进提案 {item['problem']} {item.get('condition', '')} {item.get('proposal', '')}")
+    return " ".join(parts)
+
+
+def _patterns(context):
+    ids, _, names, ops, hot = context
+    return [(LINK, _pattern(ids)), (METHOD, _pattern(names, switches=True)),
+            (OPERATOR, _pattern(ops)), (2, _pattern(hot))]
+
+
+def _notes(phase, base, context, current_run):
+    ids, targets, *_ = context
+    patterns = _patterns(context)
+    for path in (base / "notes").glob("*.json"):
+        try:
+            note = json.loads(path.read_text())
+            if (note["phase"] not in (phase, "both") or note["note_id"] != path.stem
+                    or not isinstance(note["created_at"], str)):
+                continue
+            if "rsi" in note and current_run and note.get("run_id") == current_run:
+                continue
+            text = _review_text(note) if "rsi" in note else note["body"]
+            if not text:
+                continue
+            score, excerpt = _text_match(text, patterns, phase, title=note["title"], tags=note.get("tags", []))
+            if ids & _names([note.get("task_id"), note.get("opportunity_id")]):
+                score = LINK
+            score += 4 * (note["target"].removeprefix("vllm_ascend/") in targets) + int(note["phase"] == phase)
+            if score and ("rsi" not in note or score > 1):
+                yield score, 0, note["created_at"], "notes/" + path.stem, excerpt
+        except INVALID:
+            continue
+
+
+def references(plan, profile, hub_root, rules, *, limit=3, current_run=None):
     phase = plan.get("phase")
     if not phase:
         return []
     base = Path(hub_root) if hub_root else hub.HUB
-    ids, targets, names, ops, hot = _context(plan, profile, base)
-    patterns = [(LINK, _pattern(ids)), (METHOD, _pattern(names, switches=True)),
-                (OPERATOR, _pattern(ops)), (2, _pattern(hot))]
-    matches = list(_measurements(phase, base, ids, names, ops | hot))
-    for note in hub.list_notes(base, phase=phase):
-        if "rsi" in note:
-            continue
-        score, excerpt = _text_match(note["body"], patterns, phase, title=note["title"], tags=note.get("tags", []))
-        if ids & _names([note.get("task_id"), note.get("opportunity_id")]):
-            score = LINK
-        score += 4 * (note["target"].removeprefix("vllm_ascend/") in targets) + int(note["phase"] == phase)
-        if score:
-            matches.append((score, 0, note["created_at"], "notes/" + note["note_id"], excerpt))
+    matches = []
+    builds = {}
+    local = _context(plan, profile, base)
+    for origin in experience.sources(base, plan):
+        context = local if origin == base else _context(plan, profile, origin)
+        skip = current_run if origin == base else None
+        # Keep one result per build/scenario across replicas. A counterexample
+        # outranks even a more recent successful timing from another copy.
+        for rows in (_measurements(plan, origin, context), _observations(plan, origin, context, skip)):
+            for score, rank, when, attested, src, text, key in rows:
+                priority = (rank, when, attested, score)
+                if key not in builds or priority > builds[key][0]:
+                    builds[key] = (priority, (score, rank, when, src, text))
+        matches.extend(_notes(phase, origin, context, skip))
+    matches.extend(match for _, match in builds.values())
+    patterns = _patterns(local)
     for path in rules.glob("*.md"):
         text = path.read_text()
         heading = text.partition("\n")[0].casefold()
@@ -248,6 +365,6 @@ def references(plan, profile, hub_root, rules):
     selected = {}
     for *_, src, text in sorted(matches, reverse=True):
         selected.setdefault(src, text)
-        if len(selected) == 3:
+        if len(selected) == limit:
             break
     return [{"source": src, "excerpt": text} for src, text in selected.items()]

@@ -44,7 +44,7 @@ def case_candidates(program, folder, case, data, run, plan, limit, known):
     summary["workload"] = workload
     summary["projection_fraction"] = data["projection"]["fraction"] if data["projection"] else None
     summary["output_mismatches"] = len(data.get("output_comparison", {}).get("mismatched_request_ids", []))
-    summary["history"] = analyst._history_refs(plan, lab.read(run / "profile.json"), None)
+    summary["history"] = analyst._history_refs(plan, lab.read(run / "profile.json"), None, current_run=run.name)
     schema = dict.fromkeys(analyst.OPP_REQUIRED, "非空字符串")
     schema.update(opportunity_id=f"{case}-01", phase=plan["phase"], priority="high|medium|low",
                   target="ops/example.py", method="方法标识", risk="正确性风险", expected_impact="影响的指标或待验证")

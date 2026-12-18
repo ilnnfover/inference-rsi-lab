@@ -47,10 +47,11 @@ def msagent_identity(cfg=None, *, agent=None, model_provider=None, model_name=No
     )
 
 
-def _history_refs(plan, profile, hub_root):
+def _history_refs(plan, profile, hub_root, *, current_run=None):
     import history
 
-    return history.references(plan, profile, hub_root, ROOT / ".agents/skills/ascend-inference-loop/references")
+    return history.references(plan, profile, hub_root, ROOT / ".agents/skills/ascend-inference-loop/references",
+                              current_run=current_run)
 
 
 def _write_prompt(path, prompt, refs):
@@ -88,7 +89,7 @@ method 使用已有 method 标识或精确描述新方法，target 为 vllm_asce
 负载 {json.dumps({k: plan.get(k) for k in ("phase", "batch", "input_len", "output_len", "decode_steps")})}
 摘要 {json.dumps(profile, ensure_ascii=False)[:12000]}
 """
-    _write_prompt(run / "ask-msagent.md", prompt, _history_refs(plan, profile, hub_root))
+    _write_prompt(run / "ask-msagent.md", prompt, _history_refs(plan, profile, hub_root, current_run=run.name))
     save(run / "diagnosis.json", fields)
 
 
@@ -145,7 +146,7 @@ def prepare_discovery(run, engine, *, max_opportunities=5, existing_ids=None, hu
 摘要 {json.dumps(profile, ensure_ascii=False)[:12000]}
 """
     dest = run / "ask-msagent-opportunities.md"
-    _write_prompt(dest, prompt, _history_refs(plan, profile, hub_root))
+    _write_prompt(dest, prompt, _history_refs(plan, profile, hub_root, current_run=run.name))
     return dest
 
 
