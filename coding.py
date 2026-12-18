@@ -463,9 +463,11 @@ def _select(run, plan, choice):
     # Never mix a reviewed diagnosis for another candidate with this proposal.
     reviewed = history.run_query(run, plan)
     target = (reviewed.get("target") or "").removeprefix("vllm_ascend/")
-    if target and target != proposal["target"].removeprefix("vllm_ascend/"):
+    method = reviewed.get("method")
+    if ((target and target != proposal["target"].removeprefix("vllm_ascend/"))
+            or (method and method != proposal["method"])):
         if choice:
-            raise ValueError("所选方案与已诊断的目标冲突")
+            raise ValueError("所选方案与已诊断的目标或方法冲突")
         return None
     return dict(stage=latest["stage"], record_sha256=latest["record_sha256"],
                 choice=choice or "primary", **proposal)
@@ -500,10 +502,7 @@ def command(argv, runs, cfg, rules):
     if not task.strip():
         raise ValueError("任务不能为空")
     args.selection = _select(run, plan, args.choice) if args.stage.startswith("code") else None
-    query = dict(plan)
-    if args.selection:
-        query.update({k: args.selection[k] for k in ("target", "method", "ops")})
-    refs = history.for_run(run, query, rules, exclude_self=True)
+    refs = history.for_run(run, plan, rules, exclude_self=True, selection=args.selection)
     prompt = _prompt(args.stage, task, plan, refs, args.selection)
     if args.preview:
         return {"prompt": prompt, "history_refs": refs, "selection": args.selection}

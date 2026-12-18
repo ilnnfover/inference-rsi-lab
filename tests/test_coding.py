@@ -182,6 +182,24 @@ class CodingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "冲突"):
             self.invoke("code2", "--preview", "--choice", "backup")
 
+    def test_same_file_with_different_method_does_not_mix_design_and_query(self):
+        self.invoke("design")
+        diagnosis = self.run / "diagnosis.json"
+        save(diagnosis, dict(target="vllm_ascend/ops/moe.py", method="other-mechanism"))
+        with patch.object(history, "references", wraps=history.references) as retrieve:
+            result = self.invoke("code", "--preview")
+            self.assertIsNone(result["selection"])
+            query = retrieve.call_args.args[0]
+            self.assertEqual(query["method"], "other-mechanism")
+            self.assertNotIn("ops", query)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.invoke("code", "--choice", "primary")
+        hub._write_atomic(diagnosis, dict(target="vllm_ascend/ops/moe.py", method="new-gmm"))
+        with patch.object(history, "references", wraps=history.references) as retrieve:
+            result = self.invoke("code", "--choice", "primary", "--preview")
+            for field in ("target", "method", "ops"):
+                self.assertEqual(retrieve.call_args.args[0][field], result["selection"][field])
+
     def test_no_stale_or_invalid_design(self):
         with self.assertRaisesRegex(ValueError, "没有指定"):
             self.invoke("code", "--choice", "backup")
