@@ -1,0 +1,62 @@
+[
+  {
+    "context": {
+      "hardware": "Ascend910B2",
+      "phase": "decode",
+      "dtype": "bfloat16",
+      "tp": 2,
+      "ep": false,
+      "batch": 32,
+      "input_len": 7680,
+      "output_len": 512,
+      "model_sha256": "5e4d7f74fec2f360eb9cfbfcd6ec0c4c76e684d3a11caaed259d9fd9bfbc7944",
+      "base": "432430529560260f942b880c609c590fe2ba7752",
+      "host": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a"
+    },
+    "operator": "GroupedMatmul",
+    "target": "ops/fused_moe/routed_experts.py",
+    "mechanism": "expert-row-slots",
+    "family": "custom-bf16-gmm",
+    "method": "qwen35_decode_gmm_row_slots",
+    "description": "额外行槽整块写回再压紧",
+    "bottleneck_hypothesis": "额外写入与压紧开销待拆分测量",
+    "added_time_pct": [
+      26.2024,
+      25.915
+    ],
+    "retry_when": "比较计入行槽写入和压紧的两次投影总成本",
+    "scope": "moe_replay_only",
+    "source": "notes/deadend-decode-gmm-slots-replay",
+    "source_sha256": "96e7ad7372dd8347c01498e85485640b798dc26d277c0fddec1d0a784ff06973"
+  },
+  {
+    "context": {
+      "hardware": "Ascend910B2",
+      "phase": "decode",
+      "dtype": "bfloat16",
+      "tp": 2,
+      "ep": false,
+      "batch": 32,
+      "input_len": 7680,
+      "output_len": 512,
+      "model_sha256": "5e4d7f74fec2f360eb9cfbfcd6ec0c4c76e684d3a11caaed259d9fd9bfbc7944",
+      "base": "432430529560260f942b880c609c590fe2ba7752",
+      "host": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a"
+    },
+    "operator": "GroupedMatmul",
+    "target": "ops/fused_moe/routed_experts.py",
+    "mechanism": "swap-cube-operands",
+    "family": "custom-bf16-gmm",
+    "method": "qwen35_decode_swap_gmm",
+    "description": "交换 Cube 操作数并转置写回",
+    "bottleneck_hypothesis": "未减少专家权重读取，转置和存储代价需拆分验证",
+    "added_time_pct": [
+      41.3701,
+      42.1325
+    ],
+    "retry_when": "验证含转置和写回的两次投影净节省",
+    "scope": "moe_replay_only",
+    "source": "notes/deadend-decode-gmm-swap-replay",
+    "source_sha256": "18360d6eba2307b37db32bd5c6c6fa9b526eecda406fb8e279716ec3bf6d5076"
+  }
+]
