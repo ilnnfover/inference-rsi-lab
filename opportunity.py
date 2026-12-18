@@ -69,8 +69,12 @@ def forecast(run, record, observations):
                     evidence_sha256=obs["evidence_sha256"], source=obs["source"])
 
 
-def _binding(case, key, metric, hits):
-    return dict(context=key, method=case["method"], target=case["target"], primary=metric,
+def _binding(case, key, plan, hits):
+    # Commit to the proposed implementation and cost assumptions, never to
+    # the evidence itself or the prediction that the evidence will inform.
+    proposal = {k: v for k, v in case.items() if k not in ("trial", "proof", "predicted_pct")}
+    return dict(context=key, method=case["method"], target=case["target"], primary=plan["primary"],
+                proposal_sha256=hub.canonical_sha256(proposal), runtime_sha256=runtime_digest(plan),
                 shape=case.get("shape"), covered_intervals=hits, flag=case.get("flag"),
                 mechanism=case.get("mechanism", case["method"]))
 
@@ -88,16 +92,38 @@ def context(plan):
                 model_sha256=experience.model_key(plan), base=env.get("commit"), host=env.get("host_commit"))
 
 
+def runtime_digest(plan):
+    """Keep local paths and raw runtime details out of prompts and evidence bindings."""
+    env = plan.get("environment", {})
+    runtime = env.get("runtime", {})
+    return hub.canonical_sha256({
+        "scenario": hub.scenario(plan),
+        "context": context(plan),
+        "plan": {k: plan.get(k) for k in ("engine", "baseline", "profile_runtime")},
+        "environment": {k: env.get(k) for k in ("local_parent", "model_files", "weights_stat", "runner", "launcher")},
+        "runtime": {k: runtime.get(k) for k in ("versions", "extensions")},
+    })
+
+
+def compatible(plan, other):
+    """A missing runtime fingerprint on both sides does not establish compatibility."""
+    env = plan.get("environment", {})
+    settings = plan.get("profile_runtime") or {}
+    identity = context(plan)
+    return (plan.get("mode") == other.get("mode") == "live"
+            and all(identity[k] for k in ("base", "host", "hardware", "model_sha256"))
+            and bool(env.get("weights_stat") and env.get("runtime", {}).get("versions"))
+            and bool(settings.get("inherited_sha256"))
+            and "runtime_env_sha256" in settings and "vllm_plugins" in settings
+            and runtime_digest(plan) == runtime_digest(other))
+
+
 def reference(folder, plan):
     """Only native R0 from a completed, compatible run. Profiled request timing is not R0."""
     manifest = read(folder / "manifest.json")
     validate_files(folder, {name: manifest[name] for name in ("plan.json", "R0.jsonl")})
     other = read(folder / "plan.json")
-    identity = context(plan)
-    if (other.get("mode") != "live" or not all(identity[k] for k in ("base", "host", "hardware", "model_sha256"))
-            or identity != context(other) or hub.scenario(plan) != hub.scenario(other)
-            or any(plan.get(k) != other.get(k) for k in ("engine", "baseline"))
-            or plan["environment"].get("local_parent") != other["environment"].get("local_parent")):
+    if not compatible(plan, other):
         raise ValueError("原生 R0 的模型、环境或负载不匹配")
     result, _ = hub._local_result(folder, other)
     if result.get("baseline_check", {}).get("verdict") != "within_noise":
@@ -258,7 +284,7 @@ def assess(run, plan, case, reference_dir=None, forecasts=()):
     if path.is_file() and metric == "tpot_s":
         ranks, sources = profile_cost(run, read(path), plan, case["ops"])
     rates = roofline(key, ops, case, need)
-    binding = _binding(case, key, metric, hits)
+    binding = _binding(case, key, plan, hits)
     trial = trial_evidence(case, binding)
     prediction = case.get("predicted_pct")
     # Only explicit reviewer evidence can assert an upper bound or exact duplication.

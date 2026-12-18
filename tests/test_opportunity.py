@@ -21,7 +21,10 @@ class ValueTest(unittest.TestCase):
         self.ref.mkdir()
         self.plan = dict(mode="live", phase="decode", primary="tpot_s", batch=2, input_len=4, output_len=5,
                          blocks=2, rounds=3, decode_steps=2, noise_floor=.01, node=dict(hardware_tag="910B"),
-                         environment=dict(commit="base", host_commit="host", model_files={"config.json": "hash"}),
+                         profile_runtime=dict(runtime_env_sha256="env", inherited_sha256="switches", vllm_plugins="p"),
+                         environment=dict(commit="base", host_commit="host", model_files={"config.json": "hash"},
+                                          weights_stat={"model.safetensors": [100, 123]},
+                                          runtime=dict(versions={"torch": "v1"}, extensions={"kernel.so": "sha"})),
                          engine=dict(dtype="bf16", tensor_parallel_size=2, enable_expert_parallel=False))
         self.case = dict(target="ops/m.py", method="native", ops=["GMM"], mechanism="parts", flag="f",
                          retry_when="lower overhead", changed="", shape="x", bottleneck="write",
@@ -87,6 +90,43 @@ class ValueTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             value.assess(self.run, self.plan, self.case, self.ref)
 
+    def test_runtime_mismatch_blocks_auto_and_explicit_r0_and_forecast_reuse(self):
+        env = self.plan["environment"]
+        for diff in (
+            dict(profile_runtime=None),
+            dict(profile_runtime=dict(self.plan["profile_runtime"], inherited_sha256="other")),
+            dict(profile_runtime=dict(self.plan["profile_runtime"], vllm_plugins="other")),
+            dict(profile_runtime=dict(self.plan["profile_runtime"], runtime_env_sha256="other")),
+            dict(environment=dict(env, runtime=dict(env["runtime"], versions={"torch": "v2"}))),
+            dict(environment=dict(env, runtime=dict(env["runtime"], extensions={"kernel.so": "other"}))),
+            dict(environment=dict(env, model_files=dict(env["model_files"], tokenizer="other"))),
+            dict(environment=dict(env, weights_stat={"model.safetensors": [100, 456]})),
+            dict(baseline={"env": {"SWITCH": "1"}}),
+        ):
+            with self.subTest(diff=diff):
+                other = dict(self.plan, **diff)
+                self.assertIsNone(value.baseline(self.run, other, None))
+                with self.assertRaises(ValueError):
+                    value.baseline(self.run, other, self.ref)
+        self.plan.pop("profile_runtime")
+        self.write_ref()
+        self.assertIsNone(self.assess()["baseline"])
+
+    def test_stale_trial_or_proof_cannot_decide_a_different_implementation(self):
+        binding = self.assess()["binding"]
+        trial = dict(binding, pairs_ms=[[10, 5]] * 15, exact=True, activated=True)
+        proof = dict(binding, reviewed=True, basis="GMM only", upper_ms=1)
+        for stale in (dict(trial=trial), dict(proof=proof)):
+            for diff in (dict(ops=["FIA"]), dict(changed="different kernel"), dict(extra_us=25),
+                         dict(bottleneck="communication"), dict(retry_when="different layout")):
+                with self.subTest(diff=diff), self.assertRaises(ValueError):
+                    self.assess(**diff, **stale)
+        self.plan["profile_runtime"]["inherited_sha256"] = "other"
+        with self.assertRaises(ValueError):
+            self.assess(trial=trial)
+        with self.assertRaises(ValueError):
+            self.assess(proof=proof)
+
     def test_proof_and_trials(self):
         d = self.assess()
         proof = dict(d["binding"], reviewed=True, basis="review", upper_ms=d["required_ms_per_hit"])
@@ -94,7 +134,8 @@ class ValueTest(unittest.TestCase):
         proof.pop("upper_ms")
         proof.update(unchanged_duplicate=True)
         self.assertEqual(self.assess(proof=proof)["decision"], "reject")
-        self.assertEqual(self.assess(proof=proof, changed="other")["decision"], "probe")
+        revised = self.assess(changed="other")["binding"]
+        self.assertEqual(self.assess(proof=dict(proof, **revised), changed="other")["decision"], "probe")
         with self.assertRaises(ValueError):
             self.assess(proof=dict(proof, method="other"))
         trial = dict(d["binding"], pairs_ms=[[10, 5]] * 15, exact=True, activated=True)
@@ -125,6 +166,10 @@ class ValueTest(unittest.TestCase):
         record = dict(schema_version=1, stage="design", run="run", plan_sha256=digest(self.run / "plan.json"),
                       completed_at="2026-10-01T01:00:00+00:00", files={n: digest(folder / n) for n in coding.FILES})
         save(folder / "record.json", dict(record, binding_sha256=hub.canonical_sha256(record)))
+        save(self.run / "change.json", dict(flag="other"))
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            invoke("assess", "--choice", "primary")
+        hub._write_atomic(self.run / "change.json", dict(flag="f"))
         d = invoke("assess")
         proof = dict(d["binding"], reviewed=True, basis="review", upper_ms=2)
         side = self.root / "case"
@@ -141,7 +186,6 @@ class ValueTest(unittest.TestCase):
             with patch.object(coding.node, "identity", return_value={}):
                 result = invoke("code", "--case", str(side), "--prompt", str(side))
             self.assertEqual(result["assessment"]["decision"], "implement")
-        save(self.run / "change.json", dict(flag="f"))
         (self.run / "candidate.patch").write_text("+++ b/vllm_ascend/ops/m.py\n")
         manifest = {k: digest(self.run / k) for k in ("change.json", "candidate.patch")}
         save(self.run / "manifest.json", manifest)
@@ -157,6 +201,9 @@ class ValueTest(unittest.TestCase):
         with patch.object(coding, "_observations", return_value=[obs]):
             self.assertEqual(invoke("report")["stages"][-1]["forecast"]["error_pp"], -9)
             self.assertEqual(next_case()["adjusted_pct"], -2)
+            hub._write_atomic(peer / "plan.json", dict(self.plan, baseline={"different": True}))
+            self.assertEqual(next_case()["prior_count"], 0)
+            hub._write_atomic(peer / "plan.json", self.plan)
             obs.update(mismatches=1)
             self.assertEqual(next_case()["prior_count"], 0)
             obs.update(mismatches=0, attribution="not_activated")

@@ -478,10 +478,12 @@ def _select(run, plan, choice):
     reviewed = history.run_query(run, plan)
     target = (reviewed.get("target") or "").removeprefix("vllm_ascend/")
     method = reviewed.get("method")
+    flag = reviewed.get("flag")
     if ((target and target != proposal["target"].removeprefix("vllm_ascend/"))
-            or (method and method != proposal["method"])):
+            or (method and method != proposal["method"])
+            or (flag and proposal.get("flag") and history._family(flag) != history._family(proposal["flag"]))):
         if choice:
-            raise ValueError("所选方案与已诊断的目标或方法冲突")
+            raise ValueError("所选方案与已诊断的目标、方法或开关冲突")
         return None
     return dict(stage=latest["stage"], record_sha256=latest["record_sha256"],
                 choice=choice or "primary", **proposal)
@@ -497,9 +499,7 @@ def _prior_forecasts(run, plan, case):
             continue
         try:
             other = opportunity.read(peer / "plan.json")
-            if (other.get("mode") != "live" or opportunity.context(other) != opportunity.context(plan)
-                    or hub.scenario(other) != hub.scenario(plan)
-                    or other.get("engine") != plan.get("engine")
+            if (not opportunity.compatible(plan, other)
                     or progress._review_parent(peer, other) != progress._review_parent(run, plan)):
                 continue
             for record in report(peer, other)["stages"]:

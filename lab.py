@@ -745,6 +745,7 @@ def combine(ids, run_name, devices=None, *, hub_root=None):
         engine = node.prepare_workspace("combo", catalog.read("baseline"),
                                         cfg=dict(NODE_CFG, workspaces_dir=root), seed_repo=ENGINE)
         save(run / "inventory.json", catalog.audit(engine, HOST))
+        plan["profile_runtime"] = profile_reuse.runtime_settings(NODE_CFG)
         plan["environment"] = snapshot(plan, engine=engine, host=HOST)
         save(run / "plan.json", plan)
         patch = _apply_combination(engine, parts, patches)
@@ -1109,6 +1110,7 @@ def verify_submission(
             plan["decode_steps"] = wl["decode_steps"]
         hub.assert_workload_matches(task, plan, context="独立验证", formal=True)
         save(run / "inventory.json", catalog.audit(ws_engine, HOST))
+        plan["profile_runtime"] = profile_reuse.runtime_settings(NODE_CFG)
         plan["environment"] = snapshot(plan, engine=ws_engine, host=HOST)
         save(run / "plan.json", plan)
         save(run / "diagnosis.json", sub["diagnosis"])
