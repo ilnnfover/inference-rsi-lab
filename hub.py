@@ -2578,7 +2578,26 @@ def _local_diagnosis_author(run, owner):
     return _run_identity(_read_json(meta)["author_identity"]) if meta.is_file() else owner
 
 
-def _add_local_runs(runs_dir, bucket):
+def _add_local_decisions(run, plan, base, bucket):
+    if not (run.parent / ".coding" / run.name).is_dir():
+        return
+    import coding
+    import progress
+    parent = progress._review_parent(run, plan)
+    if parent:
+        if base != run.parent / ".local-hubs" / parent / plan["environment"]["commit"]:
+            return
+    elif ".local-hubs" in base.parts:
+        return
+    for receipt in list(coding.receipts(run)):
+        stats = bucket(receipt["identity"])["local_agent_decisions"]
+        stats["calls"] += 1
+        for row in receipt["decisions"]:
+            stats["actions"][row["action"]] += 1
+            stats["sources"][row["source"]] += 1
+
+
+def _add_local_runs(runs_dir, bucket, base):
     record_errors = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError)
     for path in sorted(Path(runs_dir).glob("*/plan.json")):
         run = path.parent
@@ -2588,6 +2607,10 @@ def _add_local_runs(runs_dir, bucket):
             plan = _read_json(path)
             if plan["mode"] != "live" or "verification_of" in plan or "combination" in plan:
                 continue
+            try:
+                _add_local_decisions(run, plan, base, bucket)
+            except record_errors as exc:
+                print(f"跳过本机实验 {run.name} 的无效决策记录 {exc}", file=sys.stderr)
             owner = plan.get("node") or plan.get("environment", {}).get("runtime", {}).get("node")
             profile = bucket(_run_identity(owner))
             local = profile["local_experiments"]
@@ -2669,7 +2692,7 @@ def _followup_status(check, item, review, origin, refs):
     return outcome if outcome in ("effective", "regressed", "neutral") else "unknown"
 
 
-def _count_review(note, stats):
+def _count_review(note, stats, bucket=None):
     """Summarize reviewed notes once, keeping experimental outcomes separate from test results."""
     review = note["rsi"]
     origin = note.get("run_id")
@@ -2679,25 +2702,41 @@ def _count_review(note, stats):
     link = {"note_id": note["note_id"], "run_id": origin, "evidence_refs": refs}
     has_result = _review_evidence(refs, origin)
     history = review.get("history_refs")
-    for row in history if isinstance(history, list) else []:
+    rows = [(row, False) for row in history] if isinstance(history, list) else []
+    agent_rows = review.get("agent_decisions")
+    if isinstance(agent_rows, list):
+        rows.extend((row, True) for row in agent_rows)
+    for row, from_agent in rows:
         if not isinstance(row, dict) or not isinstance(row.get("source"), str) or not row.get("source") or not row.get("reason"):
             continue
         action = row.get("action")
         if action not in ("adopted", "modified", "ignored", "retried"):
             continue
+        target, proof, detail = stats, has_result, {}
+        if from_agent:
+            try:
+                identity = _run_identity(row["identity"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            if bucket:
+                target = bucket(identity)["self_improvement"]
+            detail = {"stage": row.get("stage"), "record_sha256": row.get("record_sha256")}
+            proof = proof or any(isinstance(ref, str) and ref in refs
+                                 and re.fullmatch(r"verifications/[\w.-]+#[a-f0-9]{64}", ref)
+                                 for ref in row.get("verification_refs", []))
         outcome = row.get("outcome")
         if outcome == "":
             outcome = "pending"
-        elif not has_result or outcome not in ("supported", "neutral", "misleading", "inconclusive"):
+        elif not proof or outcome not in ("supported", "neutral", "misleading", "inconclusive"):
             outcome = "inconclusive"
-        source = stats["history_by_source"].setdefault(
+        source = target["history_by_source"].setdefault(
             row["source"], {"samples": 0, "actions": Counter(), "outcomes": Counter(), "records": []}
         )
-        stats["history_decisions"] += 1
+        target["history_decisions"] += 1
         source["samples"] += 1
         source["actions"][action] += 1
         source["outcomes"][outcome] += 1
-        source["records"].append(dict(link, action=action, outcome=outcome))
+        source["records"].append(dict(link, action=action, outcome=outcome, **detail))
 
     item = review.get("improvement")
     if not isinstance(item, dict) or item.get("type") not in ("tool", "workflow", "rule"):
@@ -2760,6 +2799,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
                 "observed_agents": set(),
                 "observed_nodes": set(),
                 "self_improvement": _improvement_stats(),
+                "local_agent_decisions": {"calls": 0, "actions": Counter(), "sources": Counter()},
                 "local_experiments": {
                     "runs": 0,
                     "runs_with_errors": 0,
@@ -2812,7 +2852,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
         return entry
 
     if runs_dir is not None:
-        _add_local_runs(runs_dir, bucket)
+        _add_local_runs(runs_dir, bucket, base)
 
     # 1. Opportunity discovery
     for opp in list_opportunities(base):
@@ -2832,7 +2872,7 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
     # Optional reviewed decisions never contribute to promotion or performance metrics.
     for note in list_notes(base):
         if note["kind"] == "decision" and isinstance(note.get("rsi"), dict) and note.get("author"):
-            _count_review(note, bucket(note["author"])["self_improvement"])
+            _count_review(note, bucket(note["author"])["self_improvement"], bucket)
         if note["kind"] == "dead_end":
             p = bucket(note.get("author"))
             p["solution_design"]["dead_ends_shared"] += 1
