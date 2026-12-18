@@ -100,6 +100,19 @@ class Experience(unittest.TestCase):
         hub._write_atomic(path, dict(lab.read(path), gains={"ttft_s": 0.55}))
         self.assertNotIn("L4=", str(self.refs()))
 
+    def test_scenario_uses_verifier_hardware_for_each_measurement(self):
+        self.copy_submission(self.peer, verified=True)
+        path = next((self.peer / "verifications").glob("*.json"))
+        v = lab.read(path)
+        v["verifier"]["hardware_tag"] = v["hardware_tag"] = "Ascend910B3"
+        v["binding_sha256"] = hub.verification_binding_sha256(v)
+        hub._write_atomic(path, v)
+        source = "verifications/" + path.stem
+        self.assertNotIn(source, {r["source"] for r in self.refs()})
+        (ref,) = self.refs(node={"hardware_tag": "Ascend910B3"})
+        self.assertEqual(ref["source"], source)
+        self.assertIn("Ascend910B3", ref["excerpt"])
+
     def test_l4_update_beats_unattested_copy_of_the_same_verification(self):
         self.copy_submission(self.base, verified=True)
         self.copy_submission(self.peer, verified=True)
