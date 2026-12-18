@@ -10,6 +10,7 @@ description: 用双卡 Ascend Profiling 证据驱动 vllm-ascend 单开关诊断
 已晋升的宿主候选如需交付，在正式复验节点按 README 的「将已晋升的优化交给宿主与 Split-Batch」执行 `host export/check <复验编号>`，复核默认关闭和回退路径。宿主代码与 Split-Batch 证据须分别获得公开授权。新建证据 PR 前用 `evidence accept <实验编号> --venv <独立测试环境>` 在预览快照执行 Split-Batch 检查。用 `--host-pr <编号>` 关联核验过的代码树。可用 `--serving-run <采集目录>` 只读复核已登记算子的服务采集，保留各负载的退化结果。禁止自动发布、合并或据此标记服务验收通过。
 
 用 `python lab.py history <run_id>` 检查当前采集匹配的历史记录。跨副本时可在本机 `node init --history-hub <验证副本的 hub 目录>` 配置可信只读来源。实机单项计时、Quick 和可定位的失败会留下本机摘要。区分算子回放、预筛、独立复验和 L4，核对适用条件。
+已有 Astra 选题或编码任务时，用 `python lab.py agent <id> design --prompt <任务文件> --preview` 核对历史，去掉预览参数后按需调用，编码用 `code1` 等独立阶段。通过 `agent <id> report` 核对后续测量与复验。仅在检查过本机工具权限后使用 `--study`。调用记录留在本机，复核脱敏后再保存取舍。
 按 AGENTS.md §5 可选地用 `learn <id> --draft` 记录实际采用、修改、忽略或重试的来源。历史失败不能自动排除方向。
 每轮最多选一项工具、流程或规则改进，单独提交并补测试或检查。用 `learn <id> --save-review` 保存复核过的决策，
 在后续同类任务复查，保持验收标准不变。没有改进时跳过，不为复盘新增模型调用或实测。

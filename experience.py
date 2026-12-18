@@ -63,6 +63,7 @@ def _metadata(run, plan):
     env = plan["environment"]
     return {
         "run": node.sanitize_id(run.name),
+        "plan_sha256": digest(run / "plan.json"),
         "task_id": _identifier(plan.get("task_id")),
         "base_commit": env["commit"],
         "host_commit": env["host_commit"],

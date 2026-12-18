@@ -2224,7 +2224,7 @@ def main():
         if len(argv) < 3 or argv[2] not in (
             "task", "submit", "verify-submission", "combine", "advance-baseline", "board", "explore",
             "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "capabilities", "report",
-            "next", "learn", "evidence", "pipeline", "history",
+            "next", "learn", "evidence", "pipeline", "history", "agent",
         ):
             raise ValueError("用法：lab.py local <本机父工作区> <实验命令>，不支持远端操作")
         with local_parent(argv[1]):
@@ -2236,6 +2236,10 @@ def main():
 
 
 def _main(argv, *, capture_only=False, preview_retry=None):
+    if argv[:1] == ["agent"]:
+        import coding
+        _print_json(coding.command(argv[1:], RUNS, NODE_CFG, SKILL / "references"))
+        return
     if argv[:1] == ["history"]:
         import history
         parser = argparse.ArgumentParser(description="只读查询一次采集对应的历史经验")
@@ -2251,11 +2255,7 @@ def _main(argv, *, capture_only=False, preview_retry=None):
             plan["task_id"] = node.sanitize_id(args.task, "task_id")
         if not 1 <= args.limit <= 100:
             parser.error("--limit 应为 1 到 100")
-        for name in ("diagnosis.json", "change.json"):
-            if (run / name).is_file():
-                plan.update({k:v for k,v in read(run / name).items() if k in ("flag", "method", "target") and v})
-        profile = read(run / "profile.json") if (run / "profile.json").is_file() else {}
-        _print_json(history.references(plan, profile, hub.HUB, SKILL / "references", limit=args.limit))
+        _print_json(history.for_run(run, plan, SKILL / "references", limit=args.limit))
         return
     if argv[:1] == ["pipeline"]:
         from tools import pipeline

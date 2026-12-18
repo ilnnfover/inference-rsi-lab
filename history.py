@@ -1,4 +1,4 @@
-"""Read-only, phase-specific references for profiler prompts."""
+"""Read-only, phase-specific references for profiler and coding prompts."""
 
 import json
 import math
@@ -168,6 +168,20 @@ def _results(sub, task, base):
     elif sub["submission_kind"] == "verified_run" and dev and (dev.get("primary") == wl["primary"] or hub._failed(dev)):
         failed, text = _summary(sub, dev, "开发初筛", wl)
         yield author_hw, 4 if failed else 2, sub["submitted_at"], False, "submissions/" + sid, text
+    for name, v in verifications(sub, task, base):
+        stage = "自验"
+        if v["independent"]:
+            stage = "独立正式复验" if v["workload"]["blocks"] >= hub.MIN_CONFIRM_BLOCKS else "独立初筛"
+        failed, text = _summary(sub, v, stage, v["workload"])
+        if failed or hub._measured(v, wl["primary"]):
+            rank = 4 if failed else (3 if v["independent"] else 2)
+            yield (v["verifier"].get("hardware_tag"), rank, v["verified_at"],
+                   bool(v.get("attribution_verdict")), "verifications/" + name, text)
+
+
+def verifications(sub, task, base):
+    """Share record, candidate and formal workload checks with the decision report."""
+    sid, wl = sub["submission_id"], sub["workload"]
     for path in (base / "verifications").glob(f"{sid}__*.json"):
         try:
             v = json.loads(path.read_text())
@@ -177,14 +191,7 @@ def _results(sub, task, base):
             actual = hub.assert_workload_matches(task, v["workload"], formal=True)
             if hub.scenario(actual) != hub.scenario(wl) or v["primary"] != wl["primary"]:
                 continue
-            stage = "自验"
-            if v["independent"]:
-                stage = "独立正式复验" if actual["blocks"] >= hub.MIN_CONFIRM_BLOCKS else "独立初筛"
-            failed, text = _summary(sub, v, stage, actual)
-            if failed or hub._measured(v, wl["primary"]):
-                rank = 4 if failed else (3 if v["independent"] else 2)
-                yield (v["verifier"].get("hardware_tag"), rank, v["verified_at"],
-                       bool(v.get("attribution_verdict")), "verifications/" + path.stem, text)
+            yield path.stem, v
         except INVALID:
             continue
 
@@ -294,13 +301,14 @@ def _review_text(note):
     """Quote reviewed choices as observations, never as automated prescriptions."""
     review = note["rsi"]
     parts = []
-    for row in review.get("history_refs", []):
+    for row in review.get("history_refs", []) + review.get("agent_decisions", []):
         if row.get("action") in ("adopted", "modified", "ignored", "retried") and row.get("reason"):
-            parts.append(f"{row['action']} ({row.get('outcome') or 'pending'}) {row['reason']} {row.get('changed', '')}")
+            prefix = f"{row['stage']} {row['source']} " if row.get("stage") else ""
+            parts.append(f"{prefix}{row['action']} ({row.get('outcome') or 'pending'}) {row['reason']} {row.get('changed', '')}")
     item = review.get("improvement")
     if item and item.get("problem"):
         parts.append(f"改进提案 {item['problem']} {item.get('condition', '')} {item.get('proposal', '')}")
-    return " ".join(parts)
+    return "\n".join(parts)
 
 
 def _patterns(context):
@@ -331,6 +339,19 @@ def _notes(phase, base, context, current_run):
                 yield score, 0, note["created_at"], "notes/" + path.stem, excerpt
         except INVALID:
             continue
+
+
+def for_run(run, plan, rules, *, limit=3, exclude_self=False):
+    """Use the current diagnosis and candidate for both inspection and dispatch."""
+    query = dict(plan)
+    for name in ("diagnosis.json", "change.json"):
+        path = run / name
+        if path.is_file():
+            query.update({k: v for k, v in json.loads(path.read_text()).items()
+                          if k in ("flag", "method", "target") and v})
+    profile = run / "profile.json"
+    return references(query, json.loads(profile.read_text()) if profile.is_file() else {}, hub.HUB, rules,
+                      limit=limit, current_run=run.name if exclude_self else None)
 
 
 def references(plan, profile, hub_root, rules, *, limit=3, current_run=None):

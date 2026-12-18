@@ -385,14 +385,52 @@ def _decisions(run, draft, has_result):
             if source not in snapshots[name]:
                 raise ValueError("历史来源不在原始提示中")
         seen.add(source)
-        if not entry["reason"] or (entry["action"] == "retried" and not entry["changed"]):
-            raise ValueError("请说明决策原因和重试条件变化")
-        if entry["outcome"] not in ("", "supported", "neutral", "misleading", "inconclusive"):
-            raise ValueError("经验复盘结果无效")
-        if entry["outcome"] and not has_result:
-            entry["outcome"] = "inconclusive"
+        _review_fields(entry, has_result)
         decisions.append(dict(entry, prompts=prompts))
     return decisions
+
+
+def _review_fields(entry, has_result):
+    if not entry["reason"] or (entry["action"] == "retried" and not entry["changed"]):
+        raise ValueError("请说明决策原因和重试条件变化")
+    if entry["outcome"] not in ("", "supported", "neutral", "misleading", "inconclusive"):
+        raise ValueError("经验复盘结果无效")
+    if entry["outcome"] and not has_result:
+        entry["outcome"] = "inconclusive"
+
+
+def _agent_decisions(run, plan, draft):
+    """Allow manual redaction and outcome review, retaining the actual source, stage and action."""
+    if not draft.get("agent_decisions"):
+        return [], []
+    import coding
+    report = coding.report(run, plan)
+    records = {r["stage"]: r for r in report["stages"]}
+    choices = {(r["stage"], row["source"]): row["action"]
+               for r in records.values() for row in r["decisions"]}
+    decisions, refs = [], set()
+    for row in draft["agent_decisions"]:
+        entry = _fields(row, "stage", "record_sha256", "source", "action", "reason", "changed", "outcome")
+        if not entry["action"]:
+            continue
+        stage = entry["stage"]
+        if (choices.pop((stage, entry["source"]), None) != entry["action"]
+                or records[stage]["record_sha256"] != entry["record_sha256"]):
+            raise ValueError("请保留 Agent 原始阶段、来源、取舍和调用摘要")
+        record = records[stage]
+        refs.add(f"runs/.coding/{run.name}/{stage}/record.json#{entry['record_sha256']}")
+        proofs = []
+        measured = False
+        for key in record["subsequent"]:
+            obs = report["observations"][key]
+            if obs["stage"] == "measurement":
+                measured = True
+            if obs["stage"] == "verification" and obs["independent"] and obs["primary_gain"] is not None:
+                proofs.append(f"{key}#{obs['evidence_sha256']}")
+        refs.update(proofs)
+        _review_fields(entry, measured or proofs)
+        decisions.append(dict(entry, identity=record["identity"], verification_refs=proofs))
+    return decisions, sorted(refs)
 
 
 def _context(plan):
@@ -504,9 +542,10 @@ def save_review(run, author, parent=None):
         raise ValueError("复盘须在原实验的本机父工作区执行")
     proof = _proof(run, plan)
     decisions = _decisions(run, draft, bool(proof))
+    agent_decisions, agent_refs = _agent_decisions(run, plan, draft)
     context = _context(plan)
     improvement = _improvement(run, draft, context, parent)
-    if not decisions and not improvement:
+    if not decisions and not agent_decisions and not improvement:
         raise ValueError("没有需要保存的决策或改进")
     # A change template exists as soon as profiling finishes, even before any test.
     # Other machines can see the references but cannot inspect the local files.
@@ -532,6 +571,14 @@ def save_review(run, author, parent=None):
     if improvement:
         refs.extend(row["evidence"] for row in improvement["followups"] if row["evidence"])
     payload = {"history_refs": decisions, "improvement": improvement, "context": context}
+    indexing = {}
+    if agent_decisions:
+        import experience
+        meta = experience._metadata(run, plan)
+        tags = sorted(set([meta["flag"], meta["method"], *meta["hot_ops"]]) - {""})
+        indexing = dict(task_id=meta["task_id"], target=meta["target"], tags=tags)
+        payload["agent_decisions"] = agent_decisions
+        refs.extend(agent_refs)
     if failure in file_refs:
         payload["failure_evidence"] = file_refs[failure]
     key = hub.canonical_sha256([author["node_id"], run.name])[:16]
@@ -546,6 +593,10 @@ def save_review(run, author, parent=None):
         for row in old["rsi"]["history_refs"]:
             if current.get(row["source"]) != row["prompts"]:
                 raise ValueError("请保留已有决策记录及原始提示")
+        retained = {(r["stage"], r["source"], r["record_sha256"]) for r in agent_decisions}
+        for row in old["rsi"].get("agent_decisions", []):
+            if (row["stage"], row["source"], row["record_sha256"]) not in retained:
+                raise ValueError("请保留已有 Agent 决策记录")
         previous = old["rsi"].get("improvement")
         if previous and (not improvement or previous["problem"] != improvement["problem"]):
             raise ValueError("已有改进请保留，放弃时标记 withdrawn")
@@ -553,18 +604,29 @@ def save_review(run, author, parent=None):
             past = {row["run"] for row in previous["followups"]}
             if past.difference(row["run"] for row in improvement["followups"]):
                 raise ValueError("请保留已有的复查记录")
-        hub._write_atomic(path, dict(old, body=body, rsi=payload, evidence_refs=refs, updated_at=node.utc_now()))
+        hub._write_atomic(path, dict(old, body=body, rsi=payload, evidence_refs=refs, updated_at=node.utc_now(),
+                                     **indexing))
     else:
         hub.add_note(note_id, kind="decision", title=f"研发复盘 {run.name}", body=body,
                      phase=plan.get("phase", "both"), run_id=run.name, author=author,
-                     evidence_refs=refs, rsi=payload)
+                     evidence_refs=refs, rsi=payload, **indexing)
     return path
 
 
 def draft_lesson(run):
     """Keep one editable note outside the run's immutable manifest."""
     dest = run.parent / ".drafts" / f"{run.name}.json"
+    import coding
+    agent_decisions = coding.choices(run)
     if dest.exists():
+        if agent_decisions:
+            draft = _read(dest)
+            rows = draft.setdefault("agent_decisions", [])
+            seen = {(row["stage"], row["source"]) for row in rows}
+            additions = [row for row in agent_decisions if (row["stage"], row["source"]) not in seen]
+            if additions:
+                rows.extend(additions)
+                hub._write_atomic(dest, draft)
         return dest
     plan = _read(run / "plan.json")
     diagnosis = _read(run / "diagnosis.json")
@@ -594,7 +656,7 @@ def draft_lesson(run):
             kind = "execution_error"
         facts.append({"kind": kind, "stage": error.get("stage"), "source": "failures.jsonl"})
     sources = history_refs(run)
-    if not facts and not sources:
+    if not facts and not sources and not agent_decisions:
         raise ValueError("没有可复盘的结果或失败记录")
     snapshots = {name for prompts in sources.values() for name in prompts}
     draft = {
@@ -611,6 +673,8 @@ def draft_lesson(run):
             "stage": "", "change_ref": "", "test": "", "followups": [],
         },
     }
+    if agent_decisions:
+        draft["agent_decisions"] = agent_decisions
     dest.parent.mkdir(exist_ok=True)
     try:
         save(dest, draft)
