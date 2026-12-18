@@ -182,6 +182,24 @@ class CodingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "冲突"):
             self.invoke("code2", "--preview", "--choice", "backup")
 
+    def test_same_file_with_different_method_does_not_mix_design_and_query(self):
+        self.invoke("design")
+        diagnosis = self.run / "diagnosis.json"
+        save(diagnosis, dict(target="vllm_ascend/ops/moe.py", method="other-mechanism"))
+        with patch.object(history, "references", wraps=history.references) as retrieve:
+            result = self.invoke("code", "--preview")
+            self.assertIsNone(result["selection"])
+            query = retrieve.call_args.args[0]
+            self.assertEqual(query["method"], "other-mechanism")
+            self.assertNotIn("ops", query)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.invoke("code", "--choice", "primary")
+        hub._write_atomic(diagnosis, dict(target="vllm_ascend/ops/moe.py", method="new-gmm"))
+        with patch.object(history, "references", wraps=history.references) as retrieve:
+            result = self.invoke("code", "--choice", "primary", "--preview")
+            for field in ("target", "method", "ops"):
+                self.assertEqual(retrieve.call_args.args[0][field], result["selection"][field])
+
     def test_no_stale_or_invalid_design(self):
         with self.assertRaisesRegex(ValueError, "没有指定"):
             self.invoke("code", "--choice", "backup")
@@ -327,8 +345,17 @@ class CodingTest(unittest.TestCase):
         sub["plan_sha256"] = digest(self.run / "plan.json")
         sub["binding_sha256"] = hub.submission_binding_sha256(sub)
         hub._write_atomic(meta, sub)
-        report = self.invoke("report")
+        hub.load_submission(SID, self.peer)  # Readable, but its timeline was never bound.
+        self.assertFalse(self.invoke("report")["observations"])
+        sub["schema_version"] = hub.TIMED_SUBMISSION_VERSION
+        sub["binding_sha256"] = hub.submission_binding_sha256(sub)
+        hub._write_atomic(meta, sub)
         key = "verifications/" + verification.stem
+        self.assertNotIn(key, self.invoke("report")["observations"])
+        v = dict(lab.read(verification), schema_version=hub.TIMED_VERIFICATION_VERSION)
+        v["binding_sha256"] = hub.verification_binding_sha256(v)
+        hub._write_atomic(verification, v)
+        report = self.invoke("report")
         observed = report["observations"][key]
         self.assertEqual(observed["attribution"], "verified_faster")
         self.assertEqual(observed["patch_sha256"], sub["patch_sha256"])
@@ -344,5 +371,14 @@ class CodingTest(unittest.TestCase):
         with patch("node.utc_now", return_value="2030-01-01T00:00:00+00:00"):
             self.invoke("code")
         self.assertFalse(self.invoke("report")["stages"][1]["subsequent"])
-        hub._write_atomic(verification, dict(lab.read(verification), gains={"ttft_s": 0.75}))
+        for change in (dict(submitted_at="2031-01-01T00:00:00+00:00"), dict(source_run="other")):
+            hub._write_atomic(meta, dict(sub, **change))
+            with self.assertRaisesRegex(ValueError, "绑定"):
+                hub.load_submission(SID, self.peer)
+            self.assertFalse(self.invoke("report")["observations"])
+        hub._write_atomic(meta, sub)
+        for change in (dict(verified_at="2032-01-01T00:00:00+00:00"), dict(run_id="other")):
+            hub._write_atomic(verification, dict(v, **change))
+            self.assertNotIn(key, self.invoke("report")["observations"])
+        hub._write_atomic(verification, dict(v, gains={"ttft_s": 0.75}))
         self.assertNotIn(key, self.invoke("report")["observations"])
