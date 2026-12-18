@@ -152,21 +152,22 @@ def _results(sub, task, base):
     """Rank failures above positive signals, and independent confirmation above screens."""
     sid = sub["submission_id"]
     wl = sub["workload"]
+    author_hw = sub["author"].get("hardware_tag")
     failures = hub._counterexamples(sub, base)
     if failures:
         nid = failures[0].removeprefix("counterexample:")
         note = json.loads((base / "notes" / f"{nid}.json").read_text())
         text = f"{note['phase']} 数值反例 patch={sub['patch_sha256'][:8]} base={sub['base_commit'][:8]} {note['title']}"
-        yield 5, note["created_at"], False, "notes/" + nid, text[:LIMIT]
+        yield author_hw, 5, note["created_at"], False, "notes/" + nid, text[:LIMIT]
         return
     dev = sub.get("dev_result")
     quick = sub["evidence_digests"].get("quick_screening")
     if quick:
         _, text = _summary(sub, quick, "Quick 预筛", wl, quick=True)
-        yield 1, sub["submitted_at"], False, "submissions/" + sid, text
+        yield author_hw, 1, sub["submitted_at"], False, "submissions/" + sid, text
     elif sub["submission_kind"] == "verified_run" and dev and (dev.get("primary") == wl["primary"] or hub._failed(dev)):
         failed, text = _summary(sub, dev, "开发初筛", wl)
-        yield 4 if failed else 2, sub["submitted_at"], False, "submissions/" + sid, text
+        yield author_hw, 4 if failed else 2, sub["submitted_at"], False, "submissions/" + sid, text
     for name, v in verifications(sub, task, base):
         stage = "自验"
         if v["independent"]:
@@ -174,7 +175,8 @@ def _results(sub, task, base):
         failed, text = _summary(sub, v, stage, v["workload"])
         if failed or hub._measured(v, wl["primary"]):
             rank = 4 if failed else (3 if v["independent"] else 2)
-            yield rank, v["verified_at"], bool(v.get("attribution_verdict")), "verifications/" + name, text
+            yield (v["verifier"].get("hardware_tag"), rank, v["verified_at"],
+                   bool(v.get("attribution_verdict")), "verifications/" + name, text)
 
 
 def verifications(sub, task, base):
@@ -238,19 +240,19 @@ def _measurements(plan, base, context):
             if sub.get("schema_version", 1) < 3 or sub["workload"]["phase"] != phase:
                 continue
             task = hub.get_task(sub["task_id"], base)
-            item = dict(sub, opportunity_id=task.get("opportunity_id"), workload=hub.scenario(sub["workload"]),
-                        hardware_tag=sub["author"].get("hardware_tag"))
-            score = _score(plan, item, context)
-            if not score:
-                continue
             checked, _ = hub.load_submission(path.parent.name, base)
             if (checked != sub or sub["base_commit"] != task["baseline_commit"]
                     or sub["host_commit"] != task["host_commit"]):
                 continue
             hub.assert_workload_matches(task, sub["workload"])
-            result = max(_results(sub, task, base), default=None)
-            if result and isinstance(result[1], str):
-                yield (score + 6, *result, _key(item), _family(item["flag"]))
+            # A replica can verify on different hardware. Score and group each
+            # measurement before choosing the strongest evidence for a build.
+            item = dict(sub, opportunity_id=task.get("opportunity_id"), workload=hub.scenario(sub["workload"]))
+            for hardware, *result in _results(sub, task, base):
+                item["hardware_tag"] = hardware
+                score = _score(plan, item, context)
+                if score and isinstance(result[1], str):
+                    yield (score + 6, *result, _key(item), _family(item["flag"]))
         except INVALID:  # Invalid or incomplete history must not prevent a new capture.
             continue
 
