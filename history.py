@@ -250,7 +250,7 @@ def _measurements(plan, base, context):
             hub.assert_workload_matches(task, sub["workload"])
             result = max(_results(sub, task, base), default=None)
             if result and isinstance(result[1], str):
-                yield (score + 6, *result, _key(item))
+                yield (score + 6, *result, _key(item), _family(item["flag"]))
         except INVALID:  # Invalid or incomplete history must not prevent a new capture.
             continue
 
@@ -290,7 +290,7 @@ def _observations(plan, base, context, current_run):
                 gains = row["operator_replay_gain_by_rows"].values()
                 text += f" 算子回放 {min(gains):+.2%} 至 {max(gains):+.2%}（仅局部）"
             yield (score + 5, rank, row["recorded_at"], bool(row.get("attribution_verdict")),
-                   "experience/" + key, text[:LIMIT], identity)
+                   "experience/" + key, text[:LIMIT], identity, _family(row["flag"]))
         except INVALID:
             continue
 
@@ -315,6 +315,12 @@ def _patterns(context):
             (OPERATOR, _pattern(ops)), (2, _pattern(hot))]
 
 
+def _family(flag):
+    # Only use explicit switches. Grouping by operator or target would hide
+    # different approaches to the very same bottleneck.
+    return re.sub(r"^(qwen35|vllm_hust)_", "", (flag or "").casefold())
+
+
 def _notes(phase, base, context, current_run):
     ids, targets, *_ = context
     patterns = _patterns(context)
@@ -334,19 +340,26 @@ def _notes(phase, base, context, current_run):
                 score = LINK
             score += 4 * (note["target"].removeprefix("vllm_ascend/") in targets) + int(note["phase"] == phase)
             if score and ("rsi" not in note or score > 1):
-                yield score, 0, note["created_at"], "notes/" + path.stem, excerpt
+                switches = {_family(t) for t in note.get("tags", []) if SWITCH.fullmatch(t)}
+                family = switches.pop() if len(switches) == 1 else ""
+                yield score, 0, note["created_at"], "notes/" + path.stem, excerpt, family
         except INVALID:
             continue
 
 
-def for_run(run, plan, rules, *, limit=3, exclude_self=False):
-    """Use the current diagnosis and candidate for both inspection and dispatch."""
+def run_query(run, plan):
     query = dict(plan)
     for name in ("diagnosis.json", "change.json"):
         path = run / name
         if path.is_file():
             query.update({k: v for k, v in json.loads(path.read_text()).items()
                           if k in ("flag", "method", "target") and v})
+    return query
+
+
+def for_run(run, plan, rules, *, limit=3, exclude_self=False):
+    """Use the current diagnosis and candidate for both inspection and dispatch."""
+    query = run_query(run, plan)
     profile = run / "profile.json"
     return references(query, json.loads(profile.read_text()) if profile.is_file() else {}, hub.HUB, rules,
                       limit=limit, current_run=run.name if exclude_self else None)
@@ -366,10 +379,13 @@ def references(plan, profile, hub_root, rules, *, limit=3, current_run=None):
         # Keep one result per build/scenario across replicas. A counterexample
         # outranks even a more recent successful timing from another copy.
         for rows in (_measurements(plan, origin, context), _observations(plan, origin, context, skip)):
-            for score, rank, when, attested, src, text, key in rows:
+            for score, rank, when, attested, src, text, key, family in rows:
                 priority = (rank, when, attested, score)
                 if key not in builds or priority > builds[key][0]:
-                    builds[key] = (priority, (score, rank, when, src, text))
+                    # A counterexample or failure applies to one specific patch.
+                    # Keep it even if a faster build has the same switch.
+                    group = "" if rank >= 4 or key[0] == "failure" else family
+                    builds[key] = (priority, (score, rank, when, src, text, group))
         matches.extend(_notes(phase, origin, context, skip))
     matches.extend(match for _, match in builds.values())
     patterns = _patterns(local)
@@ -382,10 +398,15 @@ def references(plan, profile, hub_root, rules, *, limit=3, current_run=None):
         score, excerpt = _text_match(rule, patterns, phase)
         score += int(phase in text.casefold())
         if score:
-            matches.append((score, 0, "", "references/" + path.name, excerpt))
+            matches.append((score, 0, "", "references/" + path.name, excerpt, ""))
     selected = {}
-    for *_, src, text in sorted(matches, reverse=True):
-        selected.setdefault(src, text)
+    families = set()
+    for *_, src, text, family in sorted(matches, reverse=True):
+        if src in selected or (family and family in families):
+            continue
+        selected[src] = text
+        if family:
+            families.add(family)
         if len(selected) == limit:
             break
     return [{"source": src, "excerpt": text} for src, text in selected.items()]
