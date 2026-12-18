@@ -16,6 +16,7 @@ from pathlib import Path
 
 import analyst
 import catalog
+import experience
 import hub
 import node
 import profile_reuse
@@ -612,6 +613,7 @@ def _screen_pair(output, run, plan, arms, patch, source, check, review):
         "pair_card_minutes": elapsed * 2 / 60,
     }
     save(output / "quick.json", summary)
+    experience.remember(run, quick=(output, summary), parent=NODE_CFG.get("local_parent"))
     _print_json(summary)
 
 
@@ -1158,6 +1160,7 @@ def verify_submission(
             manifest_patch_sha256=manifest.get("candidate.patch"),
             hub_root=hub_root,
         )
+        experience.remember(run, result=result, hub_root=hub_root, parent=NODE_CFG.get("local_parent"))
         return record
 
 
@@ -1168,6 +1171,8 @@ def finish(run, plan):
     lesson = summarize(run, plan, result)
     (run / "lesson.md").write_text(lesson)
     print(lesson)
+    if not plan.get("verification_of"):
+        experience.remember(run, result=result, parent=NODE_CFG.get("local_parent"))
 
 
 def summarize(run, plan, result):
@@ -1280,6 +1285,7 @@ def attest(run, file, *, hub_root=None):
             expected={"manifest_sha256": digest(run / "manifest.json"), "result_sha256": digest(run / "result.json"),
                       "patch_sha256": digest(run / "candidate.patch"), "verifier": plan["node"]},
         )
+    experience.remember(run, result=result, attribution=verdict, hub_root=hub_root, parent=parent)
     print(verdict)
 
 
@@ -1461,6 +1467,9 @@ def _dispatch_hub(argv):
     p_ninit.add_argument("--mcp-python")
     p_ninit.add_argument("--runs-dir")
     p_ninit.add_argument("--evidence-dir")
+    p_ninit.add_argument("--history-hub", dest="history_hubs", action="append",
+                         help="额外只读历史 Hub 目录，可重复传入，替换本机来源列表")
+    p_ninit.add_argument("--clear-history-hubs", dest="history_hubs", action="store_const", const=[])
     p_ninit.add_argument("--workspaces-dir")
     p_ninit.add_argument("--locks-dir")
     p_ninit.add_argument("--vllm-plugins")
@@ -1804,6 +1813,7 @@ def _dispatch_hub(argv):
                     "mcp_python",
                     "runs_dir",
                     "evidence_dir",
+                    "history_hubs",
                     "workspaces_dir",
                     "locks_dir",
                     "vllm_plugins",
@@ -2214,7 +2224,7 @@ def main():
         if len(argv) < 3 or argv[2] not in (
             "task", "submit", "verify-submission", "combine", "advance-baseline", "board", "explore",
             "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "capabilities", "report",
-            "next", "learn", "evidence", "pipeline",
+            "next", "learn", "evidence", "pipeline", "history",
         ):
             raise ValueError("用法：lab.py local <本机父工作区> <实验命令>，不支持远端操作")
         with local_parent(argv[1]):
@@ -2226,6 +2236,27 @@ def main():
 
 
 def _main(argv, *, capture_only=False, preview_retry=None):
+    if argv[:1] == ["history"]:
+        import history
+        parser = argparse.ArgumentParser(description="只读查询一次采集对应的历史经验")
+        parser.add_argument("run")
+        parser.add_argument("--task", help="仅为本次查询补充任务编号，不改变采集或认领")
+        parser.add_argument("--limit", type=int, default=10)
+        args = parser.parse_args(argv[1:])
+        run = RUNS / node.sanitize_id(args.run, "run")
+        plan = read(run / "plan.json")
+        if run.is_symlink() or progress._review_parent(run, plan) != NODE_CFG.get("local_parent"):
+            raise ValueError("请在原采集的父工作区查询")
+        if args.task:
+            plan["task_id"] = node.sanitize_id(args.task, "task_id")
+        if not 1 <= args.limit <= 100:
+            parser.error("--limit 应为 1 到 100")
+        for name in ("diagnosis.json", "change.json"):
+            if (run / name).is_file():
+                plan.update({k:v for k,v in read(run / name).items() if k in ("flag", "method", "target") and v})
+        profile = read(run / "profile.json") if (run / "profile.json").is_file() else {}
+        _print_json(history.references(plan, profile, hub.HUB, SKILL / "references", limit=args.limit))
+        return
     if argv[:1] == ["pipeline"]:
         from tools import pipeline
         return pipeline.main(argv[1:])
@@ -2514,6 +2545,9 @@ def record_failure(run, stage, errors=None):
                 ),
                 file=out,
             )
+        if log == "failures.jsonl":
+            experience.remember(run, failure=(stage, progress.failure_category(e, stage), e),
+                                parent=NODE_CFG.get("local_parent"))
         if errors is None:
             raise
         errors.append(e)

@@ -585,6 +585,25 @@ class Pipeline(unittest.TestCase):
             lab.submit_run("one", task_id="test", submission_id="stale", from_quick=True)
         self.assertFalse((hub.HUB / "submissions/stale").exists())
 
+    def test_defer_and_formal_feedback_keep_original_evidence_separate(self):
+        run = self.create()
+        self.speed = .999
+        original = evidence_files(run)
+        pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        quick, = (self.root / ".experience").glob("*.json")
+        row = lab.read(quick)
+        self.assertEqual((row["stage"], row["recommendation"]), ("quick", "defer"))
+        self.assertEqual(evidence_files(run), original)
+        self.speed = .9
+        pipeline.screen(pipeline.plan_batch(["one"], limit=1))
+        pipeline.verify("one")
+        rows = [lab.read(p) for p in (self.root / ".experience").glob("*.json")]
+        self.assertEqual(sorted(r["stage"] for r in rows), ["measurement", "quick", "quick"])
+        measurement, = [r for r in rows if r["stage"] == "measurement"]
+        self.assertEqual(measurement["evidence_sha256"], digest(run / "manifest.json"))
+        self.assertEqual(measurement["verdict"], "review_signal")
+        self.assertIsNone(measurement["acceptance_passed"])
+
     def test_two_quick_starts_then_twelve_fresh_independent_arms(self):
         self.create()
         task = hub.create_task("test", title="quick", phase="decode")
@@ -863,6 +882,8 @@ class Pipeline(unittest.TestCase):
         result = pipeline.report("one")
         row = result["candidates"][0]
         self.assertLess(row["replay"]["gain_by_rows"]["4"], 0)
+        cached = [lab.read(p) for p in (self.root / ".experience").glob("*.json")]
+        self.assertIn(row["replay"]["gain_by_rows"], [r.get("operator_replay_gain_by_rows") for r in cached])
         self.assertEqual(row["recommendation"], "verify")
         self.assertGreater(result["total_card_minutes"], result["quick"]["card_minutes"])
 
@@ -877,6 +898,9 @@ class Pipeline(unittest.TestCase):
         trial, = (self.root / ".pipeline").glob("trial-*")
         self.assertTrue((trial / "candidate-0/replay/cost.json").is_file())
         self.assertTrue((trial / "failures.jsonl").is_file())
+        cached, = (self.root / ".experience").glob("*.json")
+        self.assertEqual(lab.read(cached)["stage"], "failure")
+        self.assertNotIn("gains", lab.read(cached))
 
     def test_confirm_requires_submission_and_reuses_existing_dispatch(self):
         self.create()
