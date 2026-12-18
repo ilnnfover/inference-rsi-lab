@@ -258,7 +258,7 @@ def _followups(run, plan, plan_sha):
                 if (
                     item.get("source_run") != run.name
                     or item.get("plan_sha256") != plan_sha
-                    or item.get("schema_version", 1) < 3
+                    or item.get("schema_version", 1) < hub.TIMED_SUBMISSION_VERSION
                 ):
                     continue
                 sub, _ = hub.load_submission(path.parent.name, base)
@@ -277,7 +277,7 @@ def _followups(run, plan, plan_sha):
                 candidate = dict(patch_sha256=sub["patch_sha256"], submitted_at=sub["submitted_at"])
                 yield dict(candidate, source="submissions/" + path.parent.name, stage=sub["submission_kind"])
                 for name, v in history.verifications(sub, task, base):
-                    if _time(v["verified_at"]) < submitted:
+                    if v["schema_version"] < hub.TIMED_VERIFICATION_VERSION or _time(v["verified_at"]) < submitted:
                         continue
                     measured = hub._measured(v, plan["primary"])
                     yield dict(

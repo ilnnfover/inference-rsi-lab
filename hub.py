@@ -28,6 +28,9 @@ NOTE_KINDS = ("bottleneck", "insight", "dead_end", "technique", "handoff", "deci
 OPP_PRIORITIES = ("high", "medium", "low")
 OPP_STATUSES = ("open", "claimed", "dismissed", "completed")
 REVIEW_VERDICTS = ("approve", "request_changes", "comment")
+# Earlier records remain readable but cannot establish an Agent stage timeline.
+TIMED_SUBMISSION_VERSION = 5
+TIMED_VERIFICATION_VERSION = 4
 SUBMISSION_DOCUMENTS = ("diagnosis", "change", "review")
 CANDIDATE_FILES = ("plan.json", "diagnosis.json", "change.json", "review.json", "inputs.json")
 SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "reviews", "notes")
@@ -224,6 +227,9 @@ def submission_binding_sha256(meta):
         "evidence_digests": meta["evidence_digests"],
         "dev_result": meta["dev_result"],
     }
+    if meta.get("schema_version", 1) >= TIMED_SUBMISSION_VERSION:
+        payload.update(schema_version=meta["schema_version"], source_run=meta["source_run"],
+                       submitted_at=meta["submitted_at"])
     return canonical_sha256(payload)
 
 
@@ -301,6 +307,9 @@ def verification_binding_sha256(record):
         "mismatches_count": record["mismatches_count"],
         "requests": record["requests"],
     }
+    if record.get("schema_version", 1) >= TIMED_VERIFICATION_VERSION:
+        payload.update(schema_version=record["schema_version"], run_id=record["run_id"],
+                       verified_at=record["verified_at"])
     return canonical_sha256(payload)
 
 
@@ -1324,7 +1333,7 @@ def publish_submission(
     patch_path.write_bytes(patch_bytes)
 
     record = {
-        "schema_version": 4,
+        "schema_version": TIMED_SUBMISSION_VERSION,
         "submission_id": sid,
         "submission_kind": submission_kind,
         "task_id": task["task_id"],
@@ -1551,7 +1560,7 @@ def record_verification(
     env_info = plan.get("environment", {})
     runtime = env_info.get("runtime", {})
     record = {
-        "schema_version": 3,
+        "schema_version": TIMED_VERIFICATION_VERSION,
         "verify_id": vid,
         "submission_id": sid,
         "task_id": submission["task_id"],
