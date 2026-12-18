@@ -363,7 +363,7 @@ def for_run(run, plan, rules, *, limit=3, exclude_self=False, selection=None):
     """Use the current diagnosis and candidate for both inspection and dispatch."""
     query = run_query(run, plan)
     if selection:
-        query.update({k: selection[k] for k in ("target", "method", "ops")})
+        query.update({k: selection[k] for k in ("target", "method", "ops", "flag") if k in selection})
     profile = run / "profile.json"
     return references(query, json.loads(profile.read_text()) if profile.is_file() else {}, hub.HUB, rules,
                       limit=limit, current_run=run.name if exclude_self else None)

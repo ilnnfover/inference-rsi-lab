@@ -808,7 +808,7 @@ python lab.py learn d01 --draft
 - 选题答复的 `proposals` 按顺序保存首选和可选的备选，每项包含目标文件、方法标识和算子。
   编码前会校验当前轮次的最新设计回执，按首选重新检索。若查重后改用备选，请在预览和执行时都用
   `--choice backup`。预览的 `selection` 和编码回执记录选中的设计、摘要和检索条件。
-  已有诊断和变更优先。目标文件或方法冲突时默认改用已有诊断，显式选择冲突方案会报错。
+  已有诊断和变更优先。目标文件、方法或已声明的开关冲突时默认改用已有诊断，显式选择冲突方案会报错。
   旧版设计或无可选方案时沿用原查询。检索不改写计划、诊断或验收证据。
 - 历史检索优先保留各构建最强的证据，再按开关去重。相同开关及其环境变量别名只占一个常规名额。
   不同补丁的失败和数值反例可并列。经验笔记可以用一个明确的开关标签加入去重。
@@ -839,6 +839,54 @@ python lab.py learn d01 --draft
 不准备共享的条目可在首次保存前清空 `action`。仅在显式 `--save-review` 后才将已选取舍写入当前 Hub，
 供后续匹配的任务检索。保存时复核实际提示和答复，保留来源、阶段、调用身份和证据摘要。
 缺少对应阶段的本机结果和独立正式测量时，已填结论降为 `inconclusive`，未填的仍然待定。
+
+### 编码前先估算收益
+
+`design` 还会记录机制、瓶颈假设、重试条件、拟用开关和预计时延降幅。`agent RUN assess` 只读，
+不启动模型。指定 `--choice backup` 可以比较另一个设计。使用 TTFT 或 TPOT 且有选题回执时，
+`code` 会自动重算，并把数字、证据摘要及决策写入提示和本地回执。
+
+```bash
+python lab.py agent d01 assess --baseline runs/confirmed
+python lab.py agent d01 code1 --baseline runs/confirmed --case /tmp/evidence.json --prompt /tmp/code.md --preview
+python lab.py agent d01 report
+```
+
+- 可省略 `--baseline`，自动从同一 runs 目录查找通过同源检查的匹配实机 R0。显式指定的证据
+  如损坏或不匹配会报错。无可用基线则返回未知。R0 和预测校准同时核对运行时开关、插件、
+  依赖版本、扩展、模型文件摘要、权重文件大小及修改时间、启动脚本和基线配置。
+  缺少运行时开关指纹、依赖版本或权重记录的旧计划不参与匹配。新复验和组合实验均记录运行时开关指纹。
+  基线取原生每轮请求均值的均值，
+  不取带 profiler 的耗时。TTFT 看整请求，TPOT 按 `output_len - 1` 个间隔算。
+  覆盖 H 个间隔的方案每次需净省 **超过** `R0_ms × 0.05 × (output_len - 1) / H`。
+  覆盖未知先给全覆盖下最乐观的要求。两卡对齐画像按卡展示算子累计时间及所需压缩率，优先用摘要匹配的原始算子表，缺失时标记 top_only，
+  不加总，不当作关键路径上限。没有匹配算子也不能推断成本为零。
+- 无设计回执时可给 `assess --case` 一个 JSON，如
+  `{"target":"ops/fused_moe/routed_experts.py","method":"panel","ops":["GMM"],"mechanism":"custom-bf16-gmm","shape":"40x256x2048x256-top8","covered_intervals":481,"predicted_pct":6}`。
+  已有设计时 `--case` 只能补充数据。预测用百分数，正值表示加速。`priors/failures.json`
+  按工况和机制检索经过摘要校验的失败案例，区分已测代价与瓶颈假设。
+- `priors/hardware.json` 首批只覆盖一个双投影工况。可用
+  `python tools/fit_moe_rates.py native.csv context.json` 重算一条记录，第二个文件取
+  `assess` 输出的 `binding.context`。CSV 包含顺序位置 index、40 层活跃专家总数 active_experts、
+  三次原生计时 us1/us2/us3 和 median_us。按每个活跃 BF16 权重读一次估算流量，以逻辑运算量
+  估算算力。可补充整个候选的 `bytes`、`flops`、未重叠的 `extra_us`。两项有效速率取各位置
+  中位计时对应的最佳实测值。计算和读权重按完全重叠估计。该估算仅供 MoE 开发预筛。
+- `binding` 中的 `proposal_sha256` 覆盖算子、实现变化、覆盖范围和成本假设等方案字段，
+  不含预测值及外部试验和证明。`runtime_sha256` 绑定当前负载与运行环境。修改方案或环境后，
+  请重新评估并核实外部证据，旧绑定不能用于新方案。
+- 初判 `probe` 时，编码提示限定为最小验证，保留原有开发工具。将首次输出的 `binding` 内各字段
+  复制到外部 `--case` 的 `trial` 对象，补充 `pairs_ms`（至少 15 对同口径的原生与候选毫秒数）、
+  `exact` 和 `activated`（布尔值）。覆盖明确、精度与命中通过且配对净节省中位数超过预算，
+  才建议 `implement`。外部数据须由提供方复核，程序校验绑定和数值，无法替人核实证明的真实性。
+- 仅当复核人提供同样包含 `binding` 各字段的 `proof`、`reviewed: true` 和非空 `basis`，
+  并给出每次可节省的严格上界 `upper_ms` 不超过预算，或 `unchanged_duplicate: true` 且无
+  关键条件变化，才会 `reject` 并跳过编码调用。相互矛盾的通过证据回到 `probe`。
+  设计输出不能提交这些外部证据。无选题回执的原编码入口与吞吐主指标保持原流程。
+- `report` 从本地编码回执、变更开关、目标文件、补丁和已归因且正确的实机测量重建
+  `forecast`。预测误差为实际降幅减预测降幅，单位为百分点。下次评估在当前 runs 目录
+  查同工况、同机制、同目标和形状的结果，按补丁去重，列出中位误差与修正预测。
+  不把 Quick、局部回放或模型自评混入校准。该校准只作参考。所有决策都不改变原有查重、
+  逐 token 检查、独立复验或验收规则。
 
 #### 可选的历史决策和研发改进
 

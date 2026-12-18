@@ -1,0 +1,24 @@
+[
+  {
+    "hardware": "Ascend910B2",
+    "phase": "decode",
+    "dtype": "bfloat16",
+    "tp": 2,
+    "ep": false,
+    "batch": 32,
+    "input_len": 7680,
+    "output_len": 512,
+    "model_sha256": "5e4d7f74fec2f360eb9cfbfcd6ec0c4c76e684d3a11caaed259d9fd9bfbc7944",
+    "base": "432430529560260f942b880c609c590fe2ba7752",
+    "host": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+    "samples": 481,
+    "source_sha256": "acaaf0c3fba5b80143dd3ef6d51ad1e6eaf10f5b679bf555e72f6bdc45ecf571",
+    "shape": "40x256x2048x256-top8",
+    "op": "GroupedMatmul",
+    "mean_bytes": 13479320220.474012,
+    "flops": 32212254720,
+    "mean_us": 11741.255002079002,
+    "observed_gbps": 1172.242101306839,
+    "observed_tflops": 3.923969575711049
+  }
+]
