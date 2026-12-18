@@ -792,19 +792,28 @@ python lab.py learn d01 --draft
 
 实机开发轮次已有计划后，用 `agent` 启动原本就要做的选题或编码。每次重新检索最多三条相关经验，
 把来源与摘要直接附到本次任务末尾。任务文件写明当前证据、交付内容和验收要求。
-`design` 负责查重、选题和设计，`code` 负责实现。两次会话独立，编码任务中应写明选定方案。
+`design` 负责查重、选题和设计，`code` 负责实现。两次会话独立，编码任务中应写明选定方案的实现要求。
 例如，先预览，再按需执行对应阶段。
 
 ```bash
 python lab.py agent d01 design --prompt /tmp/design.md --preview
 python lab.py agent d01 design --prompt /tmp/design.md
 # 核对方案，按原流程完成诊断、查重和 check 后交给编码阶段
+python lab.py agent d01 code1 --prompt /tmp/code.md --preview
 python lab.py agent d01 code1 --prompt /tmp/code.md --study /path/to/trusted/files.py
 python lab.py agent d01 report
 python lab.py learn d01 --draft
 ```
 
-- `--preview` 只显示提示和来源。实际调用使用已登录的 Codex CLI、`gpt-6.3-astra` 和 `max` 推理，
+- 选题答复的 `proposals` 按顺序保存首选和可选的备选，每项包含目标文件、方法标识和算子。
+  编码前会校验当前轮次的最新设计回执，按首选重新检索。若查重后改用备选，请在预览和执行时都用
+  `--choice backup`。预览的 `selection` 和编码回执记录选中的设计、摘要和检索条件。
+  已有诊断和变更优先。目标文件或方法冲突时默认改用已有诊断，显式选择冲突方案会报错。
+  旧版设计或无可选方案时沿用原查询。检索不改写计划、诊断或验收证据。
+- 历史检索优先保留各构建最强的证据，再按开关去重。相同开关及其环境变量别名只占一个常规名额。
+  不同补丁的失败和数值反例可并列。经验笔记可以用一个明确的开关标签加入去重。
+  同文件内不同机制分别保留。实机回放的失败笔记仅用于开发选题，保留重试条件，不能代替端到端实测。
+- `--preview` 只显示提示、选题和来源。实际调用使用已登录的 Codex CLI、`gpt-6.3-astra` 和 `max` 推理，
   在临时目录关闭 shell、联网搜索和持久会话。确认任务文件和历史摘要适合发给模型后再调用。
   未指定 `--study` 时，模型仅根据输入答复，可在任务中要求返回补丁文本。
 - 可选的 `--study` 接受**本机可信的 MCP 脚本**，用当前 Python 执行 `python -B files.py <阶段>`，

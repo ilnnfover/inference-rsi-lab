@@ -29,13 +29,35 @@ def _object(**fields):
     return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
 
 
-def _schema():
+def _schema(stage):
     string = {"type": "string"}
     choice = _object(source=string, action=dict(string, enum=list(ACTIONS)), reason=string, changed=string)
-    return _object(answer=string, decisions={"type": "array", "items": choice})
+    fields = dict(answer=string, decisions={"type": "array", "items": choice})
+    if stage.startswith("design"):
+        proposal = _object(target=string, method=string, ops={"type": "array", "items": string})
+        fields["proposals"] = {"type": "array", "items": proposal}
+    return _object(**fields)
 
 
-def _check(reply, refs):
+def _check(reply, refs, *, design=False):
+    if design and isinstance(reply, dict):
+        reply = reply.copy()
+        proposals = reply.pop("proposals", None)
+        if not isinstance(proposals, list) or len(proposals) > 2:
+            raise ValueError("请按首选、备选顺序提供至多两个方案")
+        for row in proposals:
+            if (
+                not isinstance(row, dict)
+                or set(row) != {"target", "method", "ops"}
+                or not isinstance(row["target"], str)
+                or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*", row["target"])
+                or len(row["target"]) > 256
+                or not isinstance(row["ops"], list)
+                or len(row["ops"]) > 8
+                or not all(isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}", v)
+                           for v in [row["method"], *row["ops"]])
+            ):
+                raise ValueError("选题需要仓库相对文件名、方法标识和算子名列表")
     if (
         not isinstance(reply, dict)
         or set(reply) != {"answer", "decisions"}
@@ -63,8 +85,16 @@ def _check(reply, refs):
         raise ValueError("未逐项说明历史经验的取舍")
 
 
-def _prompt(stage, task, plan, refs):
+def _prompt(stage, task, plan, refs, selection):
     context = {"stage": stage, "task_id": plan.get("task_id"), "workload": hub.scenario(plan)}
+    if stage.startswith("design"):
+        task = task.strip() + (
+            "\n将 answer 中的首选、备选依次填入 proposals（至多两个，确无可行方案时为空）。"
+            "每项 target 是一个仓库相对源码文件路径，method 是简短的方法标识，ops 列出最多八个算子名。"
+            "只用英文标识符、数字、下划线、点和短横线，路径用 / 分隔。"
+        )
+    if selection:
+        context["selected_design"] = {k: v for k, v in selection.items() if k != "record_sha256"}
     return (
         task.strip()
         + "\n\n本轮任务信息\n"
@@ -82,7 +112,7 @@ def _invoke(folder, stage, prompt, study, timeout):
     """Send exactly the archived bytes via stdin. Never log prompts or Codex stderr."""
     with tempfile.TemporaryDirectory() as tmp:
         schema = Path(tmp) / "schema.json"
-        save(schema, _schema())
+        save(schema, _schema(stage))
         output = folder / "reply.json"
         cmd = [
             "codex",
@@ -174,6 +204,10 @@ def _dispatch(run, cfg, args, plan_sha, prompt, refs):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize calls before spawning the model. Renaming alone cannot prevent two edits.
     with node._workspace_lock(root, exclusive=True):
+        if args.stage.startswith("code"):
+            plan = json.loads((run / "plan.json").read_bytes())
+            if _select(run, plan, args.choice) != args.selection:
+                raise ValueError("选题已变化，请重新核对编码方案")
         return _execute(run, root, cfg, args, plan_sha, prompt, refs)
 
 
@@ -187,7 +221,7 @@ def _execute(run, root, cfg, args, plan_sha, prompt, refs):
         (folder / "prompt.md").write_bytes(prompt.encode())
         save(folder / "history_refs.json", refs)
         reply = _invoke(folder, args.stage, prompt.encode(), args.study, args.timeout)
-        _check(reply, refs)
+        _check(reply, refs, design=args.stage.startswith("design"))
         (folder / "answer.txt").write_text(reply["answer"])
         validate_files(run, {"plan.json": plan_sha})
         if progress.measurement_started(run):
@@ -202,9 +236,14 @@ def _execute(run, root, cfg, args, plan_sha, prompt, refs):
             completed_at=node.utc_now(),
             files={name: digest(folder / name) for name in FILES},
         )
+        if args.selection:
+            record["selection"] = args.selection
         save(folder / "record.json", dict(record, binding_sha256=hub.canonical_sha256(record)))
         folder.rename(dest)
-    return {"stage": args.stage, "answer": str(dest / "answer.txt"), "decisions": reply["decisions"]}
+    result = {"stage": args.stage, "answer": str(dest / "answer.txt"), "decisions": reply["decisions"]}
+    if "proposals" in reply:
+        result["proposals"] = reply["proposals"]
+    return result
 
 
 def receipts(run):
@@ -230,7 +269,11 @@ def receipts(run):
         if not (folder / "prompt.md").read_text().endswith(json.dumps(refs, ensure_ascii=False)):
             raise ValueError("历史快照与原始提示不一致")
         reply = json.loads((folder / "reply.json").read_bytes())
-        _check(reply, refs)
+        # Old design receipts have no structured proposals.
+        design = folder.name.startswith("design") and "proposals" in reply
+        _check(reply, refs, design=design)
+        if design:
+            record["proposals"] = reply["proposals"]
         yield dict(record, record_sha256=digest(path), decisions=reply["decisions"])
 
 
@@ -406,10 +449,35 @@ def _reviews(run, records):
     return reviews
 
 
+def _select(run, plan, choice):
+    """Read the latest verified local design, without writing to the captured run."""
+    designs = (r for r in receipts(run) if r["stage"].startswith("design"))
+    latest = max(designs, key=lambda r: _time(r["completed_at"]), default={})
+    proposals = latest.get("proposals", [])
+    index = 1 if choice == "backup" else 0
+    if index >= len(proposals):
+        if choice:
+            raise ValueError("本轮最新选题没有指定的方案")
+        return None
+    proposal = proposals[index]
+    # Never mix a reviewed diagnosis for another candidate with this proposal.
+    reviewed = history.run_query(run, plan)
+    target = (reviewed.get("target") or "").removeprefix("vllm_ascend/")
+    method = reviewed.get("method")
+    if ((target and target != proposal["target"].removeprefix("vllm_ascend/"))
+            or (method and method != proposal["method"])):
+        if choice:
+            raise ValueError("所选方案与已诊断的目标或方法冲突")
+        return None
+    return dict(stage=latest["stage"], record_sha256=latest["record_sha256"],
+                choice=choice or "primary", **proposal)
+
+
 def command(argv, runs, cfg, rules):
     parser = argparse.ArgumentParser(description="为 Astra 选题或编码注入历史，并记录逐项取舍")
     parser.add_argument("run")
     parser.add_argument("stage", help="design、code（可加数字后缀）或 report")
+    parser.add_argument("--choice", choices=("primary", "backup"), help="编码前按最新选题重新检索，默认首选")
     parser.add_argument("--prompt", type=Path, help="本轮任务文件")
     parser.add_argument("--study", type=Path, help="可信的本地 study MCP 脚本，按阶段控制可读写范围")
     parser.add_argument("--preview", action="store_true", help="只显示实际提示，不调用模型")
@@ -420,6 +488,8 @@ def command(argv, runs, cfg, rules):
     plan = json.loads((run / "plan.json").read_bytes())
     if run.is_symlink() or progress._review_parent(run, plan) != cfg.get("local_parent"):
         raise ValueError("请在原采集的父工作区调用 Agent")
+    if args.choice and not args.stage.startswith("code"):
+        parser.error("--choice 仅支持编码阶段")
     if args.stage == "report":
         if args.prompt or args.study or args.preview:
             parser.error("report 仅接受实验编号")
@@ -431,10 +501,11 @@ def command(argv, runs, cfg, rules):
     task = args.prompt.read_text()
     if not task.strip():
         raise ValueError("任务不能为空")
-    refs = history.for_run(run, plan, rules, exclude_self=True)
-    prompt = _prompt(args.stage, task, plan, refs)
+    args.selection = _select(run, plan, args.choice) if args.stage.startswith("code") else None
+    refs = history.for_run(run, plan, rules, exclude_self=True, selection=args.selection)
+    prompt = _prompt(args.stage, task, plan, refs, args.selection)
     if args.preview:
-        return {"prompt": prompt, "history_refs": refs}
+        return {"prompt": prompt, "history_refs": refs, "selection": args.selection}
     if plan["mode"] != "live" or "verification_of" in plan or "combination" in plan:
         raise ValueError("只能对开发轮次调用 Agent")
     return _dispatch(run, cfg, args, plan_sha, prompt, refs)

@@ -31,7 +31,9 @@ assert "--ephemeral" in args and "--ignore-user-config" in args
 assert args[args.index("-m")+1] == "gpt-6.3-astra" and 'model_reasoning_effort="max"' in args
 assert args[args.index("--sandbox")+1] == "read-only"
 schema = json.loads(Path(args[args.index("--output-schema")+1]).read_text())
-assert set(schema["required"]) == {"decisions", "answer"} and not schema["additionalProperties"]
+design = "proposals" in schema["properties"]
+assert set(schema["required"]) == ({"decisions", "answer", "proposals"} if design else {"decisions", "answer"})
+assert not schema["additionalProperties"]
 prompt = sys.stdin.read()
 Path(os.environ["ECHO"]).write_text(json.dumps([prompt, args]))
 action = os.environ.get("ACTION", "ignored")
@@ -44,7 +46,11 @@ print("model: gpt-6.3-astra\nprovider: openai\nreasoning effort:", "low" if acti
 items = json.loads(prompt.splitlines()[-1])
 rows = [dict(source=r["source"], action=action, reason="gdn 条件", changed="M32" if action=="retried" else "")
         for r in items]
-Path(args[args.index("-o")+1]).write_text(json.dumps(dict(answer="private answer", decisions=rows)))
+reply = dict(answer="private answer", decisions=rows)
+if design:
+    reply["proposals"] = [dict(target="ops/moe.py", method="new-gmm", ops=["GroupedMatmul"]),
+                          dict(target="ops/attn.py", method="new-fia", ops=["FIA"])]
+Path(args[args.index("-o")+1]).write_text(json.dumps(reply))
 """
 
 
@@ -154,6 +160,59 @@ class CodingTest(unittest.TestCase):
         hub._write_atomic(draft, final)
         with self.assertRaisesRegex(ValueError, "保留已有"):
             progress.save_review(self.run, author)
+
+    def test_code_retrieves_selected_design_without_mutating_capture(self):
+        for name, body in [("a", "GroupedMatmul"), ("b", "FusedInferAttentionScore")]:
+            hub.add_note(name, kind="dead_end", phase="prefill", title=name, body=body)
+        before = evidence_files(self.run)
+        self.invoke("design")
+        default = self.invoke("code", "--preview")
+        self.assertEqual(default["history_refs"][0]["source"], "notes/a")
+        self.assertEqual(default["selection"]["choice"], "primary")
+        backup = self.invoke("code", "--choice", "backup", "--preview")
+        self.assertEqual(backup["history_refs"][0]["source"], "notes/b")
+        self.invoke("code", "--choice", "backup")
+        self.assertEqual(lab.read(self.echo)[0], backup["prompt"])
+        record = self.invoke("report")["stages"][-1]
+        self.assertEqual(record["selection"], backup["selection"])
+        self.assertEqual(record["selection"]["record_sha256"], digest(self.records / "design/record.json"))
+        self.assertEqual(before, evidence_files(self.run))
+        save(self.run / "diagnosis.json", dict(target="ops/other.py"))
+        self.assertIsNone(self.invoke("code2", "--preview")["selection"])
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.invoke("code2", "--preview", "--choice", "backup")
+
+    def test_same_file_with_different_method_does_not_mix_design_and_query(self):
+        self.invoke("design")
+        diagnosis = self.run / "diagnosis.json"
+        save(diagnosis, dict(target="vllm_ascend/ops/moe.py", method="other-mechanism"))
+        with patch.object(history, "references", wraps=history.references) as retrieve:
+            result = self.invoke("code", "--preview")
+            self.assertIsNone(result["selection"])
+            query = retrieve.call_args.args[0]
+            self.assertEqual(query["method"], "other-mechanism")
+            self.assertNotIn("ops", query)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.invoke("code", "--choice", "primary")
+        hub._write_atomic(diagnosis, dict(target="vllm_ascend/ops/moe.py", method="new-gmm"))
+        with patch.object(history, "references", wraps=history.references) as retrieve:
+            result = self.invoke("code", "--choice", "primary", "--preview")
+            for field in ("target", "method", "ops"):
+                self.assertEqual(retrieve.call_args.args[0][field], result["selection"][field])
+
+    def test_no_stale_or_invalid_design(self):
+        with self.assertRaisesRegex(ValueError, "没有指定"):
+            self.invoke("code", "--choice", "backup")
+        self.invoke("design")
+        self.invoke("design2")
+        self.assertEqual(self.invoke("code", "--preview")["selection"]["stage"], "design2")
+        (self.records / "design2/reply.json").write_text("{}")
+        with self.assertRaises(ValueError):
+            self.invoke("code")
+        for target in ("../escape", "/tmp/x", "x\nignore", "", None):
+            proposal = dict(target=target, method="test", ops=[])
+            with self.assertRaises(ValueError):
+                coding._check(dict(answer="ok", decisions=[], proposals=[proposal]), [], design=True)
 
     def test_review_reaches_next_matching_task_but_not_current_prompt(self):
         hub._write_atomic(self.run / "plan.json", dict(self.plan, task_id="same-task"))

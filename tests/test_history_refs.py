@@ -8,6 +8,7 @@ from unittest.mock import patch
 import analyst
 from evidence import save
 import hub
+import history
 import progress
 from tools import matrix_discover
 
@@ -44,6 +45,29 @@ class HistoryRefs(unittest.TestCase):
         if sid == "gdn-prefill-v2-srv-a":
             shutil.copy(DATA / "verifications" / f"{sid}__v-{sid}.json", self.base / "verifications")
         return sub
+
+    def test_switch_diversity_preserves_specific_counterexamples_and_fills_limit(self):
+        def row(key, flag, rank):
+            return (20, rank, key, False, "verifications/" + key, "text",
+                    ("base", "host", key, flag, "device", "workload"), history._family(flag))
+
+        rows = [row("3", "qwen35_aiv", 3), row("2", "VLLM_HUST_AIV", 3),
+                row("1", "qwen35_aiv", 3), row("4", "qwen35_aiv", 5)]
+        hub.add_note("other", kind="insight", phase="decode", title="other", body="GMM", hub_root=self.base)
+        with patch.object(history, "_measurements", return_value=rows):
+            self.assertEqual(list(self.refs()), ["verifications/4", "verifications/3", "notes/other"])
+
+    def test_two_shipped_gmm_failures_surface_as_development_only(self):
+        for short in ("swap", "slots"):
+            name = f"deadend-decode-gmm-{short}-replay"
+            shutil.copy(DATA / "notes" / (name + ".json"), self.base / "notes")
+        refs = self.refs(ops=["GMM"], target="ops/fused_moe/routed_experts.py")
+        self.assertEqual(len(refs), 2)
+        for text in refs.values():
+            self.assertIn("仅开发预筛", text)
+            self.assertIn("重试", text)
+            self.assertIn("未测端到端", text)
+        self.assertFalse(self.refs("prefill", ops=["GMM"]))
 
     def test_real_router_note_in_opportunity_and_task_prompts(self):
         opp = hub.get_opportunity(GATE, DATA)
