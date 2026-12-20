@@ -5,9 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from evidence import digest
+
 from .artifacts import check_version_header, load_json, load_jsonl, policy_sha256, save_json, write_manifest
 from .contracts import require_finite_payload
-from .dispatch.audit import _collect_stage_evals, batch_evidence_paths, verify_experiment_provenance
+from .dispatch.audit import (
+    _collect_stage_evals,
+    batch_evidence_paths,
+    verify_experiment_provenance,
+    verify_heldout_bindings,
+)
 from .dispatch.selector import select_discovery, verify_heldout
 from .report import render_dispatch_markdown
 
@@ -41,6 +48,13 @@ def fit_experiment(root: Path) -> dict[str, Any]:
             "discovery_digest": disc_digest,
         }
 
+    verify_heldout_bindings(
+        root,
+        plan,
+        held_manifests,
+        selection_sha=digest(root / "selection.json"),
+        expected_discovery_digest=disc_digest,
+    )
     prov_conflict = bool(
         verify_experiment_provenance(
             plan, workloads, disc_manifests + held_manifests, require_experiment_eligible=False
