@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 import tempfile
@@ -214,7 +213,7 @@ class StatsEngineTests(unittest.TestCase):
 
     def test_t01_duplicate_and_missing_rank_rejected_by_batch_loader(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bdir = Path(tmp) / "batch"
+            bdir = Path(tmp) / "b1"
             s = _make_pair_samples(
                 batch_id="b1", stage="discovery", case_id="c1", variant_id="v1",
                 ref_arm="baseline", alt_arm="candidate",
@@ -222,15 +221,21 @@ class StatsEngineTests(unittest.TestCase):
             )
             r0 = [x for x in s if x["rank"] == 0]
             artifacts.save_jsonl(bdir / "samples" / "rank-0.jsonl", r0)
-            artifacts.write_manifest(bdir, ["samples/rank-0.jsonl"])
-            with self.assertRaises(ValueError):
+
+            def bind(files):
+                manifest = artifacts.write_manifest(bdir, files)
+                manifest["batch"] = {"batch_id": bdir.name, "stage": "discovery"}
+                artifacts.save_json(bdir / "manifest.json", manifest)
+
+            bind(["samples/rank-0.jsonl"])
+            with self.assertRaisesRegex(ValueError, "rank-1"):
                 stats.load_and_validate_batch_samples(bdir)
 
             # Duplicate key rejected
             artifacts.save_jsonl(bdir / "samples" / "rank-0.jsonl", r0 + [r0[0]])
             artifacts.save_jsonl(bdir / "samples" / "rank-1.jsonl", [x for x in s if x["rank"] == 1])
-            artifacts.write_manifest(bdir, ["samples/rank-0.jsonl", "samples/rank-1.jsonl"])
-            with self.assertRaises(ValueError):
+            bind(["samples/rank-0.jsonl", "samples/rank-1.jsonl"])
+            with self.assertRaisesRegex(ValueError, "重复样本键"):
                 stats.load_and_validate_batch_samples(bdir)
 
     def test_t09_cli_offline_zero_torch_import(self):

@@ -68,6 +68,12 @@ def verify_experiment_provenance(
         for wl in workloads:
             if wl.get("source_kind") != "observed":
                 errors.append(f"workload_not_observed:{wl.get('case_id')}")
+            origins = wl.get("field_origins") or {}
+            required = {"op_rows", "logical_tokens"} | set(origins)
+            required.update(k for k in wl if k.endswith("_stride") or k in {"stride", "runtime_mode", "graph_key"})
+            for name in sorted(required):
+                if origins.get(name) != "observed":
+                    errors.append(f"field_not_observed:{wl.get('case_id')}:{name}")
         for bm in batch_manifests:
             meta = bm.get("batch") or {}
             if meta.get("fixture_only") is not False:
@@ -97,6 +103,15 @@ def _expected_sources_map(workloads: list[dict[str, Any]], plan: dict[str, Any])
     return out
 
 
+def batch_evidence_paths(manifests: list[dict[str, Any]]) -> set[str]:
+    """Root manifests must bind the same inputs as the replayed batches."""
+    return {
+        f"batches/{m['batch']['batch_id']}/{rel}"
+        for m in manifests
+        for rel in ("manifest.json", *m["files"])
+    }
+
+
 def _collect_stage_evals(
     plan: dict[str, Any],
     workloads: list[dict[str, Any]],
@@ -111,12 +126,8 @@ def _collect_stage_evals(
     batch_manifests: list[dict[str, Any]] = []
     for bdir in sorted(p for p in batches_dir.iterdir() if p.is_dir()):
         manifest, samples = load_and_validate_batch_samples(bdir)
-        meta = manifest.get("batch") or {}
-        if meta.get("stage") == stage or any(s["stage"] == stage for s in samples):
-            stage_samples = [s for s in samples if s["stage"] == stage]
-            if not stage_samples:
-                continue
-            matched_samples.extend(stage_samples)
+        if manifest["batch"]["stage"] == stage and samples:
+            matched_samples.extend(samples)
             batch_digests[bdir.name] = digest(bdir / "manifest.json")
             batch_manifests.append(manifest)
     if not matched_samples:
@@ -132,7 +143,9 @@ def _collect_stage_evals(
             aa_by_case.setdefault(cid, []).append(s)
         elif vid == BASELINE_VARIANT_ID:
             fb_by_case.setdefault(cid, []).append(s)
-        else:
+        # Keep explicit control-arm failures in the stage evaluations even
+        # when noise or fallback metrics cannot be computed.
+        if vid not in ("__aa__", BASELINE_VARIANT_ID) or s.get("numerical_status") == "failed":
             var_by_key.setdefault((cid, vid), []).append(s)
 
     thresholds = plan.get("thresholds") or {}
@@ -199,6 +212,10 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
         raise ValueError("缺少 heldout 留出复核批次")
 
     all_manifests = disc_manifests + held_manifests
+    required_files = {"plan.json", "workloads.jsonl", "selection.json", "policy.json", "policy.sha256"}
+    missing = (required_files | batch_evidence_paths(all_manifests)) - root_manifest["files"].keys()
+    if missing:
+        raise ValueError(f"根清单未覆盖证据: {', '.join(sorted(missing))}")
     prov_errors = verify_experiment_provenance(
         plan, workloads, all_manifests, require_experiment_eligible=require_experiment_eligible
     )
