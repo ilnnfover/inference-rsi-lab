@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 import tempfile
@@ -464,6 +463,93 @@ class DemoAndDispatchTests(unittest.TestCase):
             self.assertTrue(policy["global_blocked"])
             for route in policy["routes"].values():
                 self.assertEqual(route["selected_variant"], "baseline")
+
+
+class EvidenceBindingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        service.create_demo(self.root)
+
+    def test_failed_control_arms_block_every_route(self):
+        for stage, arm in (("discovery", "a0"), ("heldout", "a1"), ("heldout", "fallback")):
+            with self.subTest(stage=stage, arm=arm):
+                root = self.root / f"{stage}-{arm}"
+                service.create_demo(root)
+                batch = root / "batches" / f"batch-{stage}"
+                path = batch / "samples/rank-0.jsonl"
+                rows = artifacts.load_jsonl(path)
+                next(r for r in rows if r["arm"] == arm)["numerical_status"] = "failed"
+                artifacts.save_jsonl(path, rows)
+                _rewrite_batch_manifest(batch)
+                service.fit_experiment(root)
+                policy = artifacts.load_json(root / "policy.json")
+                self.assertTrue(policy["global_blocked"])
+                self.assertEqual(policy["aggregate"]["hit_count"], 0)
+                self.assertEqual(service.audit_experiment(root)["status"], "ok")
+
+    def test_workload_identity_checked_before_selection(self):
+        path = self.root / "workloads.jsonl"
+        original = artifacts.load_jsonl(path)
+        for key in ("route_key", "context_id", "operator_id", "case_id"):
+            with self.subTest(key=key):
+                value = original[1][key] if key in ("route_key", "case_id") else "other"
+                artifacts.save_jsonl(path, [dict(original[0], **{key: value}), *original[1:]])
+                with self.assertRaisesRegex(ValueError, key):
+                    service.fit_experiment(self.root)
+        self.assertFalse((self.root / "selection.json").exists())
+
+    def test_closed_route_requires_frozen_case_set(self):
+        plan = artifacts.load_json(self.root / "plan.json")
+        rk = artifacts.load_jsonl(self.root / "workloads.jsonl")[0]["route_key_id"]
+        del plan["route_envelopes"][rk]["required_cases"]
+        artifacts.save_json(self.root / "plan.json", plan)
+        service.fit_experiment(self.root)
+        route = artifacts.load_json(self.root / "policy.json")["routes"][rk]
+        self.assertFalse(route["envelope_closed"])
+        self.assertEqual(route["selected_variant"], "baseline")
+
+    def test_sample_batch_and_stage_match_manifest(self):
+        batch = self.root / "batches/batch-discovery"
+        path = batch / "samples/rank-1.jsonl"
+        rows = artifacts.load_jsonl(path)
+        for key, value in (("batch_id", "other"), ("stage", "heldout")):
+            with self.subTest(key=key):
+                artifacts.save_jsonl(path, [dict(rows[0], **{key: value}), *rows[1:]])
+                _rewrite_batch_manifest(batch)
+                with self.assertRaisesRegex(ValueError, "batch_id/stage"):
+                    service.fit_experiment(self.root)
+
+    def test_both_manifests_must_cover_consumed_rank_file(self):
+        service.fit_experiment(self.root)
+        batch = self.root / "batches/batch-discovery"
+        sample = batch / "samples/rank-1.jsonl"
+        for folder, check in ((self.root, service.audit_experiment), (batch, service.fit_experiment)):
+            with self.subTest(folder=folder):
+                path = folder / "manifest.json"
+                manifest = artifacts.load_json(path)
+                del manifest["files"][sample.relative_to(folder).as_posix()]
+                artifacts.save_json(path, manifest)
+                with self.assertRaisesRegex(ValueError, "未覆盖.*rank-1"):
+                    check(self.root)
+
+    def test_field_origins_must_match_observed_label_for_export(self):
+        from tools.operator_lab.dispatch.audit import verify_experiment_provenance
+
+        plan = {"source_kind": "observed", "profiles": [{"inputs_sha256": "A"}]}
+        wl = {
+            "case_id": "c",
+            "source_kind": "observed",
+            "occurrences": plan["profiles"],
+            "field_origins": {"op_rows": "observed", "logical_tokens": "observed", "stride": "observed"},
+        }
+        for origin in ("observed", "derived", "synthetic", "unknown"):
+            with self.subTest(origin=origin):
+                wl["field_origins"]["stride"] = origin
+                errors = verify_experiment_provenance(plan, [wl], [], require_experiment_eligible=True)
+                self.assertEqual(errors, [] if origin == "observed" else ["field_not_observed:c:stride"])
+
 
 if __name__ == "__main__":
     unittest.main()
