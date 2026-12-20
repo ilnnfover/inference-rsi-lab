@@ -1,0 +1,128 @@
+{
+  "fixture_only": true,
+  "description": "Desensitized minimal legacy operator_replay (MM-AllReduce TP2) compatibility fixture.",
+  "plan": {
+    "scope": "operator_replay",
+    "acceptance_passed": null,
+    "patch_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "shapes": [32, 128],
+    "rounds": 3,
+    "phase": "decode"
+  },
+  "reports": [
+    {
+      "rank": 0,
+      "results": [
+        {
+          "rows": 32,
+          "hit": true,
+          "fallback": true,
+          "graph_replayed": true,
+          "max_abs_error": 0.001,
+          "x_stride": [2048, 1],
+          "weight_stride": [2048, 1],
+          "samples_us": {
+            "baseline": [100.0, 100.0, 100.0],
+            "candidate": [90.0, 95.0, 92.0]
+          }
+        },
+        {
+          "rows": 128,
+          "hit": true,
+          "fallback": true,
+          "graph_replayed": true,
+          "max_abs_error": 0.002,
+          "x_stride": [2048, 1],
+          "weight_stride": [2048, 1],
+          "samples_us": {
+            "baseline": [200.0, 200.0, 200.0],
+            "candidate": [202.0, 204.0, 202.0]
+          }
+        }
+      ]
+    },
+    {
+      "rank": 1,
+      "results": [
+        {
+          "rows": 32,
+          "hit": true,
+          "fallback": true,
+          "graph_replayed": true,
+          "max_abs_error": 0.0015,
+          "x_stride": [2048, 1],
+          "weight_stride": [2048, 1],
+          "samples_us": {
+            "baseline": [102.0, 98.0, 101.0],
+            "candidate": [91.0, 94.0, 90.0]
+          }
+        },
+        {
+          "rows": 128,
+          "hit": true,
+          "fallback": true,
+          "graph_replayed": true,
+          "max_abs_error": 0.001,
+          "x_stride": [2048, 1],
+          "weight_stride": [2048, 1],
+          "samples_us": {
+            "baseline": [199.0, 201.0, 200.0],
+            "candidate": [201.0, 205.0, 200.0]
+          }
+        }
+      ]
+    }
+  ],
+  "expected_summary": {
+    "32": {
+      "baseline_us": 101.0,
+      "candidate_us": 92.0,
+      "paired_gain": 0.08910891089108908,
+      "max_abs_error": 0.0015
+    },
+    "128": {
+      "baseline_us": 200.0,
+      "candidate_us": 202.0,
+      "paired_gain": -0.009999999999999898,
+      "max_abs_error": 0.002
+    }
+  },
+  "shadow_cases": [
+    {
+      "name": "positive_match",
+      "operator_gain": 0.05,
+      "dev_verdict": "review_signal",
+      "dev_gain": 0.03,
+      "mismatches_count": 0,
+      "primary_match": true,
+      "expected": "same_direction"
+    },
+    {
+      "name": "missed_positive",
+      "operator_gain": -0.02,
+      "dev_verdict": "review_signal",
+      "dev_gain": 0.03,
+      "mismatches_count": 0,
+      "primary_match": true,
+      "expected": "would_miss_positive"
+    },
+    {
+      "name": "missed_regression",
+      "operator_gain": 0.04,
+      "dev_verdict": "regression",
+      "dev_gain": -0.02,
+      "mismatches_count": 0,
+      "primary_match": true,
+      "expected": "would_miss_regression"
+    },
+    {
+      "name": "unknown_mismatch",
+      "operator_gain": 0.04,
+      "dev_verdict": "review_signal",
+      "dev_gain": 0.03,
+      "mismatches_count": 1,
+      "primary_match": true,
+      "expected": "unknown"
+    }
+  ]
+}

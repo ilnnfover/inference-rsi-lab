@@ -1,0 +1,41 @@
+{
+  "fixture_only": true,
+  "description": "Desensitized minimal legacy synthetic_subgraph fixture with T13 alternating slow-rank arrays.",
+  "plan": {
+    "scope": "synthetic_subgraph",
+    "acceptance_passed": null,
+    "candidate_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "rounds": 3,
+    "cases": [
+      {"op": "rmsnorm", "rows": 32}
+    ]
+  },
+  "reports": [
+    {
+      "rank": 0,
+      "results": [
+        {
+          "op": "rmsnorm",
+          "validated": true,
+          "reference": [10.0, 30.0, 10.0],
+          "candidate": [8.0, 24.0, 8.0]
+        }
+      ]
+    },
+    {
+      "rank": 1,
+      "results": [
+        {
+          "op": "rmsnorm",
+          "validated": true,
+          "reference": [30.0, 10.0, 10.0],
+          "candidate": [24.0, 8.0, 8.0]
+        }
+      ]
+    }
+  ],
+  "expected_legacy_reference_us": 10.0,
+  "expected_legacy_candidate_us": 8.0,
+  "expected_new_slow_rank_reference_us": 30.0,
+  "expected_new_slow_rank_candidate_us": 24.0
+}

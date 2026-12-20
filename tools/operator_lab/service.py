@@ -1,0 +1,290 @@
+"""Shared CPU service layer for tools.operator_lab (demo, fit, explain, audit, render)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from .analysis import fit_experiment
+from .artifacts import code_digests, save_json, save_jsonl, write_manifest
+from .contracts import (
+    BASELINE_VARIANT_ID,
+    SCHEMA_VERSION,
+    SCOPE,
+    STATS_VERSION,
+    make_context_id,
+    make_route_key,
+    make_variant_id,
+)
+from .dispatch.audit import audit_experiment
+from .dispatch.render import render_policy
+from .report import explain_case
+
+# Deterministic Section 10.1 synthetic specification (expected_route is NEVER written to inputs).
+_DEMO_SPEC = (
+    # (logical, graph_bucket, v1_us, v2_us)
+    (1, 1, 92.0, 96.0),
+    (2, 2, 99.0, 101.0),
+    (3, 4, 96.0, 91.0),
+    (4, 4, 93.0, 95.0),
+    (5, 8, 104.0, 96.0),
+    (6, 8, 96.0, 96.0),
+    (7, 8, 95.0, 95.0),
+    (8, 8, 90.0, 105.0),
+)
+_DEMO_REF_US = 100.0
+_DEMO_ROUNDS = 8
+_DEMO_FROZEN_WINNER_FOR_HELDOUT_FIXTURE = {
+    1: "v1",
+    2: BASELINE_VARIANT_ID,
+    4: "v2",
+    8: BASELINE_VARIANT_ID,
+}
+
+
+def _emit_pair_samples(
+    rows_by_rank: dict[int, list[dict[str, Any]]],
+    *,
+    batch_id: str,
+    stage: str,
+    case_id: str,
+    variant_id: str,
+    ref_arm: str,
+    alt_arm: str,
+    ref_val: float,
+    alt_val: float,
+    rounds: int,
+    seed_base: int,
+) -> None:
+    for pair_id in range(rounds):
+        order = "AB" if pair_id % 2 == 0 else "BA"
+        for rank in (0, 1):
+            offset = 0.0 if rank == 0 else -1.0
+            for arm_name, base_us in ((ref_arm, ref_val), (alt_arm, alt_val)):
+                rows_by_rank[rank].append(
+                    {
+                        "batch_id": batch_id,
+                        "stage": stage,
+                        "case_id": case_id,
+                        "variant_id": variant_id,
+                        "rank": rank,
+                        "pair_id": pair_id,
+                        "arm": arm_name,
+                        "order": order,
+                        "seed": seed_base + pair_id,
+                        "repeats": 1,
+                        "elapsed_us": base_us + offset,
+                        "hit": arm_name == "candidate",
+                        "numerical_status": "ok",
+                        "source_sha256": "fixture-demo-10.1",
+                    }
+                )
+
+
+def _write_batch(batch_dir: Path, *, batch_id: str, stage: str, rows_by_rank: dict[int, list[dict[str, Any]]]) -> None:
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    for rank in (0, 1):
+        save_jsonl(batch_dir / "samples" / f"rank-{rank}.jsonl", rows_by_rank[rank])
+    save_json(
+        batch_dir / "cost.json",
+        {
+            "batch_id": batch_id,
+            "stage": stage,
+            "locked_s": 0.0,
+            "card_minutes": 0.0,
+            "model_starts": 0,
+            "rank_exit_codes": {"0": 0, "1": 0},
+        },
+    )
+    manifest = write_manifest(
+        batch_dir,
+        ["samples/rank-0.jsonl", "samples/rank-1.jsonl", "cost.json"],
+        kind="operator_lab_batch",
+    )
+    manifest["batch"] = {"batch_id": batch_id, "stage": stage, "fixture_only": True}
+    save_json(batch_dir / "manifest.json", manifest)
+
+
+def create_demo(out_root: Path) -> dict[str, Any]:
+    """Materialize the Section 10.1 deterministic CPU fixture."""
+    root = out_root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+
+    context = {
+        "engine_commit": "432430529560260f942b880c609c590fe2ba7752",
+        "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+        "model_type": "qwen3_5_moe_text",
+        "hardware_tag": "Ascend910B2-fixture",
+        "dtype": "bfloat16",
+        "tp": 2,
+        "ep": False,
+        "pcp": 1,
+    }
+    context_id = make_context_id(context)
+    v1_id = make_variant_id(
+        name="v1",
+        code_sha256="fixture-v1-code",
+        build_id="fixture",
+        abi="demo-v1",
+        effective_switches={"qwen35_demo_v1": True},
+        patch_sha256="fixture-v1-patch",
+    )
+    v2_id = make_variant_id(
+        name="v2",
+        code_sha256="fixture-v2-code",
+        build_id="fixture",
+        abi="demo-v2",
+        effective_switches={"qwen35_demo_v2": True},
+        patch_sha256="fixture-v2-patch",
+    )
+    vid_map = {"v1": v1_id, "v2": v2_id, BASELINE_VARIANT_ID: BASELINE_VARIANT_ID}
+
+    workloads: list[dict[str, Any]] = []
+    route_envelopes: dict[str, dict[str, Any]] = {}
+    disc_rows: dict[int, list[dict[str, Any]]] = {0: [], 1: []}
+    held_rows: dict[int, list[dict[str, Any]]] = {0: [], 1: []}
+
+    for logical, graph_bucket, v1_us, v2_us in _DEMO_SPEC:
+        case_id = f"demo-{logical}"
+        rk_id, rk_payload = make_route_key(
+            runtime_mode="FULL",
+            graph_key=f"demo-graph-{graph_bucket}",
+            static_features={"bucket": graph_bucket, "dtype": "bfloat16"},
+        )
+        env = route_envelopes.setdefault(rk_id, {"envelope_closed": True, "class_coverage": {}})
+        env["class_coverage"][f"logical_{logical}"] = "tested"
+        workloads.append(
+            {
+                "case_id": case_id,
+                "context_id": context_id,
+                "operator_id": "gdn_decode_preprocess",
+                "route_key_id": rk_id,
+                "route_key": rk_payload,
+                "logical_tokens": logical,
+                "op_rows": graph_bucket,
+                "role": "production",
+                "required_for_dispatch": True,
+                "weight": 1.0,
+                "source_kind": "synthetic",
+                "field_origins": {"logical_tokens": "synthetic", "op_rows": "synthetic", "stride": "synthetic"},
+            }
+        )
+        # Discovery batch: A/A + v1 + v2.
+        _emit_pair_samples(
+            disc_rows,
+            batch_id="batch-discovery",
+            stage="discovery",
+            case_id=case_id,
+            variant_id="__aa__",
+            ref_arm="a0",
+            alt_arm="a1",
+            ref_val=_DEMO_REF_US,
+            alt_val=_DEMO_REF_US,
+            rounds=_DEMO_ROUNDS,
+            seed_base=1000 + logical * 100,
+        )
+        for vname, v_us in (("v1", v1_us), ("v2", v2_us)):
+            _emit_pair_samples(
+                disc_rows,
+                batch_id="batch-discovery",
+                stage="discovery",
+                case_id=case_id,
+                variant_id=vid_map[vname],
+                ref_arm=BASELINE_VARIANT_ID,
+                alt_arm="candidate",
+                ref_val=_DEMO_REF_US,
+                alt_val=v_us,
+                rounds=_DEMO_ROUNDS,
+                seed_base=2000 + logical * 100,
+            )
+
+        # Held-out batch: independent batch ID with A/A and frozen-winner / planned-fallback only.
+        _emit_pair_samples(
+            held_rows,
+            batch_id="batch-heldout",
+            stage="heldout",
+            case_id=case_id,
+            variant_id="__aa__",
+            ref_arm="a0",
+            alt_arm="a1",
+            ref_val=_DEMO_REF_US,
+            alt_val=_DEMO_REF_US,
+            rounds=_DEMO_ROUNDS,
+            seed_base=5000 + logical * 100,
+        )
+        frozen_name = _DEMO_FROZEN_WINNER_FOR_HELDOUT_FIXTURE[graph_bucket]
+        if frozen_name == BASELINE_VARIANT_ID:
+            _emit_pair_samples(
+                held_rows,
+                batch_id="batch-heldout",
+                stage="heldout",
+                case_id=case_id,
+                variant_id=BASELINE_VARIANT_ID,
+                ref_arm=BASELINE_VARIANT_ID,
+                alt_arm="fallback",
+                ref_val=_DEMO_REF_US,
+                alt_val=_DEMO_REF_US,
+                rounds=_DEMO_ROUNDS,
+                seed_base=6000 + logical * 100,
+            )
+        else:
+            win_us = v1_us if frozen_name == "v1" else v2_us
+            _emit_pair_samples(
+                held_rows,
+                batch_id="batch-heldout",
+                stage="heldout",
+                case_id=case_id,
+                variant_id=vid_map[frozen_name],
+                ref_arm=BASELINE_VARIANT_ID,
+                alt_arm="candidate",
+                ref_val=_DEMO_REF_US,
+                alt_val=win_us,
+                rounds=_DEMO_ROUNDS,
+                seed_base=6000 + logical * 100,
+            )
+
+    plan = {
+        "scope": SCOPE,
+        "schema_version": SCHEMA_VERSION,
+        "stats_version": STATS_VERSION,
+        "acceptance_passed": None,
+        "fixture_only": True,
+        "source_kind": "synthetic",
+        "context_id": context_id,
+        "context": context,
+        "operator_id": "gdn_decode_preprocess",
+        "thresholds": {
+            "min_rounds": _DEMO_ROUNDS,
+            "min_noise_floor": 0.01,
+            "min_abs_saved_us": 0.0,
+        },
+        "variants": [
+            {"variant_id": BASELINE_VARIANT_ID, "name": "baseline"},
+            {"variant_id": v1_id, "name": "v1"},
+            {"variant_id": v2_id, "name": "v2"},
+        ],
+        "route_envelopes": route_envelopes,
+        "alerts": [],
+        "code_digests": code_digests(),
+    }
+    save_json(root / "plan.json", plan)
+    save_jsonl(root / "workloads.jsonl", workloads)
+    _write_batch(root / "batches" / "batch-discovery", batch_id="batch-discovery", stage="discovery", rows_by_rank=disc_rows)
+    _write_batch(root / "batches" / "batch-heldout", batch_id="batch-heldout", stage="heldout", rows_by_rank=held_rows)
+    return {
+        "status": "created",
+        "root": str(root),
+        "context_id": context_id,
+        "cases": len(workloads),
+        "variants": {"v1": v1_id, "v2": v2_id},
+        "fixture_only": True,
+    }
+
+
+__all__ = [
+    "audit_experiment",
+    "create_demo",
+    "explain_case",
+    "fit_experiment",
+    "render_policy",
+]
