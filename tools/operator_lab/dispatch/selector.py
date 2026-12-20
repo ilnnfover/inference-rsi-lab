@@ -182,7 +182,8 @@ def select_discovery(
                                 }
                             )
                     else:
-                        assert metrics is not None
+                        if metrics is None:
+                            raise ValueError(f"{cid} 的获胜方案 {vid} 缺少 metrics")
                         margins.append(float(metrics["margin"]))
                         weighted_saved += float(c.get("weight", 1.0)) * float(metrics["abs_saved_us"])
                 case_statuses[cid] = {

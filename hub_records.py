@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 import node
-from evidence import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, digest
+from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, digest
 
 OPP_PRIORITIES = ("high", "medium", "low")
 # Earlier records remain readable but cannot establish an Agent stage timeline.

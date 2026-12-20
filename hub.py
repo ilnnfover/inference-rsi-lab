@@ -73,6 +73,7 @@ from hub_views import (
     inactive_reason as inactive_reason,
     latest_submissions,
 )
+from rsi_lab.hub import reports as hub_reports
 from rsi_lab.hub.tx import commit_json_writes
 
 ROOT = Path(__file__).resolve().parent
@@ -1122,6 +1123,18 @@ def available_verification_path(submission_id, verify_id, run_id, hub_root=None)
     return path
 
 
+def refresh_existing_report(submission_id: str, base: Path) -> dict | None:
+    """Refresh an existing report after a verification, attribution or review."""
+    sid = node.sanitize_id(submission_id, "submission_id")
+    folder = base / "submissions" / sid
+    if not (folder / "report.json").is_file():
+        return None
+    sub, _ = load_submission(sid, base)
+    return hub_reports.refresh(
+        folder, sub, list_verifications(sid, hub_root=base), list_reviews(sid, hub_root=base)
+    )
+
+
 def record_verification(
     submission,
     *,
@@ -1225,10 +1238,7 @@ def record_verification(
             raise ValueError("记录 L4 归因时必须提供 attribution_sha256")
         record["attribution_binding_sha256"] = attribution_binding_sha256(record)
     save(path, record)
-    if (base / "submissions" / sid / "report.json").is_file():
-        import report as report_mod
-
-        report_mod.refresh_report(sid, hub_root=base)
+    refresh_existing_report(sid, base)
     return record
 
 
@@ -1254,10 +1264,7 @@ def attach_attribution(submission_id, run_id, attribution_verdict, attribution_s
         data["attribution_binding_sha256"] = attribution_binding_sha256(data)
         _write_atomic(path, data)
     # Repeating the same operation can repair a report refresh interrupted after the write.
-    if (base / "submissions" / submission_id / "report.json").is_file():
-        import report as report_mod
-
-        report_mod.refresh_report(submission_id, hub_root=base)
+    refresh_existing_report(submission_id, base)
     return [data]
 
 
@@ -2091,10 +2098,7 @@ def add_review(
     }
     record["review_binding_sha256"] = review_binding_sha256(record)
     save(path, record)
-    if (base / "submissions" / sub["submission_id"] / "report.json").is_file():
-        import report as report_mod
-
-        report_mod.refresh_report(sub["submission_id"], hub_root=base)
+    refresh_existing_report(sub["submission_id"], base)
     return record
 
 
@@ -2314,9 +2318,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
     overview["open_opportunities"] = [x for x in overview["open_opportunities"] if x["opportunity_id"] in opp_ids]
     next_actions = hub_views.suggested_actions(overview, task_ids, sub_ids)
 
-    import report as report_mod
-
-    reports = [r for r in report_mod.list_reports(base, phase=phase) if keep(r)]
+    reports = [r for r in hub_reports.list_reports(base, phase=phase) if keep(r)]
     return {
         "filters": {"phase": phase, "target": target, "query": query},
         "claim_conflicts": overview["claim_conflicts"],

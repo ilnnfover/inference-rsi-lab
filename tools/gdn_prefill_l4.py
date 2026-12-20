@@ -1,5 +1,8 @@
 """Audit the first-chunk Qwen3.5 GDN TP2 kernel chains for the documented CANN 9.1 fixture."""
 
+if not __debug__:
+    raise RuntimeError("Run without Python optimization so all consistency checks execute.")
+
 import argparse
 import ast
 import hashlib
@@ -16,9 +19,6 @@ import node
 import worker
 from evidence import digest, table
 from tools import l4_capture
-
-if not __debug__:
-    raise RuntimeError("Run without Python optimization so all consistency checks execute.")
 
 
 F = "qwen35_gdn_prefill_fused"

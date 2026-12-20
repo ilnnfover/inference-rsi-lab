@@ -10,11 +10,7 @@ import subprocess
 from pathlib import Path
 
 from alignment import align, percentile
-
-
-def digest(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS as SCREEN_BLOCKS, digest
 
 
 def evidence_files(root):
@@ -239,10 +235,6 @@ def compare(a, b, plan):
     return dict(result, ratios_b1_over_b0=ratios, median=med, verdict="needs_retest")
 
 
-SCREEN_BLOCKS = 1
-MIN_CONFIRM_BLOCKS = 2
-
-
 def confirmation_signal(result, blocks=None):
     """review_signal already requires a median beyond noise and positive gains in every pair."""
     measured = len(result.get("block_gains") or [])
@@ -393,7 +385,7 @@ def evaluate(run, plan):
 
 def _gdn_rank_context(run, manifest_sha256, flag):
     # Keep the workload identity identical to the one used by the L4 producer.
-    from hub import workload_sha256
+    from hub_records import workload_sha256
 
     validate_files(run, {"manifest.json": manifest_sha256})
     manifest = json.loads((run / "manifest.json").read_bytes())

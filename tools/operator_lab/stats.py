@@ -66,12 +66,10 @@ def _group_pairs(
     return grouped, errors
 
 
-def _per_call_us(row: dict[str, Any]) -> float | None:
+def _per_call_us(row: dict[str, Any]) -> float:
     elapsed = row.get("elapsed_us")
-    if elapsed is None:
-        return None
     if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not math.isfinite(elapsed) or elapsed <= 0:
-        return None
+        raise ValueError("elapsed_us 必须是有限正数")
     return float(elapsed) / int(row["repeats"])
 
 
@@ -124,9 +122,9 @@ def _extract_aa_noise(
         orders[arms_0[a_name]["order"]] += 1
         vals = []
         for nm in (a_name, b_name):
-            t0 = _per_call_us(arms_0[nm])
-            t1 = _per_call_us(arms_1[nm])
-            if t0 is None or t1 is None:
+            try:
+                t0, t1 = _per_call_us(arms_0[nm]), _per_call_us(arms_1[nm])
+            except ValueError:
                 return None, ["aa_invalid_timing"], []
             vals.append(max(t0, t1))
         g_aa.append(1.0 - vals[1] / vals[0])
@@ -174,10 +172,10 @@ def evaluate_fallback_samples(
         ):
             return None
         orders[r0["order"]] += 1
-        t_r0, t_r1, t_f0, t_f1 = _per_call_us(r0), _per_call_us(r1), _per_call_us(f0), _per_call_us(f1)
-        if None in (t_r0, t_r1, t_f0, t_f1):
+        try:
+            t_r0, t_r1, t_f0, t_f1 = map(_per_call_us, all_four)
+        except ValueError:
             return None
-        assert t_r0 is not None and t_r1 is not None and t_f0 is not None and t_f1 is not None
         ref_vals.append(max(t_r0, t_r1))
         fb_vals.append(max(t_f0, t_f1))
     if orders["AB"] == 0 or orders["BA"] == 0 or orders["AB"] != orders["BA"]:
@@ -331,9 +329,9 @@ def evaluate_case_variant(
             }
 
         repeats_seen.add(int(r0["repeats"]))
-        t_r0, t_r1 = _per_call_us(r0), _per_call_us(r1)
-        t_v0, t_v1 = _per_call_us(v0), _per_call_us(v1)
-        if None in (t_r0, t_r1, t_v0, t_v1):
+        try:
+            t_r0, t_r1, t_v0, t_v1 = map(_per_call_us, all_four)
+        except ValueError:
             return {
                 "variant_id": variant_id,
                 "status": "invalid",
@@ -341,7 +339,6 @@ def evaluate_case_variant(
                 "evidence_refs": evidence_refs,
                 "metrics": None,
             }
-        assert t_r0 is not None and t_r1 is not None and t_v0 is not None and t_v1 is not None
         a_i = max(t_r0, t_r1)
         b_i = max(t_v0, t_v1)
         g_i = 1.0 - b_i / a_i
