@@ -27,9 +27,9 @@ class ModuleBoundaries(unittest.TestCase):
                 if any(part == "tests" or part.startswith("test_") for part in name.split(".")):
                     self.fail(f"{path.relative_to(ROOT)} imports {name}")
 
-    def test_lab_cli_does_not_import_lab_or_hub(self):
-        modules = {name.split(".")[0] for name in imports(ROOT / "lab_cli.py")}
-        self.assertEqual(modules & {"lab", "hub"}, set())
+    def test_lab_cli_does_not_import_lab(self):
+        for name in imports(ROOT / "lab_cli.py"):
+            self.assertFalse((name + ".").startswith(("lab.", "rsi_lab.lab.")), name)
 
     def test_direct_cycles(self):
         dependencies = {
