@@ -10,7 +10,7 @@ from typing import Any
 from alignment import percentile
 
 from .artifacts import load_jsonl, verify_manifest
-from .contracts import BASELINE_VARIANT_ID, EPS, sample_key, validate_sample_record
+from .contracts import BASELINE_VARIANT_ID, EPS, STAGES, sample_key, validate_sample_record
 
 
 def paired_slow_rank_median(rank0_us: list[float], rank1_us: list[float]) -> float:
@@ -26,15 +26,20 @@ def load_and_validate_batch_samples(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Verify batch manifest and load deduplicated rank-{0,1}.jsonl records."""
     manifest = verify_manifest(batch_dir)
+    meta = manifest.get("batch") or {}
+    if meta.get("batch_id") != batch_dir.name or meta.get("stage") not in STAGES:
+        raise ValueError(f"批次清单 batch_id/stage 与目录不符: {batch_dir.name}")
     samples: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, str, str, int, int, str]] = set()
     for rank in expected_ranks:
-        spath = batch_dir / "samples" / f"rank-{rank}.jsonl"
-        if not spath.is_file():
-            raise ValueError(f"批次缺少 rank-{rank} 样本文件: {batch_dir.name}")
-        rows = load_jsonl(spath)
+        rel = f"samples/rank-{rank}.jsonl"
+        if rel not in manifest["files"]:
+            raise ValueError(f"批次清单未覆盖 {rel}: {batch_dir.name}")
+        rows = load_jsonl(batch_dir / rel)
         for row in rows:
             validate_sample_record(row)
+            if row["batch_id"] != meta["batch_id"] or row["stage"] != meta["stage"]:
+                raise ValueError(f"样本 batch_id/stage 与批次清单不符: {batch_dir.name}/{rel}")
             if row["rank"] != rank:
                 raise ValueError(f"rank-{rank}.jsonl 中出现跨卡记录 rank={row['rank']}")
             key = sample_key(row)
@@ -45,14 +50,16 @@ def load_and_validate_batch_samples(
     return manifest, samples
 
 
-def _group_pairs(records: list[dict[str, Any]]) -> tuple[dict[int, dict[int, dict[str, dict[str, Any]]]], list[str]]:
-    grouped: dict[int, dict[int, dict[str, dict[str, Any]]]] = {}
+def _group_pairs(
+    records: list[dict[str, Any]],
+) -> tuple[dict[tuple[str, int], dict[int, dict[str, dict[str, Any]]]], list[str]]:
+    grouped: dict[tuple[str, int], dict[int, dict[str, dict[str, Any]]]] = {}
     errors: list[str] = []
     for row in records:
         pid = int(row["pair_id"])
         rk = int(row["rank"])
         arm = str(row["arm"])
-        slot = grouped.setdefault(pid, {}).setdefault(rk, {})
+        slot = grouped.setdefault((row["batch_id"], pid), {}).setdefault(rk, {})
         if arm in slot:
             errors.append(f"duplicate_arm:pair={pid}:rank={rk}:arm={arm}")
         slot[arm] = row
@@ -95,8 +102,7 @@ def _extract_aa_noise(
         return None, ["insufficient_aa_rounds"], []
     g_aa: list[float] = []
     orders = {"AB": 0, "BA": 0}
-    for pid in sorted(grouped):
-        ranks = grouped[pid]
+    for _, ranks in sorted(grouped.items()):
         if set(ranks.keys()) != {0, 1}:
             return None, ["aa_missing_rank"], []
         arms_0, arms_1 = ranks[0], ranks[1]
@@ -149,8 +155,7 @@ def evaluate_fallback_samples(
     ref_vals: list[float] = []
     fb_vals: list[float] = []
     orders = {"AB": 0, "BA": 0}
-    for pid in sorted(grouped):
-        ranks = grouped[pid]
+    for _, ranks in sorted(grouped.items()):
         if set(ranks.keys()) != {0, 1}:
             return None
         a0, a1 = ranks[0], ranks[1]
@@ -270,8 +275,7 @@ def evaluate_case_variant(
     ref_arm_name = BASELINE_VARIANT_ID
     var_arm_name = "candidate"
 
-    for pid in sorted(grouped):
-        ranks = grouped[pid]
+    for (_, pid), ranks in sorted(grouped.items()):
         if set(ranks.keys()) != {0, 1}:
             return {
                 "variant_id": variant_id,

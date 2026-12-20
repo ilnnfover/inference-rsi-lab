@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import tempfile
@@ -12,10 +13,14 @@ from unittest.mock import patch
 
 import experience
 import history
+import hub
 import lab
 from evidence import digest, save
 from tools import operator_replay as replay, pipeline, pipeline_matrix as matrix
 from tools.operator_lab import artifacts, registry, runner, service
+
+
+EMPTY_PATCH = hashlib.sha256(b"").hexdigest()
 
 
 def _create_fake_run(root: Path, name: str, *, target: str, method: str, flag: str, phase: str = "decode") -> tuple[Path, dict]:
@@ -122,12 +127,15 @@ class S3PipelineIntegrationTests(unittest.TestCase):
             replay_dir = root / "replay"
             service.create_demo(replay_dir)
             plan = artifacts.load_json(replay_dir / "plan.json")
-            plan["pipeline_binding"] = {"run": "one", "patch_sha256": "patch-xyz", "binding_sha256": "bind-xyz"}
+            plan["pipeline_binding"] = {
+                "run": "one", "adapter_id": plan["operator_id"], "patch_sha256": EMPTY_PATCH,
+                "binding_sha256": hub.canonical_sha256({"patch_sha256": EMPTY_PATCH}),
+            }
             artifacts.save_json(replay_dir / "plan.json", plan)
             service.fit_experiment(replay_dir)
 
             # Valid v1 recompute from raw samples
-            res = pipeline.replay_result(replay_dir, "patch-xyz")
+            res = pipeline.replay_result(replay_dir, EMPTY_PATCH)
             self.assertEqual(res["scope"], "operator_lab")
             self.assertEqual(res["schema_version"], 1)
             self.assertEqual(res["status"], "measured")
@@ -140,11 +148,25 @@ class S3PipelineIntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "补丁不匹配"):
                 pipeline.replay_result(replay_dir, "wrong-patch")
 
+            # The same patch may be shared by different screened candidates.
+            entry = {
+                "run": "one", "replay_adapter": {"adapter_id": plan["operator_id"]},
+                "binding": {"patch_sha256": EMPTY_PATCH},
+            }
+            self.assertEqual(pipeline.replay_result(replay_dir, EMPTY_PATCH, entry=entry), res)
+            for field, value in (("run", "other"), ("adapter_id", "mm_allreduce"), ("binding_sha256", "b" * 64)):
+                with self.subTest(field=field):
+                    changed = dict(plan["pipeline_binding"], **{field: value})
+                    artifacts.save_json(replay_dir / "plan.json", dict(plan, pipeline_binding=changed))
+                    with self.assertRaisesRegex(ValueError, "pipeline_binding"):
+                        pipeline.replay_result(replay_dir, EMPTY_PATCH, entry=entry)
+            artifacts.save_json(replay_dir / "plan.json", plan)
+
             # Unknown schema_version rejected
             bad_plan = dict(plan, schema_version=99)
             artifacts.save_json(replay_dir / "plan.json", bad_plan)
             with self.assertRaisesRegex(ValueError, "schema_version"):
-                pipeline.replay_result(replay_dir, "patch-xyz")
+                pipeline.replay_result(replay_dir, EMPTY_PATCH)
             artifacts.save_json(replay_dir / "plan.json", plan)
 
             # Re-fit after restoring plan.json then tamper with raw sample
@@ -153,7 +175,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
             orig = r0_path.read_text(encoding="utf-8")
             r0_path.write_text(orig + "\n", encoding="utf-8")
             with self.assertRaises(ValueError):
-                pipeline.replay_result(replay_dir, "patch-xyz")
+                pipeline.replay_result(replay_dir, EMPTY_PATCH)
             r0_path.write_text(orig, encoding="utf-8")
 
             # B3: experience.remember writes operator_replay_summary without gain_by_rows,
@@ -171,7 +193,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
             fake_report = {"workloads": [wl]}
             fake_cand = {
                 "run": "cand1",
-                "patch_sha256": "patch-xyz",
+                "patch_sha256": EMPTY_PATCH,
                 "recommendation": "verify",
                 "replay": res,
                 "cases": [
@@ -226,7 +248,6 @@ class S3PipelineIntegrationTests(unittest.TestCase):
 
 
     def test_pr126_p1_pipeline_replay_cli_gdn_mmar_and_reuse_checks(self):
-        import hashlib
         from types import SimpleNamespace
         from test_operator_lab_s2 import _make_profile
 
@@ -297,7 +318,6 @@ class S3PipelineIntegrationTests(unittest.TestCase):
                     pipeline._pipeline_replay_cmd(args_gdn)
 
     def test_pr126_p1_run_replay_isolates_trial_engine_and_patch(self):
-        import hashlib
         from types import SimpleNamespace
         from test_operator_lab_s2 import _make_profile
 
@@ -351,7 +371,10 @@ class S3PipelineIntegrationTests(unittest.TestCase):
             exp = root / "exp"
             service.build_experiment(op="gdn_decode_preprocess", profiles=[p], out_root=exp, allow_derived_layout=True)
             plan = artifacts.load_json(exp / "plan.json")
-            plan["pipeline_binding"] = {"run": "d4", "patch_sha256": "p126", "binding_sha256": "b126"}
+            plan["pipeline_binding"] = {
+                "run": "d4", "adapter_id": plan["operator_id"], "patch_sha256": EMPTY_PATCH,
+                "binding_sha256": hub.canonical_sha256({"patch_sha256": EMPTY_PATCH}),
+            }
             artifacts.save_json(exp / "plan.json", plan)
 
             bad_num_worker = root / "num_fail_worker.py"
@@ -364,7 +387,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
                 worker_override=bad_num_worker, env_override={}, acquire_lock=False, use_env_wrapper=False,
             )
             service.fit_experiment(exp)
-            res = pipeline.replay_result(exp, "p126")
+            res = pipeline.replay_result(exp, EMPTY_PATCH)
             self.assertEqual(res["status"], "numerical_failed")
             self.assertTrue(res["numerical_failed"])
             self.assertTrue(res["global_blocked"])
@@ -377,7 +400,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
             entry = {
                 "run": "d4",
                 "flag": "qwen35_gdn_decode_preprocess",
-                "binding": {"patch_sha256": "p126"},
+                "binding": {"patch_sha256": EMPTY_PATCH},
                 "workloads": [{"index": 0, "case": "source"}],
                 "optional_development_order": [],
                 "replay": res,
@@ -423,6 +446,86 @@ class S3PipelineIntegrationTests(unittest.TestCase):
                         pipeline.run_replay(trial, entry, skip=False)
 
             self.assertFalse(pipeline._is_missing_coverage_error(ValueError("采集输入或证据已变化 raw/kernel_details.csv")))
+
+
+class ReplayBindingTests(unittest.TestCase):
+    def setUp(self):
+        from test_operator_lab_s2 import _make_profile
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.run_dir = _make_profile(self.root, "gdn")
+        self.out = self.root / "out"
+        source = lab.read(self.run_dir / "plan.json")
+        source.update(devices="0,1", workspace="gdn-work")
+        artifacts.save_json(self.run_dir / "plan.json", source)
+        inputs = lab.read(self.run_dir / "inputs.json")
+        inputs["plan.json"] = digest(self.run_dir / "plan.json")
+        artifacts.save_json(self.run_dir / "inputs.json", inputs)
+        artifacts.save_json(self.run_dir / "diagnosis.json", {"target": "ops/gdn.py", "method": "pack-norm-gates"})
+        artifacts.save_json(self.run_dir / "change.json", {"flag": "qwen35_gdn_decode_preprocess", "action": "new"})
+        frozen = {name: digest(self.run_dir / name) for name in ("plan.json", "inputs.json")}
+        self.engine = self.root / "engine"
+        self.engine.mkdir()
+        self.enterContext(patch.object(lab, "RUNS", self.root))
+        self.enterContext(patch.object(lab, "_select_workspace", side_effect=lambda *a, **kw: setattr(lab, "ENGINE", self.engine)))
+        self.checked = self.enterContext(patch.object(lab, "checked_candidate", return_value=(source, {}, b"patch", frozen)))
+
+    def command(self, *args):
+        opts = pipeline.build_parser().parse_args(["replay", "gdn", "--out", str(self.out), *args])
+        return pipeline._pipeline_replay_cmd(opts)
+
+    def test_reuse_requires_bound_patch_and_file_before_execution(self):
+        self.command()
+        path = self.out / "candidate.patch"
+        with patch.object(service, "run_experiment") as execute:
+            path.write_bytes(b"different")
+            with self.assertRaisesRegex(ValueError, "candidate.patch"):
+                self.command("--execute")
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "candidate.patch"):
+                self.command("--execute")
+            plan = lab.read(self.out / "plan.json")
+            del plan["candidate_patch"]
+            artifacts.save_json(self.out / "plan.json", plan)
+            with self.assertRaisesRegex(ValueError, "candidate_patch"):
+                self.command("--execute")
+            execute.assert_not_called()
+
+    def test_reuse_empty_patch_preserves_selected_workspace(self):
+        source, review, _, frozen = self.checked.return_value
+        self.checked.return_value = (source, review, b"", frozen)
+        previous = lab.ENGINE
+        self.command()
+        with patch.object(service, "run_experiment", side_effect=lambda *a, **kw: lab.ENGINE):
+            self.assertEqual(self.command("--execute"), self.engine)
+        self.assertEqual(lab.ENGINE, previous)
+        (self.out / "candidate.patch").write_bytes(b"stale")
+        with self.assertRaisesRegex(ValueError, "candidate.patch"):
+            self.command("--execute")
+
+    def test_reuse_inherits_omitted_options_only(self):
+        explicit = ("--rounds", "10", "--repeats", "20", "--devices", "2,3")
+        self.command(*explicit)
+        inherited = self.command()
+        self.assertEqual((inherited["rounds"], inherited["repeats"], inherited["devices"]), (10, 20, "2,3"))
+        self.assertEqual(self.command(*explicit), inherited)
+        for conflicting in (("--rounds", "8"), ("--repeats", "1"), ("--devices", "0,1"), ("--allow-derived-layout",)):
+            with self.subTest(conflicting=conflicting), self.assertRaisesRegex(ValueError, "冻结值"):
+                self.command(*conflicting)
+
+    def test_skip_only_when_both_gdn_windows_are_absent(self):
+        from types import SimpleNamespace
+
+        trial = SimpleNamespace(folder=self.root / "trial", plan={"patch_sha256": EMPTY_PATCH})
+        entry = {
+            "run": "gdn", "replay_supported": True, "replay_adapter": {"adapter_id": "gdn_decode_preprocess"},
+            "binding": trial.plan,
+        }
+        with patch.object(service, "build_experiment", side_effect=ValueError("双卡 GDN 预处理窗口数量或形状不一致")):
+            with self.assertRaisesRegex(ValueError, "不一致"):
+                pipeline.run_replay(trial, entry, False)
+        with patch.object(service, "build_experiment", side_effect=ValueError("双卡均缺少 GDN 预处理窗口")):
+            self.assertEqual(pipeline.run_replay(trial, entry, False)["status"], "skipped")
 
 
 if __name__ == "__main__":

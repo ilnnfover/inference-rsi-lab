@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import os
 import signal
 import subprocess
@@ -9,7 +11,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import ExitStack, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any, Callable
 
@@ -17,7 +19,14 @@ import lab
 import node
 from evidence import digest
 
-from .artifacts import check_version_header, load_json, load_jsonl, save_json, write_manifest
+from .artifacts import (
+    check_version_header,
+    load_json,
+    load_jsonl,
+    save_json,
+    write_manifest,
+)
+from .batches import batch_inputs, selected_variants, verify_batch_inputs
 from .dispatch.audit import _collect_stage_evals
 from .dispatch.selector import select_discovery
 from .registry import get_adapter
@@ -135,41 +144,52 @@ def _validate_frozen_selection_for_heldout(root: Path, plan: dict[str, Any], wor
     return selection, digest(sel_path)
 
 
-def _prepare_patched_checkout(root: Path, plan: dict[str, Any]):
-    """Context manager yielding an isolated engine checkout with verified candidate.patch applied."""
-    patch_info = plan.get("candidate_patch")
-    adapter_id = plan["operator_id"]
-    if adapter_id == "mm_allreduce" and not patch_info:
-        raise ValueError("mm_allreduce 实测需要已绑定的 candidate.patch")
-    if not patch_info:
-        return nullcontext(lab.ENGINE)
-    patch_file = root / patch_info["file"]
-    if not patch_file.is_file() or digest(patch_file) != patch_info["sha256"]:
-        raise ValueError("candidate.patch 缺失或摘要与计划不符")
-    ctx = plan.get("context") or {}
-    expected_commit = ctx.get("engine_commit")
-    expected_host = ctx.get("host_commit")
-    if expected_host and lab.git(lab.HOST, "rev-parse", "HEAD").decode().strip() != expected_host:
+def _check_checkout(engine: Path, context: dict[str, Any], patch_sha: str | None) -> None:
+    if lab.git(lab.HOST, "rev-parse", "HEAD").decode().strip() != context.get("host_commit"):
         raise ValueError("宿主 vLLM 提交与计划不符")
-    pin = dict(lab.catalog.read("baseline"))
-    if expected_commit:
-        pin["development"] = expected_commit
+    if lab.git(lab.HOST, "status", "--porcelain").strip():
+        raise ValueError("宿主 vLLM 工作树存在改动")
+    if lab.git(engine, "rev-parse", "HEAD").decode().strip() != context.get("engine_commit"):
+        raise ValueError("引擎提交与计划不符")
+    if patch_sha is None:
+        if lab.git(engine, "status", "--porcelain").strip():
+            raise ValueError("无补丁引擎工作树存在改动")
+    elif (lab.git(engine, "ls-files", "--others", "--exclude-standard").strip()
+          or hashlib.sha256(lab.git(engine, "diff", "--binary", "HEAD")).hexdigest() != patch_sha):
+        raise ValueError("引擎工作树与计划 candidate.patch 不一致")
 
-    class _PatchedContext:
-        def __enter__(self) -> Path:
-            self._cm = node.temporary_workspace("oplab-patch-", pin, cfg=lab.NODE_CFG, seed_repo=lab.ENGINE)
-            ws = self._cm.__enter__()
-            try:
-                lab._apply_patch(ws.engine, patch_file, patch_info["sha256"])
-            except BaseException:
-                self._cm.__exit__(*sys.exc_info())
-                raise
-            return ws.engine
 
-        def __exit__(self, exc_type, exc, tb):
-            return self._cm.__exit__(exc_type, exc, tb)
-
-    return _PatchedContext()
+@contextmanager
+def _prepare_patched_checkout(root: Path, plan: dict[str, Any], *, engine_override: Path | None = None):
+    """Validate the exact source and host before launch and before publishing."""
+    patch_info = plan.get("candidate_patch")
+    if plan["operator_id"] == "mm_allreduce" and not patch_info:
+        raise ValueError("mm_allreduce 实测需要已绑定的 candidate.patch")
+    ctx = plan["context"]
+    patch_sha = patch_info["sha256"] if patch_info else None
+    expected_sha = patch_sha or hashlib.sha256(b"").hexdigest()
+    if any(v.get("patch_sha256", expected_sha) != expected_sha for v in plan.get("variants", [])):
+        raise ValueError("候选实现的补丁摘要与计划不一致")
+    if patch_info:
+        patch_file = root / "candidate.patch"
+        if (patch_info["file"] != patch_file.name or patch_file.is_symlink()
+                or not patch_file.is_file() or digest(patch_file) != patch_sha):
+            raise ValueError("candidate.patch 缺失或摘要与计划不符")
+    with ExitStack() as stack:
+        if engine_override is not None:
+            engine = Path(engine_override).resolve()
+            if not engine.is_dir():
+                raise ValueError(f"engine_override 目录不存在: {engine_override}")
+        elif patch_info:
+            pin = dict(lab.catalog.read("baseline"), development=ctx["engine_commit"])
+            ws = stack.enter_context(node.temporary_workspace("oplab-patch-", pin, cfg=lab.NODE_CFG, seed_repo=lab.ENGINE))
+            engine = ws.engine
+            lab._apply_patch(engine, patch_file, patch_sha)
+        else:
+            engine = lab.ENGINE
+        _check_checkout(engine, ctx, patch_sha)
+        yield engine
+        _check_checkout(engine, ctx, patch_sha)
 
 
 def preview_batch(root: Path, *, devices: str, stage: str = "discovery") -> dict[str, Any]:
@@ -180,9 +200,8 @@ def preview_batch(root: Path, *, devices: str, stage: str = "discovery") -> dict
     workloads = load_jsonl(root / "workloads.jsonl")
     adapter_id = plan["operator_id"]
     spec = get_adapter(adapter_id)
-    thresholds = plan.get("thresholds") or {}
-    rounds = int(thresholds.get("min_rounds", 8))
-    repeats = int(thresholds.get("repeats", 1))
+    inputs = batch_inputs(plan, workloads, stage)
+    rounds, repeats = inputs["rounds"], inputs["repeats"]
     variants = [v for v in plan.get("variants") or [] if v["variant_id"] not in ("baseline", "__aa__")]
     return {
         "status": "preview",
@@ -235,7 +254,8 @@ def run_batch(
     if not worker.is_file():
         raise ValueError(f"worker 脚本不存在: {worker}")
 
-    # Prevent duplicate published batches for the same stage [125-P2-2].
+    if devices != plan["devices"]:
+        raise ValueError("执行设备与冻结计划不一致")
     _check_existing_stage_batch(root, stage)
 
     # Enforce discovery-before-heldout ordering [125-P2-1].
@@ -244,149 +264,90 @@ def run_batch(
     if stage == "heldout":
         sel, selection_sha256 = _validate_frozen_selection_for_heldout(root, plan, workloads)
         discovery_digest = sel["discovery_digest"]
-        if selected_variants_only is None:
-            selected_variants_only = {rk: dec["frozen_winner"] for rk, dec in sel["decisions"].items()}
+        frozen = selected_variants(sel)
+        if selected_variants_only is not None and selected_variants_only != frozen:
+            raise ValueError("留出批次的执行候选与冻结选择不一致")
+        selected_variants_only = frozen
+    elif selected_variants_only is not None:
+        raise ValueError("发现批次必须测量计划中的所有候选")
 
     # Stage execution inside root/attempts/<batch_id> so failures never pollute root/batches/ [125-P2-2].
     short_id = uuid.uuid4().hex[:8]
     batch_id = f"batch-{stage}-{short_id}"
     attempt_dir = root / "attempts" / batch_id
-    attempt_dir.mkdir(parents=True, exist_ok=False)
-    (attempt_dir / "samples").mkdir(parents=True, exist_ok=True)
-
-    batch_plan: dict[str, Any] = {
-        "scope": plan["scope"],
-        "schema_version": plan["schema_version"],
+    batch_plan = {
+        **batch_inputs(plan, workloads, stage),
         "batch_id": batch_id,
-        "stage": stage,
-        "adapter_id": adapter_id,
-        "context_id": plan["context_id"],
-        "fixture_only": bool(plan.get("fixture_only", False)),
-        "source_kind": plan.get("source_kind", "unknown"),
-        "devices": devices,
-        "seed": int(plan.get("seed", 42)) + (10000 if stage == "heldout" else 0),
-        "warmups": int((plan.get("thresholds") or {}).get("warmups", 3)),
-        "rounds": int((plan.get("thresholds") or {}).get("min_rounds", 8)),
-        "repeats": int((plan.get("thresholds") or {}).get("repeats", 1)),
-        "use_graph": bool(plan.get("use_graph", True)),
-        "variants": plan["variants"],
-        "workloads": workloads,
         "selected_variants_only": selected_variants_only,
         "selection_sha256": selection_sha256,
         "discovery_digest": discovery_digest,
     }
+    (attempt_dir / "samples").mkdir(parents=True, exist_ok=False)
     save_json(attempt_dir / "batch_plan.json", batch_plan)
 
-    if engine_override is not None:
-        eng_path = Path(engine_override).resolve()
-        if not eng_path.is_dir():
-            raise ValueError(f"engine_override 目录不存在: {engine_override}")
-        patch_info = plan.get("candidate_patch")
-        if patch_info:
-            import hashlib
-
-            actual_sha = hashlib.sha256(lab.git(eng_path, "diff", "--binary", "HEAD")).hexdigest()
-            if actual_sha != patch_info["sha256"]:
-                raise ValueError("engine_override 当前补丁摘要与计划 candidate_patch 不一致")
-        patch_cm = nullcontext(eng_path)
-    elif worker_override is not None and env_override is not None:
-        patch_cm = nullcontext(lab.ENGINE)
+    if engine_override is None and worker_override is not None and env_override is not None:
+        patch_cm = nullcontext(lab.ENGINE)  # CPU-only test worker without an engine.
     else:
-        patch_cm = _prepare_patched_checkout(root, plan)
+        patch_cm = _prepare_patched_checkout(root, plan, engine_override=engine_override)
 
     locked_s = 0.0
     exit_codes: dict[str, int] = {}
-    status = "failed"
-    err_msg: str | None = None
-    start = time.monotonic()
-    with patch_cm as source_engine:
-        if env_override is not None:
-            env = dict(env_override)
-        else:
-            env = lab.runtime_env(
-                {"devices": devices, "baseline": plan.get("context", {}).get("baseline", {"env": {}})},
-                source_engine,
-            )
-            env.update((plan.get("context", {}).get("baseline") or {}).get("env") or {})
-            env["ASCEND_RT_VISIBLE_DEVICES"] = devices
-
-        owner = dict(node.identity(lab.NODE_CFG), scope="experiment", stage=f"operator-lab-{stage}", run=batch_id)
-        try:
-            if acquire_lock:
-                with node.acquire_devices(ids, owner, lab.NODE_CFG["locks_dir"]):
-                    start = time.monotonic()
-                    exit_codes = launch_dual_rank(
-                        attempt_dir,
-                        env=env,
-                        worker=worker,
-                        timeout_s=timeout_s,
-                        use_env_wrapper=use_env_wrapper,
-                    )
-            else:
-                exit_codes = launch_dual_rank(
-                    attempt_dir,
-                    env=env,
-                    worker=worker,
-                    timeout_s=timeout_s,
-                    use_env_wrapper=use_env_wrapper,
-                )
-            status = "completed"
-        except Exception as exc:
-            err_msg = str(exc)
-            raise
-        finally:
-            locked_s = max(0.0, time.monotonic() - start)
-            cost: dict[str, Any] = {
-                "batch_id": batch_id,
-                "stage": stage,
-                "status": status,
-                "locked_s": locked_s,
-                "card_minutes": locked_s / 30.0,
-                "model_starts": 0,
-                "rank_exit_codes": exit_codes,
-            }
-            if err_msg:
-                cost["error"] = err_msg
-            save_json(attempt_dir / "cost.json", cost)
-
-    relpaths = ["batch_plan.json", "cost.json", "samples/rank-0.jsonl", "samples/rank-1.jsonl"]
-    manifest = write_manifest(attempt_dir, relpaths, kind="operator_lab_batch")
-    manifest["batch"] = {
-        "batch_id": batch_id,
-        "stage": stage,
-        "fixture_only": bool(plan.get("fixture_only", False)),
-        "selection_sha256": selection_sha256,
-        "discovery_digest": discovery_digest,
+    published_dir = root / "batches" / batch_id
+    cost = {
+        "batch_id": batch_id, "stage": stage, "model_starts": 0,
+        "locked_s": 0.0, "card_minutes": 0.0, "rank_exit_codes": {},
     }
-    save_json(attempt_dir / "manifest.json", manifest)
+    manifest = None
     try:
-        _, samples = load_and_validate_batch_samples(attempt_dir)
-        by_rank: dict[int, set[str]] = {0: set(), 1: set()}
-        for s in samples:
-            if s.get("batch_id") != batch_id or s.get("stage") != stage:
-                raise ValueError(f"样本 batch_id/stage 与当前批次不符: {s.get('batch_id')}/{s.get('stage')}")
-            rk = int(s["rank"])
-            if rk in by_rank:
-                by_rank[rk].add(s["case_id"])
-        if not by_rank[0] or not by_rank[1]:
-            raise ValueError("批次缺少有效样本（至少一侧 rank 为空），拒绝发布")
-        expected_cases = {w["case_id"] for w in workloads}
-        for r in (0, 1):
-            missing = sorted(expected_cases - by_rank[r])
-            if missing:
-                raise ValueError(f"rank-{r} 缺少必要 case 样本: {', '.join(missing)}")
-    except Exception as exc:
-        cost_data = load_json(attempt_dir / "cost.json")
-        cost_data["status"] = "failed"
-        cost_data["error"] = str(exc)
-        save_json(attempt_dir / "cost.json", cost_data)
-        raise
+        with patch_cm as source_engine:
+            if env_override is not None:
+                env = dict(env_override)
+            else:
+                baseline = plan["context"]["baseline"]
+                env = lab.runtime_env({"devices": devices, "baseline": baseline}, source_engine)
+                env.update(baseline.get("env") or {})
+            env.update(
+                ASCEND_QWEN_SOURCE=str(source_engine),
+                ASCEND_VLLM_HOST=str(lab.HOST),
+                ASCEND_RT_VISIBLE_DEVICES=devices,
+            )
+            owner = dict(node.identity(lab.NODE_CFG), scope="experiment", stage=f"operator-lab-{stage}", run=batch_id)
+            lock = node.acquire_devices(ids, owner, lab.NODE_CFG["locks_dir"]) if acquire_lock else nullcontext()
+            with lock:
+                start = time.monotonic()
+                try:
+                    exit_codes = launch_dual_rank(
+                        attempt_dir, env=env, worker=worker, timeout_s=timeout_s, use_env_wrapper=use_env_wrapper,
+                    )
+                finally:
+                    locked_s = max(0.0, time.monotonic() - start)
+                    cost.update(locked_s=locked_s, card_minutes=locked_s / 30.0, rank_exit_codes=exit_codes)
 
-    # Atomic publish to root/batches/<batch_id> only after full validation succeeds.
-    batches_root = root / "batches"
-    batches_root.mkdir(parents=True, exist_ok=True)
-    published_dir = batches_root / batch_id
-    os.replace(attempt_dir, published_dir)
+        save_json(attempt_dir / "cost.json", dict(cost, status="completed"))
+        relpaths = ["batch_plan.json", "cost.json", "samples/rank-0.jsonl", "samples/rank-1.jsonl"]
+        manifest = write_manifest(attempt_dir, relpaths, kind="operator_lab_batch")
+        manifest["batch"] = {
+            key: batch_plan[key]
+            for key in ("batch_id", "stage", "fixture_only", "selection_sha256", "discovery_digest")
+        }
+        save_json(attempt_dir / "manifest.json", manifest)
+        _, samples = load_and_validate_batch_samples(attempt_dir)
+        verify_batch_inputs(attempt_dir, manifest, samples, plan, workloads)
+
+        # Even serialized device access can leave concurrent attempts past preflight.
+        with (root / f".{stage}.lock").open("a") as publish_lock:
+            fcntl.flock(publish_lock, fcntl.LOCK_EX)
+            _check_existing_stage_batch(root, stage)
+            if load_json(root / "plan.json") != plan or load_jsonl(root / "workloads.jsonl") != workloads:
+                raise ValueError("执行期间计划或工作负载已变化")
+            published_dir.parent.mkdir(exist_ok=True)
+            os.replace(attempt_dir, published_dir)
+    except Exception as exc:
+        save_json(attempt_dir / "cost.json", dict(cost, status="failed", error=str(exc)))
+        if manifest is not None:
+            manifest["files"]["cost.json"] = digest(attempt_dir / "cost.json")
+            save_json(attempt_dir / "manifest.json", manifest)
+        raise
     return {
         "status": "completed",
         "batch_id": batch_id,

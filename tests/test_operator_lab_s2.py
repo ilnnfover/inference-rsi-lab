@@ -399,11 +399,16 @@ class S2Tests(unittest.TestCase):
             plan = {
                 "operator_id": "mm_allreduce",
                 "candidate_patch": {"file": "candidate.patch", "sha256": patch_sha},
-                "context": {"engine_commit": commit, "host_commit": None},
+                "context": {"engine_commit": commit, "host_commit": commit},
             }
             fake_baseline = {"development": "other", "reference": commit, "repository": str(repo)}
             ws_cfg = dict(lab.NODE_CFG, workspaces_dir=str(root / "workspaces"), va_base=str(repo))
-            with mock.patch.object(lab, "ENGINE", repo),                  mock.patch.object(lab, "NODE_CFG", ws_cfg),                  mock.patch.object(lab.catalog, "read", return_value=fake_baseline):
+            with (
+                mock.patch.object(lab, "ENGINE", repo),
+                mock.patch.object(lab, "HOST", repo),
+                mock.patch.object(lab, "NODE_CFG", ws_cfg),
+                mock.patch.object(lab.catalog, "read", return_value=fake_baseline),
+            ):
                 with runner._prepare_patched_checkout(exp, plan) as ws_engine:
                     self.assertTrue((ws_engine / "new_test.py").is_file())
                     self.assertEqual((ws_engine / "a.py").read_text(encoding="utf-8"), "x = 2\n")
