@@ -21,6 +21,10 @@
 | `lab.py` | `rsi_lab/lab/` | 命令分派、工作区选择与实验执行 |
 | `tools/pipeline.py` | `rsi_lab/pipeline/` | 编排预筛和复验步骤 |
 
+`hub.py` 保留公开接口和共享查询，调用时使用当前 Hub 路径与读写函数。
+在 [rsi_lab/hub/](rsi_lab/hub/) 中，`claims.py` 管理任务、认领和租约，`submissions.py` 处理提交、复验、归因与比较，
+`promotion.py` 评估证据并执行晋升，`opportunities.py` 负责机会、评审、笔记与看板。
+
 `lab.py` 保留 CLI 和原有 Python 接口，调用时传入当前配置和工作区上下文。
 在 [rsi_lab/lab/](rsi_lab/lab/) 中，`commands.py` 分派 Hub 命令，`workspace.py` 管理工作区和基线，
 `execution.py` 执行实验并校验证据，`submissions.py` 负责提交、独立复验与归因。

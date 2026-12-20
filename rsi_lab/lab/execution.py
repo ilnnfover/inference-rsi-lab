@@ -82,7 +82,7 @@ def snapshot(lab, plan, engine=None, host=None):
         "registry_files": registry,
         "code": {
             str(p.relative_to(lab.ROOT)): lab.digest(p)
-            for pattern in ("*.py", "rsi_lab/lab/*.py")
+            for pattern in ("*.py", "rsi_lab/**/*.py")
             for p in lab.ROOT.glob(pattern)
         },
         "commit": lab.git(engine, "rev-parse", "HEAD").decode().strip(),
