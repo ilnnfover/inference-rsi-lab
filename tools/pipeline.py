@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import tempfile
 import time
@@ -203,7 +204,7 @@ _MISSING_COVERAGE_MARKERS = (
     "采集未覆盖",
     "形状、调用次数或逻辑步不匹配",
     "缺少唯一的 MM-AllReduce",
-    "双卡 GDN 预处理窗口",
+    "双卡均缺少 GDN 预处理窗口",
     "未覆盖",
     "未在对齐步中发现",
 )
@@ -237,6 +238,46 @@ def _resolve_entry_adapter_id(entry):
     return res.adapter_id if res.status == "resolved" else None
 
 
+def _replay_binding(run, adapter_id, binding):
+    return {
+        "run": run,
+        "adapter_id": adapter_id,
+        "patch_sha256": binding["patch_sha256"],
+        "binding_sha256": hub.canonical_sha256(binding),
+    }
+
+
+def _check_replay_binding(folder, plan, patch_sha256, *, expected=None, profile_sha=None):
+    """Match the archive to the selected candidate before execution or offline recomputation."""
+    binding = plan.get("pipeline_binding") or {}
+    if expected is not None and binding != expected:
+        raise ValueError("回放 pipeline_binding 与候选不一致")
+    if binding.get("patch_sha256") != patch_sha256:
+        raise ValueError("回放补丁不匹配")
+    if (not binding.get("run") or binding.get("adapter_id") != plan["operator_id"]
+            or not re.fullmatch("[0-9a-f]{64}", str(binding.get("binding_sha256")))):
+        raise ValueError("回放计划与 pipeline_binding 身份不一致")
+    if not plan.get("fixture_only"):
+        profiles = plan.get("profiles") or []
+        if len(profiles) != 1 or profiles[0].get("name") != binding["run"]:
+            raise ValueError("回放采集与绑定的 run 不一致")
+        profile_sha = binding.get("profile_inputs_sha256", profile_sha)
+        if profile_sha is not None and profiles[0].get("inputs_sha256") != profile_sha:
+            raise ValueError("回放采集摘要与候选绑定不一致")
+
+    path = folder / "candidate.patch"
+    if patch_sha256 == hashlib.sha256(b"").hexdigest():
+        if plan.get("candidate_patch") is not None or path.exists() or path.is_symlink():
+            raise ValueError("空补丁候选的回放目录不能含有 candidate.patch")
+    else:
+        if plan.get("candidate_patch") != {"file": path.name, "sha256": patch_sha256}:
+            raise ValueError("回放计划缺少 candidate_patch 或与当前候选补丁不一致")
+        validate_files(folder, {path.name: patch_sha256})
+    for variant in plan["variants"]:
+        if "patch_sha256" in variant and variant["patch_sha256"] != patch_sha256:
+            raise ValueError("回放实现与当前候选补丁不一致")
+
+
 def run_replay(trial, entry, skip):
     if skip or not entry["replay_supported"]:
         return {"status": "skipped", "reason": "explicit" if skip else "unsupported"}
@@ -246,11 +287,9 @@ def run_replay(trial, entry, skip):
     run = lab.RUNS / entry["run"]
     source = lab.read(run / "plan.json")
     env = source["environment"]
-    binding_sha = hub.canonical_sha256(entry["binding"])
-
     if adapter_id == "mm_allreduce":
         descriptor = dict(run=run.name, base_commit=env["commit"], host_commit=env["host_commit"],
-                          binding_sha256=binding_sha,
+                          binding_sha256=hub.canonical_sha256(entry["binding"]),
                           workload_sha256=hub.workload_sha256(source))
         try:
             trace = replay.extract(run, descriptor)
@@ -287,16 +326,10 @@ def run_replay(trial, entry, skip):
         return {"status": "skipped", "reason": str(exc)}
     plan_path = folder / "plan.json"
     plan = op_artifacts.load_json(plan_path)
-    if trial_patch_path is not None:
-        cp = plan.get("candidate_patch") or {}
-        if cp.get("sha256") != trial.plan["patch_sha256"]:
-            raise ValueError("回放计划记录的 candidate_patch 摘要与当前候选不一致")
-    plan["pipeline_binding"] = {
-        "run": run.name,
-        "adapter_id": adapter_id,
-        "patch_sha256": trial.plan["patch_sha256"],
-        "binding_sha256": binding_sha,
-    }
+    if trial.plan["patch_sha256"] != entry["binding"]["patch_sha256"]:
+        raise ValueError("候选补丁与预筛绑定不一致")
+    plan["pipeline_binding"] = _replay_binding(run.name, adapter_id, entry["binding"])
+    _check_replay_binding(folder, plan, trial.plan["patch_sha256"], profile_sha=entry["binding"].get("inputs.json"))
     op_artifacts.save_json(plan_path, plan)
     validate_candidate(entry, trial)
     op_service.run_experiment(
@@ -308,17 +341,19 @@ def run_replay(trial, entry, skip):
     )
     validate_candidate(entry, trial)
     op_service.fit_experiment(folder)
-    result = replay_result(folder, trial.plan["patch_sha256"])
+    result = replay_result(folder, trial.plan["patch_sha256"], entry=entry)
     save(folder / "summary.json", result)
     return result
 
 
-def _replay_result_v1(folder, patch_sha256):
+def _replay_result_v1(folder, patch_sha256, entry):
     plan = op_artifacts.load_json(folder / "plan.json")
     op_artifacts.check_version_header(plan, expected_scope="operator_lab", expected_version=1)
-    binding = plan.get("pipeline_binding") or {}
-    if binding.get("patch_sha256") != patch_sha256:
-        raise ValueError("回放补丁不匹配")
+    expected = profile_sha = None
+    if entry is not None:
+        expected = _replay_binding(entry["run"], _resolve_entry_adapter_id(entry), entry["binding"])
+        profile_sha = entry["binding"].get("inputs.json")
+    _check_replay_binding(folder, plan, patch_sha256, expected=expected, profile_sha=profile_sha)
 
     workloads = op_artifacts.load_jsonl(folder / "workloads.jsonl")
     wl_map = {w["case_id"]: w for w in workloads}
@@ -412,9 +447,9 @@ def _replay_result_v1(folder, patch_sha256):
     }
 
 
-def replay_result(folder, patch_sha256):
+def replay_result(folder, patch_sha256, *, entry=None):
     if (folder / "plan.json").is_file():
-        return _replay_result_v1(folder, patch_sha256)
+        return _replay_result_v1(folder, patch_sha256, entry)
     if (folder / "replay.json").is_file():
         plan = lab.read(folder / "replay.json")
         if plan.get("patch_sha256") != patch_sha256:
@@ -687,8 +722,8 @@ def recompute(folder):
                                   for i in range(len(workloads))})
             if overlap and plan["reuse_model_info"]:
                 validate_files(dest, {"R0.modelinfo.json": seed_sha})
-        if (entry["replay"]["status"] == "measured"
-                and replay_result(dest / "replay", plan["patch_sha256"]) != entry["replay"]):
+        if (entry["replay"]["status"] in ("measured", "numerical_failed")
+                and replay_result(dest / "replay", plan["patch_sha256"], entry=entry) != entry["replay"]):
             raise ValueError("算子回放复算不一致")
         rows = quick.results(dest, plan, refs)
         all_rows.extend(rows)
@@ -926,9 +961,10 @@ def build_parser():
     p_rep.add_argument("--out", type=Path, required=True)
     p_rep.add_argument("--devices")
     p_rep.add_argument("--stage", choices=("discovery", "heldout"), default="discovery", dest="replay_stage")
-    p_rep.add_argument("--rounds", type=int, default=8)
-    p_rep.add_argument("--repeats", type=int, default=1)
-    p_rep.add_argument("--allow-derived-layout", action="store_true")
+    # Omitted options inherit the frozen plan on reuse or the builder defaults on first use.
+    p_rep.add_argument("--rounds", type=int)
+    p_rep.add_argument("--repeats", type=int)
+    p_rep.add_argument("--allow-derived-layout", action="store_true", default=None)
     p_rep.add_argument("--execute", action="store_true", help="获取设备锁并实际执行双卡回放")
     p_ana = stages.add_parser("analyze", help="转发 operator_lab fit 离线复算")
     p_ana.add_argument("root", type=Path)
@@ -955,13 +991,14 @@ def build_parser():
 def _pipeline_replay_cmd(args):
     run = lab.RUNS / node.sanitize_id(args.run, "run")
     source = lab.read(run / "plan.json")
-    devices = args.devices or source["devices"]
     with workspace(source.get("workspace"), preview=not args.execute):
-        _checked_plan, _review, patch, frozen = lab.checked_candidate(run)
+        return _replay_in_workspace(args, run)
+
+
+def _replay_in_workspace(args, run):
+    source, _review, patch, frozen = lab.checked_candidate(run)
     patch_sha = hashlib.sha256(patch).hexdigest()
     binding = dict(frozen, patch_sha256=patch_sha)
-    binding_sha = hub.canonical_sha256(binding)
-    profile_inputs_sha = digest(run / "inputs.json")
     diag = lab.read(run / "diagnosis.json")
     change = lab.read(run / "change.json")
     target = diag["target"].removeprefix("vllm_ascend/")
@@ -976,23 +1013,33 @@ def _pipeline_replay_cmd(args):
     )
     if res.status != "resolved" or not res.adapter_id:
         raise ValueError(f"当前候选不支持 Operator Lab 回放: {','.join(res.reason_codes)}")
-    expected_binding = {
-        "run": run.name,
-        "adapter_id": res.adapter_id,
-        "patch_sha256": patch_sha,
-        "binding_sha256": binding_sha,
-        "profile_inputs_sha256": profile_inputs_sha,
+    expected_binding = _replay_binding(run.name, res.adapter_id, binding)
+    expected_binding["profile_inputs_sha256"] = digest(run / "inputs.json")
+    options = {
+        key: getattr(args, key)
+        for key in ("devices", "rounds", "repeats", "allow_derived_layout")
+        if getattr(args, key) is not None
     }
     root = args.out.resolve()
     if (root / "plan.json").is_file():
         existing = op_artifacts.load_json(root / "plan.json")
         if existing.get("operator_id") != res.adapter_id:
             raise ValueError(f"复用目录适配器不一致: 期望 {res.adapter_id!r}，实际 {existing.get('operator_id')!r}")
-        if existing.get("pipeline_binding") != expected_binding:
-            raise ValueError("复用目录缺少或不一致的 pipeline_binding，拒绝复用其他候选计划")
-        if existing.get("candidate_patch") and existing["candidate_patch"].get("sha256") != patch_sha:
-            raise ValueError("复用目录 candidate_patch 摘要与当前候选不一致")
+        _check_replay_binding(root, existing, patch_sha, expected=expected_binding)
+        devices = existing["devices"]
+        settings = {
+            "devices": devices,
+            "rounds": existing["thresholds"]["min_rounds"],
+            "repeats": existing["thresholds"]["repeats"],
+            "allow_derived_layout": existing["allow_derived_layout"],
+        }
+        for key, requested in options.items():
+            if requested != settings[key]:
+                flag = "--" + key.replace("_", "-")
+                raise ValueError(f"{flag}={requested} 与冻结值 {settings[key]} 不一致，请指定新的 --out")
     else:
+        devices = args.devices or source["devices"]
+        options["devices"] = devices
         root.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root.parent, prefix=".oplab-build-") as stage_tmp:
             stage_root = Path(stage_tmp) / "exp"
@@ -1004,18 +1051,12 @@ def _pipeline_replay_cmd(args):
                 op=res.adapter_id,
                 profiles=[run],
                 out_root=stage_root,
-                devices=devices,
-                rounds=args.rounds,
-                repeats=args.repeats,
-                allow_derived_layout=args.allow_derived_layout,
                 patch_path=tmp_patch,
+                **options,
             )
             plan = op_artifacts.load_json(stage_root / "plan.json")
-            if tmp_patch is not None:
-                cp = plan.get("candidate_patch") or {}
-                if cp.get("sha256") != patch_sha:
-                    raise ValueError("构建计划 candidate_patch 摘要与当前候选补丁不一致")
             plan["pipeline_binding"] = expected_binding
+            _check_replay_binding(stage_root, plan, patch_sha)
             op_artifacts.save_json(stage_root / "plan.json", plan)
             if root.exists():
                 raise ValueError(f"目标输出目录已存在，拒绝覆盖: {root}")
