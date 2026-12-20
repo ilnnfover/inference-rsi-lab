@@ -32,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--min-abs-saved-us", type=float, default=0.0)
     p_build.add_argument("--allow-derived-layout", action="store_true", help="探索性标记缺失的 stride/图键为 derived（仍禁止 --experiment 导出）")
     p_build.add_argument("--no-graph", action="store_true")
+    p_build.add_argument("--patch", type=Path, help="候选引擎补丁路径（mm_allreduce 必需）")
 
     p_run = sub.add_parser("run", help="预览或执行双卡发现/留出批次（默认仅预览）")
     p_run.add_argument("root", type=Path)
@@ -78,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
                 min_abs_saved_us=args.min_abs_saved_us,
                 allow_derived_layout=args.allow_derived_layout,
                 use_graph=not args.no_graph,
+                patch_path=args.patch,
             )
         elif args.command == "run":
             result = service.run_experiment(

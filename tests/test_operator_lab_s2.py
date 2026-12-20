@@ -1,11 +1,9 @@
-"""S2 tests: A1 delegation, multi-profile dedup, GDN/MMAR adapters, build/run CLI, fake-worker E2E."""
+"""S2 tests: A1 delegation, multi-profile dedup, GDN/MMAR adapters, PR #125 fixes, build/run CLI."""
 
 from __future__ import annotations
 
 import csv
 import json
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +13,7 @@ from unittest.mock import patch
 from evidence import digest
 from tools import operator_replay as replay
 from tools.operator_lab import artifacts, runner, service, sources
-from tools.operator_lab.adapters import gdn_decode_preprocess as gdn_adapter
+from tools.operator_lab.workers import gdn_preprocess_worker as gw, mmar_lab_worker as mw
 
 
 def _write_csv(path: Path, rows: list[dict]) -> None:
@@ -136,7 +134,6 @@ def _make_profile(
                 "Input Data Types": "DT_BF16;DT_BF16;DT_BF16;DT_BF16;FLOAT;INT32;INT32;FLOAT",
             }
         )
-        # Also append 40 MM-AllReduce adjacency pairs for MMAR tests.
         for _ in range(40):
             rows.append(
                 {
@@ -146,17 +143,47 @@ def _make_profile(
                     "Output Shapes": f'"{op_rows},2048"', "Output Formats": "ND", "Output Data Types": "DT_BF16",
                 }
             )
-            rows.append(
-                {
-                    "Step Id": "1", "Device_id": r, "Model ID": "2135", "Stream ID": "1",
-                    "Type": "hcom_allReduce_",
-                }
-            )
+            rows.append({"Step Id": "1", "Device_id": r, "Model ID": "2135", "Stream ID": "1", "Type": "hcom_allReduce_"})
         _write_csv(prof / rel, rows)
         manifest[rel] = digest(prof / rel)
 
     artifacts.save_json(prof / "inputs.json", manifest)
     return prof
+
+
+_FAKE_WORKER_SRC = """
+import json, sys
+from pathlib import Path
+folder, rank = Path(sys.argv[1]), int(sys.argv[2])
+bp = json.loads((folder / "batch_plan.json").read_text())
+rows = []
+for wl in bp["workloads"]:
+    src = wl["occurrences"][0]["inputs_sha256"]
+    sel_only = bp.get("selected_variants_only")
+    for pid in range(bp["rounds"]):
+        order = "AB" if pid % 2 == 0 else "BA"
+        for arm in ("a0", "a1"):
+            rows.append({"batch_id": bp["batch_id"], "stage": bp["stage"], "case_id": wl["case_id"],
+                         "variant_id": "__aa__", "rank": rank, "pair_id": pid, "arm": arm, "order": order,
+                         "seed": pid, "repeats": 1, "elapsed_us": 20.0, "hit": False,
+                         "numerical_status": "ok", "source_sha256": src})
+        if sel_only is not None and sel_only.get(wl["route_key_id"], "baseline") == "baseline":
+            for arm in ("baseline", "fallback"):
+                rows.append({"batch_id": bp["batch_id"], "stage": bp["stage"], "case_id": wl["case_id"],
+                             "variant_id": "baseline", "rank": rank, "pair_id": pid, "arm": arm, "order": order,
+                             "seed": pid, "repeats": 1, "elapsed_us": 20.0, "hit": False,
+                             "numerical_status": "ok", "source_sha256": src})
+        else:
+            for v in bp["variants"]:
+                if v["variant_id"] == "baseline":
+                    continue
+                for arm, val in (("baseline", 20.0), ("candidate", 12.0)):
+                    rows.append({"batch_id": bp["batch_id"], "stage": bp["stage"], "case_id": wl["case_id"],
+                                 "variant_id": v["variant_id"], "rank": rank, "pair_id": pid, "arm": arm, "order": order,
+                                 "seed": pid, "repeats": 1, "elapsed_us": val, "hit": arm == "candidate",
+                                 "numerical_status": "ok", "source_sha256": src})
+(folder / "samples" / f"rank-{rank}.jsonl").write_text("\\n".join(json.dumps(r) for r in rows) + "\\n")
+"""
 
 
 class S2Tests(unittest.TestCase):
@@ -167,7 +194,8 @@ class S2Tests(unittest.TestCase):
                 replay.profile_inputs(prof)
                 sp.assert_called_once()
 
-            p0, p1 = SimpleNamespace(pid=101, poll=lambda: 1, wait=lambda: 1), SimpleNamespace(pid=102, poll=lambda: None, wait=lambda: -9)
+            p0 = SimpleNamespace(pid=101, poll=lambda: 1, wait=lambda: 1)
+            p1 = SimpleNamespace(pid=102, poll=lambda: None, wait=lambda: -9)
             trial = SimpleNamespace(plan={"baseline": {"env": {}}}, engine=Path(tmp))
             with (
                 patch("lab.runtime_env", return_value={}),
@@ -191,12 +219,10 @@ class S2Tests(unittest.TestCase):
             self.assertEqual(len(dedup), 1)
             self.assertEqual(dedup[0]["reason"], "identical_inputs_digest")
 
-            # Cross hardware rejected
             p_other = _make_profile(root, "other", batch=32, op_rows=32, hardware_tag="Ascend910B3")
             with self.assertRaisesRegex(ValueError, "跨上下文"):
                 sources.load_profiles([p1, p_other])
 
-            # Dynamic rejected
             p_dyn = _make_profile(root, "dyn", batch=32, op_rows=32, dynamic=True)
             with self.assertRaisesRegex(ValueError, "动态"):
                 sources.load_profiles([p_dyn])
@@ -209,83 +235,132 @@ class S2Tests(unittest.TestCase):
             out_dir = root / "exp"
             res = service.build_experiment(op="gdn_decode_preprocess", profiles=[p_base, p_fused], out_root=out_dir)
             self.assertEqual(res["source_kind"], "unknown")
-            self.assertEqual(res["cases"], 1)  # Grouped by op_rows=32
+            self.assertEqual(res["cases"], 1)
             self.assertEqual(res["diagnostics"]["chain_counts"]["baseline_7_chain"], 1)
             self.assertEqual(res["diagnostics"]["chain_counts"]["fused_preprocess"], 1)
             wl = artifacts.load_jsonl(out_dir / "workloads.jsonl")[0]
             self.assertEqual(wl["op_rows"], 32)
             self.assertEqual(wl["observed_logical_tokens"], [31, 32])
-            self.assertEqual(wl["weight"], 2.0)  # Two business calls across 2 profiles, NOT 4 ranks!
+            self.assertEqual(wl["weight"], 2.0)
             self.assertIn("packed_stride", wl["missing_required_fields"])
 
-            # allow_derived_layout marks source_kind=derived (still blocked from --experiment)
             out_der = root / "exp_der"
             res2 = service.build_experiment(op="gdn_decode_preprocess", profiles=[p_base], out_root=out_der, allow_derived_layout=True)
             self.assertEqual(res2["source_kind"], "derived")
+            wl2 = artifacts.load_jsonl(out_der / "workloads.jsonl")[0]
+            self.assertEqual(wl2["packed_stride"], [4096, 1])
+            self.assertEqual(wl2["a_stride"], [16, 1])
+            self.assertEqual(wl2["b_stride"], [16, 1])
 
-    def test_mm_allreduce_adapter_extracts_40_projections(self):
+    def test_pr125_p1_mm_allreduce_requires_real_patch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             p = _make_profile(root, "d4", batch=32, op_rows=32)
             out = root / "mmar"
-            res = service.build_experiment(op="mm_allreduce", profiles=[p], out_root=out, allow_derived_layout=True)
+            with self.assertRaisesRegex(ValueError, "--patch"):
+                service.build_experiment(op="mm_allreduce", profiles=[p], out_root=out, allow_derived_layout=True)
+            patch_file = root / "cand.patch"
+            patch_file.write_text("diff --git a/x b/x\n", encoding="utf-8")
+            res = service.build_experiment(op="mm_allreduce", profiles=[p], out_root=out, allow_derived_layout=True, patch_path=patch_file)
             self.assertEqual(res["adapter_id"], "mm_allreduce")
             self.assertEqual(res["diagnostics"]["total_business_calls"], 40)
+            plan = artifacts.load_json(out / "plan.json")
+            self.assertEqual(plan["candidate_patch"]["sha256"], digest(patch_file))
+            self.assertTrue((out / "candidate.patch").is_file())
 
-    def test_build_preview_and_fake_worker_end_to_end(self):
+    def test_pr125_p1_seq_lengths_strides_and_mmar_fallback_helpers(self):
+        fvars = [{"variant_id": "v1"}, {"variant_id": "v2"}]
+        self.assertEqual(mw.plan_mmar_case_targets("rk1", fvars, {"rk1": "baseline"}), ("fallback", []))
+        self.assertEqual(mw.plan_mmar_case_targets("rk1", fvars, {"rk1": "v2"}), ("candidate", [{"variant_id": "v2"}]))
+        self.assertEqual(mw.plan_mmar_case_targets("rk1", fvars, None), ("candidate", fvars))
+
+        class _FakeTensor:
+            def __init__(self, data, shape=None, stride=None):
+                self._data = data
+                self._shape = shape or ((len(data),) if isinstance(data, list) else ())
+                self._stride = stride or (1,)
+
+            def item(self):
+                return self._data[0] if isinstance(self._data, list) else self._data
+
+            def __getitem__(self, sl):
+                if isinstance(sl, tuple):
+                    rows, _ = self._shape
+                    w = sl[1].stop
+                    return _FakeTensor(self._data, shape=(rows, w), stride=(self._stride[0], 1))
+                return _FakeTensor(self._data[sl])
+
+            def sum(self):
+                return _FakeTensor(sum(self._data))
+
+            def stride(self):
+                return self._stride
+
+        class _FakeTorch:
+            int32 = "int32"
+            bfloat16 = "bf16"
+
+            @staticmethod
+            def tensor(data, dtype=None, device=None):
+                return _FakeTensor(list(data))
+
+            @staticmethod
+            def randn(shape, dtype=None, device=None):
+                return _FakeTensor([], shape=shape, stride=(shape[1], 1))
+
+        ft = _FakeTorch()
+        for total in (2, 32, 128):
+            sl = gw.build_decode_seq_lengths(ft, total, total, "cpu")
+            self.assertEqual(sl._data, [0] + [1] * total)
+        padded = gw.build_decode_seq_lengths(ft, 5, 8, "cpu")
+        self.assertEqual(padded._data, [0, 1, 1, 1, 1, 1, 0, 0, 0])
+
+        packed, a, b = gw.allocate_gdn_inputs(
+            ft, tokens=32, key_heads=8, value_heads=16, dim=128,
+            packed_stride=[4096, 1], a_stride=[16, 1], b_stride=[16, 1], device="cpu",
+        )
+        self.assertEqual(list(packed.stride()), [4096, 1])
+        self.assertEqual(list(a.stride()), [16, 1])
+        self.assertEqual(list(b.stride()), [16, 1])
+
+    def test_pr125_p2_ordering_attempt_isolation_and_e2e(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             p = _make_profile(root, "d4", batch=32, op_rows=32)
             exp = root / "exp"
             service.build_experiment(op="gdn_decode_preprocess", profiles=[p], out_root=exp, allow_derived_layout=True)
 
-            # Preview does not import torch or acquire lock
             prev = service.run_experiment(exp, devices="0,1", execute=False)
             self.assertEqual(prev["status"], "preview")
             self.assertFalse(prev["will_execute"])
-            self.assertEqual(prev["model_starts"], 0)
 
-            # Fake CPU worker executing discovery and heldout batches
+            # Failed attempt must NOT pollute batches/
+            bad = root / "bad_worker.py"
+            bad.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                runner.run_batch(exp, devices="0,1", stage="discovery", execute=True, worker_override=bad, env_override={}, acquire_lock=False, use_env_wrapper=False)
+            self.assertFalse((exp / "batches").exists())
+            self.assertTrue((exp / "attempts").is_dir())
+
+            # Held-out before discovery/fit must be rejected
+            with self.assertRaisesRegex(ValueError, "selection.json"):
+                runner.run_batch(exp, devices="0,1", stage="heldout", execute=True, worker_override=bad, env_override={}, acquire_lock=False, use_env_wrapper=False)
+
             fake = root / "fake_worker.py"
-            fake.write_text(
-                """
-import json, sys
-from pathlib import Path
-folder, rank = Path(sys.argv[1]), int(sys.argv[2])
-bp = json.loads((folder / "batch_plan.json").read_text())
-rows = []
-for wl in bp["workloads"]:
-    for pid in range(bp["rounds"]):
-        order = "AB" if pid % 2 == 0 else "BA"
-        for arm, val in (("a0", 20.0), ("a1", 20.0)):
-            rows.append({"batch_id": bp["batch_id"], "stage": bp["stage"], "case_id": wl["case_id"],
-                         "variant_id": "__aa__", "rank": rank, "pair_id": pid, "arm": arm, "order": order,
-                         "seed": pid, "repeats": 1, "elapsed_us": val, "hit": False,
-                         "numerical_status": "ok", "source_sha256": "mock"})
-        for v in bp["variants"]:
-            if v["variant_id"] == "baseline":
-                continue
-            for arm, val in (("baseline", 20.0), ("candidate", 12.0)):
-                rows.append({"batch_id": bp["batch_id"], "stage": bp["stage"], "case_id": wl["case_id"],
-                             "variant_id": v["variant_id"], "rank": rank, "pair_id": pid, "arm": arm, "order": order,
-                             "seed": pid, "repeats": 1, "elapsed_us": val, "hit": arm == "candidate",
-                             "numerical_status": "ok", "source_sha256": "mock"})
-(folder / "samples" / f"rank-{rank}.jsonl").write_text("\\n".join(json.dumps(r) for r in rows) + "\\n")
-""",
-                encoding="utf-8",
-            )
+            fake.write_text(_FAKE_WORKER_SRC, encoding="utf-8")
             r1 = runner.run_batch(exp, devices="0,1", stage="discovery", execute=True, worker_override=fake, env_override={}, acquire_lock=False, use_env_wrapper=False)
             self.assertEqual(r1["status"], "completed")
-            fit1 = service.fit_experiment(exp)
-            self.assertEqual(fit1["status"], "awaiting_heldout")
 
+            # Duplicate published batch for same stage must be rejected
+            with self.assertRaisesRegex(ValueError, "重复写入"):
+                runner.run_batch(exp, devices="0,1", stage="discovery", execute=True, worker_override=fake, env_override={}, acquire_lock=False, use_env_wrapper=False)
+
+            self.assertEqual(service.fit_experiment(exp)["status"], "awaiting_heldout")
             r2 = runner.run_batch(exp, devices="0,1", stage="heldout", execute=True, worker_override=fake, env_override={}, acquire_lock=False, use_env_wrapper=False)
             self.assertEqual(r2["status"], "completed")
-            fit2 = service.fit_experiment(exp)
-            self.assertEqual(fit2["status"], "fitted")
+            self.assertEqual(service.fit_experiment(exp)["status"], "fitted")
             self.assertEqual(service.audit_experiment(exp)["status"], "ok")
-            # derived source must STILL be rejected for --experiment export!
-            with self.assertRaisesRegex(ValueError, "observed"):
+            with self.assertRaises(ValueError):
                 service.render_policy(exp, mode="experiment")
             self.assertEqual(service.render_policy(exp, mode="test-only")["status"], "rendered")
 

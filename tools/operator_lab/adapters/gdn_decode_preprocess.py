@@ -240,6 +240,9 @@ class GdnDecodePreprocessAdapter:
                             "logical_tokens": scheduled_tokens,
                             "observed_logical_tokens": [scheduled_tokens],
                             "op_rows": op_rows,
+                            "packed_stride": [packed_width, 1] if allow_derived_layout else None,
+                            "a_stride": [value_heads, 1] if allow_derived_layout else None,
+                            "b_stride": [value_heads, 1] if allow_derived_layout else None,
                             "packed_width": packed_width,
                             "key_heads": key_heads,
                             "value_heads": value_heads,
@@ -270,14 +273,20 @@ class GdnDecodePreprocessAdapter:
                             "occurrences": [],
                         }
                         by_case[cid] = entry
-                        route_envelopes[rk_id] = {
-                            "envelope_closed": False,
-                            "class_coverage": {
-                                "min_valid_row_padding": "missing",
-                                "full_row": "missing",
-                                "runtime_layout_observed": "missing",
+                        env = route_envelopes.setdefault(
+                            rk_id,
+                            {
+                                "envelope_closed": False,
+                                "required_cases": [],
+                                "class_coverage": {
+                                    "min_valid_row_padding": "missing",
+                                    "full_row": "missing",
+                                    "runtime_layout_observed": "missing",
+                                },
                             },
-                        }
+                        )
+                        if cid not in env["required_cases"]:
+                            env["required_cases"].append(cid)
                         if missing_fields:
                             missing_report.append(
                                 {
@@ -301,6 +310,8 @@ class GdnDecodePreprocessAdapter:
                         }
                     )
 
+        for env in route_envelopes.values():
+            env["required_cases"].sort()
         source_kind = "derived" if allow_derived_layout else "unknown"
         return ExtractionResult(
             workloads=[by_case[k] for k in sorted(by_case)],
@@ -314,7 +325,7 @@ class GdnDecodePreprocessAdapter:
             },
         )
 
-    def default_variants(self, context: dict[str, Any]) -> list[dict[str, Any]]:
+    def default_variants(self, context: dict[str, Any], *, patch_sha256: str | None = None) -> list[dict[str, Any]]:
         empty_patch = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         fused_id = make_variant_id(
             name="gdn_preprocess_fused",

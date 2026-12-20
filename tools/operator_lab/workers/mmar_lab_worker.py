@@ -19,6 +19,16 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
     tmp.replace(path)
 
 
+def plan_mmar_case_targets(route_key_id: str, fused_variants: list[dict], selected_only: dict[str, str] | None) -> tuple[str, list[dict]]:
+    """Decide whether to measure baseline fallback or candidate variants for one route key."""
+    if selected_only is not None:
+        target_vid = selected_only.get(route_key_id, "baseline")
+        if target_vid == "baseline":
+            return "fallback", []
+        return "candidate", [v for v in fused_variants if v["variant_id"] == target_vid]
+    return "candidate", list(fused_variants)
+
+
 def main(folder: Path, rank: int) -> None:
     import torch
     import torch.distributed as dist
@@ -39,7 +49,9 @@ def main(folder: Path, rank: int) -> None:
     rounds = int(batch_plan["rounds"])
     warmups = int(batch_plan["warmups"])
     repeats = int(batch_plan["repeats"])
+    use_graph = bool(batch_plan.get("use_graph", True))
     seed_base = int(batch_plan["seed"])
+    selected_only = batch_plan.get("selected_variants_only")
     fused_variants = [v for v in batch_plan["variants"] if v["variant_id"] not in ("baseline", "__aa__")]
 
     torch.npu.set_device(rank)
@@ -90,12 +102,16 @@ def main(folder: Path, rank: int) -> None:
             for idx, wl in enumerate(batch_plan["workloads"]):
                 m = int(wl["op_rows"])
                 case_id = wl["case_id"]
+                rk_id = wl["route_key_id"]
                 src_sha = wl.get("occurrences", [{}])[0].get("inputs_sha256", "unknown")
+                mode, target_variants = plan_mmar_case_targets(rk_id, fused_variants, selected_only)
+
                 torch.manual_seed(seed_base + rank + idx * 100)
                 w = (torch.randn((2048, 2048), device="npu", dtype=torch.float32) * 0.02).bfloat16()
                 x = (torch.randn((m, 2048), device="npu", dtype=torch.float32) * 0.5).bfloat16()
                 layer = build_layer(w)
-                assert list(x.stride()) == [2048, 1] and list(w.stride()) == [2048, 1]
+                if list(x.stride()) != [2048, 1] or list(w.stride()) != [2048, 1]:
+                    raise ValueError("MM-AllReduce 输入或权重步长不是 [2048, 1]")
 
                 def reference():
                     return reduce_sum(F.linear(x, w))
@@ -104,44 +120,55 @@ def main(folder: Path, rank: int) -> None:
                     return layer(x)
 
                 expected = reference()
-                op = torch.ops.vllm.unquantized_mm_all_reduce
-                with (
-                    patch("vllm.model_executor.layers.linear.tensor_model_parallel_all_reduce", wraps=reduce_sum) as fb,
-                    patch.object(torch.ops.vllm, "unquantized_mm_all_reduce", wraps=op) as fused,
-                ):
-                    actual = candidate()
-                    if fused.call_count != 1 or fb.call_count:
-                        raise ValueError("未命中已提交的 MM-AllReduce 路径")
-                    layer._mm_ar_weight_nd = False
-                    guarded = candidate()
-                    layer._mm_ar_weight_nd = True
-                    if fused.call_count != 1 or fb.call_count != 1:
-                        raise ValueError("布局保护未回退到普通 AllReduce")
-                torch.testing.assert_close(guarded, expected, atol=0, rtol=0)
-                torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1.6e-2)
+                if mode == "candidate":
+                    op = torch.ops.vllm.unquantized_mm_all_reduce
+                    with (
+                        patch("vllm.model_executor.layers.linear.tensor_model_parallel_all_reduce", wraps=reduce_sum) as fb,
+                        patch.object(torch.ops.vllm, "unquantized_mm_all_reduce", wraps=op) as fused,
+                    ):
+                        actual = candidate()
+                        if fused.call_count != 1 or fb.call_count:
+                            raise ValueError("未命中已提交的 MM-AllReduce 路径")
+                        layer._mm_ar_weight_nd = False
+                        guarded = candidate()
+                        layer._mm_ar_weight_nd = True
+                        if fused.call_count != 1 or fb.call_count != 1:
+                            raise ValueError("布局保护未回退到普通 AllReduce")
+                    torch.testing.assert_close(guarded, expected, atol=0, rtol=0)
+                    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1.6e-2)
 
                 for _ in range(max(3, warmups)):
                     reference()
-                    candidate()
+                    if mode == "candidate":
+                        candidate()
                 torch.npu.synchronize()
 
-                base_g = torch.npu.NPUGraph()
-                with torch.npu.graph(base_g):
-                    base_out = reference()
-                fused_g = torch.npu.NPUGraph()
-                with torch.npu.graph(fused_g):
-                    fused_out = candidate()
-                x.mul_(0.5)
-                x[0].zero_()
-                x[-1].fill_(1)
-                base_g.replay()
-                fused_g.replay()
-                torch.npu.synchronize()
-                torch.testing.assert_close(fused_out, base_out, atol=1e-2, rtol=1.6e-2)
+                if use_graph:
+                    base_g = torch.npu.NPUGraph()
+                    with torch.npu.graph(base_g):
+                        base_out = reference()
+                    run_base = base_g.replay
+                    if mode == "candidate":
+                        fused_g = torch.npu.NPUGraph()
+                        with torch.npu.graph(fused_g):
+                            fused_out = candidate()
+                        x.mul_(0.5)
+                        x[0].zero_()
+                        x[-1].fill_(1)
+                        base_g.replay()
+                        fused_g.replay()
+                        torch.npu.synchronize()
+                        torch.testing.assert_close(fused_out, base_out, atol=1e-2, rtol=1.6e-2)
+                        run_cand = fused_g.replay
+                    else:
+                        run_cand = run_base
+                else:
+                    run_base = reference
+                    run_cand = candidate if mode == "candidate" else reference
 
                 for pair_id in range(rounds):
                     order = "AB" if pair_id % 2 == 0 else "BA"
-                    arms = [("a0", base_g.replay), ("a1", base_g.replay)]
+                    arms = [("a0", run_base), ("a1", run_base)]
                     if order == "BA":
                         arms.reverse()
                     for arm_name, fn in arms:
@@ -164,11 +191,38 @@ def main(folder: Path, rank: int) -> None:
                             }
                         )
 
-                for var in fused_variants:
+                if mode == "fallback":
+                    for pair_id in range(rounds):
+                        order = "AB" if pair_id % 2 == 0 else "BA"
+                        arms = [("baseline", run_base), ("fallback", run_base)]
+                        if order == "BA":
+                            arms.reverse()
+                        for arm_name, fn in arms:
+                            rows.append(
+                                {
+                                    "batch_id": batch_id,
+                                    "stage": stage,
+                                    "case_id": case_id,
+                                    "variant_id": "baseline",
+                                    "rank": rank,
+                                    "pair_id": pair_id,
+                                    "arm": arm_name,
+                                    "order": order,
+                                    "seed": seed_base + idx * 100 + pair_id,
+                                    "repeats": repeats,
+                                    "elapsed_us": time_fn(fn),
+                                    "hit": False,
+                                    "numerical_status": "ok",
+                                    "source_sha256": src_sha,
+                                }
+                            )
+                    continue
+
+                for var in target_variants:
                     vid = var["variant_id"]
                     for pair_id in range(rounds):
                         order = "AB" if pair_id % 2 == 0 else "BA"
-                        arms = [("baseline", base_g.replay), ("candidate", fused_g.replay)]
+                        arms = [("baseline", run_base), ("candidate", run_cand)]
                         if order == "BA":
                             arms.reverse()
                         for arm_name, fn in arms:

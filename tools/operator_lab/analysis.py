@@ -110,6 +110,10 @@ def fit_experiment(root: Path) -> dict[str, Any]:
             "discovery_digest": disc_digest,
         }
 
+    for bm in held_manifests:
+        sel_bind = (bm.get("batch") or {}).get("selection_sha256")
+        if sel_bind is not None and sel_bind != digest(root / "selection.json"):
+            raise ValueError("heldout 批次绑定的 selection_sha256 与当前 selection.json 不一致")
     prov_conflict = bool(
         verify_experiment_provenance(
             plan, workloads, disc_manifests + held_manifests, require_experiment_eligible=False

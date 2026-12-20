@@ -28,6 +28,59 @@ def _check_five_tuple(torch, actual, expected, *, atol: float = 3e-3, rtol: floa
         torch.testing.assert_close(a, b, atol=atol, rtol=rtol)
 
 
+def build_decode_seq_lengths(torch, valid_tokens: int, total_rows: int, device):
+    """Build per-sequence decode lengths matching gdn_attn_builder.py:128-142.
+
+    Format: [0] + [1] * valid_tokens + [0] * (total_rows - valid_tokens) (int32).
+    """
+    if valid_tokens < 0 or total_rows <= 0 or valid_tokens > total_rows:
+        raise ValueError(f"非法 decode 长度参数: valid_tokens={valid_tokens}, total_rows={total_rows}")
+    data = [0] + [1] * valid_tokens + [0] * (total_rows - valid_tokens)
+    seq_lens = torch.tensor(data, dtype=torch.int32, device=device)
+    if int(seq_lens[0].item()) != 0 or int(seq_lens[1:].sum().item()) != valid_tokens:
+        raise ValueError("actual_seq_lengths 总和与 valid_tokens 不一致")
+    return seq_lens
+
+
+def allocate_gdn_inputs(
+    torch,
+    *,
+    tokens: int,
+    key_heads: int,
+    value_heads: int,
+    dim: int,
+    packed_stride: list[int] | tuple[int, int] | None,
+    a_stride: list[int] | tuple[int, int] | None,
+    b_stride: list[int] | tuple[int, int] | None,
+    device: str,
+):
+    """Allocate packed, a, b matching the EXACT declared strides in workload."""
+    packed_width = (2 * key_heads + value_heads) * dim
+    ps = list(packed_stride) if packed_stride is not None else [packed_width, 1]
+    as_ = list(a_stride) if a_stride is not None else [value_heads, 1]
+    bs = list(b_stride) if b_stride is not None else [value_heads, 1]
+
+    if ps[1] != 1 or as_[1] != 1 or bs[1] != 1:
+        raise ValueError("GDN 预处理要求末维 stride == 1")
+    if ps[0] < packed_width or as_[0] < value_heads or bs[0] < value_heads:
+        raise ValueError("声明的行步长小于有效宽度")
+
+    packed_buf = torch.randn((tokens, ps[0]), dtype=torch.bfloat16, device=device)
+    packed = packed_buf[:, :packed_width]
+    a_buf = torch.randn((tokens, as_[0]), dtype=torch.bfloat16, device=device)
+    a = a_buf[:, :value_heads]
+    b_buf = torch.randn((tokens, bs[0]), dtype=torch.bfloat16, device=device)
+    b = b_buf[:, :value_heads]
+
+    if list(packed.stride()) != ps:
+        raise ValueError(f"packed 实际步长 {list(packed.stride())} 与声明 {ps} 不符")
+    if list(a.stride()) != as_:
+        raise ValueError(f"a 实际步长 {list(a.stride())} 与声明 {as_} 不符")
+    if list(b.stride()) != bs:
+        raise ValueError(f"b 实际步长 {list(b.stride())} 与声明 {bs} 不符")
+    return packed, a, b
+
+
 def _time_fn(torch, fn, repeats: int) -> float:
     torch.npu.synchronize()
     t0 = time.perf_counter()
@@ -60,7 +113,6 @@ def main(folder: Path, rank: int) -> None:
     )
 
     batch_plan = json.loads((folder / "batch_plan.json").read_text(encoding="utf-8"))
-
     batch_id = batch_plan["batch_id"]
     stage = batch_plan["stage"]
     rounds = int(batch_plan["rounds"])
@@ -85,16 +137,24 @@ def main(folder: Path, rank: int) -> None:
             src_sha = wl.get("occurrences", [{}])[0].get("inputs_sha256", "unknown")
 
             torch.manual_seed(seed_base + case_idx * 100 + rank)
-            # Non-contiguous packed view & sliced a/b matching engine test contract.
-            packed_buf = torch.randn((tokens, packed_width + dim), dtype=torch.bfloat16, device="npu")
-            packed = packed_buf[:, :packed_width]
-            ab = torch.randn((tokens, 2 * value_heads), dtype=torch.bfloat16, device="npu")
-            a, b = ab.chunk(2, dim=1)
+            # Allocate timed inputs with the EXACT declared layout/strides from workload.
+            packed, a, b = allocate_gdn_inputs(
+                torch,
+                tokens=tokens,
+                key_heads=key_heads,
+                value_heads=value_heads,
+                dim=dim,
+                packed_stride=wl.get("packed_stride"),
+                a_stride=wl.get("a_stride"),
+                b_stride=wl.get("b_stride"),
+                device="npu",
+            )
             a_log = torch.randn(value_heads, dtype=torch.float32, device="npu")
             dt_bias = torch.randn(value_heads, dtype=torch.bfloat16, device="npu")
 
             packed_snap = packed.clone()
-            ab_snap = ab.clone()
+            a_snap = a.clone()
+            b_snap = b.clone()
 
             def baseline_fn():
                 q, k, v = packed.split((key_heads * dim, key_heads * dim, value_heads * dim), dim=1)
@@ -112,17 +172,39 @@ def main(folder: Path, rank: int) -> None:
                 and packed.stride(-1) == a.stride(-1) == b.stride(-1) == 1
             )
 
-            # Correctness & NPUGraph input-update check before timing.
             numerical_status = "ok"
             if in_guard:
                 try:
+                    # 1. Exact declared-layout parity check.
                     expected = baseline_fn()
                     actual_eager = candidate_fn()
                     _check_five_tuple(torch, actual_eager, expected)
-                    if not torch.equal(packed, packed_snap) or not torch.equal(ab, ab_snap):
+                    if not (torch.equal(packed, packed_snap) and torch.equal(a, a_snap) and torch.equal(b, b_snap)):
                         raise ValueError("预处理修改了受保护输入张量")
 
-                    # Graph capture + mutated replay check (test_qwen35_gdn_decode_preprocess parity).
+                    # 2. Separate non-contiguous view correctness check (outside timed tensors).
+                    nc_packed, nc_a, nc_b = allocate_gdn_inputs(
+                        torch,
+                        tokens=tokens,
+                        key_heads=key_heads,
+                        value_heads=value_heads,
+                        dim=dim,
+                        packed_stride=[packed_width + dim, 1],
+                        a_stride=[2 * value_heads, 1],
+                        b_stride=[2 * value_heads, 1],
+                        device="npu",
+                    )
+                    nc_q, nc_k, nc_v = nc_packed.split((key_heads * dim, key_heads * dim, value_heads * dim), dim=1)
+                    nc_ref = (
+                        l2norm_fwd(nc_q.contiguous().view(tokens, key_heads, dim)),
+                        l2norm_fwd(nc_k.contiguous().view(tokens, key_heads, dim)),
+                        nc_v.contiguous().view(tokens, value_heads, dim),
+                        *tuple(x.squeeze(0) for x in fused_gdn_gating_patch(a_log, nc_a.contiguous(), nc_b.contiguous(), dt_bias)),
+                    )
+                    nc_act = fused_gdn_decode_preprocess(nc_packed, nc_a, nc_b, a_log, dt_bias, key_heads)
+                    _check_five_tuple(torch, nc_act, nc_ref)
+
+                    # 3. NPUGraph capture + mutated replay check (test_qwen35_gdn_decode_preprocess parity).
                     if use_graph:
                         base_g = torch.npu.NPUGraph()
                         with torch.npu.graph(base_g):
@@ -134,27 +216,32 @@ def main(folder: Path, rank: int) -> None:
                         cand_g.replay()
                         _check_five_tuple(torch, cand_out, base_out)
                         packed.mul_(0.5)
-                        ab.mul_(0.5)
+                        a.mul_(0.5)
+                        b.mul_(0.5)
                         base_g.replay()
                         cand_g.replay()
                         torch.npu.synchronize()
                         _check_five_tuple(torch, cand_out, base_out)
-                        # Restore original input values.
                         packed.copy_(packed_snap)
-                        ab.copy_(ab_snap)
+                        a.copy_(a_snap)
+                        b.copy_(b_snap)
                         run_base = base_g.replay
                         run_cand = cand_g.replay
                     else:
                         run_base = baseline_fn
                         run_cand = candidate_fn
 
-                    # Optional consumption-chain check (outside timing).
+                    # 4. Consumption-chain check using engine per-segment actual_seq_lengths format
+                    # and validating BOTH active updated state slots AND untouched padding slots.
                     if hasattr(torch.ops._C_ascend, "npu_recurrent_gated_delta_rule"):
+                        valid_tokens = max(1, tokens - 1) if tokens > 1 else tokens
+                        seq_lens = build_decode_seq_lengths(torch, valid_tokens, tokens, device="npu")
+                        indices = torch.arange(tokens, dtype=torch.int32, device="npu")
+                        if int(indices[:valid_tokens].max().item()) >= tokens:
+                            raise ValueError("ssm_state_indices 越界")
                         state_ref = torch.randn((tokens + 1, value_heads, dim, dim), dtype=torch.float32, device="npu") * 0.05
                         state_cand = state_ref.clone()
-                        untouched_before = state_ref[tokens].clone()
-                        seq_lens = torch.arange(tokens + 1, dtype=torch.int32, device="npu")
-                        indices = torch.arange(tokens, dtype=torch.int32, device="npu")
+                        untouched_before = state_ref[valid_tokens:].clone()
                         q_r, k_r, v_r, g_r, b_r = baseline_fn()
                         q_c, k_c, v_c, g_c, b_c = candidate_fn()
                         out_r = torch.ops._C_ascend.npu_recurrent_gated_delta_rule(
@@ -168,9 +255,10 @@ def main(folder: Path, rank: int) -> None:
                             actual_seq_lengths=seq_lens, ssm_state_indices=indices,
                         )
                         torch.npu.synchronize()
-                        if not torch.equal(state_cand[tokens], untouched_before):
-                            raise ValueError("未触碰状态槽被改写")
-                        torch.testing.assert_close(out_c, out_r, atol=1.6e-2, rtol=1.6e-2)
+                        if not torch.equal(state_cand[valid_tokens:], untouched_before):
+                            raise ValueError("未触碰或 padding 状态槽被改写")
+                        torch.testing.assert_close(out_c[:valid_tokens], out_r[:valid_tokens], atol=1.6e-2, rtol=1.6e-2)
+                        torch.testing.assert_close(state_cand[:valid_tokens], state_ref[:valid_tokens], atol=1.6e-2, rtol=1.6e-2)
                 except Exception as exc:
                     numerical_status = "failed"
                     (folder / f"rank-{rank}.numerical").write_text(str(exc) + "\n", encoding="utf-8")
@@ -186,14 +274,12 @@ def main(folder: Path, rank: int) -> None:
                     run_base = baseline_fn
                 run_cand = run_base
 
-            # Warmups
             for _ in range(max(3, warmups)):
                 run_base()
                 if in_guard and numerical_status == "ok":
                     run_cand()
             torch.npu.synchronize()
 
-            # A/A paired rounds
             for pair_id in range(rounds):
                 order = "AB" if pair_id % 2 == 0 else "BA"
                 arms = [("a0", run_base), ("a1", run_base)]
@@ -219,7 +305,6 @@ def main(folder: Path, rank: int) -> None:
                         }
                     )
 
-            # Decide which variants to measure in this stage.
             if selected_only is not None:
                 target_vid = selected_only.get(rk_id, "baseline")
                 if target_vid == "baseline":

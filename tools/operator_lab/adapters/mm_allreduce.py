@@ -121,6 +121,8 @@ class MmAllReduceAdapter:
                         "logical_tokens": tokens,
                         "observed_logical_tokens": [tokens],
                         "op_rows": m,
+                        "x_stride": [2048, 1] if allow_derived_layout else None,
+                        "weight_stride": [2048, 1] if allow_derived_layout else None,
                         "configured_graph_mode": prof.graph.get("cudagraph_mode"),
                         "runtime_mode": "UNKNOWN",
                         "role": "production",
@@ -138,10 +140,16 @@ class MmAllReduceAdapter:
                         "occurrences": [],
                     }
                     by_case[cid] = entry
-                    route_envelopes[rk_id] = {
-                        "envelope_closed": False,
-                        "class_coverage": {"mmar_stride_2048_1": "missing" if missing_fields else "tested"},
-                    }
+                    env = route_envelopes.setdefault(
+                        rk_id,
+                        {
+                            "envelope_closed": False,
+                            "required_cases": [],
+                            "class_coverage": {"mmar_stride_2048_1": "missing" if missing_fields else "tested"},
+                        },
+                    )
+                    if cid not in env["required_cases"]:
+                        env["required_cases"].append(cid)
                     if missing_fields:
                         missing_report.append({"case_id": cid, "op_rows": m, "missing_fields": missing_fields})
                 entry["weight"] += float(count)
@@ -158,6 +166,9 @@ class MmAllReduceAdapter:
                     }
                 )
 
+        for env in route_envelopes.values():
+            env["required_cases"].sort()
+
         source_kind = "derived" if allow_derived_layout else "unknown"
         return ExtractionResult(
             workloads=[by_case[k] for k in sorted(by_case)],
@@ -167,18 +178,20 @@ class MmAllReduceAdapter:
             diagnostics={"profiles": len(profiles), "total_business_calls": total_business_calls},
         )
 
-    def default_variants(self, context: dict[str, Any]) -> list[dict[str, Any]]:
+    def default_variants(self, context: dict[str, Any], *, patch_sha256: str | None = None) -> list[dict[str, Any]]:
+        if not patch_sha256:
+            raise ValueError("mm_allreduce 需要真实候选补丁摘要 (--patch PATH)")
         fused_id = make_variant_id(
             name="mmar_fused",
             code_sha256=context.get("engine_commit", ""),
             build_id="tp2-hccl",
             abi="unquantized_mm_all_reduce",
             effective_switches={FLAG: True},
-            patch_sha256="patch-required",
+            patch_sha256=patch_sha256,
         )
         return [
             {"variant_id": BASELINE_VARIANT_ID, "name": "baseline"},
-            {"variant_id": fused_id, "name": "mmar_fused", "flag": FLAG},
+            {"variant_id": fused_id, "name": "mmar_fused", "flag": FLAG, "patch_sha256": patch_sha256},
         ]
 
     def worker_path(self) -> Path:

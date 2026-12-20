@@ -198,6 +198,10 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
     if not held_digest:
         raise ValueError("缺少 heldout 留出复核批次")
 
+    for bm in held_manifests:
+        sel_bind = (bm.get("batch") or {}).get("selection_sha256")
+        if sel_bind is not None and sel_bind != digest(root / "selection.json"):
+            raise ValueError("heldout 批次绑定的 selection_sha256 与当前 selection.json 不一致")
     all_manifests = disc_manifests + held_manifests
     prov_errors = verify_experiment_provenance(
         plan, workloads, all_manifests, require_experiment_eligible=require_experiment_eligible

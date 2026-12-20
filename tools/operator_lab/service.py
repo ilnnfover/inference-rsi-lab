@@ -251,6 +251,7 @@ def build_experiment(
     allow_derived_layout: bool = False,
     use_graph: bool = True,
     seed: int = 42,
+    patch_path: Path | None = None,
 ) -> dict[str, Any]:
     """Extract and freeze an operator_lab plan from real aligned TP2 profiles (CPU-only)."""
     resolution = resolve_adapter({"operator_id": op, "phase": "decode", "required_capabilities": ["extract", "replay"]})
@@ -267,12 +268,30 @@ def build_experiment(
         context_id=context_id,
         allow_derived_layout=allow_derived_layout,
     )
-    variants = adapter.default_variants(context)
+    from evidence import digest as file_digest
+    candidate_patch_meta = None
+    patch_bytes = None
+    patch_sha = None
+    if patch_path is not None:
+        pp = Path(patch_path).resolve()
+        if not pp.is_file():
+            raise ValueError(f"候选补丁文件不存在: {patch_path}")
+        patch_bytes = pp.read_bytes()
+        if not patch_bytes.strip():
+            raise ValueError(f"候选补丁文件为空: {patch_path}")
+        patch_sha = file_digest(pp)
+        candidate_patch_meta = {"file": "candidate.patch", "sha256": patch_sha}
+    elif adapter.adapter_id == "mm_allreduce":
+        raise ValueError("mm_allreduce 必须通过 --patch 提供真实非空候选补丁")
+
+    variants = adapter.default_variants(context, patch_sha256=patch_sha)
 
     root = out_root.resolve()
     if (root / "plan.json").exists():
         raise ValueError(f"目标实验目录已存在冻结计划 plan.json，拒绝覆盖: {root}")
     root.mkdir(parents=True, exist_ok=True)
+    if patch_bytes is not None:
+        (root / "candidate.patch").write_bytes(patch_bytes)
 
     plan = {
         "scope": SCOPE,
@@ -290,6 +309,7 @@ def build_experiment(
         "seed": int(seed),
         "use_graph": bool(use_graph),
         "allow_derived_layout": bool(allow_derived_layout),
+        "candidate_patch": candidate_patch_meta,
         "profiles": [
             {"name": p.name, "inputs_sha256": p.inputs_sha256, "sources": p.files}
             for p in loaded
