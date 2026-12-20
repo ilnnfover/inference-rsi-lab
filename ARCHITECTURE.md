@@ -10,6 +10,24 @@
 | 调整看板或统计 | [hub_views.py](hub_views.py) 生成任务看板和后续建议，[hub_capabilities.py](hub_capabilities.py) 按身份汇总贡献 | [查询隔离](tests/test_hub_views.py)、[能力统计](tests/test_capabilities_and_discovery.py) |
 | 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[delivery.py](delivery.py) 和 [split_batch.py](split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
 
+## 后续拆分方向
+
+后续从三个入口拆出的实现统一放入 `rsi_lab/`。原路径保留为兼容门面，
+继续支持已有的命令行调用和公开导入。每次只迁移一项职责。
+
+| 兼容门面 | 实现子包 | 职责 |
+| --- | --- | --- |
+| `hub.py` | `rsi_lab/hub/` | 协作记录、认领与状态变更 |
+| `lab.py` | `rsi_lab/lab/` | 命令分派、工作区选择与实验执行 |
+| `tools/pipeline.py` | `rsi_lab/pipeline/` | 编排预筛和复验步骤 |
+
+门面调用对应子包，子包不反向导入门面。跨子包调用按
+`pipeline → lab → hub` 单向依赖。底层需要上层选定的路径或参数时，
+由调用方显式传入。
+
+迁移时用[模块边界测试](tests/test_module_boundaries.py)核对顶层模块的直接双向依赖。
+每消除一组循环，同步删除测试中的对应登记。
+
 ## 状态边界
 
 调用方通过 `hub` 访问协作数据。默认根目录为 `hub/`，显式传入的 `hub_root` 优先。使用 `lab.py local` 时，`lab.local_parent` 在一次调用内切换引擎、节点配置、登记表和 Hub，并在退出时恢复。新模块不要在导入时保存当前 Hub 路径。
