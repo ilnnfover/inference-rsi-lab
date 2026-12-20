@@ -5,8 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import lab
+from evidence import digest
 from tools import subgraph_replay
 
+from ..artifacts import load_jsonl, verify_manifest
 from ..contracts import BASELINE_VARIANT_ID, make_case_id, make_route_key, make_variant_id
 from ..sources import LoadedProfile
 from .base import ExtractionResult
@@ -116,7 +119,7 @@ class SubgraphAdapter:
                 logical_tokens=logical_tokens,
                 op_rows=rows,
                 graph_desc={"configured_graph_mode": prof.graph.get("cudagraph_mode")},
-                extra={"profile": prof.name, "source_kind": "synthetic"},
+                extra={"profile": prof.name, "inputs_sha256": prof.inputs_sha256, "source_kind": "synthetic"},
             )
             if cid in seen_cases:
                 continue
@@ -215,4 +218,67 @@ class SubgraphAdapter:
         return Path(subgraph_replay.WORKER).resolve()
 
 
-__all__ = ["SUBGRAPH_ADAPTER_IDS", "SUBGRAPH_SPECS", "SubgraphAdapter"]
+def run_subgraphs(
+    root: Path,
+    plan: dict[str, Any],
+    *,
+    devices: str,
+    execute: bool,
+    candidate_path: Path | None,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Preflight every source before delegating one legacy replay per profile."""
+    lab._parse_tp2_devices(devices)
+    manifest = verify_manifest(root)
+    if not {"plan.json", "workloads.jsonl"} <= manifest["files"].keys():
+        raise ValueError("合成子图清单缺少计划或工作负载")
+    candidate_sha = plan["candidate_sha256"]
+    if execute and candidate_sha is not None and candidate_path is None:
+        raise ValueError("执行合成子图时须通过 --candidate 显式指定构建时的可信候选")
+    if candidate_path is not None and (not candidate_path.is_file() or digest(candidate_path) != candidate_sha):
+        raise ValueError("候选文件缺失或摘要与构建计划不一致")
+
+    ops = [SUBGRAPH_SPECS[aid]["legacy_op"] for aid in plan["adapter_ids"]]
+    thresholds = plan["thresholds"]
+    jobs = []
+    for source in plan["profiles"]:
+        path = Path(source["path"])
+        replay = subgraph_replay.replay_plan(
+            path, ops, plan["step"], devices=devices, candidate_sha256=candidate_sha,
+            seed=plan["seed"], rounds=thresholds["min_rounds"], warmups=thresholds["warmups"],
+        )
+        if replay["sources"] != source["sources"] or replay["scripts"] != plan["replay_scripts"]:
+            raise ValueError(f"合成子图采集来源或执行脚本已变化: {source['name']}")
+        jobs.append((path, replay))
+
+    workloads = load_jsonl(root / "workloads.jsonl")
+    # build emits adapter-major workloads, whereas each legacy worker sees one profile.
+    expected = [(job["sources"]["inputs.json"], job["cases"][i]) for i in range(len(ops)) for _, job in jobs]
+    observed = [(w["occurrences"][0]["inputs_sha256"], w["legacy_case"]) for w in workloads]
+    if not expected or expected != observed:
+        raise ValueError("合成子图工作负载与冻结采集不一致")
+    result = {
+        "status": "completed" if execute else "preview",
+        "adapter_id": plan["operator_id"],
+        "adapter_ids": plan["adapter_ids"],
+        "backend": plan["backend"],
+        "replay_only": True,
+        "acceptance_passed": None,
+        "devices": devices,
+        "cases_count": len(workloads),
+        "candidate_sha256": candidate_sha,
+        "rounds": thresholds["min_rounds"],
+        "model_starts": 0,
+        "worker": str(subgraph_replay.WORKER),
+    }
+    if execute:
+        result["replays"] = [
+            subgraph_replay.execute(path, job, candidate_path, timeout_s=timeout_s, emit=False)
+            for path, job in jobs
+        ]
+    else:
+        result.update(will_execute=False, plans=[job for _, job in jobs])
+    return result
+
+
+__all__ = ["SUBGRAPH_ADAPTER_IDS", "SUBGRAPH_SPECS", "SubgraphAdapter", "run_subgraphs"]

@@ -53,6 +53,8 @@ python -m tools.operator_lab render "${ROOT}-explore" --test-only
 
 说明：
 - `run` 默认仅预览，显式传 `--execute` 才获取设备锁并拉起双卡 worker。
+- 省略 `run --devices` 时沿用构建时的设备。要更换设备，请在新目录重新构建。
+- 旧版双卡批次缺少 `batch_plan.json` 中的 `plan_sha256` 时，无法核对原始计划。请保留旧归档，在新目录重新构建并执行回放。
 - `mm_allreduce` 必须额外传入 `--patch <path/to/candidate.patch>`（非空真实补丁）。
 - 仅当 `source_kind` 完整、`envelope_closed=true`、非 `fixture_only` 且非 `replay_only` 时，才允许 `render --experiment`。
 
@@ -68,8 +70,13 @@ python -m tools.operator_lab build \
 
 # 仅预览或显式双卡回放
 python -m tools.operator_lab run runs/.operator-lab/sub01 --devices 0,1
-python -m tools.operator_lab run runs/.operator-lab/sub01 --devices 0,1 --execute
+python -m tools.operator_lab run runs/.operator-lab/sub01 --devices 0,1 \
+  --candidate /path/to/trusted_candidate.py --execute
 ```
+
+构建和预览均不导入候选。若构建时指定了候选，执行时需再次传入可信文件，摘要与冻结计划一致后才会启动 worker。只测基线时，两条命令均省略 `--candidate`。多份采集按输入顺序各执行一次旧子图回放，输出的 `replays` 逐项给出结果和 `runs/.operator-replay/` 下的归档目录。该协议每轮计时一次，仅支持 `--repeats 1` 和默认阶段。
+
+旧版合成子图计划缺少清单或执行脚本摘要，请在新目录重新运行 `build`。
 
 > **⚠️ `replay_only` 限制**：合成子图适配器设置 `backend="tp2_synthetic"`、`replay_only=true`，仅用于只读/委托回放对比：
 > - `fit` 会直接返回 `{"status": "replay_only", "export_allowed": false}`，不执行选路拟合；
@@ -80,16 +87,19 @@ python -m tools.operator_lab run runs/.operator-lab/sub01 --devices 0,1 --execut
 
 ```bash
 # 复用候选绑定生成或执行 Operator Lab 回放（默认仅预览）
-python lab.py pipeline replay <RUN_ID> --out runs/.operator-lab/pipe01 --devices 0,1
+python lab.py pipeline replay <RUN_ID> --out runs/.operator-lab/pipe01 \
+  --devices 0,1 --stage discovery --rounds 8 --repeats 20 --allow-derived-layout
 python lab.py pipeline replay <RUN_ID> --out runs/.operator-lab/pipe01 \
   --devices 0,1 --stage discovery --rounds 8 --repeats 20 --allow-derived-layout --execute
 
-# 离线复算（转发 operator_lab fit）
+# 冻结发现集选择，然后运行并复算留出批次
+python lab.py pipeline analyze runs/.operator-lab/pipe01
+python lab.py pipeline replay <RUN_ID> --out runs/.operator-lab/pipe01 \
+  --devices 0,1 --stage heldout --rounds 8 --repeats 20 --allow-derived-layout --execute
 python lab.py pipeline analyze runs/.operator-lab/pipe01
 
-# 审计并导出只读策略（转发 operator_lab audit + render）
+# 此例采用推导布局，仅允许导出测试策略
 python lab.py pipeline dispatch runs/.operator-lab/pipe01 --test-only
-python lab.py pipeline dispatch runs/.operator-lab/pipe01 --experiment
 ```
 
 `tools/pipeline.py` 的 `replay_result` 同时兼容旧 `scope=operator_replay` 与新 `scope=operator_lab, schema_version=1`；新格式在 `experience.py`/`history.py` 中写入/读取 `operator_replay_summary`（不再强依赖 `operator_replay_gain_by_rows`）。
@@ -104,7 +114,7 @@ from tools import pipeline_matrix as matrix
 from tools.operator_lab import planner
 
 evidence_map = {
-    "context_id": plan.get("context_id"),
+    "context_id": planner.context_id_for_plan(plan),
     "scenarios": {
         "D3": [
             {
@@ -126,7 +136,7 @@ evidence_map = {
     "uncovered_cases": [],
 }
 evidence_map["evidence_digest"] = planner.compute_evidence_digest(
-    evidence_map["context_id"], evidence_map["scenarios"]
+    evidence_map["context_id"], evidence_map["scenarios"], evidence_map["uncovered_cases"]
 )
 
 entry = matrix.select(Path("runs/<RUN_ID>"), plan, limit=3, evidence_map=evidence_map)
@@ -135,7 +145,8 @@ entry = matrix.select(Path("runs/<RUN_ID>"), plan, limit=3, evidence_map=evidenc
 ```
 
 - 仅允许 `profile_matrix.FIXED` 中的固定场景（`P1–P3`、`D1–D7`）。
-- 会严格校验 `context_id` 与 `evidence_digest`，篡改或上下文不一致直接抛 `ValueError`。
+- 证据映射必须携带上下文和摘要，摘要包括 `uncovered_cases`。普通 live 计划未预填上下文 ID 时，按采集环境和引擎签名推导。上下文或摘要冲突会抛出 `ValueError`。
+- 先排除超出引擎容量的场景，再排序。无法执行的场景记入 `skipped`，其独有用例计入 `uncovered_cases`。
 - 优先级按 `(命中 priority_tags 的新覆盖案例数, 新覆盖案例 baseline_weight_us 之和)` 贪心排序；未传 `evidence_map` 时自动回退至 `controls()`（`selection_source="keyword_fallback"`）。
 
 ## 6. 模块分工

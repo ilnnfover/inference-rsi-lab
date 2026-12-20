@@ -9,6 +9,9 @@ import hub
 from hub_records import canonical_sha256
 from tools import profile_matrix
 
+from .contracts import make_context_id
+from .sources import extract_context_signature
+
 PRIORITY_TAGS = frozenset({"counterexample", "shared_graph_conflict", "guard_boundary"})
 
 
@@ -30,9 +33,23 @@ def _scenario_workload(original: dict[str, Any], scenario_id: str) -> dict[str, 
     return hub.canonical_workload(dict(original, **row))
 
 
-def compute_evidence_digest(context_id: str | None, scenarios: dict[str, Any]) -> str:
-    """Deterministic digest covering context binding and scenario->case mappings."""
-    return canonical_sha256({"context_id": context_id, "scenarios": scenarios})
+def context_id_for_plan(plan: dict[str, Any]) -> str:
+    """Resolve the same context used by Operator Lab builds for ordinary live runs."""
+    if plan.get("context_id") is not None:
+        return plan["context_id"]
+    signature = extract_context_signature(plan)
+    signature.pop("baseline")
+    return make_context_id(signature)
+
+
+def compute_evidence_digest(
+    context_id: str, scenarios: dict[str, Any], uncovered_cases: list[str] | None = None
+) -> str:
+    """Bind the entire coverage report, preserving digests for maps without gaps."""
+    payload = {"context_id": context_id, "scenarios": scenarios}
+    if uncovered_cases:
+        payload["uncovered_cases"] = uncovered_cases
+    return canonical_sha256(payload)
 
 
 def validate_evidence_map(
@@ -47,15 +64,17 @@ def validate_evidence_map(
     if not isinstance(scenarios, dict):
         raise ValueError("证据映射缺少 scenarios 字典")
     ctx = evidence_map.get("context_id")
+    if not isinstance(ctx, str) or not ctx.strip():
+        raise ValueError("证据映射缺少有效上下文")
     if expected_context_id is not None and ctx != expected_context_id:
         raise ValueError(f"证据映射上下文不一致: 期望 {expected_context_id!r}，实际 {ctx!r}")
+    extra_uncovered = evidence_map.get("uncovered_cases", [])
+    if not isinstance(extra_uncovered, list) or any(not isinstance(x, str) or not x.strip() for x in extra_uncovered):
+        raise ValueError("证据映射 uncovered_cases 必须是字符串数组")
     declared_digest = evidence_map.get("evidence_digest")
-    if declared_digest is not None:
-        actual_digest = compute_evidence_digest(ctx, scenarios)
-        if not isinstance(declared_digest, str) or declared_digest != actual_digest:
-            raise ValueError("证据映射摘要校验失败")
-    else:
-        actual_digest = compute_evidence_digest(ctx, scenarios)
+    actual_digest = compute_evidence_digest(ctx, scenarios, extra_uncovered)
+    if declared_digest != actual_digest:
+        raise ValueError("证据映射摘要校验失败")
 
     normalized: dict[str, list[dict[str, Any]]] = {}
     for sid, cases in scenarios.items():
@@ -89,10 +108,6 @@ def validate_evidence_map(
             )
         normalized[sid] = norm_cases
 
-    extra_uncovered = evidence_map.get("uncovered_cases") or []
-    if not isinstance(extra_uncovered, list) or any(not isinstance(x, str) or not x.strip() for x in extra_uncovered):
-        raise ValueError("证据映射 uncovered_cases 必须是字符串数组")
-
     return {
         "context_id": ctx,
         "evidence_digest": actual_digest,
@@ -109,6 +124,7 @@ def plan_controls(
     *,
     evidence_map: dict[str, Any] | None = None,
     expected_context_id: str | None = None,
+    engine: dict[str, Any] | None = None,
     fallback_controls_fn: Callable[[dict[str, Any], str, str, str], tuple[list[str], str]] | None = None,
 ) -> dict[str, Any]:
     """Order fixed Quick control scenarios by verified evidence or fall back to keywords."""
@@ -133,12 +149,21 @@ def plan_controls(
     case_info: dict[str, dict[str, Any]] = {}
     same_phase_scenarios: dict[str, list[dict[str, Any]]] = {}
     source_covered: set[str] = set()
+    skipped: dict[str, str] = {}
+    all_known_cases = set(validated["extra_uncovered"])
 
     for sid in sorted(scenarios):
         wl = _scenario_workload(original, sid)
         if wl["phase"] != phase:
             continue
         same_phase_scenarios[sid] = scenarios[sid]
+        all_known_cases.update(c["case_id"] for c in scenarios[sid])
+        if engine is not None:
+            try:
+                profile_matrix.scenarios("quick", [sid], engine)
+            except ValueError as exc:
+                skipped[sid] = str(exc)
+                continue
         is_source = _shape(wl) == orig_shape
         for c in scenarios[sid]:
             cid = c["case_id"]
@@ -154,12 +179,11 @@ def plan_controls(
                 prev["weight"] = max(prev["weight"], c["baseline_weight_us"])
                 prev["priority"] = prev["priority"] or bool(PRIORITY_TAGS.intersection(c["priority_tags"]))
 
-    all_known_cases = set(case_info) | set(validated["extra_uncovered"])
     covered = set(source_covered)
     remaining = {
         sid: cases
         for sid, cases in same_phase_scenarios.items()
-        if _shape(_scenario_workload(original, sid)) != orig_shape
+        if sid not in skipped and _shape(_scenario_workload(original, sid)) != orig_shape
     }
 
     order: list[str] = []
@@ -172,7 +196,7 @@ def plan_controls(
             if not new_cases:
                 continue
             prio_cnt = sum(1 for cid in new_cases if case_info[cid]["priority"])
-            weight_sum = sum(case_info[cid]["weight"] for cid in new_cases)
+            weight_sum = math.fsum(case_info[cid]["weight"] for cid in new_cases)
             score = (prio_cnt, weight_sum)
             if best_score is None or score > best_score:
                 best_sid = sid
@@ -197,6 +221,7 @@ def plan_controls(
         "order": order,
         "reason": reason,
         "selection_source": "evidence",
+        "skipped": skipped,
         "covered_cases": sorted(covered),
         "uncovered_cases": sorted(all_known_cases - covered),
         "evidence_summary": {
@@ -237,6 +262,7 @@ def coverage_for_selected(
 __all__ = [
     "PRIORITY_TAGS",
     "compute_evidence_digest",
+    "context_id_for_plan",
     "coverage_for_selected",
     "plan_controls",
     "validate_evidence_map",

@@ -38,8 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="预览或执行双卡发现/留出批次（默认仅预览）")
     p_run.add_argument("root", type=Path)
-    p_run.add_argument("--devices", default="0,1")
+    p_run.add_argument("--devices", help="默认沿用 build 时冻结的设备")
     p_run.add_argument("--stage", choices=("discovery", "heldout"), default="discovery")
+    p_run.add_argument("--candidate", type=Path, help="执行合成子图时显式指定与构建摘要匹配的可信本地候选")
     p_run.add_argument("--execute", action="store_true", help="获取设备锁并实际执行双卡 worker")
     p_run.add_argument("--timeout", type=float, default=240.0)
 
@@ -93,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
                 stage=args.stage,
                 execute=args.execute,
                 timeout_s=args.timeout,
+                candidate_path=args.candidate,
             )
         elif args.command == "fit":
             result = service.fit_experiment(args.root)

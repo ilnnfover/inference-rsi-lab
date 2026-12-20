@@ -10,15 +10,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 import lab
 from evidence import digest, save
-from tools import operator_replay, pipeline_matrix as matrix, subgraph_replay
+from tools import operator_replay, subgraph_replay
+from tools import pipeline_matrix as matrix
+from tools.operator_lab import __main__ as cli
 from tools.operator_lab import (
-    __main__ as cli,
     analysis,
     artifacts,
     planner,
@@ -567,6 +568,106 @@ class S4SubgraphAdapterTests(unittest.TestCase):
                         out_root=root / "mix",
                     )
 
+    def test_t12_run_single_and_bundle_delegate_each_profile_with_frozen_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            candidate = root / "trusted.py"
+            candidate.write_text("raise AssertionError('only a worker may import this file')\n")
+            config = root / "config.json"
+            config.write_text("{}")
+            ext = root / "vllm_ascend" / "vllm_ascend_C.so"
+            ext.parent.mkdir()
+            ext.touch()
+            profiles = []
+            for batch in (4, 8):
+                prof, engine = _make_subgraph_profile(
+                    root, f"d{batch}", phase="decode", batch=batch, lengths=[1] * batch,
+                    kv_lengths=[128] * batch, paged=True,
+                )
+                plan = lab.read(prof / "plan.json")
+                plan["engine"]["model"] = engine["model"] = str(root)
+                env = plan["environment"]
+                env["model_files"]["config.json"] = digest(config)
+                env["runtime"]["extensions"][ext.name] = digest(ext)
+                artifacts.save_json(prof / "plan.json", plan)
+                manifest = lab.read(prof / "inputs.json")
+                manifest["plan.json"] = digest(prof / "plan.json")
+                artifacts.save_json(prof / "inputs.json", manifest)
+                profiles.append(prof)
+
+            def git(source, cmd, *_):
+                if cmd == "status":
+                    return b""
+                return env["commit" if source == root else "host_commit"].encode()
+
+            def launch(folder, trial, *, worker, timeout_s):
+                self.assertEqual(worker, subgraph_replay.WORKER)
+                self.assertEqual(timeout_s, 50)
+                self.assertEqual(trial.plan["scope"], "synthetic_subgraph")
+                self.assertEqual(trial.plan["rounds"], 2)
+                if trial.plan["candidate_sha256"]:
+                    self.assertEqual(digest(folder / "candidate.py"), digest(candidate))
+                else:
+                    self.assertFalse((folder / "candidate.py").exists())
+                rows = [dict(op=c["op"], validated=True, reference=[4, 4], candidate=[2, 2])
+                        for c in trial.plan["cases"]]
+                for rank in (0, 1):
+                    save(folder / f"rank-{rank}.json", dict(rank=rank, results=rows))
+
+            def run(*args):
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cli.main(["run", str(out), *args]), 0)
+                return json.loads(output.getvalue())
+
+            p1, p2 = self._patch_lab_env(engine)
+            with (
+                p1, p2, patch.object(lab, "ENGINE", root), patch.object(lab, "RUNS", root / "runs"),
+                patch.object(lab, "git", side_effect=git),
+                patch.object(lab.node, "acquire_devices", return_value=nullcontext()) as lock,
+                patch.object(operator_replay, "launch", side_effect=launch) as worker,
+            ):
+                for ops in (["gdn"], ["gdn", "rmsnorm"]):
+                    out = root / "-".join(ops)
+                    service.build_experiment(
+                        op=ops, profiles=profiles, out_root=out, candidate_path=candidate, rounds=2, devices="2,3"
+                    )
+                    lock.reset_mock()
+                    worker.reset_mock()
+                    preview = run()
+                    self.assertFalse(preview["will_execute"])
+                    self.assertEqual(preview["devices"], "2,3")
+                    with self.assertRaisesRegex(ValueError, "设备"):
+                        service.run_experiment(out, devices="0,1", execute=True, candidate_path=candidate)
+                    self.assertEqual([p["cases"][0]["rows"] for p in preview["plans"]], [4, 8])
+                    with self.assertRaisesRegex(ValueError, "--candidate"):
+                        service.run_experiment(out, execute=True)
+                    with self.assertRaisesRegex(ValueError, "候选"):
+                        service.run_experiment(out, execute=True, candidate_path=config)
+                    lock.assert_not_called()
+                    result = run("--execute", "--candidate", str(candidate), "--timeout", "50")
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(worker.call_args.args[1].plan["devices"], "2,3")
+                    self.assertEqual(worker.call_count, 2)
+                    self.assertEqual(lock.call_count, 2)
+                    self.assertEqual(len(result["replays"]), 2)
+                    for replay in result["replays"]:
+                        self.assertTrue((Path(replay["folder"]) / "manifest.json").is_file())
+                        self.assertEqual([r["op"] for r in replay["result"]["results"]], ops)
+                out = root / "reference"
+                service.build_experiment(op="gdn", profiles=profiles, out_root=out, rounds=2)
+                with self.assertRaisesRegex(ValueError, "候选"):
+                    service.run_experiment(out, execute=True, candidate_path=candidate)
+                with self.assertRaisesRegex(ValueError, "留出"):
+                    service.run_experiment(out, stage="heldout")
+                baseline = run("--execute", "--timeout", "50")
+                self.assertNotIn("candidate_us", baseline["replays"][0]["result"]["results"][0])
+                # A stale second source must stop before launching even the first job.
+                lock.reset_mock()
+                (profiles[1] / "alignment.json").write_text("{}")
+                with self.assertRaisesRegex(ValueError, "已变化"):
+                    service.run_experiment(out, execute=True)
+                lock.assert_not_called()
+
     def test_t12_negative_rejections(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -773,7 +874,7 @@ class S4FixedMatrixPlannerTests(unittest.TestCase):
         ev = {
             "context_id": ctx,
             "scenarios": scenarios,
-            "evidence_digest": planner.compute_evidence_digest(ctx, scenarios),
+            "evidence_digest": planner.compute_evidence_digest(ctx, scenarios, uncovered),
         }
         if uncovered is not None:
             ev["uncovered_cases"] = uncovered
@@ -905,6 +1006,37 @@ class S4FixedMatrixPlannerTests(unittest.TestCase):
             self.assertEqual([w["case"] for w in sel_cap["workloads"]], ["source", "D2", "D5", "D3"])
             self.assertIn("D6", sel_cap["skipped"])
             self.assertIn("c_d6", sel_cap["uncovered_cases"])
+
+    def test_t16_unavailable_scenarios_do_not_consume_shared_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, plan = _create_matrix_run(Path(tmp), "d4", max_num_seqs=128)
+            shared = {"case_id": "shared", "baseline_weight_us": 1, "priority_tags": ["counterexample"]}
+            ev = self._signed_evidence("ctx-b4", {
+                "D6": [shared, {"case_id": "large", "baseline_weight_us": 1000}],
+                "D2": [shared],
+            })
+            selected = matrix.select(run, plan, evidence_map=ev)
+            self.assertEqual([w["case"] for w in selected["workloads"]], ["source", "D2"])
+            self.assertIn("D6", selected["skipped"])
+            self.assertEqual(selected["covered_cases"], ["shared"])
+            self.assertEqual(selected["uncovered_cases"], ["large"])
+
+    def test_t16_live_context_and_complete_evidence_digest_required(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, plan = _create_matrix_run(Path(tmp), "d4")
+            plan.pop("context_id")
+            scenarios = {"D2": [{"case_id": "c", "baseline_weight_us": 10}]}
+            ctx = planner.context_id_for_plan(plan)
+            ev = self._signed_evidence(ctx, scenarios, ["gap"])
+            self.assertEqual(matrix.select(run, plan, evidence_map=ev)["uncovered_cases"], ["gap"])
+            for changed in (dict(ev, uncovered_cases=[]), dict(ev, uncovered_cases=["other"])):
+                with self.assertRaisesRegex(ValueError, "摘要"):
+                    matrix.select(run, plan, evidence_map=changed)
+            with self.assertRaisesRegex(ValueError, "上下文"):
+                matrix.select(run, plan, evidence_map=self._signed_evidence("other-engine", scenarios))
+            ev.pop("evidence_digest")
+            with self.assertRaisesRegex(ValueError, "摘要"):
+                matrix.select(run, plan, evidence_map=ev)
 
     def test_t16_evidence_map_tamper_context_mismatch_and_dynamic_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

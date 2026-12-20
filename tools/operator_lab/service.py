@@ -5,9 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from tools import subgraph_replay
+
 from .adapters import SUBGRAPH_ADAPTER_IDS, get_adapter
+from .adapters.subgraphs import run_subgraphs
 from .analysis import fit_experiment
-from .artifacts import code_digests, save_json, save_jsonl, write_manifest
+from .artifacts import check_version_header, code_digests, load_json, save_json, save_jsonl, write_manifest
 from .contracts import (
     BASELINE_VARIANT_ID,
     SCHEMA_VERSION,
@@ -289,6 +292,10 @@ def build_experiment(
         raise ValueError("多算子联合 build 仅支持旧五类合成子图适配器")
 
     is_synthetic = all(a.adapter_id in SUBGRAPH_ADAPTER_IDS for a in adapters)
+    if not is_synthetic and candidate_path is not None:
+        raise ValueError("--candidate 仅支持合成子图")
+    if is_synthetic and (patch_path is not None or repeats != 1 or rounds < 1 or warmups < 0):
+        raise ValueError("合成子图不使用 --patch，要求 repeats=1、rounds>=1 且 warmups>=0")
     candidate_sha: str | None = None
     if candidate_path is not None:
         cp = Path(candidate_path).resolve()
@@ -419,8 +426,14 @@ def build_experiment(
         "alerts": [],
         "code_digests": code_digests(),
     }
+    if is_synthetic:
+        plan["replay_scripts"] = subgraph_replay.script_digests()
+        for source, profile in zip(plan["profiles"], loaded, strict=True):
+            source["path"] = str(profile.path)
     save_json(root / "plan.json", plan)
     save_jsonl(root / "workloads.jsonl", workloads)
+    if is_synthetic:
+        write_manifest(root, ["plan.json", "workloads.jsonl"], kind="operator_lab_subgraphs")
     save_json(
         root / "build_report.json",
         {
@@ -454,12 +467,28 @@ def build_experiment(
 def run_experiment(
     root: Path,
     *,
-    devices: str = "0,1",
+    devices: str | None = None,
     stage: str = "discovery",
     execute: bool = False,
     timeout_s: float = 240.0,
     engine_override: Path | None = None,
+    candidate_path: Path | None = None,
 ) -> dict[str, Any]:
+    plan = load_json(root / "plan.json")
+    check_version_header(plan)
+    if devices is None:
+        devices = plan["devices"]
+    elif devices != plan["devices"]:
+        raise ValueError("回放设备与冻结计划不一致，请在新目录重新构建")
+    if plan.get("backend") == "tp2_synthetic":
+        if stage != "discovery" or engine_override is not None:
+            raise ValueError("合成子图仅支持独立回放，不接受留出阶段或覆盖引擎")
+        return run_subgraphs(
+            root.resolve(), plan, devices=devices, execute=execute,
+            timeout_s=timeout_s, candidate_path=candidate_path,
+        )
+    if candidate_path is not None:
+        raise ValueError("--candidate 仅支持合成子图")
     return run_batch(
         root,
         devices=devices,

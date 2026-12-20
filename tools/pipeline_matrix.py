@@ -44,6 +44,7 @@ def select(run, plan, cases=None, limit=3, evidence_map=None):
     change = lab.read(run / "change.json")
     target = diag["target"].removeprefix("vllm_ascend/")
     flag = change.get("flag") or ""
+    skipped = {}
     if cases:
         if len(set(cases)) != len(cases):
             raise ValueError("场景编号重复")
@@ -51,13 +52,15 @@ def select(run, plan, cases=None, limit=3, evidence_map=None):
         selection_source = "explicit"
         covered_cases, uncovered_cases, evidence_summary = [], [], None
     else:
+        context_id = op_planner.context_id_for_plan(plan) if evidence_map is not None else None
         planned = op_planner.plan_controls(
             original,
             target,
             diag["method"],
             flag,
             evidence_map=evidence_map,
-            expected_context_id=plan.get("context_id"),
+            expected_context_id=context_id,
+            engine=engine,
             fallback_controls_fn=controls,
         )
         order = planned["order"]
@@ -66,8 +69,8 @@ def select(run, plan, cases=None, limit=3, evidence_map=None):
         covered_cases = planned["covered_cases"]
         uncovered_cases = planned["uncovered_cases"]
         evidence_summary = planned["evidence_summary"]
+        skipped.update(planned.get("skipped", {}))
     selected = [dict(original, case="source", reason="保留原实验形状、轮数和主指标")]
-    skipped = {}
     for case in order:
         if not cases and len(selected) >= limit:
             break
@@ -90,7 +93,7 @@ def select(run, plan, cases=None, limit=3, evidence_map=None):
     if selection_source == "evidence" and evidence_map is not None:
         chosen_ids = [row["case"] for row in selected if row["case"] != "source"]
         covered_cases, uncovered_cases = op_planner.coverage_for_selected(
-            original, chosen_ids, evidence_map, expected_context_id=plan.get("context_id")
+            original, chosen_ids, evidence_map, expected_context_id=context_id
         )
     resolution = resolve_operator(
         {

@@ -144,13 +144,14 @@ def shadow(traces, subs, results):
     return rows
 
 
-def launch(folder, trial, *, worker=WORKER):
+def launch(folder, trial, *, worker=WORKER, timeout_s=240.0):
     env = lab.runtime_env(trial.plan, trial.engine)
     env.update(trial.plan["baseline"]["env"])
     _lab_runner.launch_dual_rank(
         folder,
         env=env,
         worker=worker,
+        timeout_s=timeout_s,
         popen_fn=subprocess.Popen,
         killpg_fn=os.killpg,
         monotonic_fn=time.monotonic,
