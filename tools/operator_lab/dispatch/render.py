@@ -53,6 +53,10 @@ def render_policy(root: Path, *, mode: str) -> dict[str, Any]:
     test_only = mode == "test-only"
     root = root.resolve()
 
+    plan = load_json(root / "plan.json")
+    if not test_only and (plan.get("backend") == "tp2_synthetic" or plan.get("replay_only") is True):
+        raise ValueError("合成子图 replay_only 计划禁止导出可执行实验策略 (--experiment)")
+
     from .audit import audit_experiment
 
     audit_experiment(root, require_experiment_eligible=not test_only)

@@ -3,6 +3,7 @@
 import hub
 import lab
 from tools import profile_matrix
+from tools.operator_lab import planner as op_planner
 from tools.operator_lab.registry import resolve as resolve_operator
 
 
@@ -28,7 +29,7 @@ def controls(wl, target, method, flag):
     return ["D3", "D4", "D2"], "固定初始 KV，比较相邻批量"
 
 
-def select(run, plan, cases=None, limit=3):
+def select(run, plan, cases=None, limit=3, evidence_map=None):
     if limit < 1:
         raise ValueError("自动选择至少保留原实验")
     if plan.get("mode") != "live" or plan.get("verification_of") or plan.get("combination"):
@@ -43,13 +44,33 @@ def select(run, plan, cases=None, limit=3):
     change = lab.read(run / "change.json")
     target = diag["target"].removeprefix("vllm_ascend/")
     flag = change.get("flag") or ""
-    order, reason = controls(original, target, diag["method"], flag)
+    skipped = {}
     if cases:
         if len(set(cases)) != len(cases):
             raise ValueError("场景编号重复")
-        order, reason = cases, "显式指定"
+        order, reason = list(cases), "显式指定"
+        selection_source = "explicit"
+        covered_cases, uncovered_cases, evidence_summary = [], [], None
+    else:
+        context_id = op_planner.context_id_for_plan(plan) if evidence_map is not None else None
+        planned = op_planner.plan_controls(
+            original,
+            target,
+            diag["method"],
+            flag,
+            evidence_map=evidence_map,
+            expected_context_id=context_id,
+            engine=engine,
+            fallback_controls_fn=controls,
+        )
+        order = planned["order"]
+        reason = planned["reason"]
+        selection_source = planned["selection_source"]
+        covered_cases = planned["covered_cases"]
+        uncovered_cases = planned["uncovered_cases"]
+        evidence_summary = planned["evidence_summary"]
+        skipped.update(planned.get("skipped", {}))
     selected = [dict(original, case="source", reason="保留原实验形状、轮数和主指标")]
-    skipped = {}
     for case in order:
         if not cases and len(selected) >= limit:
             break
@@ -69,6 +90,11 @@ def select(run, plan, cases=None, limit=3):
             skipped[case] = "已由原实验覆盖"
             continue
         selected.append(dict(wl, case=case, reason=reason))
+    if selection_source == "evidence" and evidence_map is not None:
+        chosen_ids = [row["case"] for row in selected if row["case"] != "source"]
+        covered_cases, uncovered_cases = op_planner.coverage_for_selected(
+            original, chosen_ids, evidence_map, expected_context_id=context_id
+        )
     resolution = resolve_operator(
         {
             "target": target,
@@ -82,6 +108,10 @@ def select(run, plan, cases=None, limit=3):
         "run": run.name, "workspace": plan.get("workspace"), "devices": plan["devices"],
         "flag": flag, "target": target, "method": diag["method"], "workloads": selected,
         "skipped": skipped,
+        "selection_source": selection_source,
+        "covered_cases": covered_cases,
+        "uncovered_cases": uncovered_cases,
+        "evidence_summary": evidence_summary,
         "replay_supported": resolution.status == "resolved",
         "replay_adapter": resolution.as_dict(),
         "optional_development_order": lab.schedule(original["blocks"]), "handoff_starts": 0,

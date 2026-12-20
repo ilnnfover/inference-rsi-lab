@@ -153,12 +153,23 @@ def summarize(plan, reports):
     return dict(scope="synthetic_subgraph", acceptance_passed=None, results=rows)
 
 
-def execute(profile, plan, candidate):
+def script_digests():
+    return {p.name: lab.digest(p) for p in (WORKER, Path(__file__), Path(operator_replay.__file__))}
+
+
+def replay_plan(profile, ops, step, *, devices, candidate_sha256, seed=42, rounds=8, warmups=3):
+    return dict(extract(profile, ops, step), scope="synthetic_subgraph", acceptance_passed=None,
+                devices=devices, input="synthetic_contiguous", seed=seed, rounds=rounds, warmups=warmups,
+                candidate_sha256=candidate_sha256, scripts=script_digests())
+
+
+def execute(profile, plan, candidate, *, timeout_s=240.0, emit=True):
     ids = lab._parse_tp2_devices(plan["devices"])
     root = lab.RUNS / ".operator-replay"
     root.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="subgraph-", dir=root)).resolve()
-    print(folder, flush=True)
+    if emit:
+        print(folder, flush=True)
     owner = dict(lab.node.identity(lab.NODE_CFG), scope="experiment", stage="subgraph_replay", run=folder.name)
     with lab.record_failure(folder, "subgraph_replay"):
         lab.save(folder / "replay.json", plan)
@@ -185,7 +196,8 @@ def execute(profile, plan, candidate):
             try:
                 check()
                 try:
-                    operator_replay.launch(folder, SimpleNamespace(plan=plan, engine=lab.ENGINE), worker=WORKER)
+                    operator_replay.launch(folder, SimpleNamespace(plan=plan, engine=lab.ENGINE),
+                                           worker=WORKER, timeout_s=timeout_s)
                 except RuntimeError as exc:
                     if any(folder.glob("rank-*.numerical")):
                         raise ValueError("回放数值检查失败，检查 rank-*.log") from exc
@@ -197,7 +209,9 @@ def execute(profile, plan, candidate):
         result = summarize(plan, [lab.read(folder / f"rank-{r}.json") for r in (0, 1)])
         lab.save(folder / "result.json", result)
         lab.save(folder / "manifest.json", lab.evidence_files(folder))
-        print(json.dumps(result))
+        if emit:
+            print(json.dumps(result))
+        return {"folder": str(folder), "result": result}
 
 
 def main(argv=None):
@@ -212,11 +226,8 @@ def main(argv=None):
     if len(set(args.op)) != len(args.op):
         parser.error("回放算子重复")
     profile = args.profile.resolve()
-    plan = extract(profile, args.op, args.step)
-    plan.update(scope="synthetic_subgraph", acceptance_passed=None, devices=args.devices,
-                input="synthetic_contiguous", seed=42, rounds=8, warmups=3,
-                candidate_sha256=lab.digest(args.candidate) if args.candidate else None,
-                scripts={p.name: lab.digest(p) for p in (WORKER, Path(__file__), Path(operator_replay.__file__))})
+    plan = replay_plan(profile, args.op, args.step, devices=args.devices,
+                       candidate_sha256=lab.digest(args.candidate) if args.candidate else None)
     if args.execute:
         execute(profile, plan, args.candidate)
     else:
