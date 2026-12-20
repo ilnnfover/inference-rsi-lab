@@ -291,6 +291,19 @@ def _observations(plan, base, context, current_run):
             if row.get("operator_replay_gain_by_rows"):
                 gains = row["operator_replay_gain_by_rows"].values()
                 text += f" 算子回放 {min(gains):+.2%} 至 {max(gains):+.2%}（仅局部）"
+            elif isinstance(row.get("operator_replay_summary"), dict):
+                summary = row["operator_replay_summary"]
+                if summary.get("schema_version") == 1:
+                    gains = [
+                        c["median_gain"]
+                        for c in (summary.get("cases") or {}).values()
+                        if isinstance(c, dict) and c.get("median_gain") is not None
+                    ]
+                    label = f"{summary.get('adapter_id', 'unknown')}:{summary.get('policy_status', 'unknown')}"
+                    if gains:
+                        text += f" 算子实验[{label}] {min(gains):+.2%} 至 {max(gains):+.2%}（仅局部）"
+                    else:
+                        text += f" 算子实验[{label}]（仅局部）"
             yield (score + 5, rank, row["recorded_at"], bool(row.get("attribution_verdict")),
                    "experience/" + key, text[:LIMIT], identity, _family(row["flag"]))
         except INVALID:
