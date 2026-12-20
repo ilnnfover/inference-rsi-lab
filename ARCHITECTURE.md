@@ -21,6 +21,10 @@
 | `lab.py` | `rsi_lab/lab/` | 命令分派、工作区选择与实验执行 |
 | `tools/pipeline.py` | `rsi_lab/pipeline/` | 编排预筛和复验步骤 |
 
+`lab.py` 保留 CLI 和原有 Python 接口，调用时传入当前配置和工作区上下文。
+在 [rsi_lab/lab/](rsi_lab/lab/) 中，`commands.py` 分派 Hub 命令，`workspace.py` 管理工作区和基线，
+`execution.py` 执行实验并校验证据，`submissions.py` 负责提交、独立复验与归因。
+
 门面调用对应子包，子包不反向导入门面。跨子包调用按
 `pipeline → lab → hub` 单向依赖。底层需要上层选定的路径或参数时，
 由调用方显式传入。
