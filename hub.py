@@ -73,6 +73,7 @@ from hub_views import (
     inactive_reason as inactive_reason,
     latest_submissions,
 )
+from rsi_lab.hub.tx import commit_json_writes
 
 ROOT = Path(__file__).resolve().parent
 HUB = ROOT / "hub"
@@ -1611,22 +1612,26 @@ def promote_submission(
         "verification_level": level,
     }
     entry = _register_phase(local_items, entry, base)
-    _write_atomic(local_path, local_items)
-
-    task["status"] = "promoted"
-    task["promoted_submission"] = sub["submission_id"]
-    if not task.get("promoted_at"):
-        task["promoted_at"] = node.utc_now()
-    task["verification_level"] = level
-    _write_atomic(base / "tasks" / f"{task['task_id']}.json", task)
-    if task.get("opportunity_id"):
-        opp_path = base / "opportunities" / f"{task['opportunity_id']}.json"
-        opp = _read_json(opp_path) if opp_path.is_file() else None
-        if opp and opp.get("completed_submission") != item_id:
-            opp["status"] = "completed"
-            opp["completed_submission"] = sub["submission_id"]
-            opp["updated_at"] = node.utc_now()
-            _write_atomic(opp_path, opp)
+    task.update(
+        status="promoted", promoted_submission=item_id,
+        promoted_at=task.get("promoted_at") or node.utc_now(), verification_level=level,
+    )
+    writes = {local_path: local_items, base / "tasks" / f"{task['task_id']}.json": task}
+    if oid := task.get("opportunity_id"):
+        opp = get_opportunity(oid, base)
+        required = ("title", "phase", "target", "hypothesis", "falsifier", "evidence", "workload")
+        if (not isinstance(opp, dict) or opp.get("opportunity_id") != oid
+                or opp.get("status") not in ("claimed", "completed")
+                or not all(opp.get(key) for key in required)):
+            raise ValueError(f"关联优化机会 {oid} 无效")
+        if opp.get("linked_task_id") != task["task_id"]:
+            raise ValueError(f"优化机会 {oid} 与任务 {task['task_id']} 不匹配")
+        completed = opp.get("completed_submission")
+        if completed not in (None, "", item_id):
+            raise ValueError(f"优化机会 {oid} 已由其他提交 {completed} 完成")
+        if completed != item_id:
+            opp.update(status="completed", completed_submission=item_id, updated_at=node.utc_now())
+            writes[base / "opportunities" / f"{oid}.json"] = opp
 
     rejected_added = []
     if reject_others:
@@ -1649,8 +1654,9 @@ def promote_submission(
             }
             rej_items.append(rej_entry)
             rejected_added.append(other["submission_id"])
-        _write_atomic(rej_path, rej_items)
+        writes[rej_path] = rej_items
 
+    commit_json_writes(writes, writer=_write_atomic)
     return {"promoted": entry, "task": task["task_id"], "rejected_others": rejected_added}
 
 

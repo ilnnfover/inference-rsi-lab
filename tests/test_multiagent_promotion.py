@@ -12,6 +12,100 @@ from tests.multiagent_fixture import MultiAgentFixture
 from tools import pipeline
 
 
+class PromotionRollback(MultiAgentFixture):
+    def setUp(self):
+        super().setUp()
+        self._use_local_lab()
+        opp = hub.create_opportunity(
+            "gdn", title="GDN", phase="decode", target="ops/gdn.py", observation="slow",
+            hypothesis="fuse", falsifier="no gain", recommended_mode="competitive",
+        )
+        owner = node.identity(self.node_cfg)
+        for name in ("other", "winner"):
+            hub.claim_opportunity("gdn", task_id="race", approach=name, author=owner)
+            ws = node.prepare_workspace(name, catalog.read("baseline"), cfg=self.node_cfg,
+                                        seed_repo=self.seed_engine)
+            flag = f"qwen35_{name}"
+            self._make_dev_run(name, ws, flag, "ops/gdn.py", name, f"# {flag}",
+                               workload=opp["workload"])
+            sub = lab.submit_run(name, task_id="race", submission_id=name, approach=name,
+                                 engine=ws, pre_verify=True)
+            if name == "winner":
+                self._verification(sub, "confirmed", hit="verified_faster")
+        self.local = self.registry / "local.json"
+        self.task = self.hub_root / "tasks/race.json"
+        self.opp = self.hub_root / "opportunities/gdn.json"
+        self.rejected = self.registry / "rejected.json"
+
+    def test_invalid_opportunity_prevents_all_writes(self):
+        opp = hub.get_opportunity("gdn")
+        paths = self.local, self.task, self.opp, self.rejected
+
+        def snapshot():
+            return [p.read_bytes() if p.exists() else None for p in paths]
+
+        for case, record in (
+            ("missing", None),
+            ("empty", {}),
+            ("wrong task", dict(opp, linked_task_id="another")),
+            ("other winner", dict(opp, completed_submission="other")),
+        ):
+            with self.subTest(case=case):
+                if record is None:
+                    self.opp.unlink()
+                else:
+                    hub._write_atomic(self.opp, record)
+                before = snapshot()
+                with patch.object(hub, "_write_atomic", wraps=hub._write_atomic) as write:
+                    with self.assertRaisesRegex(ValueError, "机会"):
+                        hub.promote_submission("winner", reject_others=True)
+                write.assert_not_called()
+                self.assertEqual(snapshot(), before)
+
+    def _fail_at(self, target):
+        write = hub._write_atomic
+
+        def fail(path, payload):
+            if path == target:
+                raise OSError("injected write failure")
+            write(path, payload)
+
+        with patch.object(hub, "_write_atomic", fail), self.assertRaisesRegex(OSError, "injected"):
+            hub.promote_submission("winner", reject_others=True)
+
+    def test_task_failure_restores_missing_and_existing_local(self):
+        self.local.unlink()
+        self._fail_at(self.task)
+        self.assertFalse(self.local.exists())
+        original = b'[ { "id": "prior", "flags": ["qwen35_prior"] } ]\n'
+        self.local.write_bytes(original)
+        self._fail_at(self.task)
+        self.assertEqual(self.local.read_bytes(), original)
+
+    def test_opportunity_failure_restores_local_and_task(self):
+        before = self.local.read_bytes(), self.task.read_bytes()
+        self._fail_at(self.opp)
+        self.assertEqual((self.local.read_bytes(), self.task.read_bytes()), before)
+
+    def test_rejected_failure_restores_all_files(self):
+        paths = self.local, self.task, self.opp, self.rejected
+        before = [p.read_bytes() for p in paths]
+        self._fail_at(self.rejected)
+        self.assertEqual([p.read_bytes() for p in paths], before)
+
+    def test_retry_after_rollback_is_idempotent(self):
+        self._fail_at(self.rejected)
+        self.assertEqual(catalog.read("local"), [])
+        result = hub.promote_submission("winner", reject_others=True)
+        self.assertEqual(result["rejected_others"], ["other"])
+        self.assertEqual(catalog.read("local"), [result["promoted"]])
+        paths = self.local, self.task, self.opp, self.rejected
+        promoted = [p.read_bytes() for p in paths]
+        retry = hub.promote_submission("winner", reject_others=True)
+        self.assertEqual(retry["rejected_others"], [])
+        self.assertEqual([p.read_bytes() for p in paths], promoted)
+
+
 class Promotion(MultiAgentFixture):
     def test_one_block_screen_confirms_with_two(self):
         self._use_local_lab()
