@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .adapters import get_s2_adapter
+from .adapters import SUBGRAPH_ADAPTER_IDS, get_adapter
 from .analysis import fit_experiment
 from .artifacts import code_digests, save_json, save_jsonl, write_manifest
 from .contracts import (
@@ -239,7 +239,7 @@ def create_demo(out_root: Path) -> dict[str, Any]:
 
 def build_experiment(
     *,
-    op: str,
+    op: str | list[str] | tuple[str, ...],
     profiles: list[Path],
     out_root: Path,
     devices: str = "0,1",
@@ -252,39 +252,127 @@ def build_experiment(
     use_graph: bool = True,
     seed: int = 42,
     patch_path: Path | None = None,
+    step: int = 1,
+    candidate_path: Path | None = None,
 ) -> dict[str, Any]:
     """Extract and freeze an operator_lab plan from real aligned TP2 profiles (CPU-only)."""
-    resolution = resolve_adapter({"operator_id": op, "phase": "decode", "required_capabilities": ["extract", "replay"]})
-    if resolution.status != "resolved" or resolution.adapter_id is None:
-        raise ValueError(f"无法解析算子 {op!r}: {','.join(resolution.reason_codes)}")
-    adapter = get_s2_adapter(resolution.adapter_id)
+    from evidence import digest as file_digest
+
+    op_list = [op] if isinstance(op, str) else list(op)
+    if not op_list:
+        raise ValueError("必须至少指定一个算子")
+    if len(set(op_list)) != len(op_list):
+        raise ValueError("算子列表存在重复项")
+
     loaded, dedup_report = load_profiles(profiles)
     ctx_sig = loaded[0].context_sig
     context = {k: v for k, v in ctx_sig.items() if k != "baseline"}
     context_id = make_context_id(context)
+    profile_phases = {p.plan.get("phase") for p in loaded}
+    resolved_phase = next(iter(profile_phases)) if len(profile_phases) == 1 else "both"
 
-    extraction = adapter.extract_workloads(
-        loaded,
-        context_id=context_id,
-        allow_derived_layout=allow_derived_layout,
-    )
-    from evidence import digest as file_digest
-    candidate_patch_meta = None
-    patch_bytes = None
-    patch_sha = None
-    if patch_path is not None:
-        pp = Path(patch_path).resolve()
-        if not pp.is_file():
-            raise ValueError(f"候选补丁文件不存在: {patch_path}")
-        patch_bytes = pp.read_bytes()
-        if not patch_bytes.strip():
-            raise ValueError(f"候选补丁文件为空: {patch_path}")
-        patch_sha = file_digest(pp)
-        candidate_patch_meta = {"file": "candidate.patch", "sha256": patch_sha}
-    elif adapter.adapter_id == "mm_allreduce":
-        raise ValueError("mm_allreduce 必须通过 --patch 提供真实非空候选补丁")
+    adapters = []
+    for raw_op in op_list:
+        req_phase = resolved_phase if resolved_phase in ("prefill", "decode") else "both"
+        resolution = resolve_adapter(
+            {"operator_id": raw_op, "phase": req_phase, "required_capabilities": ["extract", "replay"]}
+        )
+        if resolution.status != "resolved" or resolution.adapter_id is None:
+            raise ValueError(f"无法解析算子 {raw_op!r}: {','.join(resolution.reason_codes)}")
+        adapters.append(get_adapter(resolution.adapter_id))
 
-    variants = adapter.default_variants(context, patch_sha256=patch_sha)
+    if len({a.adapter_id for a in adapters}) != len(adapters):
+        raise ValueError("解析后的算子适配器存在重复项")
+
+    is_multi = len(adapters) > 1
+    if is_multi and any(a.adapter_id not in SUBGRAPH_ADAPTER_IDS for a in adapters):
+        raise ValueError("多算子联合 build 仅支持旧五类合成子图适配器")
+
+    is_synthetic = all(a.adapter_id in SUBGRAPH_ADAPTER_IDS for a in adapters)
+    candidate_sha: str | None = None
+    if candidate_path is not None:
+        cp = Path(candidate_path).resolve()
+        if not cp.is_file():
+            raise ValueError(f"候选文件不存在: {candidate_path}")
+        # Read-only SHA-256 digest only — NEVER import or execute candidate code during build.
+        candidate_sha = file_digest(cp)
+
+    primary = adapters[0]
+    if is_synthetic:
+        workloads: list[dict[str, Any]] = []
+        route_envelopes: dict[str, dict[str, Any]] = {}
+        missing_fields_report: list[dict[str, Any]] = []
+        combined_legacy_cases: list[dict[str, Any]] = []
+        combined_kernels: dict[str, Any] = {}
+        per_adapter_diag: dict[str, Any] = {}
+        for ad in adapters:
+            ext = ad.extract_workloads(
+                loaded,
+                context_id=context_id,
+                allow_derived_layout=allow_derived_layout,
+                step=step,
+            )
+            workloads.extend(ext.workloads)
+            for rk, env in ext.route_envelopes.items():
+                target_env = route_envelopes.setdefault(
+                    rk,
+                    {
+                        "envelope_closed": False,
+                        "reason": "replay_only_synthetic",
+                        "class_coverage": {},
+                        "required_cases": [],
+                    },
+                )
+                target_env["class_coverage"].update(env["class_coverage"])
+                target_env["required_cases"] = sorted(set(target_env["required_cases"]) | set(env["required_cases"]))
+            missing_fields_report.extend(ext.missing_fields_report)
+            per_adapter_diag[ad.adapter_id] = ext.diagnostics
+            for lp in ext.diagnostics.get("legacy_plans", []):
+                combined_legacy_cases.extend(lp["cases"])
+                combined_kernels.update(lp["kernels"])
+        source_kind = "synthetic"
+        diagnostics: dict[str, Any] = {
+            "replay_only": True,
+            "step": step,
+            "profiles": len(loaded),
+            "adapters": [a.adapter_id for a in adapters],
+            "cases": combined_legacy_cases,
+            "kernels": combined_kernels,
+            "per_adapter": per_adapter_diag,
+        }
+        if candidate_sha is not None:
+            diagnostics["candidate_sha256"] = candidate_sha
+        variants = primary.default_variants(context, candidate_sha256=candidate_sha)
+        candidate_patch_meta = None
+        patch_bytes = None
+        operator_id_field = primary.adapter_id if not is_multi else "subgraph_bundle"
+    else:
+        ext = primary.extract_workloads(
+            loaded,
+            context_id=context_id,
+            allow_derived_layout=allow_derived_layout,
+        )
+        workloads = ext.workloads
+        route_envelopes = ext.route_envelopes
+        missing_fields_report = ext.missing_fields_report
+        source_kind = ext.source_kind
+        diagnostics = ext.diagnostics
+        candidate_patch_meta = None
+        patch_bytes = None
+        patch_sha = None
+        if patch_path is not None:
+            pp = Path(patch_path).resolve()
+            if not pp.is_file():
+                raise ValueError(f"候选补丁文件不存在: {patch_path}")
+            patch_bytes = pp.read_bytes()
+            if not patch_bytes.strip():
+                raise ValueError(f"候选补丁文件为空: {patch_path}")
+            patch_sha = file_digest(pp)
+            candidate_patch_meta = {"file": "candidate.patch", "sha256": patch_sha}
+        elif primary.adapter_id == "mm_allreduce":
+            raise ValueError("mm_allreduce 必须通过 --patch 提供真实非空候选补丁")
+        variants = primary.default_variants(context, patch_sha256=patch_sha)
+        operator_id_field = primary.adapter_id
 
     root = out_root.resolve()
     if (root / "plan.json").exists():
@@ -299,17 +387,21 @@ def build_experiment(
         "stats_version": STATS_VERSION,
         "acceptance_passed": None,
         "fixture_only": False,
-        "source_kind": extraction.source_kind,
+        "source_kind": source_kind,
+        "replay_only": bool(is_synthetic),
         "context_id": context_id,
         "context": ctx_sig,
-        "operator_id": adapter.adapter_id,
-        "adapter_version": adapter.adapter_version,
-        "backend": adapter.backend,
+        "operator_id": operator_id_field,
+        "adapter_ids": [a.adapter_id for a in adapters],
+        "adapter_version": primary.adapter_version,
+        "backend": primary.backend,
         "devices": devices,
         "seed": int(seed),
         "use_graph": bool(use_graph),
         "allow_derived_layout": bool(allow_derived_layout),
         "candidate_patch": candidate_patch_meta,
+        "candidate_sha256": candidate_sha,
+        "step": int(step) if is_synthetic else None,
         "profiles": [
             {"name": p.name, "inputs_sha256": p.inputs_sha256, "sources": p.files}
             for p in loaded
@@ -323,35 +415,39 @@ def build_experiment(
             "min_abs_saved_us": float(min_abs_saved_us),
         },
         "variants": variants,
-        "route_envelopes": extraction.route_envelopes,
+        "route_envelopes": route_envelopes,
         "alerts": [],
         "code_digests": code_digests(),
     }
     save_json(root / "plan.json", plan)
-    save_jsonl(root / "workloads.jsonl", extraction.workloads)
+    save_jsonl(root / "workloads.jsonl", workloads)
     save_json(
         root / "build_report.json",
         {
             "scope": SCOPE,
             "schema_version": SCHEMA_VERSION,
-            "adapter_id": adapter.adapter_id,
-            "source_kind": extraction.source_kind,
+            "adapter_id": operator_id_field,
+            "adapter_ids": [a.adapter_id for a in adapters],
+            "source_kind": source_kind,
+            "replay_only": bool(is_synthetic),
             "dedup_report": dedup_report,
-            "missing_fields_report": extraction.missing_fields_report,
-            "diagnostics": extraction.diagnostics,
+            "missing_fields_report": missing_fields_report,
+            "diagnostics": diagnostics,
         },
     )
     return {
         "status": "built",
         "root": str(root),
-        "adapter_id": adapter.adapter_id,
+        "adapter_id": operator_id_field,
+        "adapter_ids": [a.adapter_id for a in adapters],
         "context_id": context_id,
-        "source_kind": extraction.source_kind,
+        "source_kind": source_kind,
+        "replay_only": bool(is_synthetic),
         "profiles_loaded": len(loaded),
         "duplicates_skipped": len(dedup_report),
-        "cases": len(extraction.workloads),
-        "missing_fields_cases": len(extraction.missing_fields_report),
-        "diagnostics": extraction.diagnostics,
+        "cases": len(workloads),
+        "missing_fields_cases": len(missing_fields_report),
+        "diagnostics": diagnostics,
     }
 
 

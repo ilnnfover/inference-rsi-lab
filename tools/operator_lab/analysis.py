@@ -86,6 +86,14 @@ def fit_experiment(root: Path) -> dict[str, Any]:
     root = root.resolve()
     plan = load_json(root / "plan.json")
     check_version_header(plan)
+    if plan.get("backend") == "tp2_synthetic" or plan.get("replay_only") is True:
+        return {
+            "status": "replay_only",
+            "root": str(root),
+            "operator_id": plan.get("operator_id"),
+            "reason": "synthetic_subgraph_replay_only",
+            "export_allowed": False,
+        }
     workloads = load_jsonl(root / "workloads.jsonl")
 
     disc_evals, _, disc_digest, disc_files, disc_manifests = _load_stage_data(plan, workloads, root, "discovery")

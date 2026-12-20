@@ -21,8 +21,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--out", type=Path, required=True)
 
     p_build = sub.add_parser("build", help="从已校验采集提取并冻结实验计划（只读，不占卡）")
-    p_build.add_argument("--op", required=True, help="算子适配器 ID，如 gdn_decode_preprocess / mm_allreduce")
+    p_build.add_argument("--op", nargs="+", required=True, help="算子适配器 ID（如 gdn_decode_preprocess / mm_allreduce / gdn rmsnorm）")
     p_build.add_argument("--profile", dest="profiles", action="append", type=Path, required=True)
+    p_build.add_argument("--step", type=int, default=1, help="从 1 起的对齐步序号（旧子图适配器使用）")
+    p_build.add_argument("--candidate", type=Path, help="可信本地 Python 文件（仅记录摘要，build 绝不导入或执行）")
     p_build.add_argument("--devices", default="0,1")
     p_build.add_argument("--out", type=Path, required=True)
     p_build.add_argument("--rounds", type=int, default=8)
@@ -67,8 +69,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "demo":
             result = service.create_demo(args.out)
         elif args.command == "build":
+            ops = args.op[0] if len(args.op) == 1 else args.op
             result = service.build_experiment(
-                op=args.op,
+                op=ops,
                 profiles=args.profiles,
                 out_root=args.out,
                 devices=args.devices,
@@ -80,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
                 allow_derived_layout=args.allow_derived_layout,
                 use_graph=not args.no_graph,
                 patch_path=args.patch,
+                step=args.step,
+                candidate_path=args.candidate,
             )
         elif args.command == "run":
             result = service.run_experiment(
