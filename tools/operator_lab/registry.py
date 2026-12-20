@@ -221,25 +221,34 @@ def resolve(request: dict[str, Any]) -> Resolution:
         if len(flag_owners) > 1:
             ids = ", ".join(sorted(s.adapter_id for s in flag_owners))
             raise ConfigConflictError(f"flag={flag!r} 命中多个适配器: [{ids}]")
-        for spec in ADAPTERS:
-            if _is_excluded(spec):
-                continue
-            flag_hit = bool(flag and flag in spec.flags)
-            method_hit = bool(method and method in tuple(m.casefold() for m in spec.methods))
-            target_hit = bool(target and target in spec.targets)
-            if flag:
-                if flag_hit:
-                    if target and not target_hit:
-                        raise ConfigConflictError(
-                            f"flag={flag!r} 指向 {spec.adapter_id} 但与 target={target!r} 冲突"
-                        )
-                    if method and method not in tuple(m.casefold() for m in spec.methods):
-                        raise ConfigConflictError(
-                            f"flag={flag!r} 指向 {spec.adapter_id} 但与 method={method!r} 冲突"
-                        )
-                    matches.append(spec)
-            elif method_hit:
-                if not target or target_hit:
+        if len(flag_owners) == 1:
+            spec = flag_owners[0]
+            if method and method in tuple(m.casefold() for m in spec.exclude_methods):
+                raise ConfigConflictError(
+                    f"flag={flag!r} 指向 {spec.adapter_id} 但与排除方法 method={method!r} 冲突"
+                )
+            if target and target not in spec.targets:
+                raise ConfigConflictError(
+                    f"flag={flag!r} 指向 {spec.adapter_id} 但与 target={target!r} 冲突"
+                )
+            if method and method not in tuple(m.casefold() for m in spec.methods):
+                other_owners = [
+                    s.adapter_id
+                    for s in ADAPTERS
+                    if s.adapter_id != spec.adapter_id and method in tuple(m.casefold() for m in s.methods)
+                ]
+                if other_owners:
+                    raise ConfigConflictError(
+                        f"flag={flag!r} 指向 {spec.adapter_id} 但 method={method!r} 属于 [{', '.join(sorted(other_owners))}]"
+                    )
+            matches.append(spec)
+        else:
+            for spec in ADAPTERS:
+                if _is_excluded(spec):
+                    continue
+                method_hit = bool(method and method in tuple(m.casefold() for m in spec.methods))
+                target_hit = bool(target and target in spec.targets)
+                if not flag and method_hit and (not target or target_hit):
                     matches.append(spec)
 
         if len(matches) > 1:

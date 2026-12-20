@@ -17,6 +17,13 @@ import lab
 import node
 from evidence import digest, evidence_files, matching_graphs, positive, save, validate_files
 from tools import operator_replay as replay, pipeline_matrix as matrix
+from tools.operator_lab import (
+    artifacts as op_artifacts,
+    compat as op_compat,
+    registry as op_registry,
+    service as op_service,
+)
+from tools.operator_lab.dispatch import audit as op_audit, selector as op_selector
 from tools import quick_graphs, quick_submissions as quick, quick_value, startup
 
 B1 = "00-0-B1"
@@ -176,38 +183,203 @@ def prepare_local(dest, entry, batch, sweep):
         return quick.ArmSet(dest, lab.ENGINE, work, patch)
 
 
+_MISSING_COVERAGE_MARKERS = (
+    "kernel_details.csv",
+    "采集窗口缺失",
+    "未对齐",
+    "缺少有效的采集图档位",
+    "采集未覆盖",
+    "形状、调用次数或逻辑步不匹配",
+    "缺少唯一的 MM-AllReduce",
+    "双卡 GDN 预处理窗口",
+    "双卡调度上下文不一致",
+)
+
+
+def _is_missing_coverage_error(exc):
+    # Only genuine missing trace coverage may be skipped. Tampering, identity
+    # conflicts, patch/baseline mismatches, and numerical failures must raise.
+    if isinstance(exc, op_registry.ConfigConflictError):
+        return False
+    msg = str(exc)
+    if any(bad in msg for bad in ("已变化", "符号链接", "冲突", "不符", "不一致", "数值", "补丁")):
+        return any(tok in msg for tok in ("kernel_details.csv", "双卡 GDN 预处理窗口", "形状、调用次数或逻辑步不匹配"))
+    return any(tok in msg for tok in _MISSING_COVERAGE_MARKERS)
+
+
+def _resolve_entry_adapter_id(entry):
+    info = entry.get("replay_adapter")
+    if isinstance(info, dict) and info.get("adapter_id"):
+        return info["adapter_id"]
+    if entry.get("flag") == replay.FLAG and entry.get("target") == "ops/linear.py":
+        return "mm_allreduce"
+    res = op_registry.resolve(
+        {
+            "target": entry.get("target"),
+            "method": entry.get("method"),
+            "flag": entry.get("flag"),
+            "required_capabilities": ["pipeline_replay"],
+        }
+    )
+    return res.adapter_id if res.status == "resolved" else None
+
+
 def run_replay(trial, entry, skip):
     if skip or not entry["replay_supported"]:
         return {"status": "skipped", "reason": "explicit" if skip else "unsupported"}
+    adapter_id = _resolve_entry_adapter_id(entry)
+    if not adapter_id:
+        return {"status": "skipped", "reason": "unsupported"}
     run = lab.RUNS / entry["run"]
     source = lab.read(run / "plan.json")
     env = source["environment"]
-    descriptor = dict(run=run.name, base_commit=env["commit"], host_commit=env["host_commit"],
-                      binding_sha256=hub.canonical_sha256(entry["binding"]),
-                      workload_sha256=hub.workload_sha256(source))
-    try:
-        trace = replay.extract(run, descriptor)
-    except ValueError as exc:
-        # Missing replay coverage does not disqualify an engine test.
-        return {"status": "skipped", "reason": str(exc)}
+    binding_sha = hub.canonical_sha256(entry["binding"])
+
+    if adapter_id == "mm_allreduce":
+        descriptor = dict(run=run.name, base_commit=env["commit"], host_commit=env["host_commit"],
+                          binding_sha256=binding_sha,
+                          workload_sha256=hub.workload_sha256(source))
+        try:
+            trace = replay.extract(run, descriptor)
+        except ValueError as exc:
+            if not _is_missing_coverage_error(exc):
+                raise
+            # Missing replay coverage does not disqualify an engine test.
+            return {"status": "skipped", "reason": str(exc)}
+        folder = trial.folder / "replay"
+        folder.mkdir()
+        plan = replay.replay_plan([trace], source["devices"], trial.plan["patch_sha256"])
+        save(folder / "replay.json", plan)
+        owner = dict(source["node"], run=run.name, scope="experiment", stage="pipeline-replay")
+        replay.measure(folder, trial, plan, owner)
+        result = replay_result(folder, plan["patch_sha256"])
+        save(folder / "summary.json", result)
+        return result
+
     folder = trial.folder / "replay"
-    folder.mkdir()
-    plan = replay.replay_plan([trace], source["devices"], trial.plan["patch_sha256"])
-    save(folder / "replay.json", plan)
-    owner = dict(source["node"], run=run.name, scope="experiment", stage="pipeline-replay")
-    replay.measure(folder, trial, plan, owner)
-    result = replay_result(folder, plan["patch_sha256"])
+    try:
+        op_service.build_experiment(
+            op=adapter_id,
+            profiles=[run],
+            out_root=folder,
+            devices=source["devices"],
+            allow_derived_layout=True,
+        )
+    except ValueError as exc:
+        if not _is_missing_coverage_error(exc):
+            raise
+        return {"status": "skipped", "reason": str(exc)}
+    plan_path = folder / "plan.json"
+    plan = op_artifacts.load_json(plan_path)
+    plan["pipeline_binding"] = {
+        "run": run.name,
+        "patch_sha256": trial.plan["patch_sha256"],
+        "binding_sha256": binding_sha,
+    }
+    op_artifacts.save_json(plan_path, plan)
+    op_service.run_experiment(folder, devices=source["devices"], stage="discovery", execute=True)
+    op_service.fit_experiment(folder)
+    result = replay_result(folder, trial.plan["patch_sha256"])
     save(folder / "summary.json", result)
     return result
 
 
-def replay_result(folder, patch_sha256):
-    plan = lab.read(folder / "replay.json")
-    if plan["patch_sha256"] != patch_sha256 or plan["scope"] != "operator_replay":
+def _replay_result_v1(folder, patch_sha256):
+    plan = op_artifacts.load_json(folder / "plan.json")
+    op_artifacts.check_version_header(plan, expected_scope="operator_lab", expected_version=1)
+    binding = plan.get("pipeline_binding") or {}
+    if binding.get("patch_sha256") != patch_sha256:
         raise ValueError("回放补丁不匹配")
-    stats = replay.summarize(plan, [lab.read(folder / f"rank-{r}.json") for r in (0, 1)])
-    return {"status": "measured", "card_minutes": lab.read(folder / "cost.json")["card_minutes"],
-            "shapes": plan["shapes"], "gain_by_rows": {str(k): v["paired_gain"] for k, v in stats.items()}}
+
+    workloads = op_artifacts.load_jsonl(folder / "workloads.jsonl")
+    wl_map = {w["case_id"]: w for w in workloads}
+    batches_dir = folder / "batches"
+    if not batches_dir.is_dir():
+        raise ValueError("新格式回放缺少 batches 目录")
+    card_minutes = 0.0
+    batch_manifests = {}
+    for bdir in sorted(p for p in batches_dir.iterdir() if p.is_dir()):
+        op_artifacts.verify_manifest(bdir)
+        cost = op_artifacts.load_json(bdir / "cost.json")
+        cm = cost.get("card_minutes")
+        if not isinstance(cm, (int, float)) or isinstance(cm, bool) or cm < 0:
+            raise ValueError(f"回放批次 cost.json 无效: {bdir.name}")
+        card_minutes += float(cm)
+        batch_manifests[bdir.name] = digest(bdir / "manifest.json")
+
+    cases_summary = {}
+    if (folder / "policy.json").is_file() and (folder / "manifest.json").is_file():
+        op_service.audit_experiment(folder)
+        policy = op_artifacts.load_json(folder / "policy.json")
+        policy_status = (
+            "proposed"
+            if any(r.get("status") == "proposed" for r in policy["routes"].values())
+            else "fallback"
+        )
+        manifest_sha = digest(folder / "manifest.json")
+        for cid, crec in sorted(policy["cases"].items()):
+            w = wl_map.get(cid, {})
+            rk = crec["route_key_id"]
+            hcase = (policy["routes"][rk].get("heldout_cases") or {}).get(cid)
+            metrics = (hcase or {}).get("metrics") or {}
+            cases_summary[cid] = {
+                "op_rows": w.get("op_rows"),
+                "route_key_id": rk,
+                "status": "proposed" if crec["selected_variant"] != "baseline" else "fallback",
+                "selected_variant": crec["selected_variant"],
+                "median_gain": metrics.get("median_gain"),
+                "delta": metrics.get("delta"),
+            }
+    else:
+        sel = op_artifacts.load_json(folder / "selection.json")
+        op_artifacts.check_version_header(sel, expected_scope="operator_lab", expected_version=1)
+        disc_evals, _, disc_digest, _ = op_audit._collect_stage_evals(plan, workloads, folder, "discovery")
+        expected_sel = op_selector.select_discovery(plan, workloads, disc_evals, discovery_digest=disc_digest)
+        if sel != expected_sel:
+            raise ValueError("selection.json 与原始发现集样本复算结果不一致")
+        policy_status = "awaiting_heldout"
+        manifest_sha = hub.canonical_sha256(batch_manifests)
+        for (cid, vid), ev in sorted(disc_evals.items()):
+            w = wl_map.get(cid, {})
+            m = ev.get("metrics") or {}
+            cases_summary[cid] = {
+                "op_rows": w.get("op_rows"),
+                "route_key_id": w.get("route_key_id"),
+                "variant_id": vid,
+                "status": ev["status"],
+                "median_gain": m.get("median_gain"),
+                "delta": m.get("delta"),
+            }
+
+    return {
+        "scope": "operator_lab",
+        "schema_version": 1,
+        "stats_version": int(plan.get("stats_version", 1)),
+        "status": "measured",
+        "adapter_id": plan["operator_id"],
+        "adapter_version": plan.get("adapter_version", "1.0"),
+        "policy_status": policy_status,
+        "card_minutes": card_minutes,
+        "manifest_sha256": manifest_sha,
+        "cases": cases_summary,
+    }
+
+
+def replay_result(folder, patch_sha256):
+    if (folder / "plan.json").is_file():
+        return _replay_result_v1(folder, patch_sha256)
+    if (folder / "replay.json").is_file():
+        plan = lab.read(folder / "replay.json")
+        if plan.get("patch_sha256") != patch_sha256:
+            raise ValueError("回放补丁不匹配")
+        stats = op_compat.recompute_legacy_mmar(plan, [lab.read(folder / f"rank-{r}.json") for r in (0, 1)])
+        return {
+            "status": "measured",
+            "card_minutes": lab.read(folder / "cost.json")["card_minutes"],
+            "shapes": plan["shapes"],
+            "gain_by_rows": {k: v["paired_gain"] for k, v in stats["results"].items()},
+        }
+    raise ValueError("缺少有效算子回放清单或不支持的回放版本")
 
 
 def validate_candidate(entry, trial):
@@ -675,7 +847,7 @@ def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
     }
 
 
-def main(argv):
+def build_parser():
     parser = argparse.ArgumentParser(prog="lab.py pipeline", description="研发候选分级验证")
     stages = parser.add_subparsers(dest="stage", required=True)
     for stage in ("plan", "screen"):
@@ -696,6 +868,22 @@ def main(argv):
         cmd.add_argument("--trial", help="指定批次，默认最近一次尝试")
         if stage == "verify":
             cmd.add_argument("--audit", action="store_true", help="抽检弱信号或有权衡的候选")
+    p_rep = stages.add_parser("replay", help="复用候选绑定生成或执行 Operator Lab 回放（默认预览）")
+    p_rep.add_argument("run")
+    p_rep.add_argument("--out", type=Path, required=True)
+    p_rep.add_argument("--devices")
+    p_rep.add_argument("--stage", choices=("discovery", "heldout"), default="discovery", dest="replay_stage")
+    p_rep.add_argument("--rounds", type=int, default=8)
+    p_rep.add_argument("--repeats", type=int, default=1)
+    p_rep.add_argument("--allow-derived-layout", action="store_true")
+    p_rep.add_argument("--execute", action="store_true", help="获取设备锁并实际执行双卡回放")
+    p_ana = stages.add_parser("analyze", help="转发 operator_lab fit 离线复算")
+    p_ana.add_argument("root", type=Path)
+    p_disp = stages.add_parser("dispatch", help="转发 operator_lab audit + render")
+    p_disp.add_argument("root", type=Path)
+    dmode = p_disp.add_mutually_exclusive_group(required=True)
+    dmode.add_argument("--test-only", action="store_true")
+    dmode.add_argument("--experiment", action="store_true")
     cmd = stages.add_parser("confirm", help="通过现有 verify-submission 独立复验已提交候选")
     cmd.add_argument("submission_id")
     cmd.add_argument("--devices")
@@ -708,6 +896,52 @@ def main(argv):
     lease.add_argument("--preview", action="store_true", help="检查当前复验阶段、可选预筛证据与启动预算")
     lease.add_argument("--claim", action="store_true", help="通过 Git 认领复验")
     lease.add_argument("--local-only", action="store_true", help="离线复验，手动同步")
+    return parser
+
+
+def _pipeline_replay_cmd(args):
+    run = lab.RUNS / node.sanitize_id(args.run, "run")
+    source = lab.read(run / "plan.json")
+    devices = args.devices or source["devices"]
+    with workspace(source.get("workspace"), preview=not args.execute):
+        checked = lab.checked_candidate(run)
+    diag = lab.read(run / "diagnosis.json")
+    change = lab.read(run / "change.json")
+    target = diag["target"].removeprefix("vllm_ascend/")
+    res = op_registry.resolve(
+        {
+            "target": target,
+            "method": diag["method"],
+            "flag": change.get("flag") or "",
+            "phase": source["phase"],
+            "required_capabilities": ["pipeline_replay"],
+        }
+    )
+    if res.status != "resolved" or not res.adapter_id:
+        raise ValueError(f"当前候选不支持 Operator Lab 回放: {','.join(res.reason_codes)}")
+    root = args.out.resolve()
+    if not (root / "plan.json").is_file():
+        op_service.build_experiment(
+            op=res.adapter_id,
+            profiles=[run],
+            out_root=root,
+            devices=devices,
+            rounds=args.rounds,
+            repeats=args.repeats,
+            allow_derived_layout=args.allow_derived_layout,
+        )
+        plan = op_artifacts.load_json(root / "plan.json")
+        plan["pipeline_binding"] = {
+            "run": run.name,
+            "patch_sha256": checked["binding"]["patch_sha256"],
+            "binding_sha256": hub.canonical_sha256(checked["binding"]),
+        }
+        op_artifacts.save_json(root / "plan.json", plan)
+    return op_service.run_experiment(root, devices=devices, stage=args.replay_stage, execute=args.execute)
+
+
+def main(argv):
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.stage == "confirm":
         if lab.NODE_CFG.get("local_parent") and args.claim:
@@ -719,6 +953,14 @@ def main(argv):
                                          run_name=args.run, audit=args.audit)
             return lab._print_json(plan)
         return lab._dispatch_hub(["verify-submission", *argv[1:]])
+    if args.stage == "replay":
+        return lab._print_json(_pipeline_replay_cmd(args))
+    if args.stage == "analyze":
+        return lab._print_json(op_service.fit_experiment(args.root))
+    if args.stage == "dispatch":
+        op_service.audit_experiment(args.root, require_experiment_eligible=args.experiment)
+        mode = "test-only" if args.test_only else "experiment"
+        return lab._print_json(op_service.render_policy(args.root, mode=mode))
     if args.stage in ("plan", "screen"):
         batch = plan_batch(args.runs, cases=args.cases, limit=args.limit, min_e2e_gain=args.min_e2e_gain,
                            fast_start=args.fast_start, skip_replay=args.skip_replay,

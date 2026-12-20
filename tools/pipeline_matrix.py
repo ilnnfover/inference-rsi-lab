@@ -2,7 +2,8 @@
 
 import hub
 import lab
-from tools import operator_replay as replay, profile_matrix
+from tools import profile_matrix
+from tools.operator_lab.registry import resolve as resolve_operator
 
 
 def shape(wl):
@@ -68,10 +69,21 @@ def select(run, plan, cases=None, limit=3):
             skipped[case] = "已由原实验覆盖"
             continue
         selected.append(dict(wl, case=case, reason=reason))
+    resolution = resolve_operator(
+        {
+            "target": target,
+            "method": diag["method"],
+            "flag": flag,
+            "phase": original["phase"],
+            "required_capabilities": ["pipeline_replay"],
+        }
+    )
     return {
         "run": run.name, "workspace": plan.get("workspace"), "devices": plan["devices"],
         "flag": flag, "target": target, "method": diag["method"], "workloads": selected,
-        "skipped": skipped, "replay_supported": flag == replay.FLAG and target == "ops/linear.py",
+        "skipped": skipped,
+        "replay_supported": resolution.status == "resolved",
+        "replay_adapter": resolution.as_dict(),
         "optional_development_order": lab.schedule(original["blocks"]), "handoff_starts": 0,
         "follow_up": ["M1", "M2"], "acceptance_passed": None,
     }

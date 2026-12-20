@@ -151,7 +151,21 @@ def remember(
                 meta = dict(common, trial=node.sanitize_id(trial.name))
                 replay = candidate.get("replay", {})
                 if case.get("selected_as") == "source" and replay.get("status") == "measured":
-                    meta["operator_replay_gain_by_rows"] = replay["gain_by_rows"]
+                    if "gain_by_rows" in replay:
+                        meta["operator_replay_gain_by_rows"] = replay["gain_by_rows"]
+                    if replay.get("scope") == "operator_lab":
+                        meta["operator_replay_summary"] = {
+                            "scope": replay["scope"],
+                            "schema_version": replay["schema_version"],
+                            "stats_version": replay.get("stats_version", 1),
+                            "adapter_id": replay["adapter_id"],
+                            "adapter_version": replay.get("adapter_version", "1.0"),
+                            "status": replay["status"],
+                            "policy_status": replay.get("policy_status", "unknown"),
+                            "manifest_sha256": replay.get("manifest_sha256"),
+                            "card_minutes": replay.get("card_minutes", 0.0),
+                            "cases": replay.get("cases", {}),
+                        }
                 _quick(base, meta, case, workload, proof, candidate["patch_sha256"], candidate["recommendation"])
         elif quick:
             folder, pair = quick
