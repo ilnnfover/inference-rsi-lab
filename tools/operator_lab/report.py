@@ -38,8 +38,8 @@ def render_dispatch_markdown(
         "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |",
     ]
     for rk, route in sorted(policy["routes"].items()):
-        logical = [str(wl_map[c].get("logical_tokens")) for c in route["required_cases"]]
-        op_rows = sorted({str(wl_map[c].get("op_rows")) for c in route["required_cases"]})
+        logical = [str((wl_map.get(c) or {}).get("logical_tokens", "missing")) for c in route["required_cases"]]
+        op_rows = sorted({str((wl_map.get(c) or {}).get("op_rows", "missing")) for c in route["required_cases"]})
         ref_vals, net_vals, deltas = [], [], []
         for cid in route["required_cases"]:
             cs = policy["cases"].get(cid) or {}

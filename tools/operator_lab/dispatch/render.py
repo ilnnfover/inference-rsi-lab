@@ -9,10 +9,10 @@ from evidence import digest
 
 from ..artifacts import load_json, save_json
 from ..contracts import BASELINE_VARIANT_ID, SCHEMA_VERSION, SCOPE
-from .audit import audit_experiment, load_policy_table_module
 
 
-def _build_table_source(policy: dict[str, Any], *, test_only: bool) -> str:
+def build_table_source(policy: dict[str, Any], *, test_only: bool) -> str:
+    """Pure deterministic Python source generator shared by render and read-only audit."""
     known = set(policy["variants"])
     whitelist: dict[str, str] = {}
     for rk in sorted(policy["routes"]):
@@ -28,7 +28,7 @@ def _build_table_source(policy: dict[str, Any], *, test_only: bool) -> str:
         f'CONTEXT_ID = {policy["context_id"]!r}',
         f"TEST_ONLY = {bool(test_only)!r}",
         f'BASELINE_VARIANT_ID = {BASELINE_VARIANT_ID!r}',
-        f"WHITELIST = {{",
+        "WHITELIST = {",
     ]
     for rk in sorted(whitelist):
         lines.append(f"    {rk!r}: {whitelist[rk]!r},")
@@ -53,10 +53,11 @@ def render_policy(root: Path, *, mode: str) -> dict[str, Any]:
     test_only = mode == "test-only"
     root = root.resolve()
 
-    # Audit before rendering; reject invalid/tampered/ineligible artifacts.
+    from .audit import audit_experiment
+
     audit_experiment(root, require_experiment_eligible=not test_only)
     policy = load_json(root / "policy.json")
-    source = _build_table_source(policy, test_only=test_only)
+    source = build_table_source(policy, test_only=test_only)
 
     exports = root / "exports"
     exports.mkdir(parents=True, exist_ok=True)
@@ -65,14 +66,9 @@ def render_policy(root: Path, *, mode: str) -> dict[str, Any]:
     tmp.write_text(source, encoding="utf-8", newline="\n")
     tmp.replace(table_path)
 
-    # Verify rendered module matches policy key by key before writing binding.
-    mod = load_policy_table_module(table_path)
-    for rk, route in sorted(policy["routes"].items()):
-        got = mod.select_variant(rk)
-        if got != route["selected_variant"]:
-            raise ValueError(f"渲染自检失败: {rk} got={got!r} expected={route['selected_variant']!r}")
-    if mod.select_variant("__unknown_route_key__") != BASELINE_VARIANT_ID:
-        raise ValueError("渲染自检失败: 未知键未回退 baseline")
+    # Confirm emitted bytes match deterministic generator before writing binding.
+    if table_path.read_text(encoding="utf-8") != source:
+        raise ValueError("渲染自检失败: 策略表内容不一致")
 
     binding = {
         "scope": SCOPE,

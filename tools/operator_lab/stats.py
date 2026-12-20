@@ -68,11 +68,23 @@ def _per_call_us(row: dict[str, Any]) -> float | None:
     return float(elapsed) / int(row["repeats"])
 
 
+def _check_source_sha(rows: list[dict[str, Any]], expected_sources: set[str] | None) -> list[str]:
+    srcs = [str(r.get("source_sha256") or "").strip() for r in rows]
+    if any(not s for s in srcs):
+        return ["missing_source_sha256"]
+    if len(set(srcs)) != 1:
+        return ["source_sha256_mismatch"]
+    if expected_sources is not None and srcs[0] not in expected_sources:
+        return ["source_not_in_plan"]
+    return []
+
+
 def _extract_aa_noise(
     aa_records: list[dict[str, Any]],
     *,
     min_rounds: int,
     min_noise_floor: float,
+    expected_sources: set[str] | None = None,
 ) -> tuple[float | None, list[str], list[float]]:
     if not aa_records:
         return None, ["missing_aa"], []
@@ -91,13 +103,18 @@ def _extract_aa_noise(
         if len(arms_0) != 2 or len(arms_1) != 2 or set(arms_0.keys()) != set(arms_1.keys()):
             return None, ["aa_incomplete_arms"], []
         a_name, b_name = sorted(arms_0.keys())
+        all_four = [arms_0[a_name], arms_1[a_name], arms_0[b_name], arms_1[b_name]]
+        if any(r.get("numerical_status") != "ok" for r in all_four):
+            return None, ["aa_unverified_numerical_status"], []
+        src_errs = _check_source_sha(all_four, expected_sources)
+        if src_errs:
+            return None, ["aa_" + e for e in src_errs], []
         if (
-            arms_0[a_name]["order"] != arms_1[a_name]["order"]
-            or arms_0[a_name]["seed"] != arms_1[a_name]["seed"]
-            or arms_0[a_name]["repeats"] != arms_1[a_name]["repeats"]
-            or arms_0[b_name]["repeats"] != arms_1[b_name]["repeats"]
+            len({r["order"] for r in all_four}) != 1
+            or len({r["seed"] for r in all_four}) != 1
+            or len({int(r["repeats"]) for r in all_four}) != 1
         ):
-            return None, ["aa_rank_mismatch"], []
+            return None, ["aa_pair_alignment_mismatch"], []
         orders[arms_0[a_name]["order"]] += 1
         vals = []
         for nm in (a_name, b_name):
@@ -113,6 +130,59 @@ def _extract_aa_noise(
     return delta, [], g_aa
 
 
+def evaluate_fallback_samples(
+    rows: list[dict[str, Any]],
+    *,
+    min_rounds: int = 8,
+    expected_sources: set[str] | None = None,
+) -> dict[str, float] | None:
+    """Validate paired baseline/fallback samples strictly before counting aggregate gain.
+
+    Returns median ref/fallback slow-rank latencies ONLY when full pairing, AB/BA
+    balance, numerical status, source consistency, and min_rounds all pass.
+    """
+    if not rows:
+        return None
+    grouped, errs = _group_pairs(rows)
+    if errs or len(grouped) < min_rounds:
+        return None
+    ref_vals: list[float] = []
+    fb_vals: list[float] = []
+    orders = {"AB": 0, "BA": 0}
+    for pid in sorted(grouped):
+        ranks = grouped[pid]
+        if set(ranks.keys()) != {0, 1}:
+            return None
+        a0, a1 = ranks[0], ranks[1]
+        if "baseline" not in a0 or "baseline" not in a1 or "fallback" not in a0 or "fallback" not in a1:
+            return None
+        r0, r1, f0, f1 = a0["baseline"], a1["baseline"], a0["fallback"], a1["fallback"]
+        all_four = [r0, r1, f0, f1]
+        if any(r.get("numerical_status") != "ok" for r in all_four):
+            return None
+        if _check_source_sha(all_four, expected_sources):
+            return None
+        if (
+            len({r["order"] for r in all_four}) != 1
+            or len({r["seed"] for r in all_four}) != 1
+            or len({int(r["repeats"]) for r in all_four}) != 1
+        ):
+            return None
+        orders[r0["order"]] += 1
+        t_r0, t_r1, t_f0, t_f1 = _per_call_us(r0), _per_call_us(r1), _per_call_us(f0), _per_call_us(f1)
+        if None in (t_r0, t_r1, t_f0, t_f1):
+            return None
+        assert t_r0 is not None and t_r1 is not None and t_f0 is not None and t_f1 is not None
+        ref_vals.append(max(t_r0, t_r1))
+        fb_vals.append(max(t_f0, t_f1))
+    if orders["AB"] == 0 or orders["BA"] == 0 or orders["AB"] != orders["BA"]:
+        return None
+    return {
+        "median_ref_us": float(statistics.median(ref_vals)),
+        "median_fallback_us": float(statistics.median(fb_vals)),
+    }
+
+
 def evaluate_case_variant(
     samples: list[dict[str, Any]],
     aa_samples: list[dict[str, Any]],
@@ -122,6 +192,7 @@ def evaluate_case_variant(
     min_noise_floor: float = 0.01,
     min_abs_saved_us: float = 0.0,
     eps: float = EPS,
+    expected_sources: set[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one (case_id, variant_id) pair set under Section 4.2 rules."""
     evidence_refs = sorted({f"{r['batch_id']}:rank-{r['rank']}:pair-{r['pair_id']}:{r['arm']}" for r in samples})
@@ -134,6 +205,7 @@ def evaluate_case_variant(
             "metrics": None,
         }
 
+    # Explicit numerical/state failures always take highest priority (global block).
     for row in samples:
         if row.get("numerical_status") == "failed":
             return {
@@ -144,7 +216,23 @@ def evaluate_case_variant(
                 "metrics": None,
             }
 
-    delta, aa_errs, _ = _extract_aa_noise(aa_samples, min_rounds=min_rounds, min_noise_floor=min_noise_floor)
+    # Any non-"ok" numerical status (skipped/unknown) cannot pass as valid evidence.
+    for row in samples:
+        if row.get("numerical_status") != "ok":
+            return {
+                "variant_id": variant_id,
+                "status": "invalid",
+                "reason_codes": [f"unverified_numerical_status:{row.get('numerical_status')}"],
+                "evidence_refs": evidence_refs,
+                "metrics": None,
+            }
+
+    delta, aa_errs, _ = _extract_aa_noise(
+        aa_samples,
+        min_rounds=min_rounds,
+        min_noise_floor=min_noise_floor,
+        expected_sources=expected_sources,
+    )
     if delta is None:
         return {
             "variant_id": variant_id,
@@ -203,15 +291,32 @@ def evaluate_case_variant(
             }
         r0, r1 = a0[ref_arm_name], a1[ref_arm_name]
         v0, v1 = a0[var_arm_name], a1[var_arm_name]
+        all_four = [r0, r1, v0, v1]
+
+        # Candidate must actually hit on BOTH ranks to count as a valid candidate win.
+        if v0.get("hit") is not True or v1.get("hit") is not True:
+            return {
+                "variant_id": variant_id,
+                "status": "inconclusive",
+                "reason_codes": [f"candidate_not_hit:pair={pid}"],
+                "evidence_refs": evidence_refs,
+                "metrics": None,
+            }
+
+        src_errs = _check_source_sha(all_four, expected_sources)
+        if src_errs:
+            return {
+                "variant_id": variant_id,
+                "status": "invalid",
+                "reason_codes": [f"{e}:pair={pid}" for e in src_errs],
+                "evidence_refs": evidence_refs,
+                "metrics": None,
+            }
+
         if (
-            r0["order"] != r1["order"]
-            or v0["order"] != v1["order"]
-            or r0["order"] != v0["order"]
-            or r0["seed"] != r1["seed"]
-            or v0["seed"] != v1["seed"]
-            or r0["repeats"] != v0["repeats"]
-            or r1["repeats"] != v1["repeats"]
-            or r0["repeats"] != r1["repeats"]
+            len({r["order"] for r in all_four}) != 1
+            or len({r["seed"] for r in all_four}) != 1
+            or len({int(r["repeats"]) for r in all_four}) != 1
         ):
             return {
                 "variant_id": variant_id,
@@ -220,6 +325,7 @@ def evaluate_case_variant(
                 "evidence_refs": evidence_refs,
                 "metrics": None,
             }
+
         repeats_seen.add(int(r0["repeats"]))
         t_r0, t_r1 = _per_call_us(r0), _per_call_us(r1)
         t_v0, t_v1 = _per_call_us(v0), _per_call_us(v1)

@@ -151,8 +151,9 @@ def create_demo(out_root: Path) -> dict[str, Any]:
             graph_key=f"demo-graph-{graph_bucket}",
             static_features={"bucket": graph_bucket, "dtype": "bfloat16"},
         )
-        env = route_envelopes.setdefault(rk_id, {"envelope_closed": True, "class_coverage": {}})
+        env = route_envelopes.setdefault(rk_id, {"envelope_closed": True, "class_coverage": {}, "required_cases": []})
         env["class_coverage"][f"logical_{logical}"] = "tested"
+        env["required_cases"].append(case_id)
         workloads.append(
             {
                 "case_id": case_id,

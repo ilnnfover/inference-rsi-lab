@@ -1,4 +1,4 @@
-"""Offline auditor verifying manifests, raw sample recomputation, and exported tables."""
+"""Offline read-only auditor verifying manifests, provenance, recomputation, and exported tables."""
 
 from __future__ import annotations
 
@@ -7,23 +7,90 @@ from pathlib import Path
 from typing import Any
 
 from evidence import digest
+from hub_records import canonical_sha256
 
 from ..artifacts import check_version_header, load_json, load_jsonl, policy_sha256, verify_manifest
 from ..contracts import BASELINE_VARIANT_ID, require_finite_payload
-from ..stats import evaluate_case_variant, load_and_validate_batch_samples
+from ..stats import evaluate_case_variant, evaluate_fallback_samples, load_and_validate_batch_samples
+from .render import build_table_source
 from .selector import select_discovery, verify_heldout
+
+
+def verify_experiment_provenance(
+    plan: dict[str, Any],
+    workloads: list[dict[str, Any]],
+    batch_manifests: list[dict[str, Any]],
+    *,
+    require_experiment_eligible: bool = False,
+) -> list[str]:
+    """Cross-validate provenance across plan, workloads, and batch manifests."""
+    errors: list[str] = []
+    plan_fixture = bool(plan.get("fixture_only", False))
+    plan_source = plan.get("source_kind", "unknown")
+
+    for wl in workloads:
+        w_src = wl.get("source_kind", "unknown")
+        if plan_source == "observed" and w_src != "observed":
+            errors.append(f"workload_source_mismatch:{wl.get('case_id')}:{w_src}")
+        if not plan_fixture and w_src == "synthetic":
+            errors.append(f"synthetic_workload_in_non_fixture:{wl.get('case_id')}")
+
+    for bm in batch_manifests:
+        meta = bm.get("batch") or {}
+        if not plan_fixture and meta.get("fixture_only") is True:
+            errors.append(f"fixture_batch_in_non_fixture:{meta.get('batch_id', 'unknown')}")
+
+    if require_experiment_eligible:
+        if plan_fixture:
+            errors.append("fixture_only_plan")
+        if plan_source != "observed":
+            errors.append(f"plan_source_not_observed:{plan_source}")
+        profiles = plan.get("profiles") or []
+        if not isinstance(profiles, list) or not profiles:
+            errors.append("missing_observed_profiles")
+        else:
+            for p in profiles:
+                if not isinstance(p, dict) or not p.get("inputs_sha256"):
+                    errors.append("invalid_profile_provenance")
+        for wl in workloads:
+            if wl.get("source_kind") != "observed":
+                errors.append(f"workload_not_observed:{wl.get('case_id')}")
+        for bm in batch_manifests:
+            meta = bm.get("batch") or {}
+            if meta.get("fixture_only") is not False:
+                errors.append(f"batch_not_verified_non_fixture:{meta.get('batch_id', 'unknown')}")
+    return sorted(set(errors))
+
+
+def _expected_sources_map(workloads: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str, set[str] | None]:
+    profile_shas = {
+        str(p["inputs_sha256"]) for p in (plan.get("profiles") or []) if isinstance(p, dict) and p.get("inputs_sha256")
+    }
+    out: dict[str, set[str] | None] = {}
+    for w in workloads:
+        occ = w.get("occurrences") or []
+        if occ:
+            shas = {str(o["inputs_sha256"]) for o in occ if o.get("inputs_sha256")}
+            out[w["case_id"]] = shas or (profile_shas or None)
+        elif profile_shas:
+            out[w["case_id"]] = profile_shas
+        else:
+            out[w["case_id"]] = None
+    return out
 
 
 def _collect_stage_evals(
     plan: dict[str, Any],
+    workloads: list[dict[str, Any]],
     root: Path,
     stage: str,
-) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]], str]:
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]], str, list[dict[str, Any]]]:
     batches_dir = root / "batches"
     if not batches_dir.is_dir():
-        return {}, {}, ""
+        return {}, {}, "", []
     matched_samples: list[dict[str, Any]] = []
     batch_digests: dict[str, str] = {}
+    batch_manifests: list[dict[str, Any]] = []
     for bdir in sorted(p for p in batches_dir.iterdir() if p.is_dir()):
         manifest, samples = load_and_validate_batch_samples(bdir)
         meta = manifest.get("batch") or {}
@@ -33,8 +100,9 @@ def _collect_stage_evals(
                 continue
             matched_samples.extend(stage_samples)
             batch_digests[bdir.name] = digest(bdir / "manifest.json")
+            batch_manifests.append(manifest)
     if not matched_samples:
-        return {}, {}, ""
+        return {}, {}, "", []
 
     aa_by_case: dict[str, list[dict[str, Any]]] = {}
     var_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -53,6 +121,7 @@ def _collect_stage_evals(
     min_rounds = int(thresholds.get("min_rounds", 8))
     min_noise_floor = float(thresholds.get("min_noise_floor", 0.01))
     min_abs_saved_us = float(thresholds.get("min_abs_saved_us", 0.0))
+    exp_sources = _expected_sources_map(workloads, plan)
 
     evals: dict[tuple[str, str], dict[str, Any]] = {}
     for (cid, vid), rows in sorted(var_by_key.items()):
@@ -63,39 +132,20 @@ def _collect_stage_evals(
             min_rounds=min_rounds,
             min_noise_floor=min_noise_floor,
             min_abs_saved_us=min_abs_saved_us,
+            expected_sources=exp_sources.get(cid),
         )
 
     fallback_summary: dict[str, dict[str, Any]] = {}
     for cid, rows in sorted(fb_by_case.items()):
-        by_pair: dict[int, dict[int, dict[str, float]]] = {}
-        for r in rows:
-            if r.get("elapsed_us") is None:
-                continue
-            by_pair.setdefault(int(r["pair_id"]), {}).setdefault(int(r["rank"]), {})[str(r["arm"])] = (
-                float(r["elapsed_us"]) / int(r["repeats"])
-            )
-        ref_vals, fb_vals = [], []
-        for pid in sorted(by_pair):
-            ranks = by_pair[pid]
-            if set(ranks.keys()) == {0, 1}:
-                r0, r1 = ranks[0], ranks[1]
-                if "baseline" in r0 and "baseline" in r1 and "fallback" in r0 and "fallback" in r1:
-                    ref_vals.append(max(r0["baseline"], r1["baseline"]))
-                    fb_vals.append(max(r0["fallback"], r1["fallback"]))
-        if ref_vals and fb_vals:
-            import statistics
+        fb = evaluate_fallback_samples(rows, min_rounds=min_rounds, expected_sources=exp_sources.get(cid))
+        if fb is not None:
+            fallback_summary[cid] = fb
 
-            fallback_summary[cid] = {
-                "median_ref_us": float(statistics.median(ref_vals)),
-                "median_fallback_us": float(statistics.median(fb_vals)),
-            }
-
-    from hub_records import canonical_sha256
-
-    return evals, fallback_summary, canonical_sha256(batch_digests)
+    return evals, fallback_summary, canonical_sha256(batch_digests), batch_manifests
 
 
 def load_policy_table_module(path: Path) -> Any:
+    """Test helper ONLY. Never called by audit_experiment."""
     spec = importlib.util.spec_from_file_location("operator_lab_exported_policy", path)
     if spec is None or spec.loader is None:
         raise ValueError(f"无法加载策略表模块: {path}")
@@ -105,22 +155,20 @@ def load_policy_table_module(path: Path) -> Any:
 
 
 def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -> dict[str, Any]:
-    """Verify full chain integrity from raw samples through policy and exported table."""
+    """Read-only full-chain audit without executing any Python file from the target dir."""
     root = root.resolve()
     root_manifest = verify_manifest(root)
     plan = load_json(root / "plan.json")
     check_version_header(plan)
     workloads = load_jsonl(root / "workloads.jsonl")
 
-    # Verify selection.json matches recomputed discovery.
     selection = load_json(root / "selection.json")
     check_version_header(selection)
-    disc_evals, _, disc_digest = _collect_stage_evals(plan, root, "discovery")
+    disc_evals, _, disc_digest, disc_manifests = _collect_stage_evals(plan, workloads, root, "discovery")
     expected_sel = select_discovery(plan, workloads, disc_evals, discovery_digest=disc_digest)
     if require_finite_payload(selection) != require_finite_payload(expected_sel):
         raise ValueError("selection.json 与原始发现集样本复算结果不一致")
 
-    # Verify policy.json and policy.sha256 match recomputed held-out verification.
     policy = load_json(root / "policy.json")
     check_version_header(policy)
     saved_sha = (root / "policy.sha256").read_text(encoding="utf-8").strip()
@@ -128,9 +176,20 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
     if saved_sha != computed_sha or policy.get("policy_sha256") != computed_sha:
         raise ValueError("policy.sha256 与规范化 policy.json 摘要不一致")
 
-    held_evals, fb_map, held_digest = _collect_stage_evals(plan, root, "heldout")
+    held_evals, fb_map, held_digest, held_manifests = _collect_stage_evals(plan, workloads, root, "heldout")
     if not held_digest:
         raise ValueError("缺少 heldout 留出复核批次")
+
+    all_manifests = disc_manifests + held_manifests
+    prov_errors = verify_experiment_provenance(
+        plan, workloads, all_manifests, require_experiment_eligible=require_experiment_eligible
+    )
+    prov_conflict = bool(
+        verify_experiment_provenance(plan, workloads, all_manifests, require_experiment_eligible=False)
+    )
+    if require_experiment_eligible and prov_errors:
+        raise ValueError(f"实验导出资格校验失败: {', '.join(prov_errors)}")
+
     expected_policy, _ = verify_heldout(
         plan,
         workloads,
@@ -138,50 +197,48 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
         held_evals,
         heldout_digest=held_digest,
         planned_fallback_evals=fb_map,
+        provenance_conflict=prov_conflict,
     )
     expected_policy["policy_sha256"] = policy_sha256(expected_policy)
     if require_finite_payload(policy) != require_finite_payload(expected_policy):
         raise ValueError("policy.json 与原始发现/留出样本复算结果不一致")
 
-    # Validate route keys and known variants.
     known_variants = set(policy["variants"])
     for rk, route in policy["routes"].items():
         if route["selected_variant"] not in known_variants:
             raise ValueError(f"策略键 {rk} 引用了未知实现 {route['selected_variant']!r}")
 
-    if require_experiment_eligible:
-        if policy.get("fixture_only") is True:
-            raise ValueError("fixture_only 测试夹具不能导出为实验策略")
-        if policy.get("source_kind") != "observed":
-            raise ValueError("仅允许基于真实 observed 来源导出实验策略")
-        if policy.get("global_blocked"):
-            raise ValueError("存在未解决的数值或状态错误，禁止导出实验策略")
+    if require_experiment_eligible and policy.get("global_blocked"):
+        raise ValueError("存在未解决的数值或状态错误，禁止导出实验策略")
 
-    # If exported table exists, verify binding & key-by-key equivalence.
+    # Read-only verification of exports/policy_table.py by deterministic regeneration (NEVER exec_module!).
     export_checked = False
     binding_path = root / "exports" / "binding.json"
     table_path = root / "exports" / "policy_table.py"
     if binding_path.is_file() or table_path.is_file():
         if not (binding_path.is_file() and table_path.is_file()):
             raise ValueError("exports/ 产物不完整")
+        if table_path.is_symlink() or binding_path.is_symlink():
+            raise ValueError("exports/ 不接受符号链接")
         binding = load_json(binding_path)
+        mode = binding.get("mode")
+        if mode not in ("test-only", "experiment"):
+            raise ValueError(f"exports/binding.json 包含非法 mode: {mode!r}")
+        test_only = bool(mode == "test-only")
+        if binding.get("test_only") is not test_only:
+            raise ValueError("exports/binding.json 的 mode 与 test_only 矛盾")
         if binding.get("policy_sha256") != computed_sha:
             raise ValueError("exports/binding.json 的 policy_sha256 不匹配")
         if binding.get("root_manifest_sha256") != digest(root / "manifest.json"):
             raise ValueError("exports/binding.json 的 root_manifest_sha256 不匹配")
         if binding.get("policy_table_sha256") != digest(table_path):
             raise ValueError("exports/policy_table.py 已被篡改")
-        mod = load_policy_table_module(table_path)
-        if getattr(mod, "POLICY_SHA256", None) != computed_sha:
-            raise ValueError("导出模块的 POLICY_SHA256 与 policy.json 不一致")
-        if require_experiment_eligible and getattr(mod, "TEST_ONLY", True):
+        if require_experiment_eligible and test_only:
             raise ValueError("TEST_ONLY 策略模块不能被实际引擎实验加载")
-        for rk, route in policy["routes"].items():
-            got = mod.select_variant(rk)
-            if got != route["selected_variant"]:
-                raise ValueError(f"导出策略表在键 {rk} 不一致: got={got!r}, expected={route['selected_variant']!r}")
-        if mod.select_variant("__unknown_route_key__") != BASELINE_VARIANT_ID:
-            raise ValueError("导出策略表对未知键未回退 baseline")
+        expected_source = build_table_source(expected_policy, test_only=test_only)
+        actual_source = table_path.read_text(encoding="utf-8")
+        if actual_source != expected_source:
+            raise ValueError("exports/policy_table.py 与确定性重渲染内容不一致")
         export_checked = True
 
     return {
@@ -191,4 +248,5 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
         "route_count": len(policy["routes"]),
         "verified_files": len(root_manifest["files"]),
         "export_checked": export_checked,
+        "provenance_conflict": prov_conflict,
     }

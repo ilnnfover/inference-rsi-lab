@@ -216,5 +216,135 @@ class DemoAndDispatchTests(unittest.TestCase):
             self.assertIn("demo-2", agg["missing_production_cases"])
 
 
+
+    def test_pr124_p1_hit_numerical_seed_source_enforced(self):
+        from tools.operator_lab import stats as op_stats
+
+        def _mk(hit=True, nstat="ok", cand_seed_offset=0, rank1_src="src-1"):
+            aa, cand = [], []
+            for pid in range(8):
+                order = "AB" if pid % 2 == 0 else "BA"
+                for rk in (0, 1):
+                    src = "src-1" if rk == 0 else rank1_src
+                    for arm, val in (("a0", 100.0), ("a1", 100.0)):
+                        aa.append({"batch_id": "b", "stage": "discovery", "case_id": "c1", "variant_id": "__aa__",
+                                   "rank": rk, "pair_id": pid, "arm": arm, "order": order, "seed": pid,
+                                   "repeats": 1, "elapsed_us": val, "hit": False, "numerical_status": "ok", "source_sha256": src})
+                    cand.append({"batch_id": "b", "stage": "discovery", "case_id": "c1", "variant_id": "v1",
+                                 "rank": rk, "pair_id": pid, "arm": "baseline", "order": order, "seed": pid,
+                                 "repeats": 1, "elapsed_us": 100.0, "hit": False, "numerical_status": "ok", "source_sha256": src})
+                    cand.append({"batch_id": "b", "stage": "discovery", "case_id": "c1", "variant_id": "v1",
+                                 "rank": rk, "pair_id": pid, "arm": "candidate", "order": order, "seed": pid + cand_seed_offset,
+                                 "repeats": 1, "elapsed_us": 90.0, "hit": hit, "numerical_status": nstat, "source_sha256": src})
+            return cand, aa
+
+        c, a = _mk(hit=False)
+        self.assertEqual(op_stats.evaluate_case_variant(c, a, variant_id="v1")["status"], "inconclusive")
+        c, a = _mk(nstat="skipped")
+        self.assertEqual(op_stats.evaluate_case_variant(c, a, variant_id="v1")["status"], "invalid")
+        c, a = _mk(cand_seed_offset=99)
+        self.assertEqual(op_stats.evaluate_case_variant(c, a, variant_id="v1")["status"], "invalid")
+        c, a = _mk(rank1_src="src-other")
+        self.assertEqual(op_stats.evaluate_case_variant(c, a, variant_id="v1")["status"], "invalid")
+
+    def test_pr124_p1_plan_provenance_tamper_blocks_experiment_render(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "prov"
+            service.create_demo(root)
+            plan = artifacts.load_json(root / "plan.json")
+            plan["fixture_only"] = False
+            plan["source_kind"] = "observed"
+            artifacts.save_json(root / "plan.json", plan)
+            service.fit_experiment(root)
+            policy = artifacts.load_json(root / "policy.json")
+            self.assertTrue(policy["provenance_conflict"])
+            with self.assertRaises(ValueError):
+                service.render_policy(root, mode="experiment")
+
+    def test_pr124_p1_heldout_numerical_failure_triggers_global_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "hnum"
+            info = service.create_demo(root)
+            v1_id = info["variants"]["v1"]
+            hdir = root / "batches" / "batch-heldout"
+            p0 = hdir / "samples" / "rank-0.jsonl"
+            rows = artifacts.load_jsonl(p0)
+            for r in rows:
+                if r["case_id"] == "demo-1" and r["variant_id"] == v1_id and r["pair_id"] == 0 and r["arm"] == "candidate":
+                    r["numerical_status"] = "failed"
+                    break
+            artifacts.save_jsonl(p0, rows)
+            _rewrite_batch_manifest(hdir)
+            service.fit_experiment(root)
+            policy = artifacts.load_json(root / "policy.json")
+            self.assertTrue(policy["global_blocked"])
+            self.assertEqual(policy["aggregate"]["hit_count"], 0)
+            self.assertEqual(service.audit_experiment(root)["status"], "ok")
+
+    def test_pr124_p1_audit_never_executes_policy_table_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "noexec"
+            service.create_demo(root)
+            service.fit_experiment(root)
+            service.render_policy(root, mode="test-only")
+            sentinel = root / "pwned.txt"
+            tp = root / "exports" / "policy_table.py"
+            tp.write_text(f"open({str(sentinel)!r}, 'w').write('bad')\n" + tp.read_text(encoding="utf-8"), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                service.audit_experiment(root)
+            self.assertFalse(sentinel.exists())
+
+    def test_pr124_p2_missing_workload_row_blocks_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "dropwl"
+            service.create_demo(root)
+            wls = [w for w in artifacts.load_jsonl(root / "workloads.jsonl") if w["case_id"] != "demo-4"]
+            artifacts.save_jsonl(root / "workloads.jsonl", wls)
+            service.fit_experiment(root)
+            policy = artifacts.load_json(root / "policy.json")
+            self.assertEqual(policy["cases"]["demo-3"]["selected_variant"], "baseline")
+            self.assertEqual(policy["cases"]["demo-4"]["selected_variant"], "baseline")
+            probes = artifacts.load_json(root / "next_probes.json")["probes"]
+            self.assertTrue(any(p["case_id"] == "demo-4" and p["reason"] == "missing_workload" for p in probes))
+
+    def test_pr124_p2_single_fallback_pair_invalidates_overall_gain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "fb1"
+            service.create_demo(root)
+            hdir = root / "batches" / "batch-heldout"
+            for rank in (0, 1):
+                p = hdir / "samples" / f"rank-{rank}.jsonl"
+                kept = []
+                for r in artifacts.load_jsonl(p):
+                    if r["case_id"] == "demo-2" and r["variant_id"] == "baseline":
+                        if r["pair_id"] != 0:
+                            continue
+                        if r["arm"] == "fallback":
+                            r["elapsed_us"] = 10.0
+                    kept.append(r)
+                artifacts.save_jsonl(p, kept)
+            _rewrite_batch_manifest(hdir)
+            service.fit_experiment(root)
+            agg = artifacts.load_json(root / "policy.json")["aggregate"]
+            self.assertIsNone(agg["weighted_local_gain"])
+            self.assertIn("demo-2", agg["missing_production_cases"])
+
+    def test_pr124_p2_merge_all_five_missing_fields_in_probes(self):
+        from tools.operator_lab.dispatch.selector import _build_next_probes
+
+        wls = [{"case_id": "c1", "route_key_id": "rk1", "weight": 1.0, "estimated_ref_us": 10.0}]
+        fields = ["a_stride", "b_stride", "packed_stride", "runtime_mode", "graph_key"]
+        routes = {
+            "rk1": {
+                "required_cases": ["c1"],
+                "reason": "unsafe_or_incomplete",
+                "envelope_reasons": [f"missing_field:c1:{f}" for f in fields],
+                "conflicts": [],
+            }
+        }
+        probes = _build_next_probes(wls, routes, {})
+        mf = next(p["missing_fields"] for p in probes if p["case_id"] == "c1" and p["reason"] == "missing_required_field")
+        self.assertEqual(mf, sorted(fields))
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,11 +15,17 @@ def evaluate_envelope(
     route_meta: dict[str, Any] | None = None,
     alerts: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify explicit finite envelope closure and absence of blocking alerts."""
+    """Verify explicit finite envelope closure, frozen required cases, and no blocking alerts."""
     reasons: list[str] = []
     meta = route_meta or {}
     if meta.get("envelope_closed") is not True:
         reasons.append("envelope_not_closed")
+    present_ids = {c["case_id"] for c in cases}
+    frozen_required = meta.get("required_cases")
+    if frozen_required is not None:
+        for cid in frozen_required:
+            if cid not in present_ids:
+                reasons.append(f"missing_workload:{cid}")
     required_classes = meta.get("class_coverage") or {}
     for cls_name, status in sorted(required_classes.items()):
         if status not in ("tested", "proven_unreachable"):
@@ -35,7 +41,7 @@ def evaluate_envelope(
     for alert in alerts or []:
         if alert.get("resolved") is not True and (
             alert.get("route_key_id") in (None, route_key_id)
-            or alert.get("case_id") in {c["case_id"] for c in cases}
+            or alert.get("case_id") in present_ids
         ):
             reasons.append(f"unresolved_alert:{alert.get('id', 'unknown')}")
     return len(reasons) == 0, sorted(set(reasons))
@@ -73,15 +79,18 @@ def select_discovery(
     route_meta_map = plan.get("route_envelopes") or {}
     alerts = plan.get("alerts") or []
     grouped = _partition_by_route_key(workloads)
+    all_route_keys = sorted(set(grouped.keys()) | set(route_meta_map.keys()))
 
     decisions: dict[str, Any] = {}
-    for rk, cases in grouped.items():
-        # Filter cases that are required/production for dispatch intersection.
+    for rk in all_route_keys:
+        cases = grouped.get(rk, [])
+        meta = route_meta_map.get(rk) or {}
         req_cases = [c for c in cases if c.get("required_for_dispatch", True)]
-        if not req_cases:
+        frozen_req_ids = sorted(set(meta.get("required_cases") or [c["case_id"] for c in req_cases]))
+        if not req_cases and not frozen_req_ids:
             decisions[rk] = {
                 "route_key_id": rk,
-                "route_key": cases[0]["route_key"],
+                "route_key": cases[0]["route_key"] if cases else {},
                 "required_cases": [],
                 "frozen_winner": BASELINE_VARIANT_ID,
                 "reason": "no_required_cases",
@@ -92,45 +101,59 @@ def select_discovery(
             }
             continue
 
-        env_ok, env_reasons = evaluate_envelope(
-            rk, req_cases, route_meta=route_meta_map.get(rk), alerts=alerts
-        )
+        env_ok, env_reasons = evaluate_envelope(rk, req_cases, route_meta=meta, alerts=alerts)
         candidate_summary: dict[str, Any] = {}
         conflicts: list[dict[str, Any]] = []
         pool: list[str] = []
 
-        # Record per-candidate statuses across all required cases even if blocked.
         has_incorrect = False
+        case_by_id = {c["case_id"]: c for c in req_cases}
         for vid in variants:
             case_statuses: dict[str, Any] = {}
             all_win = True
             margins: list[float] = []
             weighted_saved = 0.0
-            for c in req_cases:
-                cid = c["case_id"]
+            for cid in frozen_req_ids:
+                c = case_by_id.get(cid)
                 ev = discovery_evals.get((cid, vid))
-                status = ev["status"] if ev else "missing_evidence"
-                metrics = ev["metrics"] if ev else None
-                refs = ev["evidence_refs"] if ev else []
-                reasons = ev["reason_codes"] if ev else ["missing_samples"]
-                if status == "incorrect":
-                    has_incorrect = True
-                if not _is_eligible(c, vid, ev) or status != "win":
+                if c is None:
+                    status = "missing_evidence"
+                    metrics = None
+                    refs = []
+                    reasons = ["missing_workload"]
                     all_win = False
-                    if status in ("regression", "incorrect", "missing_evidence", "invalid", "inconclusive"):
-                        conflicts.append(
-                            {
-                                "variant_id": vid,
-                                "case_id": cid,
-                                "status": status,
-                                "reason_codes": list(reasons),
-                                "evidence_refs": list(refs),
-                            }
-                        )
+                    conflicts.append(
+                        {
+                            "variant_id": vid,
+                            "case_id": cid,
+                            "status": status,
+                            "reason_codes": reasons,
+                            "evidence_refs": refs,
+                        }
+                    )
                 else:
-                    assert metrics is not None
-                    margins.append(float(metrics["margin"]))
-                    weighted_saved += float(c.get("weight", 1.0)) * float(metrics["abs_saved_us"])
+                    status = ev["status"] if ev else "missing_evidence"
+                    metrics = ev["metrics"] if ev else None
+                    refs = ev["evidence_refs"] if ev else []
+                    reasons = ev["reason_codes"] if ev else ["missing_samples"]
+                    if status == "incorrect":
+                        has_incorrect = True
+                    if not _is_eligible(c, vid, ev) or status != "win":
+                        all_win = False
+                        if status in ("regression", "incorrect", "missing_evidence", "invalid", "inconclusive"):
+                            conflicts.append(
+                                {
+                                    "variant_id": vid,
+                                    "case_id": cid,
+                                    "status": status,
+                                    "reason_codes": list(reasons),
+                                    "evidence_refs": list(refs),
+                                }
+                            )
+                    else:
+                        assert metrics is not None
+                        margins.append(float(metrics["margin"]))
+                        weighted_saved += float(c.get("weight", 1.0)) * float(metrics["abs_saved_us"])
                 case_statuses[cid] = {
                     "status": status,
                     "reason_codes": list(reasons),
@@ -146,11 +169,12 @@ def select_discovery(
             if all_win and margins:
                 pool.append(vid)
 
+        route_key_obj = req_cases[0]["route_key"] if req_cases else meta.get("route_key", {})
         if has_incorrect:
             decisions[rk] = {
                 "route_key_id": rk,
-                "route_key": req_cases[0]["route_key"],
-                "required_cases": [c["case_id"] for c in req_cases],
+                "route_key": route_key_obj,
+                "required_cases": frozen_req_ids,
                 "frozen_winner": BASELINE_VARIANT_ID,
                 "reason": "incorrect_variant_blocked",
                 "envelope_closed": env_ok,
@@ -161,8 +185,8 @@ def select_discovery(
         elif not env_ok:
             decisions[rk] = {
                 "route_key_id": rk,
-                "route_key": req_cases[0]["route_key"],
-                "required_cases": [c["case_id"] for c in req_cases],
+                "route_key": route_key_obj,
+                "required_cases": frozen_req_ids,
                 "frozen_winner": BASELINE_VARIANT_ID,
                 "reason": "unsafe_or_incomplete",
                 "envelope_closed": False,
@@ -173,8 +197,8 @@ def select_discovery(
         elif not pool:
             decisions[rk] = {
                 "route_key_id": rk,
-                "route_key": req_cases[0]["route_key"],
-                "required_cases": [c["case_id"] for c in req_cases],
+                "route_key": route_key_obj,
+                "required_cases": frozen_req_ids,
                 "frozen_winner": BASELINE_VARIANT_ID,
                 "reason": "no_common_winner",
                 "envelope_closed": True,
@@ -193,8 +217,8 @@ def select_discovery(
             )
             decisions[rk] = {
                 "route_key_id": rk,
-                "route_key": req_cases[0]["route_key"],
-                "required_cases": [c["case_id"] for c in req_cases],
+                "route_key": route_key_obj,
+                "required_cases": frozen_req_ids,
                 "frozen_winner": winner,
                 "reason": "discovery_winner_frozen",
                 "envelope_closed": True,
@@ -215,11 +239,15 @@ def select_discovery(
 def compute_aggregate_metrics(
     workloads: list[dict[str, Any]],
     case_selection: dict[str, dict[str, Any]],
+    *,
+    required_production_cases: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compute production weighted local gain, equal-weight geomean, and coverage."""
+    wl_map = {w["case_id"]: w for w in workloads}
     prod = [w for w in workloads if w.get("role", "production") == "production"]
-    total_cases = len(prod)
-    total_weight = sum(float(w.get("weight", 1.0)) for w in prod)
+    prod_ids = sorted({w["case_id"] for w in prod} | set(required_production_cases or []))
+    total_cases = len(prod_ids)
+    total_weight = sum(float((wl_map.get(cid) or {}).get("weight", 1.0)) for cid in prod_ids)
     hit_count = 0
     covered_weight = 0.0
     covered_ref_time = 0.0
@@ -231,16 +259,16 @@ def compute_aggregate_metrics(
     worst_case: dict[str, Any] | None = None
     fallback_overhead_cases: list[dict[str, Any]] = []
 
-    for w in prod:
-        cid = w["case_id"]
-        wt = float(w.get("weight", 1.0))
+    for cid in prod_ids:
+        w = wl_map.get(cid)
+        wt = float(w.get("weight", 1.0)) if w else 1.0
         rec = case_selection.get(cid) or {}
         selected = rec.get("selected_variant", BASELINE_VARIANT_ID)
         ref_us = rec.get("ref_us")
         sel_us = rec.get("selected_us")
         if selected != BASELINE_VARIANT_ID:
             hit_count += 1
-        if ref_us is None or sel_us is None:
+        if w is None or ref_us is None or sel_us is None:
             missing_prod.append(cid)
             continue
         ref_f = float(ref_us)
@@ -272,7 +300,11 @@ def compute_aggregate_metrics(
         "measured_subset_ref_time": sum_w_ref,
         "missing_production_cases": missing_prod,
         "coverage_by_weight": (covered_weight / total_weight) if total_weight > 0 else 0.0,
-        "coverage_by_baseline_time": (covered_ref_time / total_measured_ref_time) if (complete and total_measured_ref_time > 0) else (None if missing_prod else 0.0),
+        "coverage_by_baseline_time": (
+            (covered_ref_time / total_measured_ref_time)
+            if (complete and total_measured_ref_time > 0)
+            else (None if missing_prod else 0.0)
+        ),
         "worst_case": worst_case,
         "fallback_overhead_cases": fallback_overhead_cases,
     }
@@ -288,7 +320,10 @@ def _build_next_probes(
 
     def _add(priority: int, case_id: str, reason: str, missing_fields: list[str] | None = None) -> None:
         key = (case_id, reason)
+        new_fields = sorted(set(missing_fields or []))
         if key in probes:
+            probes[key]["missing_fields"] = sorted(set(probes[key]["missing_fields"]) | set(new_fields))
+            probes[key]["priority"] = min(probes[key]["priority"], priority)
             return
         w = wl_map.get(case_id) or {}
         rec = case_selection.get(case_id) or {}
@@ -297,9 +332,9 @@ def _build_next_probes(
         probes[key] = {
             "priority": priority,
             "case_id": case_id,
-            "route_key_id": w.get("route_key_id"),
+            "route_key_id": w.get("route_key_id") or rec.get("route_key_id"),
             "reason": reason,
-            "missing_fields": sorted(set(missing_fields or [])),
+            "missing_fields": new_fields,
             "value_score": score,
         }
 
@@ -311,16 +346,22 @@ def _build_next_probes(
             elif rsn.startswith("unknown_field:"):
                 _, cid, fld = rsn.split(":", 2)
                 _add(1, cid, "unknown_required_field", [fld])
+            elif rsn.startswith("missing_workload:"):
+                _, cid = rsn.split(":", 1)
+                _add(1, cid, "missing_workload")
             elif rsn.startswith("unresolved_alert:"):
                 for cid in route["required_cases"]:
                     _add(1, cid, rsn)
             elif rsn.startswith("missing_class:"):
                 for cid in route["required_cases"]:
                     _add(2, cid, rsn)
-        if route["reason"] == "incorrect_variant_blocked":
+        if route["reason"] in ("incorrect_variant_blocked", "heldout_incorrect_blocked"):
             for cf in route.get("conflicts", []):
                 if cf["status"] == "incorrect":
                     _add(1, cf["case_id"], "correctness_failure")
+            for cid, hc in (route.get("heldout_cases") or {}).items():
+                if hc["status"] == "incorrect":
+                    _add(1, cid, "heldout_correctness_failure")
         if route["reason"] in ("no_common_winner", "unsafe_or_incomplete"):
             for cf in route.get("conflicts", []):
                 if cf["status"] in ("missing_evidence", "invalid"):
@@ -346,55 +387,73 @@ def verify_heldout(
     *,
     heldout_digest: str,
     planned_fallback_evals: dict[str, dict[str, Any]] | None = None,
+    provenance_conflict: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Verify ONLY the frozen winner per route_key against held-out samples.
 
-    Never picks a runner-up from held-out data if the frozen winner fails.
+    Discovery AND held-out incorrect results both trigger global_blocked before
+    any route is allowed to keep a candidate. Never picks a runner-up from held-out.
     """
     wl_map = {w["case_id"]: w for w in workloads}
     fallback_map = planned_fallback_evals or {}
-    policy_routes: dict[str, Any] = {}
-    case_selection: dict[str, dict[str, Any]] = {}
-    global_blocked = any(
+    discovery_blocked = any(
         d.get("reason") == "incorrect_variant_blocked" for d in selection["decisions"].values()
     )
 
+    # First pass: evaluate held-out for every frozen winner and detect ANY incorrect result.
+    heldout_by_rk: dict[str, dict[str, Any]] = {}
+    heldout_blocked_rks: set[str] = set()
     for rk, dec in sorted(selection["decisions"].items()):
         winner = dec["frozen_winner"]
         req_cases = dec["required_cases"]
-        heldout_cases: dict[str, Any] = {}
-        selected = BASELINE_VARIANT_ID
-        final_reason = dec["reason"]
-        status = "fallback"
-
-        if winner != BASELINE_VARIANT_ID and not global_blocked:
-            all_ok = True
+        hc_map: dict[str, Any] = {}
+        if winner != BASELINE_VARIANT_ID:
             for cid in req_cases:
                 ev = heldout_evals.get((cid, winner))
                 st = ev["status"] if ev else "missing_evidence"
-                if st != "win":
-                    all_ok = False
-                heldout_cases[cid] = {
+                if st == "incorrect":
+                    heldout_blocked_rks.add(rk)
+                hc_map[cid] = {
                     "variant_id": winner,
                     "status": st,
                     "reason_codes": list(ev["reason_codes"]) if ev else ["missing_heldout_samples"],
                     "metrics": ev["metrics"] if ev else None,
                     "evidence_refs": list(ev["evidence_refs"]) if ev else [],
                 }
-            if all_ok and req_cases:
+        heldout_by_rk[rk] = hc_map
+
+    global_blocked = discovery_blocked or bool(heldout_blocked_rks)
+
+    # Second pass: assign final route selections using unified global_blocked.
+    policy_routes: dict[str, Any] = {}
+    case_selection: dict[str, dict[str, Any]] = {}
+    required_prod_cases: list[str] = []
+
+    for rk, dec in sorted(selection["decisions"].items()):
+        winner = dec["frozen_winner"]
+        req_cases = dec["required_cases"]
+        required_prod_cases.extend(req_cases)
+        heldout_cases = heldout_by_rk[rk]
+        selected = BASELINE_VARIANT_ID
+        final_reason = dec["reason"]
+        status = "fallback"
+
+        if rk in heldout_blocked_rks:
+            final_reason = "heldout_incorrect_blocked"
+        elif global_blocked:
+            if dec["reason"] != "incorrect_variant_blocked":
+                final_reason = "global_correctness_block"
+        elif winner != BASELINE_VARIANT_ID:
+            all_ok = bool(req_cases) and all(heldout_cases[cid]["status"] == "win" for cid in req_cases)
+            if all_ok:
                 selected = winner
                 final_reason = "heldout_net_win"
                 status = "proposed"
             else:
-                selected = BASELINE_VARIANT_ID
                 final_reason = "heldout_failed"
-                status = "fallback"
-        elif global_blocked and dec["reason"] != "incorrect_variant_blocked":
-            final_reason = "global_correctness_block"
 
-        # Populate per-case final selection and measured timings.
         for cid in req_cases:
-            w = wl_map[cid]
+            w = wl_map.get(cid)
             ref_us: float | None = None
             sel_us: float | None = None
             if selected != BASELINE_VARIANT_ID:
@@ -410,8 +469,8 @@ def verify_heldout(
             case_selection[cid] = {
                 "case_id": cid,
                 "route_key_id": rk,
-                "logical_tokens": w.get("logical_tokens"),
-                "op_rows": w.get("op_rows"),
+                "logical_tokens": w.get("logical_tokens") if w else None,
+                "op_rows": w.get("op_rows") if w else None,
                 "selected_variant": selected,
                 "reason": final_reason,
                 "ref_us": ref_us,
@@ -433,7 +492,9 @@ def verify_heldout(
             "heldout_cases": heldout_cases,
         }
 
-    aggregate = compute_aggregate_metrics(workloads, case_selection)
+    aggregate = compute_aggregate_metrics(
+        workloads, case_selection, required_production_cases=required_prod_cases
+    )
     policy = {
         "scope": SCOPE,
         "schema_version": SCHEMA_VERSION,
@@ -441,6 +502,7 @@ def verify_heldout(
         "context_id": plan["context_id"],
         "fixture_only": bool(plan.get("fixture_only", False)),
         "source_kind": plan.get("source_kind", "unknown"),
+        "provenance_conflict": bool(provenance_conflict),
         "baseline_variant_id": BASELINE_VARIANT_ID,
         "discovery_digest": selection["discovery_digest"],
         "heldout_digest": heldout_digest,
