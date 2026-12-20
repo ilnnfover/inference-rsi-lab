@@ -42,6 +42,46 @@ def build_decode_seq_lengths(torch, valid_tokens: int, total_rows: int, device):
     return seq_lens
 
 
+def resolve_torch_dtype(torch, dtype_name: str | None):
+    norm = str(dtype_name or "bfloat16").strip().lower()
+    mapping = {
+        "bfloat16": getattr(torch, "bfloat16", "bfloat16"),
+        "bf16": getattr(torch, "bfloat16", "bfloat16"),
+        "dt_bf16": getattr(torch, "bfloat16", "bfloat16"),
+        "float16": getattr(torch, "float16", "float16"),
+        "fp16": getattr(torch, "float16", "float16"),
+        "dt_float16": getattr(torch, "float16", "float16"),
+        "float32": getattr(torch, "float32", "float32"),
+        "fp32": getattr(torch, "float32", "float32"),
+        "dt_float": getattr(torch, "float32", "float32"),
+    }
+    if norm not in mapping:
+        raise ValueError(f"不支持的 GDN workload dtype: {dtype_name!r}")
+    return mapping[norm], (
+        "bfloat16" if norm in ("bfloat16", "bf16", "dt_bf16")
+        else "float16" if norm in ("float16", "fp16", "dt_float16")
+        else "float32"
+    )
+
+
+def check_gdn_native_guard(wl: dict, packed, a, b, *, supported_fn) -> bool:
+    """Validate ALL native guard predicates including workload flags, dtype, and head_dim."""
+    if wl.get("in_native_guard", True) is not True:
+        return False
+    tokens = int(wl["op_rows"])
+    key_heads = int(wl.get("key_heads", 8))
+    value_heads = int(wl.get("value_heads", 16))
+    dim = int(wl.get("head_dim", 128))
+    raw_dtype = str(wl.get("dtype") or "bfloat16").strip().lower()
+    if raw_dtype not in ("bfloat16", "bf16", "dt_bf16"):
+        return False
+    if dim != 128 or not (0 < tokens <= 128) or value_heads != 2 * key_heads:
+        return False
+    if not bool(supported_fn(key_heads, value_heads)):
+        return False
+    return packed.stride(-1) == 1 and a.stride(-1) == 1 and b.stride(-1) == 1
+
+
 def allocate_gdn_inputs(
     torch,
     *,
@@ -53,8 +93,10 @@ def allocate_gdn_inputs(
     a_stride: list[int] | tuple[int, int] | None,
     b_stride: list[int] | tuple[int, int] | None,
     device: str,
+    dtype_name: str = "bfloat16",
 ):
-    """Allocate packed, a, b matching the EXACT declared strides in workload."""
+    """Allocate packed, a, b matching the EXACT declared dtype and strides in workload."""
+    dtype_obj, _ = resolve_torch_dtype(torch, dtype_name)
     packed_width = (2 * key_heads + value_heads) * dim
     ps = list(packed_stride) if packed_stride is not None else [packed_width, 1]
     as_ = list(a_stride) if a_stride is not None else [value_heads, 1]
@@ -65,11 +107,11 @@ def allocate_gdn_inputs(
     if ps[0] < packed_width or as_[0] < value_heads or bs[0] < value_heads:
         raise ValueError("声明的行步长小于有效宽度")
 
-    packed_buf = torch.randn((tokens, ps[0]), dtype=torch.bfloat16, device=device)
+    packed_buf = torch.randn((tokens, ps[0]), dtype=dtype_obj, device=device)
     packed = packed_buf[:, :packed_width]
-    a_buf = torch.randn((tokens, as_[0]), dtype=torch.bfloat16, device=device)
+    a_buf = torch.randn((tokens, as_[0]), dtype=dtype_obj, device=device)
     a = a_buf[:, :value_heads]
-    b_buf = torch.randn((tokens, bs[0]), dtype=torch.bfloat16, device=device)
+    b_buf = torch.randn((tokens, bs[0]), dtype=dtype_obj, device=device)
     b = b_buf[:, :value_heads]
 
     if list(packed.stride()) != ps:
@@ -136,8 +178,9 @@ def main(folder: Path, rank: int) -> None:
             packed_width = (2 * key_heads + value_heads) * dim
             src_sha = wl.get("occurrences", [{}])[0].get("inputs_sha256", "unknown")
 
+            dtype_obj, dtype_norm = resolve_torch_dtype(torch, wl.get("dtype", "bfloat16"))
             torch.manual_seed(seed_base + case_idx * 100 + rank)
-            # Allocate timed inputs with the EXACT declared layout/strides from workload.
+            # Allocate timed inputs with the EXACT declared dtype and layout/strides from workload.
             packed, a, b = allocate_gdn_inputs(
                 torch,
                 tokens=tokens,
@@ -148,9 +191,10 @@ def main(folder: Path, rank: int) -> None:
                 a_stride=wl.get("a_stride"),
                 b_stride=wl.get("b_stride"),
                 device="npu",
+                dtype_name=dtype_norm,
             )
             a_log = torch.randn(value_heads, dtype=torch.float32, device="npu")
-            dt_bias = torch.randn(value_heads, dtype=torch.bfloat16, device="npu")
+            dt_bias = torch.randn(value_heads, dtype=dtype_obj, device="npu")
 
             packed_snap = packed.clone()
             a_snap = a.clone()
@@ -166,10 +210,12 @@ def main(folder: Path, rank: int) -> None:
             def candidate_fn():
                 return fused_gdn_decode_preprocess(packed, a, b, a_log, dt_bias, key_heads)
 
-            in_guard = (
-                0 < tokens <= 128
-                and fused_gdn_decode_preprocess_supported(key_heads, value_heads)
-                and packed.stride(-1) == a.stride(-1) == b.stride(-1) == 1
+            in_guard = check_gdn_native_guard(
+                wl,
+                packed,
+                a,
+                b,
+                supported_fn=fused_gdn_decode_preprocess_supported,
             )
 
             numerical_status = "ok"

@@ -365,5 +365,149 @@ class S2Tests(unittest.TestCase):
             self.assertEqual(service.render_policy(exp, mode="test-only")["status"], "rendered")
 
 
+    def test_pr125_r2_p1_patched_checkout_with_new_file_and_cleanup(self):
+        import hashlib, subprocess
+        from unittest import mock
+        import lab
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "seed_engine"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+            (repo / "vllm_ascend").mkdir()
+            (repo / "vllm_ascend" / "__init__.py").write_text("", encoding="utf-8")
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py", "vllm_ascend/__init__.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            # Build a patch that BOTH edits a.py AND adds a brand-new untracked file new_test.py.
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            (repo / "new_test.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-N", "new_test.py"], check=True)
+            patch_bytes = subprocess.check_output(["git", "-C", str(repo), "diff", "--binary", "HEAD"])
+            patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+            subprocess.run(["git", "-C", str(repo), "reset", "--hard", "-q", "HEAD"], check=True)
+            (repo / "new_test.py").unlink(missing_ok=True)
+
+            exp = root / "exp"
+            exp.mkdir()
+            (exp / "candidate.patch").write_bytes(patch_bytes)
+            plan = {
+                "operator_id": "mm_allreduce",
+                "candidate_patch": {"file": "candidate.patch", "sha256": patch_sha},
+                "context": {"engine_commit": commit, "host_commit": None},
+            }
+            fake_baseline = {"development": "other", "reference": commit, "repository": str(repo)}
+            ws_cfg = dict(lab.NODE_CFG, workspaces_dir=str(root / "workspaces"), va_base=str(repo))
+            with mock.patch.object(lab, "ENGINE", repo),                  mock.patch.object(lab, "NODE_CFG", ws_cfg),                  mock.patch.object(lab.catalog, "read", return_value=fake_baseline):
+                with runner._prepare_patched_checkout(exp, plan) as ws_engine:
+                    self.assertTrue((ws_engine / "new_test.py").is_file())
+                    self.assertEqual((ws_engine / "a.py").read_text(encoding="utf-8"), "x = 2\n")
+                # Temp workspace must be cleaned after exit.
+                self.assertEqual(list((root / "workspaces").glob("oplab-patch-*")), [])
+
+                # Bad patch must also clean up the temp workspace.
+                (exp / "candidate.patch").write_bytes(b"not a valid patch\n")
+                plan_bad = dict(plan, candidate_patch={"file": "candidate.patch", "sha256": hashlib.sha256(b"not a valid patch\n").hexdigest()})
+                with self.assertRaises(Exception):
+                    with runner._prepare_patched_checkout(exp, plan_bad):
+                        pass
+                self.assertEqual(list((root / "workspaces").glob("oplab-patch-*")), [])
+
+    def test_pr125_r2_p1_gdn_worker_guard_rejects_fp16_dim64_and_flag(self):
+        from tools.operator_lab.workers import gdn_preprocess_worker as gw
+
+        class _Tensor:
+            def stride(self, dim):
+                return 1
+
+        t = _Tensor()
+        supported = lambda kh, vh: kh == 8 and vh == 16
+        ok_wl = {"op_rows": 32, "key_heads": 8, "value_heads": 16, "head_dim": 128, "dtype": "bfloat16", "in_native_guard": True}
+        self.assertTrue(gw.check_gdn_native_guard(ok_wl, t, t, t, supported_fn=supported))
+        self.assertFalse(gw.check_gdn_native_guard(dict(ok_wl, dtype="float16"), t, t, t, supported_fn=supported))
+        self.assertFalse(gw.check_gdn_native_guard(dict(ok_wl, head_dim=64), t, t, t, supported_fn=supported))
+        self.assertFalse(gw.check_gdn_native_guard(dict(ok_wl, in_native_guard=False), t, t, t, supported_fn=supported))
+
+        class _FakeTorch:
+            bfloat16 = "BF16"
+            float16 = "FP16"
+            float32 = "FP32"
+        self.assertEqual(gw.resolve_torch_dtype(_FakeTorch, "float16"), ("FP16", "float16"))
+        with self.assertRaises(ValueError):
+            gw.resolve_torch_dtype(_FakeTorch, "int8")
+
+    def test_pr125_r2_p2_gdn_default_variants_binds_patch_sha(self):
+        from tools.operator_lab.adapters.gdn_decode_preprocess import GdnDecodePreprocessAdapter
+
+        ad = GdnDecodePreprocessAdapter()
+        ctx = {"engine_commit": "432430529560260f942b880c609c590fe2ba7752"}
+        v_none = ad.default_variants(ctx, patch_sha256=None)[1]
+        v_a = ad.default_variants(ctx, patch_sha256="a" * 64)[1]
+        v_b = ad.default_variants(ctx, patch_sha256="b" * 64)[1]
+        self.assertEqual(len({v_none["variant_id"], v_a["variant_id"], v_b["variant_id"]}), 3)
+        self.assertEqual(v_a["patch_sha256"], "a" * 64)
+        self.assertEqual(v_b["patch_sha256"], "b" * 64)
+
+    def test_pr125_r2_p2_non_fixture_heldout_requires_selection_and_discovery_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = _make_profile(root, "d4", batch=32, op_rows=32)
+            exp = root / "exp"
+            service.build_experiment(op="gdn_decode_preprocess", profiles=[p], out_root=exp, allow_derived_layout=True)
+            fake = root / "fake_worker.py"
+            fake.write_text(_FAKE_WORKER_SRC, encoding="utf-8")
+            runner.run_batch(exp, devices="0,1", stage="discovery", execute=True, worker_override=fake, env_override={}, acquire_lock=False, use_env_wrapper=False)
+            service.fit_experiment(exp)
+            r2 = runner.run_batch(exp, devices="0,1", stage="heldout", execute=True, worker_override=fake, env_override={}, acquire_lock=False, use_env_wrapper=False)
+            bdir = Path(r2["batch_dir"])
+
+            # Strip selection_sha256 & tamper discovery_digest on non-fixture heldout manifest + batch_plan.
+            mp = bdir / "manifest.json"
+            m = artifacts.load_json(mp)
+            m["batch"].pop("selection_sha256", None)
+            m["batch"]["discovery_digest"] = "deadbeef"
+            artifacts.save_json(mp, m)
+            bpp = bdir / "batch_plan.json"
+            bp = artifacts.load_json(bpp)
+            bp.pop("selection_sha256", None)
+            bp["discovery_digest"] = "deadbeef"
+            artifacts.save_json(bpp, bp)
+            m["files"]["batch_plan.json"] = __import__("evidence").digest(bpp)
+            artifacts.save_json(mp, m)
+
+            with self.assertRaisesRegex(ValueError, "selection_sha256|discovery_digest"):
+                service.fit_experiment(exp)
+
+    def test_pr125_r2_p2_empty_sample_batch_stays_in_attempts_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = _make_profile(root, "d4", batch=32, op_rows=32)
+            exp = root / "exp"
+            service.build_experiment(op="gdn_decode_preprocess", profiles=[p], out_root=exp, allow_derived_layout=True)
+
+            empty_w = root / "empty_worker.py"
+            empty_w.write_text(
+                "import sys; from pathlib import Path\n"
+                "f, r = Path(sys.argv[1]), int(sys.argv[2])\n"
+                "(f / 'samples' / f'rank-{r}.jsonl').write_text('', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "为空|缺少"):
+                runner.run_batch(exp, devices="0,1", stage="discovery", execute=True, worker_override=empty_w, env_override={}, acquire_lock=False, use_env_wrapper=False)
+            self.assertFalse((exp / "batches").exists())
+            self.assertTrue((exp / "attempts").is_dir())
+
+            # Retry with valid worker must succeed cleanly.
+            fake = root / "fake_worker.py"
+            fake.write_text(_FAKE_WORKER_SRC, encoding="utf-8")
+            r1 = runner.run_batch(exp, devices="0,1", stage="discovery", execute=True, worker_override=fake, env_override={}, acquire_lock=False, use_env_wrapper=False)
+            self.assertEqual(r1["status"], "completed")
+
+
 if __name__ == "__main__":
     unittest.main()

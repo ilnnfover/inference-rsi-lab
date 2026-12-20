@@ -362,8 +362,16 @@ def run_experiment(
     stage: str = "discovery",
     execute: bool = False,
     timeout_s: float = 240.0,
+    engine_override: Path | None = None,
 ) -> dict[str, Any]:
-    return run_batch(root, devices=devices, stage=stage, execute=execute, timeout_s=timeout_s)
+    return run_batch(
+        root,
+        devices=devices,
+        stage=stage,
+        execute=execute,
+        timeout_s=timeout_s,
+        engine_override=engine_override,
+    )
 
 
 __all__ = [

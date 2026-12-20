@@ -151,20 +151,19 @@ def _prepare_patched_checkout(root: Path, plan: dict[str, Any]):
     expected_host = ctx.get("host_commit")
     if expected_host and lab.git(lab.HOST, "rev-parse", "HEAD").decode().strip() != expected_host:
         raise ValueError("宿主 vLLM 提交与计划不符")
-    pin = {"development": expected_commit} if expected_commit else lab.catalog.read("baseline")
-    patch_bytes = patch_file.read_bytes()
+    pin = dict(lab.catalog.read("baseline"))
+    if expected_commit:
+        pin["development"] = expected_commit
 
     class _PatchedContext:
         def __enter__(self) -> Path:
             self._cm = node.temporary_workspace("oplab-patch-", pin, cfg=lab.NODE_CFG, seed_repo=lab.ENGINE)
             ws = self._cm.__enter__()
-            subprocess.run(["git", "-C", str(ws.engine), "apply", "--binary", "-"], input=patch_bytes, check=True)
-            applied = lab.git(ws.engine, "diff", "--binary", "HEAD")
-            import hashlib
-
-            if hashlib.sha256(applied).hexdigest() != patch_info["sha256"]:
-                self._cm.__exit__(None, None, None)
-                raise ValueError("应用后的补丁摘要与 candidate.patch 不一致")
+            try:
+                lab._apply_patch(ws.engine, patch_file, patch_info["sha256"])
+            except BaseException:
+                self._cm.__exit__(*sys.exc_info())
+                raise
             return ws.engine
 
         def __exit__(self, exc_type, exc, tb):
@@ -218,6 +217,7 @@ def run_batch(
     acquire_lock: bool = True,
     use_env_wrapper: bool = True,
     selected_variants_only: dict[str, str] | None = None,
+    engine_override: Path | None = None,
 ) -> dict[str, Any]:
     """Preview or execute one immutable TP2 discovery/held-out batch with atomic publishing."""
     if stage not in ("discovery", "heldout"):
@@ -277,7 +277,22 @@ def run_batch(
     }
     save_json(attempt_dir / "batch_plan.json", batch_plan)
 
-    patch_cm = nullcontext(lab.ENGINE) if (worker_override is not None and env_override is not None) else _prepare_patched_checkout(root, plan)
+    if engine_override is not None:
+        eng_path = Path(engine_override).resolve()
+        if not eng_path.is_dir():
+            raise ValueError(f"engine_override 目录不存在: {engine_override}")
+        patch_info = plan.get("candidate_patch")
+        if patch_info:
+            import hashlib
+
+            actual_sha = hashlib.sha256(lab.git(eng_path, "diff", "--binary", "HEAD")).hexdigest()
+            if actual_sha != patch_info["sha256"]:
+                raise ValueError("engine_override 当前补丁摘要与计划 candidate_patch 不一致")
+        patch_cm = nullcontext(eng_path)
+    elif worker_override is not None and env_override is not None:
+        patch_cm = nullcontext(lab.ENGINE)
+    else:
+        patch_cm = _prepare_patched_checkout(root, plan)
 
     locked_s = 0.0
     exit_codes: dict[str, int] = {}
@@ -344,7 +359,28 @@ def run_batch(
         "discovery_digest": discovery_digest,
     }
     save_json(attempt_dir / "manifest.json", manifest)
-    _, samples = load_and_validate_batch_samples(attempt_dir)
+    try:
+        _, samples = load_and_validate_batch_samples(attempt_dir)
+        by_rank: dict[int, set[str]] = {0: set(), 1: set()}
+        for s in samples:
+            if s.get("batch_id") != batch_id or s.get("stage") != stage:
+                raise ValueError(f"样本 batch_id/stage 与当前批次不符: {s.get('batch_id')}/{s.get('stage')}")
+            rk = int(s["rank"])
+            if rk in by_rank:
+                by_rank[rk].add(s["case_id"])
+        if not by_rank[0] or not by_rank[1]:
+            raise ValueError("批次缺少有效样本（至少一侧 rank 为空），拒绝发布")
+        expected_cases = {w["case_id"] for w in workloads}
+        for r in (0, 1):
+            missing = sorted(expected_cases - by_rank[r])
+            if missing:
+                raise ValueError(f"rank-{r} 缺少必要 case 样本: {', '.join(missing)}")
+    except Exception as exc:
+        cost_data = load_json(attempt_dir / "cost.json")
+        cost_data["status"] = "failed"
+        cost_data["error"] = str(exc)
+        save_json(attempt_dir / "cost.json", cost_data)
+        raise
 
     # Atomic publish to root/batches/<batch_id> only after full validation succeeds.
     batches_root = root / "batches"

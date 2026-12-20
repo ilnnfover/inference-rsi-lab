@@ -75,6 +75,42 @@ def verify_experiment_provenance(
     return sorted(set(errors))
 
 
+def verify_heldout_bindings(
+    root: Path,
+    plan: dict[str, Any],
+    held_manifests: list[dict[str, Any]],
+    *,
+    selection_sha: str,
+    expected_discovery_digest: str,
+) -> None:
+    """Verify held-out batches bind the frozen selection_sha256 and discovery_digest."""
+    is_fixture = bool(plan.get("fixture_only", False))
+    for bm in held_manifests:
+        meta = bm.get("batch") or {}
+        bid = meta.get("batch_id", "unknown")
+        sel_bind = meta.get("selection_sha256")
+        disc_bind = meta.get("discovery_digest")
+        batch_is_fixture = meta.get("fixture_only") is True
+        if not is_fixture and not batch_is_fixture:
+            if not sel_bind or not disc_bind:
+                raise ValueError(f"非夹具 heldout 批次 {bid} 缺少 selection_sha256 或 discovery_digest 绑定")
+        if sel_bind is not None and sel_bind != selection_sha:
+            raise ValueError(f"heldout 批次 {bid} 绑定的 selection_sha256 与当前 selection.json 不一致")
+        if disc_bind is not None and disc_bind != expected_discovery_digest:
+            raise ValueError(f"heldout 批次 {bid} 绑定的 discovery_digest 与当前发现集不一致")
+        bp_path = root / "batches" / str(bid) / "batch_plan.json"
+        if bp_path.is_file():
+            bp = load_json(bp_path)
+            bp_sel = bp.get("selection_sha256")
+            bp_disc = bp.get("discovery_digest")
+            if not is_fixture and not batch_is_fixture and (not bp_sel or not bp_disc):
+                raise ValueError(f"非夹具 heldout 批次计划 {bid} 缺少 selection_sha256 或 discovery_digest 绑定")
+            if bp_sel is not None and bp_sel != selection_sha:
+                raise ValueError(f"heldout 批次计划 {bid} 的 selection_sha256 与当前 selection.json 不一致")
+            if bp_disc is not None and bp_disc != expected_discovery_digest:
+                raise ValueError(f"heldout 批次计划 {bid} 的 discovery_digest 与当前发现集不一致")
+
+
 def _expected_sources_map(workloads: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str, set[str] | None]:
     profile_shas = {
         str(p["inputs_sha256"]) for p in (plan.get("profiles") or []) if isinstance(p, dict) and p.get("inputs_sha256")
@@ -198,10 +234,13 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
     if not held_digest:
         raise ValueError("缺少 heldout 留出复核批次")
 
-    for bm in held_manifests:
-        sel_bind = (bm.get("batch") or {}).get("selection_sha256")
-        if sel_bind is not None and sel_bind != digest(root / "selection.json"):
-            raise ValueError("heldout 批次绑定的 selection_sha256 与当前 selection.json 不一致")
+    verify_heldout_bindings(
+        root,
+        plan,
+        held_manifests,
+        selection_sha=digest(root / "selection.json"),
+        expected_discovery_digest=disc_digest,
+    )
     all_manifests = disc_manifests + held_manifests
     prov_errors = verify_experiment_provenance(
         plan, workloads, all_manifests, require_experiment_eligible=require_experiment_eligible

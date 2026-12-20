@@ -376,6 +376,21 @@ class DemoAndDispatchTests(unittest.TestCase):
                 m["batch"]["fixture_only"] = False
                 artifacts.save_json(mp, m)
 
+            # Bind selection_sha256 & discovery_digest on forged non-fixture heldout batch so provenance check runs directly.
+            from evidence import digest as _digest
+            from tools.operator_lab.dispatch.audit import _collect_stage_evals as _collect
+            from tools.operator_lab.dispatch.selector import select_discovery as _sel_disc
+
+            disc_evals, _, disc_dig, _ = _collect(plan, wls, root, "discovery")
+            sel_obj = _sel_disc(plan, wls, disc_evals, discovery_digest=disc_dig)
+            artifacts.save_json(root / "selection.json", sel_obj)
+            sel_sha = _digest(root / "selection.json")
+            hmp = root / "batches" / "batch-heldout" / "manifest.json"
+            hm = artifacts.load_json(hmp)
+            hm["batch"]["selection_sha256"] = sel_sha
+            hm["batch"]["discovery_digest"] = disc_dig
+            artifacts.save_json(hmp, hm)
+
             service.fit_experiment(root)
             policy = artifacts.load_json(root / "policy.json")
             self.assertTrue(policy["provenance_conflict"])

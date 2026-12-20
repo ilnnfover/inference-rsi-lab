@@ -10,7 +10,7 @@ from hub_records import canonical_sha256
 
 from .artifacts import check_version_header, load_json, load_jsonl, policy_sha256, save_json, write_manifest
 from .contracts import BASELINE_VARIANT_ID, require_finite_payload
-from .dispatch.audit import _expected_sources_map, verify_experiment_provenance
+from .dispatch.audit import _expected_sources_map, verify_experiment_provenance, verify_heldout_bindings
 from .dispatch.selector import select_discovery, verify_heldout
 from .report import render_dispatch_markdown
 from .stats import evaluate_case_variant, evaluate_fallback_samples, load_and_validate_batch_samples
@@ -110,10 +110,13 @@ def fit_experiment(root: Path) -> dict[str, Any]:
             "discovery_digest": disc_digest,
         }
 
-    for bm in held_manifests:
-        sel_bind = (bm.get("batch") or {}).get("selection_sha256")
-        if sel_bind is not None and sel_bind != digest(root / "selection.json"):
-            raise ValueError("heldout 批次绑定的 selection_sha256 与当前 selection.json 不一致")
+    verify_heldout_bindings(
+        root,
+        plan,
+        held_manifests,
+        selection_sha=digest(root / "selection.json"),
+        expected_discovery_digest=disc_digest,
+    )
     prov_conflict = bool(
         verify_experiment_provenance(
             plan, workloads, disc_manifests + held_manifests, require_experiment_eligible=False

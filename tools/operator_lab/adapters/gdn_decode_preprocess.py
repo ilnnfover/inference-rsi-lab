@@ -327,17 +327,18 @@ class GdnDecodePreprocessAdapter:
 
     def default_variants(self, context: dict[str, Any], *, patch_sha256: str | None = None) -> list[dict[str, Any]]:
         empty_patch = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        effective_patch = patch_sha256 or empty_patch
         fused_id = make_variant_id(
             name="gdn_preprocess_fused",
             code_sha256=context.get("engine_commit", ""),
             build_id="upstream-triton",
             abi="fused_gdn_decode_preprocess_5tuple",
             effective_switches={FLAG: True},
-            patch_sha256=empty_patch,
+            patch_sha256=effective_patch,
         )
         return [
             {"variant_id": BASELINE_VARIANT_ID, "name": "baseline"},
-            {"variant_id": fused_id, "name": "gdn_preprocess_fused", "flag": FLAG},
+            {"variant_id": fused_id, "name": "gdn_preprocess_fused", "flag": FLAG, "patch_sha256": effective_patch},
         ]
 
     def worker_path(self) -> Path:
