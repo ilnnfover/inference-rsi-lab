@@ -10,10 +10,9 @@
 | 调整看板或统计 | [hub_views.py](hub_views.py) 生成任务看板和后续建议，[hub_capabilities.py](hub_capabilities.py) 按身份汇总贡献 | [查询隔离](tests/test_hub_views.py)、[能力统计](tests/test_capabilities_and_discovery.py) |
 | 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[delivery.py](delivery.py) 和 [split_batch.py](split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
 
-## 后续拆分方向
+## 入口与实现子包
 
-后续从三个入口拆出的实现统一放入 `rsi_lab/`。原路径保留为兼容门面，
-继续支持已有的命令行调用和公开导入。每次只迁移一项职责。
+三个入口的实现按职责放入 `rsi_lab/`，原路径保留为兼容门面，继续支持已有的命令行调用和公开导入。
 
 | 兼容门面 | 实现子包 | 职责 |
 | --- | --- | --- |
@@ -28,6 +27,10 @@
 `lab.py` 保留 CLI 和原有 Python 接口，调用时传入当前配置和工作区上下文。
 在 [rsi_lab/lab/](rsi_lab/lab/) 中，`commands.py` 分派 Hub 命令，`workspace.py` 管理工作区和基线，
 `execution.py` 执行实验并校验证据，`submissions.py` 负责提交、独立复验与归因。
+
+`tools/pipeline.py` 保留 CLI、批次规划、候选交接与复验入口。
+在 [rsi_lab/pipeline/](rsi_lab/pipeline/) 中，`operators.py` 负责算子回放与结果核验，
+`screening.py` 执行 Quick 预筛、登记批次并复算归档报告。
 
 门面调用对应子包，子包不反向导入门面。跨子包调用按
 `pipeline → lab → hub` 单向依赖。底层需要上层选定的路径或参数时，
