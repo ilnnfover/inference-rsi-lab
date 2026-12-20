@@ -158,6 +158,8 @@ class GdnDecodePreprocessAdapter:
                 raise ValueError(f"gdn_decode_preprocess 仅支持 decode 采集，收到 {prof.name} phase={prof.plan.get('phase')!r}")
             w0 = scan_gdn_decode_rank(prof.path / prof.paths["0"], "0", prof.steps["0"])
             w1 = scan_gdn_decode_rank(prof.path / prof.paths["1"], "1", prof.steps["1"])
+            if not w0 and not w1:
+                raise ValueError("双卡均缺少 GDN 预处理窗口（未在对齐步中发现）")
             s0, s1 = _pair_step_summary(w0), _pair_step_summary(w1)
             if s0 != s1 or len(s0) != len(prof.pairs):
                 raise ValueError(f"双卡 GDN 预处理窗口数量或形状不一致: {prof.name}")
@@ -176,6 +178,8 @@ class GdnDecodePreprocessAdapter:
                     counts[sig] = counts.get(sig, 0) + 1
 
                 for (op_rows, packed_width, key_heads, value_heads, head_dim, raw_dtype), layer_calls in sorted(counts.items()):
+                    if not 0 < scheduled_tokens <= op_rows:
+                        raise ValueError(f"GDN 调度 token 数 {scheduled_tokens} 与实际执行行数 {op_rows} 不符")
                     total_business_calls += layer_calls
                     dtype_norm = "bfloat16" if raw_dtype == "DT_BF16" else raw_dtype.lower()
                     configured_mode = str(prof.graph.get("cudagraph_mode") or "UNKNOWN")

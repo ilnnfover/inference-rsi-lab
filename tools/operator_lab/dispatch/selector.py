@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from ..contracts import BASELINE_VARIANT_ID, SCHEMA_VERSION, SCOPE
+from ..contracts import BASELINE_VARIANT_ID, SCHEMA_VERSION, SCOPE, make_context_id, make_route_key
 
 
 def evaluate_envelope(
@@ -22,7 +22,9 @@ def evaluate_envelope(
         reasons.append("envelope_not_closed")
     present_ids = {c["case_id"] for c in cases}
     frozen_required = meta.get("required_cases")
-    if frozen_required is not None:
+    if frozen_required is None:
+        reasons.append("missing_frozen_required_cases")
+    else:
         frozen_set = set(frozen_required)
         for cid in sorted(frozen_set - present_ids):
             reasons.append(f"missing_workload:{cid}")
@@ -49,10 +51,33 @@ def evaluate_envelope(
     return len(reasons) == 0, sorted(set(reasons))
 
 
-def _partition_by_route_key(workloads: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+def _partition_by_route_key(
+    plan: dict[str, Any], workloads: list[dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    context = {k: v for k, v in plan["context"].items() if k != "baseline"}
+    if make_context_id(context) != plan["context_id"]:
+        raise ValueError("计划 context_id 与上下文不符")
     groups: dict[str, list[dict[str, Any]]] = {}
+    seen = set()
     for wl in workloads:
-        groups.setdefault(wl["route_key_id"], []).append(wl)
+        cid = wl["case_id"]
+        if cid in seen:
+            raise ValueError(f"重复 case_id: {cid}")
+        seen.add(cid)
+        for key in ("context_id", "operator_id"):
+            if wl.get(key) != plan[key]:
+                raise ValueError(f"{cid} 的 {key} 与计划不符")
+        route = wl.get("route_key")
+        if not isinstance(route, dict):
+            raise ValueError(f"{cid} 的 route_key 无效")
+        rk, payload = make_route_key(
+            runtime_mode=route.get("runtime_mode"),
+            graph_key=route.get("graph_key"),
+            static_features=route.get("static_features"),
+        )
+        if rk != wl.get("route_key_id") or route != payload:
+            raise ValueError(f"{cid} 的 route_key_id 与路由内容不符")
+        groups.setdefault(rk, []).append(wl)
     for key in groups:
         groups[key].sort(key=lambda w: w["case_id"])
     return dict(sorted(groups.items()))
@@ -80,7 +105,7 @@ def select_discovery(
     variants = sorted(v["variant_id"] for v in plan["variants"] if v["variant_id"] != BASELINE_VARIANT_ID)
     route_meta_map = plan.get("route_envelopes") or {}
     alerts = plan.get("alerts") or []
-    grouped = _partition_by_route_key(workloads)
+    grouped = _partition_by_route_key(plan, workloads)
     all_route_keys = sorted(set(grouped.keys()) | set(route_meta_map.keys()))
 
     decisions: dict[str, Any] = {}
@@ -233,11 +258,13 @@ def select_discovery(
                 "conflicts": conflicts,
             }
 
+    failures = sorted({cid for (cid, _), row in discovery_evals.items() if row["status"] == "incorrect"})
     return {
         "scope": SCOPE,
         "schema_version": SCHEMA_VERSION,
         "context_id": plan["context_id"],
         "discovery_digest": discovery_digest,
+        **({"numerical_failures": failures} if failures else {}),
         "decisions": decisions,
     }
 
@@ -402,7 +429,7 @@ def verify_heldout(
     """
     wl_map = {w["case_id"]: w for w in workloads}
     fallback_map = planned_fallback_evals or {}
-    discovery_blocked = any(
+    discovery_blocked = bool(selection.get("numerical_failures")) or any(
         d.get("reason") == "incorrect_variant_blocked" for d in selection["decisions"].values()
     )
 
@@ -428,7 +455,9 @@ def verify_heldout(
                 }
         heldout_by_rk[rk] = hc_map
 
-    global_blocked = discovery_blocked or bool(heldout_blocked_rks)
+    # The winning variants determine performance, but any failed control arm
+    # or unselected variant also invalidates the experiment.
+    global_blocked = discovery_blocked or any(row["status"] == "incorrect" for row in heldout_evals.values())
 
     # Second pass: assign final route selections using unified global_blocked.
     policy_routes: dict[str, Any] = {}
