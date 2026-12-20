@@ -16,8 +16,8 @@ import history
 import hub
 import node
 import opportunity
-import progress
 from evidence import digest, save, validate_files
+from rsi_lab.runs import measurement_started, review_parent
 
 MODEL = "gpt-6.3-astra"
 EFFORT = "max"
@@ -204,7 +204,7 @@ def _root(run):
 
 
 def _dispatch(run, cfg, args, plan_sha, prompt, refs):
-    if progress.measurement_started(run):
+    if measurement_started(run):
         raise ValueError("已进入计时阶段，只能预览或查阅记录")
     root = _root(run)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -230,7 +230,7 @@ def _execute(run, root, cfg, args, plan_sha, prompt, refs):
         _check(reply, refs, design=args.stage.startswith("design"))
         (folder / "answer.txt").write_text(reply["answer"])
         validate_files(run, {"plan.json": plan_sha})
-        if progress.measurement_started(run):
+        if measurement_started(run):
             raise ValueError("调用期间已进入计时阶段")
         record = dict(
             schema_version=1,
@@ -500,7 +500,7 @@ def _prior_forecasts(run, plan, case):
         try:
             other = opportunity.read(peer / "plan.json")
             if (not opportunity.compatible(plan, other)
-                    or progress._review_parent(peer, other) != progress._review_parent(run, plan)):
+                    or review_parent(peer, other) != review_parent(run, plan)):
                 continue
             for record in report(peer, other)["stages"]:
                 f = record.get("forecast")
@@ -543,7 +543,7 @@ def command(argv, runs, cfg, rules):
     run = runs / node.sanitize_id(args.run, "run")
     plan_sha = digest(run / "plan.json")
     plan = json.loads((run / "plan.json").read_bytes())
-    if run.is_symlink() or progress._review_parent(run, plan) != cfg.get("local_parent"):
+    if run.is_symlink() or review_parent(run, plan) != cfg.get("local_parent"):
         raise ValueError("请在原采集的父工作区调用 Agent")
     if (args.choice or args.baseline or args.case) and not (args.stage.startswith("code") or args.stage == "assess"):
         parser.error("--choice、--case 和 --baseline 仅支持 assess 或编码阶段")

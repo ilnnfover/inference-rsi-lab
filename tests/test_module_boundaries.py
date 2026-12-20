@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-KNOWN_CYCLES = {("coding", "progress"), ("evidence", "hub"), ("hub", "report")}
+KNOWN_CYCLES = set()
 
 
 def imports(path):

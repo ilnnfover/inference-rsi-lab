@@ -36,7 +36,8 @@ def inputs(case):
         if decode:
             data["indices"] = integers(range(n))
         return data
-    assert op == "attention"
+    if op != "attention":
+        raise ValueError(f"不支持的回放算子 {op!r}")
     lengths = case["lengths"]
     table = None
     if case["paged"]:
@@ -46,7 +47,8 @@ def inputs(case):
             blocks = math.ceil(count / 128)
             rows.append(list(range(start, start + blocks)) + [0] * (64 - blocks))
             start += blocks
-        assert start == case["compact_blocks"]
+        if start != case["compact_blocks"]:
+            raise ValueError(f"compact_blocks 与实际块数不符，预计 {case['compact_blocks']}，实际 {start}")
         table = integers(rows)
         dims = (start, 128, 256)
     else:
@@ -75,7 +77,8 @@ def reference(case, x):
         out = torch.ops._C_ascend.npu_recurrent_gated_delta_rule(
             x["q"], x["k"], x["v"], x["state"], ssm_state_indices=x["indices"], **options)
         return out, x["state"]
-    assert op == "attention"
+    if op != "attention":
+        raise ValueError(f"不支持的回放算子 {op!r}")
     out, _ = torch_npu.npu_fused_infer_attention_score(
         x["q"], x["k"], x["v"], atten_mask=x["mask"], block_table=x["table"],
         actual_seq_lengths=x["q_lengths"], actual_seq_lengths_kv=x["kv_lengths"], input_layout="TND",

@@ -7,8 +7,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from tools import subgraph_replay_worker as replay
 from tools.operator_lab import artifacts, contracts, registry, stats
+from tools.operator_lab.dispatch.selector import select_discovery
 
 
 def _make_pair_samples(
@@ -52,6 +55,38 @@ def _make_pair_samples(
                     }
                 )
     return out
+
+
+class OptimizedChecks(unittest.TestCase):
+    def test_gdn_rejects_optimized_python(self):
+        script = Path(__file__).resolve().parents[1] / "tools/gdn_prefill_l4.py"
+        cmd = [sys.executable, "-O", script, "--help"]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("RuntimeError: Run without Python optimization", proc.stderr)
+
+    def test_replay_rejects_unknown_op_and_wrong_block_count(self):
+        case = dict(op="unknown", rows=1)
+        with patch.object(replay, "torch", create=True):
+            with self.assertRaisesRegex(ValueError, "unknown"):
+                replay.inputs(case)
+            with self.assertRaisesRegex(ValueError, "unknown"):
+                replay.reference(case, {})
+            case.update(op="attention", paged=True, lengths=[1], kv_lengths=[128], compact_blocks=1)
+            with self.assertRaisesRegex(ValueError, "compact_blocks"):
+                replay.inputs(case)
+
+    def test_win_requires_metrics(self):
+        context = dict(engine_commit="e", host_commit="h", model_type="m", hardware_tag="npu",
+                       dtype="bf16", tp=2, ep=1, pcp=1)
+        plan = dict(context=context, context_id=contracts.make_context_id(context),
+                    operator_id="gdn", variants=[{"variant_id": "v1"}])
+        key, route = contracts.make_route_key(runtime_mode="NONE", graph_key=None)
+        case = dict(case_id="c1", context_id=plan["context_id"], operator_id="gdn",
+                    route_key_id=key, route_key=route)
+        win = dict(status="win", metrics=None, reason_codes=[], evidence_refs=[])
+        with self.assertRaisesRegex(ValueError, "metrics"):
+            select_discovery(plan, [case], {("c1", "v1"): win}, discovery_digest="demo")
 
 
 class ContractsAndRegistryTests(unittest.TestCase):
@@ -138,6 +173,21 @@ class StatsEngineTests(unittest.TestCase):
             batch_id="b1", stage="discovery", case_id="c1", variant_id="__aa__",
             ref_arm="a0", alt_arm="a1", ref_r0=vals_a, ref_r1=vals_a, alt_r0=vals_b, alt_r1=vals_b,
         )
+
+    def test_invalid_timing_preserves_fallback_and_candidate_outcomes(self):
+        t = [100.0] * 8
+        for arm in ("fallback", "candidate"):
+            rows = _make_pair_samples(
+                batch_id="b1", stage="discovery", case_id="c1", variant_id="v1",
+                ref_arm="baseline", alt_arm=arm, ref_r0=t, ref_r1=t, alt_r0=t, alt_r1=t,
+            )
+            rows[0]["elapsed_us"] = None
+            if arm == "fallback":
+                self.assertIsNone(stats.evaluate_fallback_samples(rows))
+            else:
+                result = stats.evaluate_case_variant(rows, self._aa(), variant_id="v1")
+                self.assertEqual(result["status"], "invalid")
+                self.assertEqual(result["reason_codes"], ["invalid_timing:pair=0"])
 
     def test_t03_win_and_noise_and_order_and_single_rank_regression(self):
         # Clear win
