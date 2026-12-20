@@ -1,8 +1,5 @@
 import json
 import subprocess
-import tempfile
-import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import catalog
@@ -11,102 +8,13 @@ import lab
 import node
 import report as report_mod
 from evidence import candidate, save, schedule
+from tests.hub_fixture import HubFixture, init_git_repo, write_arm
 
 
-def _init_git_repo(path, files):
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
-    for rel, content in files.items():
-        target = path / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
-    subprocess.run(["git", "-C", path, "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", path, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "init"],
-        check=True,
-    )
-    return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
-
-
-def _write_arm(path, rate=0.5, ttft=1.0, tpot=1.0, tokens=(1, 2), n=3, prompt="abc"):
-    with path.open("w") as f:
-        for i in range(n):
-            row = {
-                "round": i,
-                "batch": 1,
-                "prompt_sha256": prompt,
-                "output_tokens_per_s": rate,
-                "requests": [{"tokens": list(tokens), "ttft_s": ttft, "e2e_s": ttft + tpot}],
-            }
-            print(json.dumps(row), file=f)
-
-
-class OpportunitiesAndReports(unittest.TestCase):
+class OpportunitiesAndReports(HubFixture):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.hub_root = self.root / "hub"
-        self.registry = self.root / "registry"
-        self.registry.mkdir()
-        self.runs = self.root / "runs"
-        self.runs.mkdir()
-        self.workspaces = self.root / "workspaces"
-        self.locks = self.root / "locks"
-
-        self.host_repo = self.root / "host-vllm"
-        self.host_commit = _init_git_repo(self.host_repo, {"vllm/__init__.py": "# host\n"})
-        self.seed_engine = self.root / "seed-engine"
-        self.base_commit = _init_git_repo(
-            self.seed_engine,
-            {
-                ".gitignore": "*.so\n_version.py\n",
-                "vllm_ascend/__init__.py": "",
-                "vllm_ascend/ascend_config.py": "class AscendConfig:\n    base_opt: bool = False\n",
-                "vllm_ascend/ops/gdn.py": "def gdn_step():\n    return 1\n",
-                "vllm_ascend/ops/moe.py": "def moe_step():\n    return 1\n",
-            },
-        )
-        self.va_base = self.root / "va-base"
-        pkg = self.va_base / "vllm_ascend"
-        pkg.mkdir(parents=True)
-        (pkg / "_version.py").write_text("__version__ = '0.1'\n")
-        (pkg / "libvllm_ascend_kernels.so").write_bytes(b"ELF-kernel")
-        (pkg / "vllm_ascend_C.cpython-312-aarch64-linux-gnu.so").write_bytes(b"ELF-ext")
-        node.copy_native_extensions(self.va_base, self.seed_engine)
-
-        save(
-            self.registry / "baseline.json",
-            {
-                "repository": str(self.seed_engine),
-                "branch": "based/test",
-                "reference": self.base_commit,
-                "development": self.base_commit,
-                "host": self.host_commit,
-                "triton-ascend": "3.2.2",
-                "enabled": [],
-            },
-        )
-        save(self.registry / "upstream.json", [])
-        save(self.registry / "local.json", [])
-        save(self.registry / "rejected.json", [])
-
-        self.node_cfg = node.save_config(
-            {
-                "node_id": "srv-a",
-                "agent_id": "profiler-1",
-                "host_vllm": str(self.host_repo),
-                "va_base": str(self.va_base),
-                "runtime_python": "/usr/bin/python3",
-                "runtime_env": str(self.root / "env.sh"),
-                "runs_dir": str(self.runs),
-                "workspaces_dir": str(self.workspaces),
-                "locks_dir": str(self.locks),
-                "hardware_tag": "Ascend910B2",
-                "npu_slots": ["0,1", "2,3"],
-            },
-            config_path=self.root / "node.local.json",
-        )
+        super().setUp()
+        self.node_cfg = self.save_node_config("profiler-1")
 
         # Create a realistic local profiling run directory for evidence extraction
         self.prof_run = self.runs / "s1-kv1024"
@@ -320,7 +228,7 @@ class OpportunitiesAndReports(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
         srv_a = self.root / "opp-a"
         srv_b = self.root / "opp-b"
-        _init_git_repo(srv_a, {"README.md": "init\n"})
+        init_git_repo(srv_a, {"README.md": "init\n"})
         with patch.object(catalog, "REGISTRY", self.registry):
             hub.create_opportunity(
                 "opp-git-1",
@@ -454,7 +362,7 @@ class OpportunitiesAndReports(unittest.TestCase):
                 },
             )
             for label in schedule(plan["blocks"]):
-                _write_arm(run / f"{label}.jsonl", tpot=0.90 if candidate(label) else 1.0, n=plan["rounds"])
+                write_arm(run / f"{label}.jsonl", tpot=0.90 if candidate(label) else 1.0, n=plan["rounds"])
             lab.finish(run, plan)
 
             # Submit with explicit failed attempts, design notes, takeaways, and limitations

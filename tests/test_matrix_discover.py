@@ -9,10 +9,7 @@ import analyst
 import hub
 import lab
 from tools import matrix_discover as discovery, matrix_report as report
-if __package__:
-    from .test_matrix_report import MatrixFixture
-else:
-    from test_matrix_report import MatrixFixture
+from tests.test_matrix_report import MatrixFixture
 
 
 class MatrixDiscovery(MatrixFixture):
