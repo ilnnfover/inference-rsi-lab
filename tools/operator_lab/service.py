@@ -1,10 +1,11 @@
-"""Shared CPU service layer for tools.operator_lab (demo, fit, explain, audit, render)."""
+"""Shared CPU service layer for tools.operator_lab (demo, build, run, fit, explain, audit, render)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
+from .adapters import get_s2_adapter
 from .analysis import fit_experiment
 from .artifacts import code_digests, save_json, save_jsonl, write_manifest
 from .contracts import (
@@ -18,11 +19,12 @@ from .contracts import (
 )
 from .dispatch.audit import audit_experiment
 from .dispatch.render import render_policy
+from .registry import resolve as resolve_adapter
 from .report import explain_case
+from .runner import run_batch
+from .sources import load_profiles
 
-# Deterministic Section 10.1 synthetic specification (expected_route is NEVER written to inputs).
 _DEMO_SPEC = (
-    # (logical, graph_bucket, v1_us, v2_us)
     (1, 1, 92.0, 96.0),
     (2, 2, 99.0, 101.0),
     (3, 4, 96.0, 91.0),
@@ -170,78 +172,35 @@ def create_demo(out_root: Path) -> dict[str, Any]:
                 "field_origins": {"logical_tokens": "synthetic", "op_rows": "synthetic", "stride": "synthetic"},
             }
         )
-        # Discovery batch: A/A + v1 + v2.
         _emit_pair_samples(
-            disc_rows,
-            batch_id="batch-discovery",
-            stage="discovery",
-            case_id=case_id,
-            variant_id="__aa__",
-            ref_arm="a0",
-            alt_arm="a1",
-            ref_val=_DEMO_REF_US,
-            alt_val=_DEMO_REF_US,
-            rounds=_DEMO_ROUNDS,
-            seed_base=1000 + logical * 100,
+            disc_rows, batch_id="batch-discovery", stage="discovery", case_id=case_id,
+            variant_id="__aa__", ref_arm="a0", alt_arm="a1",
+            ref_val=_DEMO_REF_US, alt_val=_DEMO_REF_US, rounds=_DEMO_ROUNDS, seed_base=1000 + logical * 100,
         )
         for vname, v_us in (("v1", v1_us), ("v2", v2_us)):
             _emit_pair_samples(
-                disc_rows,
-                batch_id="batch-discovery",
-                stage="discovery",
-                case_id=case_id,
-                variant_id=vid_map[vname],
-                ref_arm=BASELINE_VARIANT_ID,
-                alt_arm="candidate",
-                ref_val=_DEMO_REF_US,
-                alt_val=v_us,
-                rounds=_DEMO_ROUNDS,
-                seed_base=2000 + logical * 100,
+                disc_rows, batch_id="batch-discovery", stage="discovery", case_id=case_id,
+                variant_id=vid_map[vname], ref_arm=BASELINE_VARIANT_ID, alt_arm="candidate",
+                ref_val=_DEMO_REF_US, alt_val=v_us, rounds=_DEMO_ROUNDS, seed_base=2000 + logical * 100,
             )
-
-        # Held-out batch: independent batch ID with A/A and frozen-winner / planned-fallback only.
         _emit_pair_samples(
-            held_rows,
-            batch_id="batch-heldout",
-            stage="heldout",
-            case_id=case_id,
-            variant_id="__aa__",
-            ref_arm="a0",
-            alt_arm="a1",
-            ref_val=_DEMO_REF_US,
-            alt_val=_DEMO_REF_US,
-            rounds=_DEMO_ROUNDS,
-            seed_base=5000 + logical * 100,
+            held_rows, batch_id="batch-heldout", stage="heldout", case_id=case_id,
+            variant_id="__aa__", ref_arm="a0", alt_arm="a1",
+            ref_val=_DEMO_REF_US, alt_val=_DEMO_REF_US, rounds=_DEMO_ROUNDS, seed_base=5000 + logical * 100,
         )
         frozen_name = _DEMO_FROZEN_WINNER_FOR_HELDOUT_FIXTURE[graph_bucket]
         if frozen_name == BASELINE_VARIANT_ID:
             _emit_pair_samples(
-                held_rows,
-                batch_id="batch-heldout",
-                stage="heldout",
-                case_id=case_id,
-                variant_id=BASELINE_VARIANT_ID,
-                ref_arm=BASELINE_VARIANT_ID,
-                alt_arm="fallback",
-                ref_val=_DEMO_REF_US,
-                alt_val=_DEMO_REF_US,
-                rounds=_DEMO_ROUNDS,
-                seed_base=6000 + logical * 100,
+                held_rows, batch_id="batch-heldout", stage="heldout", case_id=case_id,
+                variant_id=BASELINE_VARIANT_ID, ref_arm=BASELINE_VARIANT_ID, alt_arm="fallback",
+                ref_val=_DEMO_REF_US, alt_val=_DEMO_REF_US, rounds=_DEMO_ROUNDS, seed_base=6000 + logical * 100,
             )
         else:
             win_us = v1_us if frozen_name == "v1" else v2_us
             _emit_pair_samples(
-                held_rows,
-                batch_id="batch-heldout",
-                stage="heldout",
-                case_id=case_id,
-                variant_id=vid_map[frozen_name],
-                ref_arm=BASELINE_VARIANT_ID,
-                alt_arm="candidate",
-                ref_val=_DEMO_REF_US,
-                alt_val=win_us,
-                rounds=_DEMO_ROUNDS,
-                seed_base=6000 + logical * 100,
+                held_rows, batch_id="batch-heldout", stage="heldout", case_id=case_id,
+                variant_id=vid_map[frozen_name], ref_arm=BASELINE_VARIANT_ID, alt_arm="candidate",
+                ref_val=_DEMO_REF_US, alt_val=win_us, rounds=_DEMO_ROUNDS, seed_base=6000 + logical * 100,
             )
 
     plan = {
@@ -254,11 +213,7 @@ def create_demo(out_root: Path) -> dict[str, Any]:
         "context_id": context_id,
         "context": context,
         "operator_id": "gdn_decode_preprocess",
-        "thresholds": {
-            "min_rounds": _DEMO_ROUNDS,
-            "min_noise_floor": 0.01,
-            "min_abs_saved_us": 0.0,
-        },
+        "thresholds": {"min_rounds": _DEMO_ROUNDS, "min_noise_floor": 0.01, "min_abs_saved_us": 0.0},
         "variants": [
             {"variant_id": BASELINE_VARIANT_ID, "name": "baseline"},
             {"variant_id": v1_id, "name": "v1"},
@@ -282,10 +237,121 @@ def create_demo(out_root: Path) -> dict[str, Any]:
     }
 
 
+def build_experiment(
+    *,
+    op: str,
+    profiles: list[Path],
+    out_root: Path,
+    devices: str = "0,1",
+    rounds: int = 8,
+    repeats: int = 1,
+    warmups: int = 3,
+    min_noise_floor: float = 0.01,
+    min_abs_saved_us: float = 0.0,
+    allow_derived_layout: bool = False,
+    use_graph: bool = True,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Extract and freeze an operator_lab plan from real aligned TP2 profiles (CPU-only)."""
+    resolution = resolve_adapter({"operator_id": op, "phase": "decode", "required_capabilities": ["extract", "replay"]})
+    if resolution.status != "resolved" or resolution.adapter_id is None:
+        raise ValueError(f"无法解析算子 {op!r}: {','.join(resolution.reason_codes)}")
+    adapter = get_s2_adapter(resolution.adapter_id)
+    loaded, dedup_report = load_profiles(profiles)
+    ctx_sig = loaded[0].context_sig
+    context = {k: v for k, v in ctx_sig.items() if k != "baseline"}
+    context_id = make_context_id(context)
+
+    extraction = adapter.extract_workloads(
+        loaded,
+        context_id=context_id,
+        allow_derived_layout=allow_derived_layout,
+    )
+    variants = adapter.default_variants(context)
+
+    root = out_root.resolve()
+    if (root / "plan.json").exists():
+        raise ValueError(f"目标实验目录已存在冻结计划 plan.json，拒绝覆盖: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+
+    plan = {
+        "scope": SCOPE,
+        "schema_version": SCHEMA_VERSION,
+        "stats_version": STATS_VERSION,
+        "acceptance_passed": None,
+        "fixture_only": False,
+        "source_kind": extraction.source_kind,
+        "context_id": context_id,
+        "context": ctx_sig,
+        "operator_id": adapter.adapter_id,
+        "adapter_version": adapter.adapter_version,
+        "backend": adapter.backend,
+        "devices": devices,
+        "seed": int(seed),
+        "use_graph": bool(use_graph),
+        "allow_derived_layout": bool(allow_derived_layout),
+        "profiles": [
+            {"name": p.name, "inputs_sha256": p.inputs_sha256, "sources": p.files}
+            for p in loaded
+        ],
+        "dedup_report": dedup_report,
+        "thresholds": {
+            "min_rounds": int(rounds),
+            "warmups": int(warmups),
+            "repeats": int(repeats),
+            "min_noise_floor": float(min_noise_floor),
+            "min_abs_saved_us": float(min_abs_saved_us),
+        },
+        "variants": variants,
+        "route_envelopes": extraction.route_envelopes,
+        "alerts": [],
+        "code_digests": code_digests(),
+    }
+    save_json(root / "plan.json", plan)
+    save_jsonl(root / "workloads.jsonl", extraction.workloads)
+    save_json(
+        root / "build_report.json",
+        {
+            "scope": SCOPE,
+            "schema_version": SCHEMA_VERSION,
+            "adapter_id": adapter.adapter_id,
+            "source_kind": extraction.source_kind,
+            "dedup_report": dedup_report,
+            "missing_fields_report": extraction.missing_fields_report,
+            "diagnostics": extraction.diagnostics,
+        },
+    )
+    return {
+        "status": "built",
+        "root": str(root),
+        "adapter_id": adapter.adapter_id,
+        "context_id": context_id,
+        "source_kind": extraction.source_kind,
+        "profiles_loaded": len(loaded),
+        "duplicates_skipped": len(dedup_report),
+        "cases": len(extraction.workloads),
+        "missing_fields_cases": len(extraction.missing_fields_report),
+        "diagnostics": extraction.diagnostics,
+    }
+
+
+def run_experiment(
+    root: Path,
+    *,
+    devices: str = "0,1",
+    stage: str = "discovery",
+    execute: bool = False,
+    timeout_s: float = 240.0,
+) -> dict[str, Any]:
+    return run_batch(root, devices=devices, stage=stage, execute=execute, timeout_s=timeout_s)
+
+
 __all__ = [
     "audit_experiment",
+    "build_experiment",
     "create_demo",
     "explain_case",
     "fit_experiment",
     "render_policy",
+    "run_experiment",
 ]

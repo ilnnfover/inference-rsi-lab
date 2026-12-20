@@ -1,6 +1,6 @@
-# Operator Lab（S0 + S1 · CPU 最小闭环）
+# Operator Lab（S0 + S1 + S2）
 
-统一算子实验与 Shape Dispatch 离线框架，对应任务书 v2.1（2026-12-20）。当前提交仅包含 **S0（基线冻结与迁移台账）+ S1（纯 CPU 闭环）**，不依赖 `torch`、`torch_npu`、vLLM 或 NPU 设备，不修改 `engine/`、`hub/`、`runs/` 及既有整机 Quick 脚本。
+统一算子实验与 Shape Dispatch 离线框架，对应任务书 v2.1（2026-12-20）。当前分支包含 **S0（基线冻结与迁移台账）+ S1（纯 CPU 闭环）+ S2（公共采集/执行抽取、`mm_allreduce` 与 `gdn_decode_preprocess` 适配及 worker）**，不依赖 `torch`、`torch_npu`、vLLM 或 NPU 设备，不修改 `engine/`、`hub/`、`runs/` 及既有整机 Quick 脚本。
 
 ## 快速演示（纯 CPU）
 
@@ -44,3 +44,23 @@ python -m unittest discover -s tests -p 'test_operator_lab*.py' -v
 ```
 
 迁移台账与 C1–C5 延后说明见 [migration.md](migration.md)。后续 S2（公共回放抽取 + `mm_allreduce` / `gdn_decode_preprocess` 试点）与 S3（Pipeline 接入）将单独评审实施。
+
+## S2 真实采集构建与预览命令
+
+```bash
+ROOT=runs/.operator-lab/gdn01
+# 严格提取（缺失动态 stride/graph_key 时保持 source_kind=unknown、envelope_closed=false）
+python -m tools.operator_lab build --op gdn_decode_preprocess \
+  --profile runs/opt01-D4 --profile runs/opt01-D5 --devices 0,1 --out "$ROOT"
+python -m tools.operator_lab run "$ROOT" --devices 0,1
+
+# 仅在有可用 Ascend NPU 的节点上执行探索性实测（source_kind=derived，仍禁止 --experiment 导出）
+python -m tools.operator_lab build --op gdn_decode_preprocess \
+  --profile runs/opt01-D4 --profile runs/opt01-D5 --devices 0,1 \
+  --repeats 20 --allow-derived-layout --out "${ROOT}-explore"
+python -m tools.operator_lab run "${ROOT}-explore" --devices 0,1 --stage discovery --execute
+python -m tools.operator_lab fit "${ROOT}-explore"
+python -m tools.operator_lab run "${ROOT}-explore" --devices 0,1 --stage heldout --execute
+python -m tools.operator_lab fit "${ROOT}-explore"
+python -m tools.operator_lab audit "${ROOT}-explore"
+```

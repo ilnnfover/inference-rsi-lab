@@ -46,8 +46,8 @@
 
 | 编号 | 旧路径与符号 | 新位置 | 直接和间接调用者 | 旧格式 | 期望差异 | 对照证据 | 未覆盖风险 | 状态 | 删除范围 | 回滚命令或提交 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| A1 | `tools/operator_replay.py` `profile_inputs`, `launch` | `tools/operator_lab/sources.py`, `runner.py`（S2） | `tools/subgraph_replay.py:111,188`, `tools/operator_replay.py` | `sources` 摘要与双进程日志 | 无行为变化 | 待 S2 迁移对照 | 双进程异常与锁释放需 NPU/模拟验证 | 保留（S2 迁移） | 无 | 本分支回退 |
-| A2 | `tools/operator_replay.py`, `tools/mmar_worker.py` | `tools/operator_lab/adapters/mm_allreduce.py`（S2）+ `compat/legacy.py`（S1 只读复算） | `tools/pipeline.py`, `tools/pipeline_matrix.py`, `tests/test_operator_replay.py`, `tests/test_dev_pipeline.py` | `scope=operator_replay` | 保持逐轮慢卡配对与 TP2 HCCL | S1 已有 `tests/fixtures/operator_lab/legacy_operator_replay.json` 只读复算测试 | 真机 HCCL 通信与图重放待 S2 验证 | 保留（S1 仅登记与只读兼容） | 无 | 本分支回退 |
+| A1 | `tools/operator_replay.py` `profile_inputs`, `launch` | `tools/operator_lab/sources.py`, `runner.py`（已迁） | `tools/subgraph_replay.py:111,188`, `tools/operator_replay.py`（已转发） | `sources` 摘要与双进程日志 | 无行为变化；保留 `replay.subprocess/os/time` patch 兼容 | `test_operator_replay.py` 16/16 + `test_operator_lab_s2.py` 5/5 OK | 旧符号继续转发 | **已迁移并兼容（S2）** | 仅删重复函数体（已完成转发，保留导入符号） | 回退本 S2 提交 |
+| A2 | `tools/operator_replay.py`, `tools/mmar_worker.py` | `adapters/mm_allreduce.py` + `workers/mmar_lab_worker.py` + `compat/legacy.py` | `tools/pipeline.py`, `tools/pipeline_matrix.py`, `tests/test_operator_replay.py`, `tests/test_dev_pipeline.py` | `scope=operator_replay` | 保持逐轮慢卡配对与 TP2 HCCL；新 worker 输出 v1 JSONL | `test_operator_lab_s2.py` 提取 40 投影通过 + `legacy_operator_replay.json` 复算通过 | 当前节点无 `/dev/davinci*`，真机 HCCL 实测待有卡节点补验 | **已迁移并兼容（待真机复验）** | 旧 CLI/worker 保留 | 回退本 S2 提交 |
 | A3-gdn | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`gdn`) | `registry.py` (`gdn_chunk`, `gdn_recurrent`)；新预处理核独立为 `gdn_decode_preprocess` | `tests/test_operator_replay.py`, `docs/quick-screening.md` | `scope=synthetic_subgraph` | 新预处理不复用旧 `gdn` 计时 | S1 已有注册边界与 T13 兼容测试 | S4 独立后续阶段迁执行器 | 保留（S4 后续独立） | 无 | 本分支回退 |
 | A3-moe_router | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`moe_router`) | `registry.py` (`moe_router`) | 同上 | `scope=synthetic_subgraph` | 无 | S1 注册声明 | S4 后续独立 | 保留（S4 后续独立） | 无 | 本分支回退 |
 | A3-rmsnorm | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`rmsnorm`) | `registry.py` (`rmsnorm`) | 同上 | `scope=synthetic_subgraph` | 无 | S1 注册声明 | S4 后续独立 | 保留（S4 后续独立） | 无 | 本分支回退 |
@@ -69,3 +69,13 @@
 
 - `tests/fixtures/operator_lab/legacy_operator_replay.json`：覆盖旧 `scope=operator_replay` 的 MM-AllReduce 计划、双卡逐轮样本、预期汇总与四向历史方向比较用例。
 - `tests/fixtures/operator_lab/legacy_subgraph_replay.json`：覆盖旧 `scope=synthetic_subgraph` 计划与 T13 交替慢卡数组（rank 0: `[10, 30, 10]`, rank 1: `[30, 10, 10]`）。
+
+## 7. S2 实施与真机阻塞记录
+
+- **PR #124**（S0 + S1）：`feat/operator-lab-s0-s1` → `main`（commit `c319f71`）。
+- **S2 分支**：`feat/operator-lab-s2`（本地提交，未推送）。
+- **已完成（CPU / 真实采集离线验证）**：
+  - `tools/operator_lab/sources.py` + `runner.py`：迁移 `profile_inputs` 与双进程 `launch_dual_rank`；`tools/operator_replay.py` 已改为转发并保持 `test_operator_replay.py` 16/16 OK。
+  - `tools/operator_lab/adapters/gdn_decode_preprocess.py`：在真实 `runs/opt01-D4`、`runs/opt01-D5`（含重复传入 `opt01-D4`）上实测去重 1 份，提取 `op_rows=32` 与 `op_rows=128` 共 1920 次业务调用（均识别为 `baseline_7_chain`），并显式标注 5 项动态缺失字段（`packed_stride`, `a_stride`, `b_stride`, `runtime_mode`, `graph_key`）。
+  - `tools/operator_lab/adapters/mm_allreduce.py` + `workers/mmar_lab_worker.py` + `workers/gdn_preprocess_worker.py` + `build`/`run` CLI。
+- **真机 NPU 冒烟阻塞**：在 `coder_50-auto` 尝试实测时，`ls /dev/davinci*` 返回 `No such file or directory`，`aclInit` 报错 `507899`（`drvGetDevNum failed, drvRetCode=7`）。异常回收、锁释放和 `cost.json` 记账均正常工作，且已修复 `gdn_preprocess_worker.py` 在 import `l2norm_fwd` 前先调用 `torch.npu.set_device(rank)` 的顺序问题。待有可用 910B2 设备的节点执行 `build --allow-derived-layout` → `run --stage discovery --execute` → `fit` → `run --stage heldout --execute` → `fit` → `audit` 补齐真机数值与计时。

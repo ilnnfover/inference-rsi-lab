@@ -1,0 +1,294 @@
+"""S2 tests: A1 delegation, multi-profile dedup, GDN/MMAR adapters, build/run CLI, fake-worker E2E."""
+
+from __future__ import annotations
+
+import csv
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from evidence import digest
+from tools import operator_replay as replay
+from tools.operator_lab import artifacts, runner, service, sources
+from tools.operator_lab.adapters import gdn_decode_preprocess as gdn_adapter
+
+
+def _write_csv(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = [
+        "Step Id", "Device_id", "Model ID", "Stream ID", "Name", "Type",
+        "Duration(us)", "Input Shapes", "Input Data Types", "Input Formats",
+        "Output Shapes", "Output Data Types", "Output Formats",
+    ]
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in fields})
+
+
+def _make_profile(
+    root: Path,
+    name: str,
+    *,
+    batch: int = 32,
+    op_rows: int = 32,
+    hardware_tag: str = "Ascend910B2",
+    chain: str = "baseline",
+    phase: str = "decode",
+    dynamic: bool = False,
+) -> Path:
+    prof = root / name
+    prof.mkdir(parents=True, exist_ok=True)
+    engine = {
+        "dtype": "bfloat16",
+        "tensor_parallel_size": 2,
+        "enable_expert_parallel": False,
+        "compilation_config": {
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
+            "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32, 64, 128],
+        },
+    }
+    plan = {
+        "mode": "live",
+        "phase": phase,
+        "batch": batch,
+        "profile_rounds": 1,
+        "rounds": 7,
+        "input_len": 1024,
+        "output_len": 128,
+        "decode_steps": 1 if phase == "decode" else None,
+        "primary": "tpot_s",
+        "blocks": 1,
+        "noise_floor": 0.01,
+        "baseline": {"env": {"VLLM_HUST_GDN_DECODE_PREPROCESS": "0"}},
+        "engine": engine,
+        "environment": {
+            "commit": "432430529560260f942b880c609c590fe2ba7752",
+            "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+        },
+        "node": {"hardware_tag": hardware_tag},
+    }
+    if dynamic:
+        plan["dynamic"] = True
+
+    anchor = {
+        "logical_step": "step-1",
+        "phase": phase,
+        "tokens": batch,
+        "batch": batch,
+        "kv_lengths": [1024] * batch,
+        "prompt_lengths": [1024] * batch,
+        "spec_tokens": 0,
+        "graph": "FULL_AND_PIECEWISE",
+        "request_hash": "req-1",
+        "cohort_hash": "coh-1",
+    }
+    aligned = {
+        "status": "anchored",
+        "matched_steps": 1,
+        "unmatched": {"0": [], "1": []},
+        "excluded": [],
+        "pairs": [
+            {
+                "logical_step": "step-1",
+                "duration_us": 1000.0,
+                "ranks": {
+                    "0": {"step": "1", "anchor": dict(anchor, start_us=0.0, end_us=1000.0)},
+                    "1": {"step": "1", "anchor": dict(anchor, start_us=0.0, end_us=1000.0)},
+                },
+            }
+        ],
+    }
+    artifacts.save_json(prof / "plan.json", plan)
+    artifacts.save_json(prof / "alignment.json", aligned)
+
+    manifest = {
+        "plan.json": digest(prof / "plan.json"),
+        "alignment.json": digest(prof / "alignment.json"),
+    }
+    for r in ("0", "1"):
+        rel = f"raw/dp0_pp0_tp{r}_dcp0_ep0_rank{r}_1_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv"
+        rows = [
+            {
+                "Step Id": "1", "Device_id": r, "Model ID": "2135", "Stream ID": "1",
+                "Type": "CausalConv1d", "Name": "CausalConv1d", "Duration(us)": "5.0",
+                "Output Shapes": f'"{op_rows},4096"', "Output Data Types": "DT_BF16",
+            }
+        ]
+        if chain == "baseline":
+            for kt in ("Slice", "Slice", "Slice", "ConcatD"):
+                rows.append({"Step Id": "1", "Device_id": r, "Model ID": "2135", "Stream ID": "1", "Type": kt, "Duration(us)": "1.0"})
+            for kt in ("fused_gdn_gating_kernel", "l2norm_fwd_kernel2", "l2norm_fwd_kernel2"):
+                rows.append({"Step Id": "1", "Device_id": r, "Model ID": "4294967295", "Stream ID": "1", "Type": kt, "Duration(us)": "2.0"})
+        else:
+            rows.append({"Step Id": "1", "Device_id": r, "Model ID": "4294967295", "Stream ID": "1", "Type": "gdn_decode_preprocess", "Duration(us)": "3.0"})
+        rows.append(
+            {
+                "Step Id": "1", "Device_id": r, "Model ID": "2135", "Stream ID": "1",
+                "Type": "RecurrentGatedDeltaRule", "Name": "RecurrentGatedDeltaRule", "Duration(us)": "10.0",
+                "Input Shapes": f'"{op_rows},8,128;{op_rows},8,128;{op_rows},16,128;{op_rows},16;100,16,128,128;{op_rows+1};{op_rows};{op_rows},16"',
+                "Input Data Types": "DT_BF16;DT_BF16;DT_BF16;DT_BF16;FLOAT;INT32;INT32;FLOAT",
+            }
+        )
+        # Also append 40 MM-AllReduce adjacency pairs for MMAR tests.
+        for _ in range(40):
+            rows.append(
+                {
+                    "Step Id": "1", "Device_id": r, "Model ID": "2135", "Stream ID": "1",
+                    "Type": "MatMulV2", "Input Shapes": f'"{op_rows},2048;2048,2048"',
+                    "Input Formats": "ND;ND", "Input Data Types": "DT_BF16;DT_BF16",
+                    "Output Shapes": f'"{op_rows},2048"', "Output Formats": "ND", "Output Data Types": "DT_BF16",
+                }
+            )
+            rows.append(
+                {
+                    "Step Id": "1", "Device_id": r, "Model ID": "2135", "Stream ID": "1",
+                    "Type": "hcom_allReduce_",
+                }
+            )
+        _write_csv(prof / rel, rows)
+        manifest[rel] = digest(prof / rel)
+
+    artifacts.save_json(prof / "inputs.json", manifest)
+    return prof
+
+
+class S2Tests(unittest.TestCase):
+    def test_a1_operator_replay_delegates_to_sources_and_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = _make_profile(Path(tmp), "p1")
+            with patch.object(sources, "profile_inputs", wraps=sources.profile_inputs) as sp:
+                replay.profile_inputs(prof)
+                sp.assert_called_once()
+
+            p0, p1 = SimpleNamespace(pid=101, poll=lambda: 1, wait=lambda: 1), SimpleNamespace(pid=102, poll=lambda: None, wait=lambda: -9)
+            trial = SimpleNamespace(plan={"baseline": {"env": {}}}, engine=Path(tmp))
+            with (
+                patch("lab.runtime_env", return_value={}),
+                patch.object(replay.subprocess, "Popen", side_effect=[p0, p1]),
+                patch.object(replay.os, "killpg") as kill,
+                patch.object(replay.time, "monotonic", side_effect=[0, 1]),
+                self.assertRaises(RuntimeError),
+            ):
+                replay.launch(Path(tmp), trial)
+            kill.assert_called_once()
+
+    def test_multi_profile_dedup_symlink_and_cross_context_reject(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = _make_profile(root, "d4", batch=32, op_rows=32)
+            link = root / "d4-symlink"
+            link.symlink_to(p1)
+            p2 = _make_profile(root, "d5", batch=128, op_rows=128)
+            loaded, dedup = sources.load_profiles([p1, link, p2])
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(len(dedup), 1)
+            self.assertEqual(dedup[0]["reason"], "identical_inputs_digest")
+
+            # Cross hardware rejected
+            p_other = _make_profile(root, "other", batch=32, op_rows=32, hardware_tag="Ascend910B3")
+            with self.assertRaisesRegex(ValueError, "跨上下文"):
+                sources.load_profiles([p1, p_other])
+
+            # Dynamic rejected
+            p_dyn = _make_profile(root, "dyn", batch=32, op_rows=32, dynamic=True)
+            with self.assertRaisesRegex(ValueError, "动态"):
+                sources.load_profiles([p_dyn])
+
+    def test_gdn_extractor_separates_op_rows_logical_tokens_and_chains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_base = _make_profile(root, "d4", batch=31, op_rows=32, chain="baseline")
+            p_fused = _make_profile(root, "d4f", batch=32, op_rows=32, chain="fused")
+            out_dir = root / "exp"
+            res = service.build_experiment(op="gdn_decode_preprocess", profiles=[p_base, p_fused], out_root=out_dir)
+            self.assertEqual(res["source_kind"], "unknown")
+            self.assertEqual(res["cases"], 1)  # Grouped by op_rows=32
+            self.assertEqual(res["diagnostics"]["chain_counts"]["baseline_7_chain"], 1)
+            self.assertEqual(res["diagnostics"]["chain_counts"]["fused_preprocess"], 1)
+            wl = artifacts.load_jsonl(out_dir / "workloads.jsonl")[0]
+            self.assertEqual(wl["op_rows"], 32)
+            self.assertEqual(wl["observed_logical_tokens"], [31, 32])
+            self.assertEqual(wl["weight"], 2.0)  # Two business calls across 2 profiles, NOT 4 ranks!
+            self.assertIn("packed_stride", wl["missing_required_fields"])
+
+            # allow_derived_layout marks source_kind=derived (still blocked from --experiment)
+            out_der = root / "exp_der"
+            res2 = service.build_experiment(op="gdn_decode_preprocess", profiles=[p_base], out_root=out_der, allow_derived_layout=True)
+            self.assertEqual(res2["source_kind"], "derived")
+
+    def test_mm_allreduce_adapter_extracts_40_projections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = _make_profile(root, "d4", batch=32, op_rows=32)
+            out = root / "mmar"
+            res = service.build_experiment(op="mm_allreduce", profiles=[p], out_root=out, allow_derived_layout=True)
+            self.assertEqual(res["adapter_id"], "mm_allreduce")
+            self.assertEqual(res["diagnostics"]["total_business_calls"], 40)
+
+    def test_build_preview_and_fake_worker_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = _make_profile(root, "d4", batch=32, op_rows=32)
+            exp = root / "exp"
+            service.build_experiment(op="gdn_decode_preprocess", profiles=[p], out_root=exp, allow_derived_layout=True)
+
+            # Preview does not import torch or acquire lock
+            prev = service.run_experiment(exp, devices="0,1", execute=False)
+            self.assertEqual(prev["status"], "preview")
+            self.assertFalse(prev["will_execute"])
+            self.assertEqual(prev["model_starts"], 0)
+
+            # Fake CPU worker executing discovery and heldout batches
+            fake = root / "fake_worker.py"
+            fake.write_text(
+                """
+import json, sys
+from pathlib import Path
+folder, rank = Path(sys.argv[1]), int(sys.argv[2])
+bp = json.loads((folder / "batch_plan.json").read_text())
+rows = []
+for wl in bp["workloads"]:
+    for pid in range(bp["rounds"]):
+        order = "AB" if pid % 2 == 0 else "BA"
+        for arm, val in (("a0", 20.0), ("a1", 20.0)):
+            rows.append({"batch_id": bp["batch_id"], "stage": bp["stage"], "case_id": wl["case_id"],
+                         "variant_id": "__aa__", "rank": rank, "pair_id": pid, "arm": arm, "order": order,
+                         "seed": pid, "repeats": 1, "elapsed_us": val, "hit": False,
+                         "numerical_status": "ok", "source_sha256": "mock"})
+        for v in bp["variants"]:
+            if v["variant_id"] == "baseline":
+                continue
+            for arm, val in (("baseline", 20.0), ("candidate", 12.0)):
+                rows.append({"batch_id": bp["batch_id"], "stage": bp["stage"], "case_id": wl["case_id"],
+                             "variant_id": v["variant_id"], "rank": rank, "pair_id": pid, "arm": arm, "order": order,
+                             "seed": pid, "repeats": 1, "elapsed_us": val, "hit": arm == "candidate",
+                             "numerical_status": "ok", "source_sha256": "mock"})
+(folder / "samples" / f"rank-{rank}.jsonl").write_text("\\n".join(json.dumps(r) for r in rows) + "\\n")
+""",
+                encoding="utf-8",
+            )
+            r1 = runner.run_batch(exp, devices="0,1", stage="discovery", execute=True, worker_override=fake, env_override={}, acquire_lock=False, use_env_wrapper=False)
+            self.assertEqual(r1["status"], "completed")
+            fit1 = service.fit_experiment(exp)
+            self.assertEqual(fit1["status"], "awaiting_heldout")
+
+            r2 = runner.run_batch(exp, devices="0,1", stage="heldout", execute=True, worker_override=fake, env_override={}, acquire_lock=False, use_env_wrapper=False)
+            self.assertEqual(r2["status"], "completed")
+            fit2 = service.fit_experiment(exp)
+            self.assertEqual(fit2["status"], "fitted")
+            self.assertEqual(service.audit_experiment(exp)["status"], "ok")
+            # derived source must STILL be rejected for --experiment export!
+            with self.assertRaisesRegex(ValueError, "observed"):
+                service.render_policy(exp, mode="experiment")
+            self.assertEqual(service.render_policy(exp, mode="test-only")["status"], "rendered")
+
+
+if __name__ == "__main__":
+    unittest.main()
