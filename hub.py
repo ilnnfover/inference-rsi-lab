@@ -4,19 +4,74 @@ import datetime as dt
 import hashlib
 import json
 import math
-import re
 import statistics
 import subprocess
 import sys
 import uuid
-from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
 import catalog
+import hub_capabilities
+import hub_views
 import node
+# Keep the existing hub imports available to callers as implementations move out.
 from evidence import (
-    MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, assess_attribution, confirmation_signal, digest, positive, save, schedule, validate_files,
+    MIN_CONFIRM_BLOCKS,
+    SCREEN_BLOCKS,
+    assess_attribution as assess_attribution,
+    confirmation_signal,
+    digest,
+    schedule as schedule,
+    positive as positive,
+    save,
+    validate_files as validate_files,
+)
+from hub_capabilities import _local_attribution as _local_attribution, _local_result as _local_result
+from hub_records import (
+    CANDIDATE_FILES as CANDIDATE_FILES,
+    OPP_PRIORITIES,
+    SUBMISSION_DOCUMENTS as SUBMISSION_DOCUMENTS,
+    WORKLOAD_KEYS as WORKLOAD_KEYS,
+    TIMED_SUBMISSION_VERSION,
+    TIMED_VERIFICATION_VERSION,
+    _build_workload,
+    _failed,
+    _inline_sha256,
+    _iter_json,
+    _normalize_identity,
+    _opportunity_key,
+    _parse_ts as _parse_ts,
+    _preferred_opportunities,
+    _read_json,
+    _validate_quick_screening,
+    _validate_submission_documents,
+    _write_atomic,
+    assert_workload_matches,
+    attribution_binding_sha256,
+    canonical_bytes as canonical_bytes,
+    canonical_sha256,
+    canonical_workload,
+    check_phase,
+    collect_evidence_digests,
+    confirmation,
+    development_verdict,
+    is_claim_expired,
+    quick_e2e_floor as quick_e2e_floor,
+    review_binding_sha256,
+    scenario,
+    submission_binding_sha256,
+    validate_review_record as validate_review_record,
+    validate_submission_change,
+    validate_verification_record,
+    verification_binding_sha256,
+    workload_sha256,
+)
+from hub_views import (
+    _verification_decision,
+    confirmation_budget as confirmation_budget,
+    inactive_reason as inactive_reason,
+    latest_submissions,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -25,26 +80,9 @@ TASK_MODES = ("solo", "competitive")
 TASK_STATUSES = ("open", "active", "promoted", "closed")
 CLAIM_STATUSES = ("active", "submitted", "released", "abandoned", "transferred")
 NOTE_KINDS = ("bottleneck", "insight", "dead_end", "technique", "handoff", "decision")
-OPP_PRIORITIES = ("high", "medium", "low")
 OPP_STATUSES = ("open", "claimed", "dismissed", "completed")
 REVIEW_VERDICTS = ("approve", "request_changes", "comment")
-# Earlier records remain readable but cannot establish an Agent stage timeline.
-TIMED_SUBMISSION_VERSION = 5
-TIMED_VERIFICATION_VERSION = 4
-SUBMISSION_DOCUMENTS = ("diagnosis", "change", "review")
-CANDIDATE_FILES = ("plan.json", "diagnosis.json", "change.json", "review.json", "inputs.json")
 SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "reviews", "notes")
-WORKLOAD_KEYS = (
-    "phase",
-    "batch",
-    "input_len",
-    "output_len",
-    "decode_steps",
-    "primary",
-    "rounds",
-    "blocks",
-    "noise_floor",
-)
 DEFAULT_LEASE_HOURS = 24.0
 
 
@@ -55,313 +93,10 @@ def ensure_layout(hub_root=None):
     return base
 
 
-def _read_json(path):
-    return json.loads(path.read_text())
-
-
-def _write_atomic(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-    tmp.replace(path)
-
-
-def _iter_json(directory):
-    if not directory.is_dir():
-        return []
-    return [(_read_json(p), p) for p in sorted(directory.glob("*.json"))]
-
-
-def canonical_bytes(obj):
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-
-
-def canonical_sha256(obj):
-    return hashlib.sha256(canonical_bytes(obj)).hexdigest()
-
-
-def canonical_workload(data):
-    """Normalize and validate all comparable workload contract fields."""
-    phase = data.get("phase")
-    if phase not in ("prefill", "decode"):
-        raise ValueError(f"Workload 阶段必须为 prefill 或 decode，实际为 {phase!r}")
-    out = {
-        "phase": phase,
-        "batch": int(data["batch"]),
-        "input_len": int(data["input_len"]),
-        "output_len": int(data["output_len"]),
-        "decode_steps": None if phase == "prefill" else int(data["decode_steps"]),
-        "primary": str(data["primary"]),
-        "rounds": int(data["rounds"]),
-        "blocks": int(data["blocks"]),
-        "noise_floor": float(data["noise_floor"]),
-    }
-    valid_primaries = (
-        {"ttft_s", "input_tokens_per_s"} if phase == "prefill" else {"tpot_s", "output_tokens_per_s"}
-    )
-    if out["primary"] not in valid_primaries:
-        raise ValueError(f"Workload 主指标 {out['primary']!r} 与阶段 {phase} 不一致")
-    if (
-        out["batch"] < 1
-        or out["input_len"] < 1
-        or out["output_len"] < 1
-        or out["rounds"] < 3
-        or out["blocks"] < 1
-        or not 0 <= out["noise_floor"] < 1
-    ):
-        raise ValueError(f"无效 Workload 参数: {out}")
-    if phase == "prefill" and out["primary"] == "input_tokens_per_s" and out["output_len"] != 1:
-        raise ValueError("Prefill 以 input_tokens_per_s 为主指标时要求 output_len=1")
-    if phase == "decode" and (out["output_len"] < 2 or not 1 <= out["decode_steps"] < out["output_len"]):
-        raise ValueError(f"Decode workload 要求 output_len>=2 且 1 <= decode_steps < output_len: {out}")
-    return out
-
-
-def workload_sha256(workload):
-    return canonical_sha256(canonical_workload(workload))
-
-
-def scenario(workload):
-    """Identity of the inference problem. Keep the full hash for immutable run evidence."""
-    wl = canonical_workload(workload)
-    return {k: v for k, v in wl.items() if k not in ("blocks", "rounds", "noise_floor")}
-
-
-def confirmation(workload, settings=None):
-    wl = canonical_workload(workload)
-    wl["blocks"] = max(MIN_CONFIRM_BLOCKS, wl["blocks"])
-    for key in ("blocks", "rounds", "noise_floor"):
-        if (settings or {}).get(key) is not None:
-            wl[key] = settings[key]
-    wl = canonical_workload(wl)
-    if wl["blocks"] < MIN_CONFIRM_BLOCKS:
-        raise ValueError(f"正式复验需预先指定至少 {MIN_CONFIRM_BLOCKS} 组 ABBA")
-    return wl
-
-
 def check_baseline(item):
     pin = catalog.read("baseline")
     if item["baseline_commit"] != pin["development"] or item["host_commit"] != pin["host"]:
         raise ValueError("任务或机会基线不一致，请选择对应版本的工作区")
-
-
-def check_phase(phase, workload_phase, source):
-    if workload_phase not in ("prefill", "decode") or phase not in ("both", workload_phase):
-        raise ValueError(f"声明阶段 {phase} 与{source}阶段 {workload_phase} 不一致")
-
-
-def assert_workload_matches(task, candidate_workload, *, context="实验", formal=False):
-    """Enforce exact workload equality on locked (competitive) tasks."""
-    check_phase(task["phase"], candidate_workload["phase"], context)
-    if not task.get("workload_locked"):
-        return canonical_workload(candidate_workload)
-    if workload_sha256(task["workload"]) != task["workload_sha256"]:
-        raise ValueError("已锁定 Workload 哈希校验失败")
-    expected = canonical_workload(task["workload"])
-    if formal:
-        expected = confirmation(expected, task.get("confirmation"))
-    actual = canonical_workload(candidate_workload)
-    diffs = {k: {"expected": expected[k], "actual": actual[k]} for k in WORKLOAD_KEYS if expected[k] != actual[k]}
-    if diffs:
-        detail = ", ".join(f"{k}: 预期 {v['expected']!r} != 实际 {v['actual']!r}" for k, v in diffs.items())
-        raise ValueError(f"竞争任务 {task['task_id']} 已锁定 Workload，{context}参数不一致: {detail}")
-    return actual
-
-
-def collect_evidence_digests(run, manifest=None):
-    """Build a compact cryptographic digest snapshot of all key run files and per-arm JSONLs."""
-    run = Path(run)
-    files = {}
-    for name in (
-        "plan.json",
-        "arms.json",
-        "inputs.json",
-        "profile.json",
-        "alignment.json",
-        "diagnosis.json",
-        "change.json",
-        "review.json",
-        "candidate.patch",
-        "result.json",
-        "manifest.json",
-    ):
-        p = run / name
-        if p.is_file():
-            sha = digest(p)
-            if manifest is not None and name != "manifest.json" and name in manifest and manifest[name] != sha:
-                raise ValueError(f"证据文件 {name} 与 manifest.json 摘要不一致")
-            files[name] = sha
-    arm_jsonl = {}
-    for p in sorted(run.glob("*.jsonl")):
-        if p.name in ("failures.jsonl", "post-failures.jsonl", "profile-rounds.jsonl"):
-            continue
-        sha = digest(p)
-        if manifest is not None and manifest.get(p.name) != sha:
-            raise ValueError(f"计时记录 {p.name} 未在 manifest.json 登记或摘要不一致")
-        arm_jsonl[p.name] = sha
-    return {"files": files, "arm_jsonl": arm_jsonl}
-
-
-def submission_binding_sha256(meta):
-    """Cryptographically bind patch, commits, contributors, workload, env, evidence digests, and dev_result."""
-    payload = {
-        "submission_id": meta["submission_id"],
-        "task_id": meta["task_id"],
-        "submission_kind": meta["submission_kind"],
-        "base_commit": meta["base_commit"],
-        "host_commit": meta["host_commit"],
-        "patch_sha256": meta["patch_sha256"],
-        "patch_bytes": meta["patch_bytes"],
-        "flag": meta["flag"],
-        "action": meta["action"],
-        "target": meta["target"],
-        "method": meta["method"],
-        "author": meta["author"],
-        "contributors": meta.get("contributors"),
-        "workload_sha256": meta["workload_sha256"],
-        "plan_sha256": meta["plan_sha256"],
-        "environment_sha256": meta["environment_sha256"],
-        "review_sha256": meta["review_sha256"],
-        "change_sha256": meta["change_sha256"],
-        "diagnosis_sha256": meta["diagnosis_sha256"],
-        "evidence_digests": meta["evidence_digests"],
-        "dev_result": meta["dev_result"],
-    }
-    if meta.get("schema_version", 1) >= TIMED_SUBMISSION_VERSION:
-        payload.update(schema_version=meta["schema_version"], source_run=meta["source_run"],
-                       submitted_at=meta["submitted_at"])
-    return canonical_sha256(payload)
-
-
-def _inline_sha256(meta):
-    return canonical_sha256({name: meta[name] for name in SUBMISSION_DOCUMENTS})
-
-
-def _matches_legacy_document(document, expected):
-    # Old submissions bind file bytes. Try common writer formats, but require
-    # an exact digest match even when the original file was edited by hand.
-    for options in ({"indent": 2}, {"separators": (",", ":")}, {}, {"indent": 4}):
-        for ascii_only in (False, True):
-            raw = json.dumps(document, ensure_ascii=ascii_only, allow_nan=False, **options).encode()
-            for suffix in (b"\n", b"", b"\r\n"):
-                if hashlib.sha256(raw + suffix).hexdigest() == expected:
-                    return True
-    return False
-
-
-def _validate_submission_documents(meta):
-    evidence = meta["evidence_digests"]
-    for name in SUBMISSION_DOCUMENTS:
-        expected = meta[f"{name}_sha256"]
-        if not isinstance(meta.get(name), dict) or evidence["files"].get(f"{name}.json") != expected:
-            raise ValueError(f"提交 {name} 证据校验失败")
-        if "inline_sha256" not in evidence and not _matches_legacy_document(meta[name], expected):
-            raise ValueError(f"提交 {name} 内容校验失败，无法还原旧版文件摘要，请用原始实验文件重新提交")
-    if "inline_sha256" in evidence and _inline_sha256(meta) != evidence["inline_sha256"]:
-        raise ValueError("提交内嵌证据校验失败")
-
-
-def review_binding_sha256(record):
-    payload = {
-        "schema_version": record["schema_version"],
-        "review_id": record["review_id"],
-        "submission_id": record["submission_id"],
-        "task_id": record["task_id"],
-        "patch_sha256": record["patch_sha256"],
-        "reviewer": record["reviewer"],
-        "independent": record["independent"],
-        "verdict": record["verdict"],
-        "summary": record["summary"],
-        "findings": record["findings"],
-        "correctness_risk": record["correctness_risk"],
-        "guard_check": record["guard_check"],
-    }
-    return canonical_sha256(payload)
-
-
-def verification_binding_sha256(record):
-    """Cryptographically bind a verification outcome to patch, verifier, workload, env, and all evidence."""
-    payload = {
-        "verify_id": record["verify_id"],
-        "submission_id": record["submission_id"],
-        "task_id": record["task_id"],
-        "patch_sha256": record["patch_sha256"],
-        "base_commit": record["base_commit"],
-        "host_commit": record["host_commit"],
-        "flag": record["flag"],
-        "verifier": record["verifier"],
-        "independent": record["independent"],
-        "workload_sha256": record["workload_sha256"],
-        "environment_sha256": record["environment_sha256"],
-        "manifest_sha256": record["manifest_sha256"],
-        "result_sha256": record["result_sha256"],
-        "evidence_digests": record["evidence_digests"],
-        "verdict": record["verdict"],
-        "primary": record["primary"],
-        "gains": record["gains"],
-        "median": record["median"],
-        "noise": record["noise"],
-        "block_gains": record["block_gains"],
-        "baseline_check_verdict": record["baseline_check_verdict"],
-        "sign_test_p": record["sign_test_p"],
-        "mismatches_count": record["mismatches_count"],
-        "requests": record["requests"],
-    }
-    if record.get("schema_version", 1) >= TIMED_VERIFICATION_VERSION:
-        payload.update(schema_version=record["schema_version"], run_id=record["run_id"],
-                       verified_at=record["verified_at"])
-    return canonical_sha256(payload)
-
-
-def attribution_binding_sha256(record):
-    """Cryptographically bind post-measurement L4 attribution verdict to the verified run."""
-    payload = {
-        "verify_id": record["verify_id"],
-        "submission_id": record["submission_id"],
-        "patch_sha256": record["patch_sha256"],
-        "manifest_sha256": record["manifest_sha256"],
-        "result_sha256": record["result_sha256"],
-        "attribution_verdict": record["attribution_verdict"],
-        "attribution_sha256": record["attribution_sha256"],
-    }
-    return canonical_sha256(payload)
-
-
-def _parse_ts(text):
-    return dt.datetime.fromisoformat(text)
-
-
-def is_claim_expired(claim, *, now=None):
-    expires = claim.get("expires_at")
-    if not expires:
-        return False
-    ref = now or dt.datetime.now(dt.timezone.utc)
-    return ref >= _parse_ts(expires)
-
-
-def _build_workload(phase, workload, original=None):
-    original = original or {}
-    workload = workload or {}
-    if original:
-        check_phase(phase, original["phase"], "原始计划")
-    actual = workload.get("phase") or original.get("phase") or ("decode" if phase == "both" else phase)
-    check_phase(phase, actual, "Workload")
-    if original and actual != original["phase"]:
-        raise ValueError(f"原始计划阶段 {original['phase']} 与 Workload 阶段 {actual} 不一致")
-    values = {
-        "phase": actual,
-        "batch": 32,
-        "input_len": 1024,
-        "output_len": 1 if actual == "prefill" else 64,
-        "decode_steps": None if actual == "prefill" else 32,
-        "primary": "ttft_s" if actual == "prefill" else "tpot_s",
-        "rounds": 7,
-        "blocks": SCREEN_BLOCKS,
-        "noise_floor": 0.01,
-    }
-    for source in (original, workload):
-        values.update({k: v for k, v in source.items() if v is not None})
-    return canonical_workload(values)
 
 
 def create_task(
@@ -1093,85 +828,6 @@ def update_claim(task_id, claim_id, *, status, author=None, note="", hub_root=No
     return record
 
 
-def _normalize_identity(ident):
-    if not ident:
-        return None
-    out = dict(ident)
-    out.setdefault("node_id", "unknown")
-    out.setdefault("agent_id", "unknown")
-    out.setdefault("hardware_tag", "")
-    out.setdefault("model_provider", "")
-    out.setdefault("model_name", "")
-    out.setdefault("agent_harness", "")
-    out["model_declared"] = bool(str(out.get("model_name", "")).strip())
-    out["identity_key"] = node.format_identity_key(out)
-    return out
-
-
-def validate_submission_change(change):
-    if change.get("numerical_passed") is not True:
-        raise ValueError("数值测试未通过（numerical_passed != true），禁止提交")
-    if not all(isinstance(change.get(k), str) and change[k].strip() for k in ("change", "test")):
-        raise ValueError("提交前需完整记录 change 和 test")
-
-
-def quick_e2e_floor(value):
-    if type(value) not in (int, float) or not 0 <= value < 1:
-        raise ValueError("Quick 整请求降幅门槛必须在 [0, 1) 内，如 0.03")
-    return value
-
-
-def _validate_quick_screening(quick, workload, files, patch_sha):
-    """Verify the portable summary against the submitted workload and candidate files."""
-    if not isinstance(quick, dict):
-        raise ValueError("Quick 预筛摘要格式错误")
-    if "mean_e2e" in quick:
-        latency = quick["mean_e2e"]
-        if not isinstance(latency, dict) or any(
-            type(latency.get(k)) not in (int, float) or not math.isfinite(latency[k])
-            for k in ("r0_s", "b1_s", "gain")
-        ):
-            raise ValueError("Quick 整请求耗时摘要缺失或无效")
-        if (min(latency["r0_s"], latency["b1_s"]) <= 0
-                or latency["gain"] != 1 - latency["b1_s"] / latency["r0_s"]):
-            raise ValueError("Quick 整请求耗时与降幅不一致")
-        if "min_gain" in latency and latency["gain"] <= quick_e2e_floor(latency["min_gain"]) + 1e-12:
-            raise ValueError("Quick 整请求降幅未超过预设门槛")
-    binding = {name: files.get(name) for name in CANDIDATE_FILES}
-    binding["patch_sha256"] = patch_sha
-    if (not all(binding.values()) or quick.get("candidate_sha256") != canonical_sha256(binding)):
-        raise ValueError("提交内容与 Quick 预筛不一致")
-    trial = node.sanitize_id(quick.get("trial"), "trial")
-    gain = quick.get("gain_vs_R0")
-    if "overlap_model_info" in quick and (
-        quick["overlap_model_info"] is not True or quick.get("fast_start") is not True
-    ):
-        raise ValueError("并行检查模型描述需要快速预筛")
-    if "compact_graphs" in quick:
-        from tools.quick_graphs import DEFAULT, compact_sizes
-
-        # The exact union depends on the local control workloads. The portable
-        # record must at least cover the source batch, including its mixed tail.
-        sizes = quick["compact_graphs"]
-        if (quick.get("fast_start") is not True or not isinstance(sizes, list) or not sizes
-                or any(type(n) is not int or n not in DEFAULT for n in sizes)
-                or sizes != sorted(set(sizes)) or sizes == DEFAULT
-                or not set(compact_sizes([workload])).issubset(sizes)):
-            raise ValueError("Quick 精简图档位与快速预筛配置不符")
-    if (not trial.startswith("trial-") or not re.fullmatch(r"[0-9a-f]{64}", str(quick.get("manifest_sha256")))
-            or quick.get("primary") != workload["primary"] or quick.get("noise_floor") != workload["noise_floor"]
-            or type(gain) not in (int, float) or not math.isfinite(gain) or gain <= workload["noise_floor"] + 1e-12
-            or type(quick.get("cases")) is not int or quick["cases"] < 1
-            or type(quick.get("fast_start")) is not bool or quick.get("acceptance_passed", False) is not None):
-        raise ValueError("Quick 预筛摘要缺失或与提交负载不一致")
-
-
-def development_verdict(result, evidence):
-    if result:
-        return result["verdict"]
-    return "quick_screen" if isinstance(evidence, dict) and evidence.get("quick_screening") else "pre_verify"
-
-
 def publish_submission(
     run_dir,
     *,
@@ -1449,40 +1105,6 @@ def list_verifications(submission_id=None, task_id=None, hub_root=None):
     return items
 
 
-def validate_verification_record(record, submission):
-    if record["submission_id"] != submission["submission_id"]:
-        raise ValueError("验证记录与提交编号不匹配")
-    if record["patch_sha256"] != submission["patch_sha256"]:
-        raise ValueError(f"验证记录 {record['verify_id']} 的补丁哈希与提交不一致")
-    if record.get("schema_version", 1) >= 2 and workload_sha256(record["workload"]) != record["workload_sha256"]:
-        raise ValueError(f"验证记录 {record['verify_id']} 的 Workload 哈希校验失败")
-    if record.get("schema_version", 1) >= 3:
-        if any(record[k] != submission[k] for k in ("task_id", "base_commit", "host_commit", "flag")):
-            raise ValueError("验证记录与提交的任务、基线或开关不一致")
-        author = submission["author"]
-        verifier = record["verifier"]
-        expected_indep = (verifier["node_id"] != author["node_id"]) or (
-            verifier["agent_id"] != author["agent_id"]
-        )
-        if record.get("independent") is not expected_indep:
-            raise ValueError(f"验证记录 {record['verify_id']} 的 independent 标记与作者/验证者身份不符")
-        ev = record.get("evidence_digests") or {}
-        if (
-            ev.get("files", {}).get("candidate.patch") != record["patch_sha256"]
-            or ev.get("files", {}).get("result.json") != record["result_sha256"]
-            or ev.get("files", {}).get("manifest.json") != record["manifest_sha256"]
-            or not ev.get("arm_jsonl")
-        ):
-            raise ValueError(f"验证记录 {record['verify_id']} 的证据摘要链不完整或不一致")
-        if record.get("binding_sha256") != verification_binding_sha256(record):
-            raise ValueError(f"验证记录 {record['verify_id']} 绑定校验失败（疑似结果被篡改）")
-        if record.get("attribution_verdict") is not None and (
-            not record.get("attribution_sha256")
-            or record.get("attribution_binding_sha256") != attribution_binding_sha256(record)
-        ):
-            raise ValueError(f"验证记录 {record['verify_id']} 的 L4 归因绑定校验失败（疑似归因被篡改）")
-
-
 def available_verification_path(submission_id, verify_id, run_id, hub_root=None):
     """Both the immutable record and the later L4 lookup must be unique per submission."""
     base = Path(hub_root) if hub_root else HUB
@@ -1731,12 +1353,6 @@ def compare_task(task_id, hub_root=None):
         ),
         "leaderboard": rows,
     }
-
-
-def _failed(v):
-    return (bool(v.get("mismatches_count"))
-            or v.get("verdict") in ("reject_tokens", "regression", "patch_regression", "patch_tokens")
-            or v.get("attribution_verdict") in ("correctness_failed", "not_activated"))
 
 
 def _measured(record, primary):
@@ -2083,23 +1699,6 @@ def _extract_run_evidence(run_dir):
     if (run / "manifest.json").is_file():
         ev["manifest_sha256"] = digest(run / "manifest.json")
     return ev, workload
-
-
-def _opportunity_key(opp):
-    def norm(value):
-        return " ".join(value.casefold().split())
-
-    return (opp["phase"], norm(opp["target"]).removeprefix("vllm_ascend/"),
-            norm(opp.get("method", "")), norm(opp["hypothesis"]), canonical_sha256(scenario(opp["workload"])), opp.get("baseline_commit"))
-
-
-def _preferred_opportunities(opps):
-    # Offline publication can race. Prefer a linked task, then choose one stable winner.
-    preferred = {}
-    for o in sorted(opps, key=lambda o: (not o.get("linked_task_id"), o["created_at"], o["opportunity_id"])):
-        if o["status"] != "dismissed":
-            preferred.setdefault(_opportunity_key(o), o)
-    return preferred
 
 
 def _check_duplicate(opp, base, *, claiming=False, skipped=None):
@@ -2503,15 +2102,6 @@ def list_reviews(submission_id=None, task_id=None, hub_root=None):
     return items
 
 
-def validate_review_record(record, submission):
-    if record["submission_id"] != submission["submission_id"]:
-        raise ValueError("审查记录与提交编号不匹配")
-    if record["patch_sha256"] != submission["patch_sha256"]:
-        raise ValueError(f"审查记录 {record['review_id']} 的补丁哈希与提交不一致")
-    if record.get("review_binding_sha256") != review_binding_sha256(record):
-        raise ValueError(f"审查记录 {record['review_id']} 绑定校验失败（疑似被篡改）")
-
-
 def _assessment(sub, records, task, base):
     try:
         # Pending candidates already influence the queue, even before a first verification.
@@ -2522,472 +2112,33 @@ def _assessment(sub, records, task, base):
                 "failures": ["invalid_evidence"]}
 
 
-def _directions(sub, task):
-    text = " ".join([sub["target"], sub["method"], *task.get("tags", [])]).casefold()
-    groups = {
-        "gdn": ("gdn", "gated_delta"), "moe": ("moe", "groupedmatmul"),
-        "attention": ("attention", "attn", "qkv"), "triton": ("triton",),
-        "communication": ("allreduce", "all_reduce", "alltoall", "all_to_all", "hccl", "通信"),
-        "fusion": ("fuse", "fusion", "融合"),
-    }
-    return [name for name, terms in groups.items() if any(t in text for t in terms)] or ["other"]
+class _HubSnapshot:
+    """Load and index the records shared by one board or capability report."""
 
+    def __init__(self, base):
+        self.base = base
+        self.opportunities = list_opportunities(base)
+        self.tasks = list_tasks(base)
+        self.notes = list_notes(base)
+        self.submissions = list_submissions(hub_root=base)
+        self.verifications = list_verifications(hub_root=base)
+        self.tasks_by_id = {t["task_id"]: t for t in self.tasks}
+        self.verifications_by_sub = {}
+        for record in self.verifications:
+            self.verifications_by_sub.setdefault(record["submission_id"], []).append(record)
 
-def _run_identity(raw):
-    if not isinstance(raw, dict) or not raw.get("agent_id"):
-        raise ValueError("缺少实验 Agent 身份")
-    for key in ("node_id", "agent_id", "model_provider", "model_name", "agent_harness"):
-        if not isinstance(raw.get(key, ""), str):
-            raise TypeError(f"身份字段无效 {key}")
-    return raw
-
-
-def _local_result(run, plan):
-    # Check the small records used for statistics. Full trace validation stays in verify/attest.
-    manifest = _read_json(run / "manifest.json")
-    names = ("plan.json", "result.json")
-    validate_files(run, {name: manifest[name] for name in names})
-    result = _read_json(run / "result.json")
-    if result["mode"] != "live" or not isinstance(result["mismatches"], list):
-        raise ValueError("实机结果无效")
-    verdict = result["verdict"]
-    if not isinstance(verdict, str) or not verdict:
-        raise ValueError("缺少实验判定")
-    gain = None
-    if "gains" in result:
-        gain = result["gains"][plan["primary"]]
-        if type(gain) not in (int, float) or not math.isfinite(gain):
-            raise ValueError("主指标收益无效")
-    if verdict == "review_signal":
-        positive(gain)
-    return result, gain
-
-
-def _local_attribution(run, result):
-    path = run / "attribution.json"
-    if not path.is_file():
-        return None
-    saved = _read_json(path)
-    manifest = _read_json(run / "manifest.json")
-    validate_files(run, {"change.json": manifest["change.json"]})
-    flag = _read_json(run / "change.json")["flag"]
-    verdict, hit = assess_attribution(
-        result, saved["evidence"], digest(run / "manifest.json"), flag, saved_verdict=saved["verdict"]
-    )
-    if verdict != saved["verdict"]:
-        raise ValueError("本机归因判定不一致")
-    return verdict, hit
-
-
-def _local_diagnosis_author(run, owner):
-    diagnosis = run / "diagnosis.json"
-    if not diagnosis.is_file() or not _read_json(diagnosis).get("observation", "").strip():
-        return None
-    meta = run / "diagnosis.meta.json"
-    return _run_identity(_read_json(meta)["author_identity"]) if meta.is_file() else owner
-
-
-def _add_local_decisions(run, plan, base, bucket):
-    if not (run.parent / ".coding" / run.name).is_dir():
-        return
-    import coding
-    import progress
-    parent = progress._review_parent(run, plan)
-    if parent:
-        if base != run.parent / ".local-hubs" / parent / plan["environment"]["commit"]:
-            return
-    elif ".local-hubs" in base.parts:
-        return
-    for receipt in list(coding.receipts(run)):
-        stats = bucket(receipt["identity"])["local_agent_decisions"]
-        stats["calls"] += 1
-        for row in receipt["decisions"]:
-            stats["actions"][row["action"]] += 1
-            stats["sources"][row["source"]] += 1
-
-
-def _add_local_runs(runs_dir, bucket, base):
-    record_errors = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError)
-    for path in sorted(Path(runs_dir).glob("*/plan.json")):
-        run = path.parent
-        if run.is_symlink() or path.is_symlink():
-            continue
-        try:
-            plan = _read_json(path)
-            if plan["mode"] != "live" or "verification_of" in plan or "combination" in plan:
-                continue
-            try:
-                _add_local_decisions(run, plan, base, bucket)
-            except record_errors as exc:
-                print(f"跳过本机实验 {run.name} 的无效决策记录 {exc}", file=sys.stderr)
-            owner = plan.get("node") or plan.get("environment", {}).get("runtime", {}).get("node")
-            profile = bucket(_run_identity(owner))
-            local = profile["local_experiments"]
-            local["runs"] += 1
-            if (run / "failures.jsonl").is_file():
-                local["runs_with_errors"] += 1
-            try:
-                author = _local_diagnosis_author(run, owner)
-                if author:
-                    bucket(author)["local_experiments"]["diagnoses"] += 1
-            except record_errors as exc:
-                print(f"跳过本机实验 {run.name} 的无效诊断：{exc}", file=sys.stderr)
-            if not (run / "result.json").is_file():
-                continue
-            result, gain = _local_result(run, plan)
-            verdict = result["verdict"]
-            local["completed"] += 1
-            local["verdicts"][verdict] += 1
-            local["token_exact_passes"] += int(not result["mismatches"])
-            if gain is not None:
-                local["_gains"].append(gain)
-            if result["mismatches"] or verdict in ("regression", "patch_regression"):
-                local["failed"] += 1
-
-            attribution = _local_attribution(run, result)
-            if attribution is not None:
-                verdict, hit = attribution
-                validation = profile["local_validation"]
-                validation["attested"] += 1
-                validation["hits"] += int(hit)
-                validation["verdicts"][verdict] += 1
-                if verdict == "verified_faster":
-                    validation["_gains"].append(gain)
-        except record_errors as exc:
-            print(f"跳过本机实验 {run.name} 的无效记录：{exc}", file=sys.stderr)
-
-
-def _finish_local_stats(entry):
-    local = entry["local_experiments"]
-    completed = local["completed"]
-    local["token_exact_rate"] = round(local["token_exact_passes"] / completed, 4) if completed else None
-    local["failure_rate"] = round(local["failed"] / completed, 4) if completed else None
-    validation = entry["local_validation"]
-    verified = validation["verdicts"]["verified_faster"]
-    attested = validation["attested"]
-    validation["effective_rate"] = round(verified / attested, 4) if attested else None
-    for stats in (local, validation):
-        gains = stats.pop("_gains")
-        stats["gain_samples"] = len(gains)
-        stats["median_primary_gain"] = round(statistics.median(gains), 6) if gains else None
-
-
-def _improvement_stats():
-    return {
-        "improvements_proposed": 0, "improvements_implemented": 0, "improvements_tested": 0,
-        "improvements_effective": 0, "improvements_regressed": 0, "improvements_neutral": 0,
-        "improvements_failed": 0, "improvements_withdrawn": 0, "improvements_mixed": 0,
-        "pending_validation": 0, "followup_counts": Counter(), "improvements": [],
-        "history_decisions": 0, "history_by_source": {},
-    }
-
-
-def _review_evidence(refs, run, name="manifest.json"):
-    prefix = f"runs/{run}/{name}#"
-    return any(isinstance(ref, str) and ref.startswith(prefix) and len(ref) == len(prefix) + 64
-               and all(c in "0123456789abcdef" for c in ref[len(prefix):]) for ref in refs)
-
-
-def _followup_status(check, item, review, origin, refs):
-    run = check.get("run")
-    if (not run or run == origin or not check.get("observation") or not check.get("context")
-            or not review.get("context") or check.get("evidence") not in refs
-            or not _review_evidence([check.get("evidence")], run)):
-        return "unknown"
-    if (check.get("comparable") is not True or check["context"] != review["context"]
-            or not item.get("condition") or check.get("condition") != item["condition"]):
-        return "incomparable"
-    outcome = check.get("outcome")
-    return outcome if outcome in ("effective", "regressed", "neutral") else "unknown"
-
-
-def _count_review(note, stats, bucket=None):
-    """Summarize reviewed notes once, keeping experimental outcomes separate from test results."""
-    review = note["rsi"]
-    origin = note.get("run_id")
-    refs = note.get("evidence_refs")
-    if not isinstance(refs, list):
-        refs = []
-    link = {"note_id": note["note_id"], "run_id": origin, "evidence_refs": refs}
-    has_result = _review_evidence(refs, origin)
-    history = review.get("history_refs")
-    rows = [(row, False) for row in history] if isinstance(history, list) else []
-    agent_rows = review.get("agent_decisions")
-    if isinstance(agent_rows, list):
-        rows.extend((row, True) for row in agent_rows)
-    for row, from_agent in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("source"), str) or not row.get("source") or not row.get("reason"):
-            continue
-        action = row.get("action")
-        if action not in ("adopted", "modified", "ignored", "retried"):
-            continue
-        target, proof, detail = stats, has_result, {}
-        if from_agent:
-            try:
-                identity = _run_identity(row["identity"])
-            except (KeyError, ValueError, TypeError):
-                continue
-            if bucket:
-                target = bucket(identity)["self_improvement"]
-            detail = {"stage": row.get("stage"), "record_sha256": row.get("record_sha256")}
-            proof = proof or any(isinstance(ref, str) and ref in refs
-                                 and re.fullmatch(r"verifications/[\w.-]+#[a-f0-9]{64}", ref)
-                                 for ref in row.get("verification_refs", []))
-        outcome = row.get("outcome")
-        if outcome == "":
-            outcome = "pending"
-        elif not proof or outcome not in ("supported", "neutral", "misleading", "inconclusive"):
-            outcome = "inconclusive"
-        source = target["history_by_source"].setdefault(
-            row["source"], {"samples": 0, "actions": Counter(), "outcomes": Counter(), "records": []}
-        )
-        target["history_decisions"] += 1
-        source["samples"] += 1
-        source["actions"][action] += 1
-        source["outcomes"][outcome] += 1
-        source["records"].append(dict(link, action=action, outcome=outcome, **detail))
-
-    item = review.get("improvement")
-    if not isinstance(item, dict) or item.get("type") not in ("tool", "workflow", "rule"):
-        return
-    stage = item.get("stage")
-    implemented = bool(item.get("change_ref") and stage in (
-        "implemented", "tested", "pending_validation", "failed", "withdrawn"
-    ))
-    tested = bool(implemented and item.get("test") and stage in ("tested", "pending_validation"))
-    stats["improvements_proposed"] += 1
-    stats["improvements_implemented"] += int(implemented)
-    stats["improvements_tested"] += int(tested)
-    checks = []
-    outcomes = set()
-    failure = review.get("failure_evidence")
-    has_basis = has_result or (failure in refs and any(
-        _review_evidence([failure], origin, name) for name in ("failures.jsonl", "change.json")
-    ))
-    followups = item.get("followups")
-    for check in followups if isinstance(followups, list) else []:
-        if not isinstance(check, dict):
-            continue
-        status = _followup_status(check, item, review, origin, refs) if has_basis and tested else "unknown"
-        stats["followup_counts"][status] += 1
-        checks.append({"run": check.get("run"), "status": status, "evidence": check.get("evidence")})
-        if status in ("effective", "neutral", "regressed"):
-            outcomes.add(status)
-
-    if stage in ("withdrawn", "failed"):
-        status = stage
-    elif outcomes:
-        status = next(iter(outcomes)) if len(outcomes) == 1 else "mixed"
-    elif tested:
-        status = "pending_validation"
-        stats["pending_validation"] += 1
-    else:
-        status = "implemented" if implemented else "proposed"
-    if status in ("effective", "neutral", "regressed", "mixed", "withdrawn", "failed"):
-        stats["improvements_" + status] += 1
-    stats["improvements"].append(dict(link, type=item["type"], stage=stage, status=status,
-                                      change_ref=item.get("change_ref"), followups=checks))
+    def assess(self, sub):
+        task = self.tasks_by_id.get(sub["task_id"], {})
+        records = self.verifications_by_sub.get(sub["submission_id"], [])
+        return _assessment(sub, records, task, self.base)
 
 
 def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir=None):
     """Group local experiments and shared contributions by their recorded identities."""
     base = Path(hub_root) if hub_root else HUB
-    profiles = {}
-
-    def bucket(raw_ident):
-        ident = _normalize_identity(raw_ident)
-        # Keep every contributor separate until selection, even for a shared model.
-        key = (ident["identity_key"], ident["agent_id"] if agent else None)
-        if key not in profiles:
-            profiles[key] = {
-                "identity_key": ident["identity_key"],
-                "model_declared": ident["model_declared"],
-                "model_provider": ident["model_provider"],
-                "model_name": ident["model_name"],
-                "agent_harness": ident["agent_harness"],
-                "observed_agents": set(),
-                "observed_nodes": set(),
-                "self_improvement": _improvement_stats(),
-                "local_agent_decisions": {"calls": 0, "actions": Counter(), "sources": Counter()},
-                "local_experiments": {
-                    "runs": 0,
-                    "runs_with_errors": 0,
-                    "diagnoses": 0,
-                    "completed": 0,
-                    "token_exact_passes": 0,
-                    "failed": 0,
-                    "verdicts": Counter(),
-                    "_gains": [],
-                },
-                "local_validation": {"attested": 0, "hits": 0, "verdicts": Counter(), "_gains": []},
-                "opportunity_discovery": {
-                    "published": 0,
-                    "claimed": 0,
-                    "completed": 0,
-                    "dismissed": 0,
-                    "with_profiling_summary": 0,
-                },
-                "solution_design": {
-                    "by_direction": {},
-                    "submitted": 0,
-                    "independent_review_signals": 0,
-                    "verified_faster": 0,
-                    "promoted": 0,
-                    "failed_attempts_documented": 0,
-                    "dead_ends_shared": 0,
-                    "_gains": [],
-                },
-                "code_implementation": {
-                    "by_direction": {},
-                    "submitted": 0,
-                    "verified_runs": 0,
-                    "token_exact_passes": 0,
-                    "off_path_parity_passes": 0,
-                    "no_regression_count": 0,
-                },
-                "code_review_and_verification": {
-                    "code_reviews_submitted": 0,
-                    "independent_code_reviews": 0,
-                    "changes_requested": 0,
-                    "findings_raised": 0,
-                    "independent_verifications_run": 0,
-                    "bugs_or_regressions_caught": 0,
-                    "l4_attestations_completed": 0,
-                },
-            }
-        entry = profiles[key]
-        entry["observed_agents"].add(ident["agent_id"])
-        entry["observed_nodes"].add(ident["node_id"])
-        return entry
-
-    if runs_dir is not None:
-        _add_local_runs(runs_dir, bucket, base)
-
-    # 1. Opportunity discovery
-    for opp in list_opportunities(base):
-        p = bucket(opp.get("author"))
-        d = p["opportunity_discovery"]
-        d["published"] += 1
-        if opp["status"] in ("claimed", "completed"):
-            d["claimed"] += 1
-        if opp["status"] == "completed":
-            d["completed"] += 1
-        if opp["status"] == "dismissed":
-            d["dismissed"] += 1
-        ev = opp.get("evidence") or {}
-        if ev.get("step_summary") or ev.get("profile_sha256"):
-            d["with_profiling_summary"] += 1
-
-    # Optional reviewed decisions never contribute to promotion or performance metrics.
-    for note in list_notes(base):
-        if note["kind"] == "decision" and isinstance(note.get("rsi"), dict) and note.get("author"):
-            _count_review(note, bucket(note["author"])["self_improvement"], bucket)
-        if note["kind"] == "dead_end":
-            p = bucket(note.get("author"))
-            p["solution_design"]["dead_ends_shared"] += 1
-
-    # 2 & 3. Solution design & Code implementation across submissions + verifications + tasks
-    tasks_by_id = {t["task_id"]: t for t in list_tasks(base)}
-    verifs_by_sub = {}
-    for v in list_verifications(hub_root=base):
-        verifs_by_sub.setdefault(v["submission_id"], []).append(v)
-
-    for sub in list_submissions(hub_root=base):
-        sid = sub["submission_id"]
-        contribs = sub.get("contributors") or {}
-        designer = contribs.get("solution_design") or sub["author"]
-        implementer = contribs.get("code_implementation") or sub["author"]
-        dp = bucket(designer)["solution_design"]
-        ip = bucket(implementer)["code_implementation"]
-        dp["submitted"] += 1
-        ip["submitted"] += 1
-
-        # Count documented failed attempts from report.json if present
-        rpath = base / "submissions" / sid / "report.json"
-        if rpath.is_file():
-            rep = _read_json(rpath)
-            dp["failed_attempts_documented"] += len(
-                (rep.get("what_failed") or {}).get("author_attempts", [])
-            )
-
-        sub_verifs = [v for v in verifs_by_sub.get(sid, []) if v["patch_sha256"] == sub["patch_sha256"]]
-        indep = [v for v in sub_verifs if v["independent"]]
-        result = _assessment(sub, verifs_by_sub.get(sid, []), tasks_by_id.get(sub["task_id"], {}), base)
-        if result["signals"]:
-            dp["independent_review_signals"] += 1
-        stage = result["stage"]
-        for direction in _directions(sub, tasks_by_id.get(sub["task_id"], {})):
-            for role in (dp, ip):
-                counts = role["by_direction"].setdefault(direction, {"effective": 0, "evaluated": 0})
-                counts["evaluated"] += int(bool(indep) and stage in ("promote", "revise"))
-                counts["effective"] += int(stage == "promote")
-        if stage == "promote":
-            dp["verified_faster"] += 1
-        if stage == "promote" and tasks_by_id.get(sub["task_id"], {}).get("promoted_submission") == sid:
-            dp["promoted"] += 1
-        if result["gains"]:
-            dp["_gains"].append(statistics.median(result["gains"]))
-
-        # Implementation quality evaluated on independent verifications (or dev_result if no indep yet)
-        eval_records = indep or ([sub["dev_result"]] if sub.get("dev_result") else [])
-        for rec in eval_records:
-            ip["verified_runs"] += 1
-            if rec.get("mismatches_count", 0) == 0:
-                ip["token_exact_passes"] += 1
-            if rec.get("baseline_check_verdict") in (None, "within_noise") and rec.get("verdict") not in (
-                "patch_regression",
-                "patch_tokens",
-                "patch_shift",
-                "patch_inconclusive",
-            ):
-                ip["off_path_parity_passes"] += 1
-            if not _failed(rec):
-                ip["no_regression_count"] += 1
-
-    # 4. Code review & Independent verification
-    for rev in list_reviews(hub_root=base):
-        cp = bucket(rev.get("reviewer"))["code_review_and_verification"]
-        cp["code_reviews_submitted"] += 1
-        if rev.get("independent"):
-            cp["independent_code_reviews"] += 1
-        if rev.get("verdict") == "request_changes":
-            cp["changes_requested"] += 1
-        cp["findings_raised"] += len(rev.get("findings") or [])
-
-    for v in list_verifications(hub_root=base):
-        cp = bucket(v.get("verifier"))["code_review_and_verification"]
-        if v.get("independent"):
-            cp["independent_verifications_run"] += 1
-            if _failed(v) or v.get("verdict") == "patch_shift":
-                cp["bugs_or_regressions_caught"] += 1
-        if v.get("attribution_verdict") is not None:
-            cp["l4_attestations_completed"] += 1
-
-    # Finalize derived rates and apply optional filters
-    results = []
-    m_filter = model.casefold() if model else None
-    for (_, agent_id), entry in profiles.items():
-        if agent and agent_id != agent:
-            continue
-        entry["observed_agents"] = sorted(entry["observed_agents"])
-        entry["observed_nodes"] = sorted(entry["observed_nodes"])
-        _finish_local_stats(entry)
-        if m_filter and m_filter not in entry["identity_key"].casefold() and m_filter not in entry["model_name"].casefold():
-            continue
-        od = entry["opportunity_discovery"]
-        od["conversion_rate"] = round(od["completed"] / od["published"], 4) if od["published"] else None
-        od["false_positive_rate"] = round(od["dismissed"] / od["published"], 4) if od["published"] else None
-        sd = entry["solution_design"]
-        gains = sd.pop("_gains")
-        sd["median_primary_gain"] = round(statistics.median(gains), 6) if gains else None
-        ci = entry["code_implementation"]
-        ci["token_exact_rate"] = round(ci["token_exact_passes"] / ci["verified_runs"], 4) if ci["verified_runs"] else None
-        ci["off_path_parity_rate"] = (
-            round(ci["off_path_parity_passes"] / ci["verified_runs"], 4) if ci["verified_runs"] else None
-        )
-        results.append(entry)
-    results.sort(key=lambda r: (not r["model_declared"], r["identity_key"]))
-    return {"profiles_count": len(results), "profiles": results}
+    return hub_capabilities.build_profiles(
+        _HubSnapshot(base), list_reviews(hub_root=base), model=model, agent=agent, runs_dir=runs_dir
+    )
 
 
 def add_note(
@@ -3074,78 +2225,12 @@ def _screening(sub):
     }
 
 
-def latest_submissions(submissions):
-    """Select one current submission per task, breaking timestamp ties by ID."""
-    return {s["task_id"]: s["submission_id"]
-            for s in sorted(submissions, key=lambda s: (s["submitted_at"], s["submission_id"]))}
-
-
-def inactive_reason(task, sid, latest):
-    if task["status"] == "closed":
-        return "closed"
-    if task["status"] == "promoted":
-        return None if sid == task.get("promoted_submission") else "superseded"
-    if task["mode"] == "solo" and sid != latest[task["task_id"]]:
-        return "superseded"
-    return None
-
-
 def _region_alerts(runs_dir, subs):
     if not (Path(runs_dir) / ".regions").is_dir():
         return {}
     from tools import region_report
 
     return region_report.pending(runs_dir, subs)
-
-
-def _verification_decision(sub, task, assessment, latest, leased, alerts, verifier=None):
-    """Apply scheduling rules without changing the measured verdict or promotion votes."""
-    sid = sub["submission_id"]
-    independent = verifier is None or any(verifier[k] != sub["author"][k] for k in ("node_id", "agent_id"))
-    stage = inactive_reason(task, sid, latest) or assessment["stage"]
-    if stage == "promote" and task["status"] == "promoted":
-        stage = "promoted"
-    if stage not in ("closed", "superseded", "revise") and not assessment["failures"]:
-        if alerts:
-            stage = "inspect" if any("integrity_error" in a for a in alerts) else "inspect_tokens"
-        elif leased:
-            stage = "verifying"
-    eligible = stage in ("verify", "retest") or (
-        independent and stage in ("attest_self", "promote_self", "self_verified"))
-    return {"stage": stage, "independent": independent, "eligible": eligible and not assessment["failures"],
-            "failures": assessment["failures"], "token_alerts": alerts,
-            "screening": assessment["screening"],
-            "latest_independent": assessment.get("latest_independent")}
-
-
-def confirmation_budget(status, workload, observations=(), *, audit=False):
-    """Decide whether to spend a full run. This never changes the eligibility or the measured verdict."""
-    stage = status["stage"]
-    screen = status["screening"]
-    latest = status["latest_independent"]
-    blockers = [] if status["eligible"] else [stage]
-    blockers.extend(r["next"] for r in observations if r["next"] != "needs_full_verify")
-    reason = None
-    # Any comparable positive Quick retains the candidate. Never average across launches.
-    if blockers:
-        action = "blocked"
-    else:
-        if observations:
-            if all(r["gain"] <= min(r["noise_floor"], workload["noise_floor"]) + 1e-12 for r in observations):
-                reason = "quick_within_floor"
-        elif (stage == "retest" and latest and latest["verdict"] == "within_noise"
-              and latest["workload_sha256"] == workload_sha256(workload)):
-            reason = "independent_within_noise"
-        elif stage == "verify" and screen and screen["verdict"] in ("within_noise", "needs_retest"):
-            reason = "development_" + screen["verdict"]
-        action = "defer" if reason else "confirm"
-    starts = len(schedule(workload["blocks"]))
-    admitted = action == "confirm" or (audit and action == "defer")
-    return {
-        "recommendation": action, "defer_reason": reason, "blocked_by": blockers,
-        "audit": audit, "formal_starts": starts, "planned_starts": starts if admitted else 0,
-        "quick_suggested": action == "confirm" and stage == "verify" and not screen and not observations,
-    }
 
 
 def verification_status(sub, task, verifier, *, runs_dir, hub_root=None, lease_id=None, parallel=False,
@@ -3171,181 +2256,14 @@ def verification_status(sub, task, verifier, *, runs_dir, hub_root=None, lease_i
 def board(hub_root=None, *, runs_dir=None):
     """Situational awareness across all servers, opportunities, tasks, claims, conflicts, and Mode C queue."""
     base = Path(hub_root) if hub_root else HUB
-    opps = list_opportunities(base)
-    tasks = list_tasks(base)
-    claims = list_claims(hub_root=base)
-    subs = list_submissions(hub_root=base)
-    verifs = list_verifications(hub_root=base)
-    notes = list_notes(base)
-    conflicts = detect_claim_conflicts(base)
-    preferred_ids = {o["opportunity_id"] for o in _preferred_opportunities(opps).values()}
-    open_opps = [o for o in opps if o["status"] == "open" and o["opportunity_id"] in preferred_ids]
-
-    verifs_by_sub = {}
-    for v in verifs:
-        verifs_by_sub.setdefault(v["submission_id"], []).append(v)
-
-    leases = active_verifications(base)
-    alerts = _region_alerts(runs_dir or base.parent / "runs", subs)
-    pending_independent = []
-    actions = []
-    stages = {}
-    latest = latest_submissions(subs)
-    by_id = {t["task_id"]: t for t in tasks}
-    for s in subs:
-        sid = s["submission_id"]
-        task = by_id.get(s["task_id"])
-        if not task or inactive_reason(task, sid, latest):
-            continue
-        assessment = _assessment(s, verifs_by_sub.get(sid, []), task, base)
-        status = _verification_decision(s, task, assessment, latest, sid in leases, alerts.get(sid, []))
-        stage = status["stage"]
-        if stage == "promoted":
-            continue
-        stages[sid] = stage
-        screening = assessment["screening"]
-        priority = "medium"
-        if screening and screening["verdict"] != "quick_screen":
-            priority = "high" if screening["verdict"] == "review_signal" else "low"
-        if stage in ("retest", "paused"):
-            priority = "low"
-        if "invalid_evidence" in status["failures"]:
-            budget = {"recommendation": "blocked", "planned_starts": 0, "formal_starts": None}
-        else:
-            workload = confirmation(s["workload"], task.get("confirmation"))
-            budget = confirmation_budget(status, workload)
-        actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage,
-                        "screening": screening, "priority": priority, "failures": status["failures"],
-                        "token_alerts": status["token_alerts"], "latest_independent": status["latest_independent"],
-                        **budget})
-        if budget["recommendation"] == "confirm" and stage != "retest":
-            pending_independent.append(
-                {
-                    "submission_id": sid,
-                    "submission_kind": s.get("submission_kind", "verified_run"),
-                    "task_id": s["task_id"],
-                    "approach": s["approach"],
-                    "flag": s["flag"],
-                    "author": f"{s['author']['node_id']}/{s['author']['agent_id']}",
-                    "stage": stage,
-                    "priority": priority,
-                    "screening": screening,
-                    "phase": s["phase"],
-                    "dev_verdict": screening["verdict"] if screening else "pre_verify",
-                    **budget,
-                }
-            )
-
-    for rows in (actions, pending_independent):
-        rows.sort(key=lambda row: OPP_PRIORITIES.index(row["priority"]))
-
-    releases = {}
-    for claim in claims:
-        if claim["status"] in ("released", "abandoned"):
-            tid = claim["task_id"]
-            if tid not in releases or _parse_ts(claim["updated_at"]) > _parse_ts(releases[tid]["updated_at"]):
-                releases[tid] = {k: claim.get(k) for k in ("claim_id", "status", "updated_at", "note")}
-    task_summaries = []
-    for t in tasks:
-        tid = t["task_id"]
-        t_claims = [c for c in claims if c["task_id"] == tid and c["status"] == "active" and not is_claim_expired(c)]
-        t_subs = [s for s in subs if s["task_id"] == tid]
-        t_verifs = [v for v in verifs if v["task_id"] == tid and v["independent"]]
-        stage = "develop" if t_claims else "claim"
-        if t["status"] in ("promoted", "closed"):
-            stage = stages.get(t.get("promoted_submission"), "done")
-        elif t["mode"] == "competitive":
-            stage = "compete"
-        elif t_subs:
-            stage = stages[latest[tid]]
-        elif not t_claims and any(c["task_id"] == tid and c["status"] == "active" and is_claim_expired(c)
-                                  for c in claims):
-            stage = "takeover"
-        task_summaries.append(
-            {
-                "task_id": tid,
-                "title": t["title"],
-                "baseline_version": t.get("baseline_version"),
-                "mode": t["mode"],
-                "status": t["status"],
-                "stage": stage,
-                "last_release": releases.get(tid) if stage in ("claim", "takeover") else None,
-                "phase": t["phase"],
-                "target": t["target"],
-                "workload_locked": t.get("workload_locked", False),
-                "workload_sha256": (t.get("workload_sha256") or "")[:12],
-                "active_claims": [
-                    {
-                        "claim_id": c["claim_id"],
-                        "owner": f"{c['owner']['node_id']}/{c['owner']['agent_id']}",
-                        "approach": c["approach"],
-                        "expires_at": c.get("expires_at"),
-                        "transferred_from": (
-                            f"{c['transferred_from']['owner']['node_id']}/{c['transferred_from']['owner']['agent_id']}"
-                            if c.get("transferred_from")
-                            else None
-                        ),
-                    }
-                    for c in t_claims
-                ],
-                "submissions": len(t_subs),
-                "independent_verifications": len(t_verifs),
-                "promoted_submission": t.get("promoted_submission"),
-                "verification_level": t.get("verification_level"),
-            }
-        )
-
-    return {
-        "summary": {
-            "opportunities_open": len(open_opps),
-            "opportunities_total": len(opps),
-            "tasks": len(tasks),
-            "active_claims": sum(
-                1 for c in claims if c["status"] == "active" and not is_claim_expired(c)
-            ),
-            "claim_conflicts": len(conflicts),
-            "submissions": len(subs),
-            "verifications": len(verifs),
-            "pending_independent_verification": len(pending_independent),
-            "pending_formal_starts": sum(r["planned_starts"] for r in pending_independent),
-            "deferred_formal_starts": sum(r["formal_starts"] for r in actions
-                                          if r["recommendation"] == "defer" and r["stage"] != "retest"),
-            "retest_planned_starts": sum(r["planned_starts"] for r in actions if r["stage"] == "retest"),
-            "retest_deferred_starts": sum(r["formal_starts"] for r in actions
-                                          if r["recommendation"] == "defer" and r["stage"] == "retest"),
-            "notes": len(notes),
-        },
-        "claim_conflicts": conflicts,
-        "open_opportunities": [
-            {
-                "opportunity_id": o["opportunity_id"],
-                "priority": o["priority"],
-                "phase": o["phase"],
-                "target": o["target"],
-                "ops": o["ops"],
-                "title": o["title"],
-                "expected_impact": o["expected_impact"],
-                "recommended_mode": o["recommended_mode"],
-                "author": f"{o['author']['node_id']}/{o['author']['agent_id']}",
-            }
-            for o in open_opps
-        ],
-        "tasks": task_summaries,
-        "verification_claims": list(leases.values()),
-        "mode_c_verification_queue": pending_independent,
-        "submission_actions": actions,
-        "recent_notes": [
-            {
-                "note_id": n["note_id"],
-                "kind": n["kind"],
-                "phase": n["phase"],
-                "target": n["target"],
-                "title": n["title"],
-                "author": f"{n['author']['node_id']}/{n['author']['agent_id']}",
-            }
-            for n in notes[-10:]
-        ],
-    }
+    snapshot = _HubSnapshot(base)
+    return hub_views.build_board(
+        snapshot,
+        claims=list_claims(hub_root=base),
+        conflicts=detect_claim_conflicts(base),
+        leases=active_verifications(base),
+        alerts=_region_alerts(runs_dir or base.parent / "runs", snapshot.submissions),
+    )
 
 
 def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=None, runs_dir=None):
@@ -3388,70 +2306,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
     overview["claim_conflicts"] = [x for x in overview["claim_conflicts"] if x["task_id"] in task_ids]
     opp_ids = {x["opportunity_id"] for x in opps}
     overview["open_opportunities"] = [x for x in overview["open_opportunities"] if x["opportunity_id"] in opp_ids]
-    next_actions = []
-    if overview["claim_conflicts"]:
-        next_actions.append(
-            {
-                "mode": "CONFLICT",
-                "action": "task release --status abandoned",
-                "detail": f"检测到 {len(overview['claim_conflicts'])} 处跨服务器认领冲突，败者需先释放认领",
-                "items": [c["task_id"] for c in overview["claim_conflicts"]],
-            }
-        )
-    for stage, action, detail in (
-        ("verify", "pipeline confirm --preview", "先核对正式启动预算，纯代码交接建议补 Quick，已有正向证据无需重复预筛"),
-        ("defer", "pipeline confirm --preview", "暂缓正式复验，先检查噪声或顺序影响，可补可比 Quick 或显式抽检"),
-        ("attest_self", "attest", "自复验信号达标，在原节点补充双卡归因"),
-        ("self_verified", "verify-submission", "已有自验晋升，仅其他身份可补充独立结果"),
-        ("promote_self", "task promote --allow-self", "可显式自晋升，仅计自复验，仍可独立复验"),
-        ("retest", "verify-submission", "信号不足，换新 run 复测"),
-        ("attest", "attest", "在复验机器补充双卡归因"),
-        ("promote", "task promote", "复核后可晋升"),
-        ("revise", "revise", "存在失败记录，检查后提交修订版"),
-        ("inspect", "inspect", "复验证据或收益结论不一致，检查全部记录"),
-        ("inspect_tokens", "inspect", "本机区域预筛有候选 token 首差，先复核同输入参考与 B0，再判断补丁影响"),
-        ("paused", "inspect", "相同条件连续两次收益落在噪声内，暂停推荐复验。条件变化后可手动复测"),
-    ):
-        ids = [a["submission_id"] for a in overview["submission_actions"]
-               if ("defer" if a["recommendation"] == "defer" else a["stage"]) == stage
-               and (a["task_id"] in task_ids or a["submission_id"] in sub_ids)]
-        if ids:
-            screening = {a["submission_id"]: a["screening"] for a in overview["submission_actions"]
-                         if a["submission_id"] in ids and a["screening"]}
-            next_actions.append({"mode": "C", "stage": stage, "action": action, "detail": detail,
-                                 "items": ids, "screening": screening})
-    competing = [x for x in overview["tasks"] if x["mode"] == "competitive" and x["status"] in ("open", "active")]
-    if competing:
-        next_actions.append(
-            {
-                "mode": "B",
-                "action": "task claim --approach ...",
-                "detail": f"有 {len(competing)} 个竞争任务接受新思路实现（须遵守锁定 Workload）",
-                "items": [x["task_id"] for x in competing],
-            }
-        )
-    if overview["open_opportunities"]:
-        next_actions.append(
-            {
-                "mode": "POOL",
-                "action": "opp claim <opportunity_id>",
-                "detail": f"优化机会池中有 {len(overview['open_opportunities'])} 个待认领机会",
-                "items": [x["opportunity_id"] for x in overview["open_opportunities"]],
-            }
-        )
-    unclaimed = [
-        x for x in overview["tasks"] if x["stage"] in ("claim", "takeover")
-    ]
-    if unclaimed:
-        next_actions.append(
-            {
-                "mode": "A",
-                "action": "task claim",
-                "detail": f"有 {len(unclaimed)} 个任务无人认领（默认跨机原子抢锁）",
-                "items": [x["task_id"] for x in unclaimed],
-                "last_releases": {x["task_id"]: x["last_release"] for x in unclaimed if x["last_release"]},
-            }
-        )
+    next_actions = hub_views.suggested_actions(overview, task_ids, sub_ids)
 
     import report as report_mod
 
