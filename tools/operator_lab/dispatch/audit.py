@@ -10,6 +10,7 @@ from evidence import digest
 from hub_records import canonical_sha256
 
 from ..artifacts import check_version_header, load_json, load_jsonl, policy_sha256, verify_manifest
+from ..batches import verify_batch_inputs
 from ..contracts import BASELINE_VARIANT_ID, require_finite_payload
 from ..stats import evaluate_case_variant, evaluate_fallback_samples, load_and_validate_batch_samples
 from .render import build_table_source
@@ -162,6 +163,7 @@ def _collect_stage_evals(
     batch_manifests: list[dict[str, Any]] = []
     for bdir in sorted(p for p in batches_dir.iterdir() if p.is_dir()):
         manifest, samples = load_and_validate_batch_samples(bdir)
+        verify_batch_inputs(bdir, manifest, samples, plan, workloads)
         if manifest["batch"]["stage"] == stage and samples:
             matched_samples.extend(samples)
             batch_digests[bdir.name] = digest(bdir / "manifest.json")
