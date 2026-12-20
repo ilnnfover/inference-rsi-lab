@@ -23,9 +23,11 @@ def evaluate_envelope(
     present_ids = {c["case_id"] for c in cases}
     frozen_required = meta.get("required_cases")
     if frozen_required is not None:
-        for cid in frozen_required:
-            if cid not in present_ids:
-                reasons.append(f"missing_workload:{cid}")
+        frozen_set = set(frozen_required)
+        for cid in sorted(frozen_set - present_ids):
+            reasons.append(f"missing_workload:{cid}")
+        for cid in sorted(present_ids - frozen_set):
+            reasons.append(f"extra_required_workload:{cid}")
     required_classes = meta.get("class_coverage") or {}
     for cls_name, status in sorted(required_classes.items()):
         if status not in ("tested", "proven_unreachable"):
@@ -86,7 +88,11 @@ def select_discovery(
         cases = grouped.get(rk, [])
         meta = route_meta_map.get(rk) or {}
         req_cases = [c for c in cases if c.get("required_for_dispatch", True)]
-        frozen_req_ids = sorted(set(meta.get("required_cases") or [c["case_id"] for c in req_cases]))
+        current_req_ids = {c["case_id"] for c in req_cases}
+        if meta.get("required_cases") is not None:
+            frozen_req_ids = sorted(set(meta["required_cases"]) | current_req_ids)
+        else:
+            frozen_req_ids = sorted(current_req_ids)
         if not req_cases and not frozen_req_ids:
             decisions[rk] = {
                 "route_key_id": rk,
@@ -429,10 +435,23 @@ def verify_heldout(
     case_selection: dict[str, dict[str, Any]] = {}
     required_prod_cases: list[str] = []
 
+    route_meta_map = plan.get("route_envelopes") or {}
     for rk, dec in sorted(selection["decisions"].items()):
         winner = dec["frozen_winner"]
         req_cases = dec["required_cases"]
-        required_prod_cases.extend(req_cases)
+        rmeta = route_meta_map.get(rk) or {}
+        frozen_prod = rmeta.get("production_cases")
+        boundary_set = set(rmeta.get("boundary_cases") or [])
+        if frozen_prod is not None:
+            required_prod_cases.extend(
+                cid for cid in frozen_prod if cid not in wl_map or wl_map[cid].get("role", "production") == "production"
+            )
+        else:
+            required_prod_cases.extend(
+                cid
+                for cid in req_cases
+                if cid not in boundary_set and (cid not in wl_map or wl_map[cid].get("role", "production") == "production")
+            )
         heldout_cases = heldout_by_rk[rk]
         selected = BASELINE_VARIANT_ID
         final_reason = dec["reason"]

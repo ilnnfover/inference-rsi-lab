@@ -27,6 +27,9 @@ def verify_experiment_provenance(
     errors: list[str] = []
     plan_fixture = bool(plan.get("fixture_only", False))
     plan_source = plan.get("source_kind", "unknown")
+    plan_profile_shas = {
+        str(p["inputs_sha256"]) for p in (plan.get("profiles") or []) if isinstance(p, dict) and p.get("inputs_sha256")
+    }
 
     for wl in workloads:
         w_src = wl.get("source_kind", "unknown")
@@ -34,6 +37,16 @@ def verify_experiment_provenance(
             errors.append(f"workload_source_mismatch:{wl.get('case_id')}:{w_src}")
         if not plan_fixture and w_src == "synthetic":
             errors.append(f"synthetic_workload_in_non_fixture:{wl.get('case_id')}")
+        if w_src == "observed" or (not plan_fixture and plan_source == "observed"):
+            occ_shas = {
+                str(o["inputs_sha256"])
+                for o in (wl.get("occurrences") or [])
+                if isinstance(o, dict) and o.get("inputs_sha256")
+            }
+            if not occ_shas:
+                errors.append(f"missing_workload_sources:{wl.get('case_id')}")
+            elif not plan_profile_shas or not occ_shas.issubset(plan_profile_shas):
+                errors.append(f"workload_source_not_in_plan_profiles:{wl.get('case_id')}")
 
     for bm in batch_manifests:
         meta = bm.get("batch") or {}
@@ -69,13 +82,18 @@ def _expected_sources_map(workloads: list[dict[str, Any]], plan: dict[str, Any])
     out: dict[str, set[str] | None] = {}
     for w in workloads:
         occ = w.get("occurrences") or []
-        if occ:
-            shas = {str(o["inputs_sha256"]) for o in occ if o.get("inputs_sha256")}
-            out[w["case_id"]] = shas or (profile_shas or None)
-        elif profile_shas:
-            out[w["case_id"]] = profile_shas
+        shas = {str(o["inputs_sha256"]) for o in occ if isinstance(o, dict) and o.get("inputs_sha256")}
+        if profile_shas:
+            if shas:
+                out[w["case_id"]] = shas if shas.issubset(profile_shas) else set()
+            elif w.get("source_kind") == "observed":
+                out[w["case_id"]] = set()
+            else:
+                out[w["case_id"]] = profile_shas
+        elif shas:
+            out[w["case_id"]] = shas
         else:
-            out[w["case_id"]] = None
+            out[w["case_id"]] = set() if w.get("source_kind") == "observed" else None
     return out
 
 

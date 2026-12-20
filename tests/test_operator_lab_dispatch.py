@@ -346,5 +346,109 @@ class DemoAndDispatchTests(unittest.TestCase):
         mf = next(p["missing_fields"] for p in probes if p["case_id"] == "c1" and p["reason"] == "missing_required_field")
         self.assertEqual(mf, sorted(fields))
 
+    def test_pr124_r2_p1_workload_source_outside_plan_profiles_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "src_mismatch"
+            service.create_demo(root)
+            plan = artifacts.load_json(root / "plan.json")
+            plan["fixture_only"] = False
+            plan["source_kind"] = "observed"
+            plan["profiles"] = [{"name": "prof-A", "inputs_sha256": "sha-A"}]
+            artifacts.save_json(root / "plan.json", plan)
+
+            wls = artifacts.load_jsonl(root / "workloads.jsonl")
+            for w in wls:
+                w["source_kind"] = "observed"
+                w["occurrences"] = [{"profile": "prof-B", "inputs_sha256": "sha-B", "calls": 1}]
+            artifacts.save_jsonl(root / "workloads.jsonl", wls)
+
+            for bname in ("batch-discovery", "batch-heldout"):
+                bdir = root / "batches" / bname
+                for rank in (0, 1):
+                    sp = bdir / "samples" / f"rank-{rank}.jsonl"
+                    rows = artifacts.load_jsonl(sp)
+                    for r in rows:
+                        r["source_sha256"] = "sha-B"
+                    artifacts.save_jsonl(sp, rows)
+                _rewrite_batch_manifest(bdir)
+                mp = bdir / "manifest.json"
+                m = artifacts.load_json(mp)
+                m["batch"]["fixture_only"] = False
+                artifacts.save_json(mp, m)
+
+            service.fit_experiment(root)
+            policy = artifacts.load_json(root / "policy.json")
+            self.assertTrue(policy["provenance_conflict"])
+            for route in policy["routes"].values():
+                self.assertEqual(route["selected_variant"], "baseline")
+            with self.assertRaises(ValueError):
+                service.render_policy(root, mode="experiment")
+
+    def test_pr124_r2_p1_extra_unfrozen_required_case_forces_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "extra_req"
+            service.create_demo(root)
+            wls = artifacts.load_jsonl(root / "workloads.jsonl")
+            demo1 = dict(next(w for w in wls if w["case_id"] == "demo-1"))
+            demo_new = dict(demo1)
+            demo_new["case_id"] = "demo-new"
+            demo_new["required_for_dispatch"] = True
+            wls.append(demo_new)
+            artifacts.save_jsonl(root / "workloads.jsonl", wls)
+
+            service.fit_experiment(root)
+            policy = artifacts.load_json(root / "policy.json")
+            rk1 = demo1["route_key_id"]
+            self.assertFalse(policy["routes"][rk1]["envelope_closed"])
+            self.assertIn("extra_required_workload:demo-new", policy["routes"][rk1]["envelope_reasons"])
+            self.assertEqual(policy["routes"][rk1]["selected_variant"], "baseline")
+            self.assertEqual(service.audit_experiment(root)["status"], "ok")
+
+    def test_pr124_r2_p2_boundary_case_excluded_from_production_gain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "boundary_role"
+            service.create_demo(root)
+            wls = artifacts.load_jsonl(root / "workloads.jsonl")
+            for w in wls:
+                if w["case_id"] == "demo-1":
+                    w["role"] = "boundary"
+                    w["weight"] = 100.0
+                    w["required_for_dispatch"] = True
+            artifacts.save_jsonl(root / "workloads.jsonl", wls)
+
+            service.fit_experiment(root)
+            policy = artifacts.load_json(root / "policy.json")
+            agg = policy["aggregate"]
+            self.assertEqual(agg["total_production_cases"], 7)
+            # Remaining 7 cases (weight=1 each): demo-3 (9%) + demo-4 (5%), others 0% -> 14/700 = 0.02
+            self.assertAlmostEqual(agg["weighted_local_gain"], 0.02, places=6)
+            self.assertEqual(service.audit_experiment(root)["status"], "ok")
+
+        # Verify boundary case still participates in route safety gating (vetoes unsafe variant).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "boundary_veto"
+            service.create_demo(root)
+            wls = artifacts.load_jsonl(root / "workloads.jsonl")
+            for w in wls:
+                if w["case_id"] == "demo-1":
+                    w["role"] = "boundary"
+                    w["weight"] = 100.0
+                    w["required_for_dispatch"] = True
+            artifacts.save_jsonl(root / "workloads.jsonl", wls)
+            ddir = root / "batches" / "batch-discovery"
+            for rank in (0, 1):
+                sp = ddir / "samples" / f"rank-{rank}.jsonl"
+                rows = artifacts.load_jsonl(sp)
+                for r in rows:
+                    if r["case_id"] == "demo-1" and r["arm"] == "candidate":
+                        r["numerical_status"] = "failed"
+                artifacts.save_jsonl(sp, rows)
+            _rewrite_batch_manifest(ddir)
+            service.fit_experiment(root)
+            policy = artifacts.load_json(root / "policy.json")
+            self.assertTrue(policy["global_blocked"])
+            for route in policy["routes"].values():
+                self.assertEqual(route["selected_variant"], "baseline")
+
 if __name__ == "__main__":
     unittest.main()
