@@ -40,16 +40,55 @@ def _bind(prof, name, data):
     artifacts.save_json(prof / "inputs.json", {**manifest, name: digest(prof / name)})
 
 
+def _bind_gdn(prof, pitch=32, *, branch="unfused", direct=False):
+    plan = lab.read(prof / "plan.json")
+    _bind(prof, "plan.json", dict(plan, gdn_meta=True))
+    for rank in (0, 1):
+        meta = _metadata(rank, pitch)
+        meta["valid_tokens"]["step-1"] = plan["batch"]
+        record = meta["records"][0]
+        record["branch"] = branch
+        if direct:
+            record.update(logical_step="step-1", runtime_mode="NONE")
+        _bind(prof, f"raw/gdn-meta-{rank}.json", meta)
+
+
 class GdnCapture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def profile(self, name, pitch):
         prof = _make_profile(self.root, name, batch=31)
-        _bind(prof, "plan.json", dict(lab.read(prof / "plan.json"), gdn_meta=True))
-        for rank in (0, 1):
-            _bind(prof, f"raw/gdn-meta-{rank}.json", _metadata(rank, pitch))
+        _bind_gdn(prof, pitch)
         return prof
+
+    def test_same_shape_different_rank_chains_rejected_without_metadata(self):
+        prof = _make_profile(self.root, "mixed")
+        fused = _make_profile(self.root, "fused", chain="fused")
+        manifest = lab.read(prof / "inputs.json")
+        path = next(p for p in manifest if "_tp1_" in p and p.endswith("kernel_details.csv"))
+        (prof / path).write_bytes((fused / path).read_bytes())
+        manifest[path] = digest(prof / path)
+        artifacts.save_json(prof / "inputs.json", manifest)
+        out = self.root / "exp"
+        with self.assertRaisesRegex(ValueError, "双卡 GDN.*执行链"):
+            service.build_experiment(op="gdn_decode_preprocess", profiles=[prof], out_root=out)
+        self.assertFalse(out.exists())
+
+    def test_known_chain_must_match_selected_branch_before_build(self):
+        for chain, branch, direct in (("baseline", "fused", False), ("fused", "unfused", True)):
+            with self.subTest(chain=chain):
+                prof = _make_profile(self.root, chain, chain=chain)
+                out = self.root / f"exp-{chain}"
+                _bind_gdn(prof, branch=branch, direct=direct)
+                with self.assertRaisesRegex(ValueError, "GDN.*分支"):
+                    service.build_experiment(op="gdn_decode_preprocess", profiles=[prof], out_root=out)
+                self.assertFalse(out.exists())
+                expected = "fused" if chain == "fused" else "unfused"
+                _bind_gdn(prof, branch=expected, direct=direct)
+                service.build_experiment(op="gdn_decode_preprocess", profiles=[prof], out_root=out)
+                row, = artifacts.load_jsonl(out / "workloads.jsonl")
+                self.assertEqual(row["occurrences"][0]["branch"], expected)
 
     def test_same_rows_different_strides_stay_separate_and_graph_replay_is_unknown(self):
         profiles = [self.profile("p", 32), self.profile("q", 48)]
@@ -312,7 +351,7 @@ class GdnTrial(unittest.TestCase):
         self.assertEqual(rc, expected, err.getvalue())
         return json.loads(err.getvalue() if rc else out.getvalue())
 
-    def build(self, name, cost=7, *, repeats=20, change="", graph=False):
+    def build(self, name, cost=7, *, repeats=20, change="", graph=False, derive=False):
         code = _FUSED[_FUSED.index("def fused_gdn_decode_preprocess("):]
         code = code.replace("fused_", "trial_").replace("return ", change + "return ")
         code = code.replace("(10, packed)", f"({cost}, packed)")
@@ -325,7 +364,8 @@ class GdnTrial(unittest.TestCase):
         entry.unlink()
         root = self.root / name
         self.cli("build", "--op", "gdn_decode_preprocess", "--profile", self.prof, "--out", root,
-                 "--gdn-trial", "--patch", candidate, "--repeats", repeats, *([] if graph else ["--no-graph"]))
+                 "--gdn-trial", "--patch", candidate, "--repeats", repeats, *([] if graph else ["--no-graph"]),
+                 *(["--allow-derived-layout"] if derive else []))
         return root
 
     def run_stage(self, root, stage="discovery"):
@@ -400,6 +440,19 @@ class GdnTrial(unittest.TestCase):
             self.assertFalse((root / "batches").exists())
             self.assertTrue(list((root / "attempts").glob("*/*.numerical")))
 
+    def test_compare_reports_layout_sources_and_missing_fields(self):
+        for source in ("unknown", "derived", "capture", "step"):
+            with self.subTest(source=source):
+                if source in ("capture", "step"):
+                    _bind_gdn(self.prof, direct=source == "step")
+                root = self.build(source, derive=source == "derived")
+                self.run_stage(root)
+                row, = self.cli("compare", root)["discovery"]
+                self.assertEqual(row.get("layout_sources"), [source])
+                self.assertEqual(row["profiles"], ["profile"])
+                self.assertEqual("packed_stride" in row["missing_required_fields"], source == "unknown")
+                self.assertEqual(row["status"], "win")
+
     def test_compare_read_only_recomputes_discovery_and_separates_fallback(self):
         first, second = self.build("a", 8), self.build("b", 7)
         self.run_stage(first)
@@ -414,6 +467,7 @@ class GdnTrial(unittest.TestCase):
         self.assertEqual([r["status"] for r in report["discovery"]], ["win", "win"])
         self.assertTrue(all(r["dual_rank_hit"] for r in report["discovery"]))
         self.assertEqual(report["heldout"][0]["status"], "fallback")
+        self.assertEqual(report["heldout"][0]["layout_sources"], ["unknown"])
         self.assertIsNone(report["heldout"][0]["v_us"])
         self.assertIsNone(report["acceptance_passed"])
         (first / "candidate.patch").write_bytes(b"changed")

@@ -153,8 +153,14 @@ def _trial_evidence(root, plan, workloads):
 def _comparison_rows(root, workloads, variant, results, fallback):
     for wl in workloads:
         cid = wl["case_id"]
-        row = dict(directory=root.name, case_id=cid, op_rows=wl["op_rows"],
-                   v_patch_sha256=variant["patch_sha256"])
+        occurrences = wl["occurrences"]
+        origin = wl["field_origins"]["packed_stride"]
+        row = dict(
+            directory=root.name, case_id=cid, op_rows=wl["op_rows"], v_patch_sha256=variant["patch_sha256"],
+            profiles=sorted({o["profile"] for o in occurrences}),
+            layout_sources=sorted({o.get("layout_source", origin) for o in occurrences}),
+            missing_required_fields=wl["missing_required_fields"],
+        )
         if cid in fallback:
             yield dict(row, status="fallback", reason_codes=["frozen_baseline"], dual_rank_hit=False,
                        f_us=fallback[cid]["median_ref_us"], v_us=None, saved_us=None, gain=None, noise_floor=None)

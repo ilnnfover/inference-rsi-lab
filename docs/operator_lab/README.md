@@ -81,6 +81,12 @@ python -m tools.operator_lab compare "$ROOT" runs/.operator-lab/gdn-v2
 - **计时**以未融合的 R 做数值对照，固定提交的融合版 F 做基线和 A/A 双臂，补丁入口 V 做候选。F 和 V 分别对拍 R，检查有限值、形状、类型、输入保护和图回放。失败立即停止，诊断留在 `attempts/`。关闭试验时沿用原 R/F 对比。
 - **复算**支持仅有 discovery 的目录，无需先写入选择结果。留出按已有 `fit → run --stage heldout --execute → fit → audit` 流程复核。冻结基线时仅测 F，留出行显示 `fallback` 和 `v_us=null`。只读 `compare` 按阶段和 case 分组，按配对降幅排序，输出 JSON，含补丁摘要、双卡命中、每次调用的微秒数、降幅和噪声地板（小数）、状态与原因。F、设备、环境、负载、图模式及计时参数须一致。主测 `repeats=20` 标注热缓存，`repeats=1` 单独比较。缺证、篡改或错配时向 stderr 报错并返回非零。结果保留 `acceptance_passed: null`。
 
+构建时逐步核对两卡的执行链。能识别的未融合七算子链和融合预处理链还须与所选元数据的 `branch` 一致。冲突时停止构建。
+
+`compare` 在发现集和留出集的每行列出采集名 `profiles`、布局来源 `layout_sources` 和缺失字段 `missing_required_fields`。
+其中 `step` 表示逐步实测，`capture` 表示取自匹配的建图记录，`derived` 表示显式推导，`unknown` 表示未采到步长且回放使用默认连续布局。
+后两种来源的 `win` 只适用于探索性回放，不能证明真实布局下有收益。
+
 ## 3. 旧合成子图薄适配器（`replay_only`）
 
 五类旧子图（对应 6 个适配器 ID：`gdn_chunk`、`gdn_recurrent`、`moe_router`、`rmsnorm`、`rope`、`attention`；其中 `gdn` 按阶段自动解析为 `gdn_chunk`/`gdn_recurrent`）已通过 `tools/operator_lab/adapters/subgraphs.py` 接入统一 `build` / `run` 入口：

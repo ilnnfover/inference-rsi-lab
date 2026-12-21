@@ -29,6 +29,8 @@ _BASELINE_CHAIN_TYPES = (
     "l2norm_fwd_kernel2",
     "l2norm_fwd_kernel2",
 )
+_CHAIN_BRANCH = {"baseline_7_chain": "unfused", "fused_preprocess": "fused"}
+_WindowSignature = tuple[int, int, int, int, int, str, str]
 
 
 def _classify_chain(mid_rows: list[dict[str, str]]) -> str:
@@ -122,10 +124,13 @@ def scan_gdn_decode_rank(path: Path, rank: str, steps: dict[str, Any]) -> list[d
     return windows
 
 
-def _pair_step_summary(windows: list[dict[str, Any]]) -> dict[str, list[tuple[int, int, int, int, int, str]]]:
-    by_step: dict[str, list[tuple[int, int, int, int, int, str]]] = {}
+def _pair_step_summary(windows: list[dict[str, Any]]) -> dict[str, list[_WindowSignature]]:
+    by_step: dict[str, list[_WindowSignature]] = {}
     for w in windows:
-        sig = (w["op_rows"], w["packed_width"], w["key_heads"], w["value_heads"], w["head_dim"], w["dtype"])
+        sig = (
+            w["op_rows"], w["packed_width"], w["key_heads"], w["value_heads"],
+            w["head_dim"], w["dtype"], w["chain_kind"],
+        )
         by_step.setdefault(w["logical_step"], []).append(sig)
     return by_step
 
@@ -172,10 +177,14 @@ def _graph_fields(profile, info, derive):
 
 
 def _decode_case(profile, step, sig, context_id, allow_derived_layout):
-    rows, width, kh, vh, dim, raw_dtype = sig
+    rows, width, kh, vh, dim, raw_dtype, chain_kind = sig
     dtype = "bfloat16" if raw_dtype == "DT_BF16" else raw_dtype.lower()
     static = dict(op_rows=rows, key_heads=kh, value_heads=vh, head_dim=dim, dtype=dtype)
     strides, info, origin = _layout(profile, step, static, width, allow_derived_layout)
+    if info and chain_kind in _CHAIN_BRANCH and info["branch"] != _CHAIN_BRANCH[chain_kind]:
+        raise ValueError(
+            f"GDN 元数据分支 {info['branch']} 与执行链 {chain_kind} 不符: {profile.name}/{step}/{rows}"
+        )
     graph, origins, missing = _graph_fields(profile, info, allow_derived_layout)
     rk, route = make_route_key(
         runtime_mode=graph["runtime_mode"],
@@ -214,7 +223,7 @@ def _profile_windows(prof, chain_counts):
         raise ValueError("双卡均缺少 GDN 预处理窗口（未在对齐步中发现）")
     s0 = _pair_step_summary(w0)
     if s0 != _pair_step_summary(w1) or len(s0) != len(prof.pairs):
-        raise ValueError(f"双卡 GDN 预处理窗口数量或形状不一致: {prof.name}")
+        raise ValueError(f"双卡 GDN 预处理窗口数量、形状或执行链不一致: {prof.name}")
     chain_counts.update(w["chain_kind"] for w in w0)
     for pair in prof.pairs:
         step = pair["logical_step"]
