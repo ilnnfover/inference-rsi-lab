@@ -18,6 +18,8 @@ from tests.test_operator_lab_s2 import _make_profile
 from tools.operator_lab import artifacts, service, sources
 from tools.operator_lab.__main__ import main
 
+STABILITY = ("ab_median", "ba_median", "pos_fraction", "p10_gain", "p90_gain", "margin")
+
 
 def _metadata(rank, stride=32):
     def tensor(width, pitch):
@@ -227,6 +229,7 @@ class GdnCapture(unittest.TestCase):
 # Both subprocesses run the production worker. A deterministic clock charges R=30, F=10,
 # and the cost written in each trial patch, independent of host scheduling.
 _CPU_TORCH = """
+import os
 import time
 import weakref
 from contextlib import nullcontext
@@ -251,39 +254,79 @@ npu = NS(set_device=lambda rank: None, synchronize=lambda: None,
          NPUGraph=Graph, graph=lambda g: g, active=None)
 ops = NS(_C_ascend=NS())
 inference_mode = nullcontext
-manual_seed = lambda seed: None
-bfloat16, float32 = "bf16", "float32"
+manual_seed = lambda seed: print("seed", seed)
+bfloat16, float32, int32 = "bf16", "float32", "int32"
 
 class Tensor:
     dtype, shape = bfloat16, ()
     value = 1
-    def __init__(self, pitch=1):
+    def __init__(self, rows, pitch=1):
         self.pitch = pitch
-        self.shape = (32, pitch)
+        self.shape = (rows, pitch)
     def __getitem__(self, key):
-        self.shape = (32, key[1].stop)
+        self.shape = (self.shape[0], key[1].stop)
         return self
     def stride(self, dim=None):
         return (self.pitch, 1) if dim is None else 1
-    def split(self, *args, **kwargs):
-        return (Tensor(), Tensor(), Tensor())
-    def view(self, *args):
+    def split(self, widths, dim):
+        return tuple(Tensor(self.shape[0], width) for width in widths)
+    def view(self, rows, heads, dim):
+        if self.shape != (rows, heads * dim):
+            raise ValueError("invalid reshape")
+        return Tensor(rows)
+    def contiguous(self):
         return self
-    squeeze = contiguous = view
+    def squeeze(self, dim):
+        return self
     def mul_(self, n):
         self.value *= n
     def copy_(self, src):
         self.value = src.value
     def clone(self):
-        t = Tensor(self.pitch)
+        t = Tensor(self.shape[0], self.pitch)
         t.value = self.value
         return t
 
+class Slots(list):
+    def __getitem__(self, key):
+        data = super().__getitem__(key)
+        return Slots(data) if isinstance(key, slice) else NS(item=lambda: data)
+    def sum(self):
+        return NS(item=lambda: sum(self))
+    def max(self):
+        return NS(item=lambda: max(self))
+    def clone(self):
+        return Slots(self)
+    def __mul__(self, scale):
+        return Slots(v * scale for v in self)
+
+def tensor(data, **kwargs):
+    return Slots(data)
+
+def arange(count, **kwargs):
+    return Slots(range(count))
+
+def recurrent(*, state, actual_seq_lengths, **kwargs):
+    valid = sum(actual_seq_lengths)
+    print("consume", len(state) - 1, valid)
+    state[:valid] = [1] * valid
+    if os.environ["FAKE_RECURRENT"] == "corrupt" and valid < len(state) - 1:
+        state[valid] = 2
+    return state
+
+if os.getenv("FAKE_RECURRENT"):
+    ops._C_ascend.npu_recurrent_gated_delta_rule = recurrent
+
 def randn(shape, **kwargs):
-    return Tensor(shape[1] if isinstance(shape, tuple) else 1)
+    if isinstance(shape, int):
+        return Tensor(shape)
+    if len(shape) == 4:
+        return Slots([0] * shape[0])
+    print("allocate", *shape)
+    return Tensor(*shape)
 
 def equal(a, b):
-    return a.value == b.value
+    return a == b if isinstance(a, list) else a.value == b.value
 
 def isfinite(t):
     return NS(all=lambda: NS(item=lambda: t.value == t.value))
@@ -294,12 +337,13 @@ def check(a, b, **kwargs):
 
 testing = NS(assert_close=check)
 
-def result(us, packed=None):
-    global now
+def result(us, packed):
+    global now, last_us
+    last_us = us
     if npu.active:
         npu.active.input = weakref.ref(packed)
     now += us
-    return tuple(Tensor() for _ in range(5))
+    return tuple(Tensor(packed.shape[0]) for _ in range(5))
 """
 _TRITON = "vllm_ascend/ops/triton/"
 _TRIAL = _TRITON + "gdn_decode_preprocess_trial.py"
@@ -323,10 +367,12 @@ class GdnTrial(unittest.TestCase):
             "vllm/third_party/flash_linear_attention/ops/l2norm.py": "def l2norm_fwd(x): return x\n",
             _TRITON + "triton_utils.py": "def init_device_properties_triton(): pass\n",
             _TRITON + "fused_gdn_gating.py":
-                "import torch\ndef fused_gdn_gating_patch(*args): return torch.result(30)[:2]\n",
+                "import torch\ndef fused_gdn_gating_patch(log, a, b, bias):\n"
+                "    return torch.result(30, a)[:2]\n",
             _TRITON + "gdn_decode_preprocess.py": _FUSED,
         })
         self.prof = _make_profile(self.root, "profile")
+        self.extra_profiles = []
         self.set_commit(self.commit)
         env = self.root / "env.sh"
         env.touch()
@@ -341,9 +387,10 @@ class GdnTrial(unittest.TestCase):
         self.enterContext(patch.object(lab, "doctor", return_value=self.runtime))
 
     def set_commit(self, commit):
-        plan = lab.read(self.prof / "plan.json")
-        plan["environment"].update(commit=commit, host_commit=commit)
-        _bind(self.prof, "plan.json", plan)
+        for prof in [self.prof, *self.extra_profiles]:
+            plan = lab.read(prof / "plan.json")
+            plan["environment"].update(commit=commit, host_commit=commit)
+            _bind(prof, "plan.json", plan)
 
     def cli(self, *argv, expected=0):
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
@@ -363,7 +410,8 @@ class GdnTrial(unittest.TestCase):
         lab.git(self.repo, "reset", "-q", "--", _TRIAL)
         entry.unlink()
         root = self.root / name
-        self.cli("build", "--op", "gdn_decode_preprocess", "--profile", self.prof, "--out", root,
+        profiles = [arg for p in [self.prof, *self.extra_profiles] for arg in ("--profile", p)]
+        self.cli("build", "--op", "gdn_decode_preprocess", *profiles, "--out", root,
                  "--gdn-trial", "--patch", candidate, "--repeats", repeats, *([] if graph else ["--no-graph"]),
                  *(["--allow-derived-layout"] if derive else []))
         return root
@@ -405,10 +453,89 @@ class GdnTrial(unittest.TestCase):
         self.run_stage(eager)
         self.cli("compare", graph, eager, expected=1)
 
+    def test_trial_boundaries_are_once_per_rank_and_outside_timing(self):
+        self.extra_profiles = [_make_profile(self.root, "small", batch=8, op_rows=8)]
+        self.set_commit(self.commit)
+        root = self.build("boundaries", graph=True, change="print('V', packed.shape[0])\n    ")
+        frozen = (root / "workloads.jsonl").read_bytes()
+        batch = Path(self.run_stage(root)["batch_dir"])
+        self.assertEqual((root / "workloads.jsonl").read_bytes(), frozen)
+        cases = artifacts.load_jsonl(root / "workloads.jsonl")
+        self.assertEqual(sorted(w["op_rows"] for w in cases), [8, 32])
+        expected = [(pid, arm) for pair in (("a0", "a1"), ("baseline", "candidate"))
+                    for pid in range(8) for arm in (pair if pid % 2 == 0 else reversed(pair))]
+        for rank in (0, 1):
+            log = (batch / f"rank-{rank}.log").read_text().splitlines()
+            for rows in (1, 33, 128):
+                self.assertEqual(log.count(f"V {rows}"), 1)
+            self.assertIn("allocate 129 4096", log)
+            self.assertNotIn("V 129", log)
+            self.assertIn("recurrent=skipped", " ".join(log))
+            self.assertNotIn("recurrent=passed", " ".join(log))
+            samples = artifacts.load_jsonl(batch / f"samples/rank-{rank}.jsonl")
+            self.assertEqual(len(samples), 2 * 8 * 4)
+            for index, wl in enumerate(cases):
+                seed = 42 + index * 100
+                start = log.index(f"seed {seed + rank}")
+                self.assertEqual(log[start + 1], f"allocate {wl['op_rows']} 4096")
+                rows = [s for s in samples if s["case_id"] == wl["case_id"]]
+                self.assertEqual([(s["pair_id"], s["arm"]) for s in rows], expected)
+                self.assertTrue(all(s["seed"] == seed + s["pair_id"] for s in rows))
+        for row in self.cli("compare", root)["discovery"]:
+            self.assertAlmostEqual(row["gain"], 0.3)
+            self.assertEqual(row["pos_fraction"], 1)
+
+    def test_recurrent_checks_observed_counts_full_padding_and_single_row(self):
+        (self.root / "env.sh").write_text("export FAKE_RECURRENT=ok\n")
+        self.extra_profiles = [_make_profile(self.root, f"p{n}", batch=n) for n in (27, 29)]
+        self.extra_profiles.append(_make_profile(self.root, "one", batch=1, op_rows=1))
+        self.set_commit(self.commit)
+        root = self.build("state")
+        batch = Path(self.run_stage(root)["batch_dir"])
+        for rank in (0, 1):
+            log = (batch / f"rank-{rank}.log").read_text().splitlines()
+            # Reference and actual for both F and V, once per distinct length.
+            calls = [line for line in log if line.startswith("consume ")]
+            counts = [(32, n) for n in (27, 29, 31, 32)] + [(1, 1)]
+            self.assertCountEqual(calls, [f"consume {n} {v}" for n, v in counts] * 4)
+            self.assertIn("recurrent=passed", " ".join(log))
+            self.assertNotIn("recurrent=skipped", " ".join(log))
+
+    def test_bad_33_or_padding_write_aborts_with_diagnostic(self):
+        bad = ("if packed.shape[0] == 33:\n        out = torch.result(7, packed)\n"
+               "        out[0].value = 0\n        return out\n    ")
+        failures = (("bad33", bad, "eager.*33"), ("padding", "", "recurrent.*32.*31"))
+        for name, change, message in failures:
+            with self.subTest(name=name):
+                if name == "padding":
+                    (self.root / "env.sh").write_text("export FAKE_RECURRENT=corrupt\n")
+                root = self.build(name, change=change)
+                with self.assertRaises(RuntimeError):
+                    self.run_stage(root)
+                self.assertFalse((root / "batches").exists())
+                diagnostic = next((root / "attempts").glob("*/*.numerical"))
+                self.assertRegex(diagnostic.read_text(), message)
+
+    def test_frozen_129_rows_rejects_trial_but_legacy_falls_back(self):
+        self.prof = _make_profile(self.root, "wide", batch=129, op_rows=129)
+        self.set_commit(self.commit)
+        root = self.build("outside", change="raise RuntimeError('unexpected V')\n    ")
+        with self.assertRaisesRegex(RuntimeError, "guard rows=129"):
+            self.run_stage(root)
+        self.assertFalse((root / "batches").exists())
+        legacy = self.root / "outside-legacy"
+        service.build_experiment(op="gdn_decode_preprocess", profiles=[self.prof],
+                                 out_root=legacy, use_graph=False)
+        batch = Path(self.run_stage(legacy)["batch_dir"])
+        for row in artifacts.load_jsonl(batch / "samples/rank-0.jsonl"):
+            self.assertFalse(row["hit"])
+            self.assertAlmostEqual(row["elapsed_us"], 30)
+
     def test_legacy_gdn_still_measures_reference_against_fused(self):
         root = self.root / "legacy"
         service.build_experiment(op="gdn_decode_preprocess", profiles=[self.prof], out_root=root, use_graph=False)
         batch = Path(self.run_stage(root)["batch_dir"])
+        self.assertNotIn("allocate 33 ", (batch / "rank-0.log").read_text())
         for row in artifacts.load_jsonl(batch / "samples/rank-0.jsonl"):
             self.assertAlmostEqual(row["elapsed_us"], 10 if row["arm"] == "candidate" else 30)
         self.cli("compare", root, expected=1)
@@ -432,13 +559,17 @@ class GdnTrial(unittest.TestCase):
                  "--gdn-trial", "--patch", root / "candidate.patch", expected=1)
 
     def test_numerical_failure_or_mutation_stops_before_publication(self):
+        nan = "out = torch.result(7, packed)\n    out[0].value = float('nan')\n    return out\n    "
         for name, change in (("bad", "return ()\n    "), ("mutate", "dt_bias.value = 0\n    "),
-                             ("nan", "out = torch.result(7)\n    out[0].value = float('nan')\n    return out\n    ")):
+                             ("nan", nan)):
             root = self.build(name, change=change)
             with self.assertRaises(RuntimeError):
                 self.run_stage(root)
             self.assertFalse((root / "batches").exists())
-            self.assertTrue(list((root / "attempts").glob("*/*.numerical")))
+            diagnostics = list((root / "attempts").glob("*/*.numerical"))
+            self.assertTrue(diagnostics)
+            if name == "nan":
+                self.assertIn("非有限值", diagnostics[0].read_text())
 
     def test_compare_reports_layout_sources_and_missing_fields(self):
         for source in ("unknown", "derived", "capture", "step"):
@@ -454,11 +585,16 @@ class GdnTrial(unittest.TestCase):
                 self.assertEqual(row["status"], "win")
 
     def test_compare_read_only_recomputes_discovery_and_separates_fallback(self):
-        first, second = self.build("a", 8), self.build("b", 7)
+        first = self.build("a", 8)
+        second = self.build("b", 7, change="print('V', packed.shape[0])\n    ")
         self.run_stage(first)
         self.run_stage(second)
         service.fit_experiment(second)
-        self.run_stage(second, "heldout")
+        held = Path(self.run_stage(second, "heldout")["batch_dir"])
+        for rank in (0, 1):
+            log = (held / f"rank-{rank}.log").read_text()
+            self.assertNotIn("V ", log)
+            self.assertNotIn("allocate 33 ", log)
         service.fit_experiment(second)
         before = lab.evidence_files(self.root)
         report = self.cli("compare", first, second)
@@ -469,9 +605,43 @@ class GdnTrial(unittest.TestCase):
         self.assertEqual(report["heldout"][0]["status"], "fallback")
         self.assertEqual(report["heldout"][0]["layout_sources"], ["unknown"])
         self.assertIsNone(report["heldout"][0]["v_us"])
+        self.assertFalse(report["heldout"][0]["dual_rank_hit"])
+        self.assertTrue(all(report["heldout"][0][k] is None for k in STABILITY))
+        self.assertEqual(report["discovery"][0]["pos_fraction"], 1)
         self.assertIsNone(report["acceptance_passed"])
         (first / "candidate.patch").write_bytes(b"changed")
         self.cli("compare", first, second, expected=1)
+
+    def test_compare_opposite_orders_preserves_all_six_metrics(self):
+        # With one repeat, AB follows F and BA follows the preceding V.
+        root = self.build("opposite", "11 if torch.last_us == 7 else 7", repeats=1)
+        self.run_stage(root)
+        row, = self.cli("compare", root)["discovery"]
+        self.assertEqual(row["status"], "inconclusive")
+        self.assertIn("order_effect_conflict", row["reason_codes"])
+        for key, value in zip(STABILITY, (0.3, -0.1, 0.5, -0.1, 0.3, 0.09), strict=True):
+            self.assertAlmostEqual(row[key], value)
+
+    def test_compare_measured_heldout_matches_discovery_metrics(self):
+        _bind_gdn(self.prof, direct=True)
+        root = self.build("measured", derive=True)
+        # Supply a closed CPU fixture before discovery so the selector can freeze V.
+        plan = lab.read(root / "plan.json")
+        envelope, = plan["route_envelopes"].values()
+        envelope["envelope_closed"] = True
+        envelope["class_coverage"] = dict.fromkeys(envelope["class_coverage"], "tested")
+        artifacts.save_json(root / "plan.json", plan)
+        self.run_stage(root)
+        service.fit_experiment(root)
+        self.run_stage(root, "heldout")
+        service.fit_experiment(root)
+        report = self.cli("compare", root)
+        for stage in ("discovery", "heldout"):
+            row, = report[stage]
+            self.assertTrue(row["dual_rank_hit"])
+            self.assertEqual(row["status"], "win")
+            for key, value in zip(STABILITY, (0.3, 0.3, 1, 0.3, 0.3, 0.29), strict=True):
+                self.assertAlmostEqual(row[key], value)
 
     def test_compare_rejects_different_devices_or_workloads(self):
         root = self.build("d4")

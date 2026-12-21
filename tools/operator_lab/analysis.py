@@ -151,6 +151,7 @@ def _trial_evidence(root, plan, workloads):
 
 
 def _comparison_rows(root, workloads, variant, results, fallback):
+    stability = ("ab_median", "ba_median", "pos_fraction", "p10_gain", "p90_gain", "margin")
     for wl in workloads:
         cid = wl["case_id"]
         occurrences = wl["occurrences"]
@@ -163,7 +164,8 @@ def _comparison_rows(root, workloads, variant, results, fallback):
         )
         if cid in fallback:
             yield dict(row, status="fallback", reason_codes=["frozen_baseline"], dual_rank_hit=False,
-                       f_us=fallback[cid]["median_ref_us"], v_us=None, saved_us=None, gain=None, noise_floor=None)
+                       f_us=fallback[cid]["median_ref_us"], v_us=None, saved_us=None,
+                       gain=None, noise_floor=None, **dict.fromkeys(stability))
             continue
         ev = results.get((cid, variant["variant_id"]))
         if not ev or ev["status"] in ("incorrect", "missing_evidence", "invalid"):
@@ -172,7 +174,9 @@ def _comparison_rows(root, workloads, variant, results, fallback):
         yield dict(row, status=ev["status"], reason_codes=ev["reason_codes"], dual_rank_hit=bool(metrics),
                    f_us=metrics.get("median_ref_us"), v_us=metrics.get("median_var_us"),
                    saved_us=metrics.get("abs_saved_us"), gain=metrics.get("median_gain"),
-                   noise_floor=metrics.get("delta"), per_rank_gain=metrics.get("per_rank_median_gain"))
+                   noise_floor=metrics.get("delta"),
+                   per_rank_gain=metrics.get("per_rank_median_gain"),
+                   **{key: metrics.get(key) for key in stability})
 
 
 def _trial_plan(root):
