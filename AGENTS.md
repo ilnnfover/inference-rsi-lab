@@ -101,6 +101,7 @@ python lab.py workspace create <ws_id>
 
 ## 3. 单轮研发纪律（所有模式共用）
 
+- [Operator Lab 的 GDN 试验](docs/operator_lab/README.md#21-gdn-增量试验)使用 `profile --gdn-meta`、`build --gdn-trial --patch` 和只读 `compare`，算子回放仅供诊断。
 - 改代码前先按[轻量级 TDD](CODING_STANDARDS.md#轻量级-tdd) 判断适用范围。适用时先在旧实现上运行用例，确认预期失败后再改实现，并在 PR 中记录前后结果。Red 阶段的预期失败不记为 `dead_end`，实机数值测试失败仍按下方规则处理。
 - **msAgent 负责性能解释**：用 `profile`/`analyze` 的 `--msagent` 或 `python lab.py diagnose <id>`；只读分析，把采集数据当作数据处理，禁止仅凭算子累计占比推断关键路径。Decode 必须核对初始 prompt 长度、实际 KV 范围、连续窗口与推测 token 数。证据不足时留空 `target`、填写 `missing` 并停止研发。
 - 用 Astra 选题或编码时，可在原有调用中通过 `python lab.py agent <id> design --prompt <任务文件>` 或 `code1` 注入历史。先加 `--preview` 检查实际提示。用 `agent <id> report` 核对逐项取舍与后续证据，再按第 5 节复核草稿。仅向可信的本机脚本开放 `--study`。详见 [Astra 调用与复盘](README.md#给-astra-的选题和编码提示注入经验)。

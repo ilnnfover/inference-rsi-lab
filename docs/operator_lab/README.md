@@ -58,6 +58,29 @@ python -m tools.operator_lab render "${ROOT}-explore" --test-only
 - `mm_allreduce` 必须额外传入 `--patch <path/to/candidate.patch>`（非空真实补丁）。
 - 仅当 `source_kind` 完整、`envelope_closed=true`、非 `fixture_only` 且非 `replay_only` 时，才允许 `render --experiment`。
 
+### 2.1 GDN 增量试验
+
+`--gdn-meta` 和 `--gdn-trial` 分别控制采集与回放，默认都关闭。以下命令以 D4 为例。先预览，再按需去掉 `--preview` 采集。复用命中时把原始目录传给 `--profile`。
+
+```bash
+python lab.py profile gdn-d4 --phase decode --batch 32 --input-len 1024 --output-len 128 \
+  --decode-steps 32 --devices 0,1 --gdn-meta --reuse-profile auto --preview
+
+ROOT=runs/.operator-lab/gdn-v1
+python -m tools.operator_lab build --op gdn_decode_preprocess --profile runs/gdn-d4 \
+  --gdn-trial --patch v1.patch --rounds 8 --repeats 20 --devices 0,1 --out "$ROOT"
+python -m tools.operator_lab run "$ROOT" --stage discovery --execute
+python -m tools.operator_lab fit "$ROOT"
+python -m tools.operator_lab compare "$ROOT"
+# 第二份补丁在独立目录按相同参数测试后，可一起比较
+python -m tools.operator_lab compare "$ROOT" runs/.operator-lab/gdn-v2
+```
+
+- **元数据**只在 Decode 采集进程内观察。结束时写入 `raw/gdn-meta-{0,1}.json`（版本 1），由 `inputs.json` 绑定。每卡记录三路输入的形状、类型和元素步长、执行行数、分支、图模式及 `uniform`。有效 token 按逻辑步取自调度锚点。优先取同一步的实测布局。FULL 图回放不经过 Python 时，只匹配当前采集内行数相符且布局唯一的捕获记录，`layout_source=capture`，逐步图描述符仍为 `unknown`。两卡不齐、冲突、摘要变化或布局有歧义时拒绝使用。布局实测不会自动闭合覆盖范围。
+- **补丁**只新增 `vllm_ascend/ops/triton/gdn_decode_preprocess_trial.py`，在其中定义 `trial_gdn_decode_preprocess(packed, a, b, a_log, dt_bias, key_heads)`，返回 `(query, key, value, g, beta)`。在隔离开发副本用 `git add -N` 标记新文件后导出 `git diff --binary HEAD > v1.patch`。只执行可信补丁。构建不导入代码，执行时在临时检出中应用补丁。`--candidate` 保留给合成子图。
+- **计时**以未融合的 R 做数值对照，固定提交的融合版 F 做基线和 A/A 双臂，补丁入口 V 做候选。F 和 V 分别对拍 R，检查有限值、形状、类型、输入保护和图回放。失败立即停止，诊断留在 `attempts/`。关闭试验时沿用原 R/F 对比。
+- **复算**支持仅有 discovery 的目录，无需先写入选择结果。留出按已有 `fit → run --stage heldout --execute → fit → audit` 流程复核。冻结基线时仅测 F，留出行显示 `fallback` 和 `v_us=null`。只读 `compare` 按阶段和 case 分组，按配对降幅排序，输出 JSON，含补丁摘要、双卡命中、每次调用的微秒数、降幅和噪声地板（小数）、状态与原因。F、设备、环境、负载、图模式及计时参数须一致。主测 `repeats=20` 标注热缓存，`repeats=1` 单独比较。缺证、篡改或错配时向 stderr 报错并返回非零。结果保留 `acceptance_passed: null`。
+
 ## 3. 旧合成子图薄适配器（`replay_only`）
 
 五类旧子图（对应 6 个适配器 ID：`gdn_chunk`、`gdn_recurrent`、`moe_router`、`rmsnorm`、`rope`、`attention`；其中 `gdn` 按阶段自动解析为 `gdn_chunk`/`gdn_recurrent`）已通过 `tools/operator_lab/adapters/subgraphs.py` 接入统一 `build` / `run` 入口：

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -9,13 +10,15 @@ from tools import subgraph_replay
 
 from .adapters import SUBGRAPH_ADAPTER_IDS, get_adapter
 from .adapters.subgraphs import run_subgraphs
-from .analysis import fit_experiment
+from .analysis import compare_trials, fit_experiment
 from .artifacts import check_version_header, code_digests, load_json, save_json, save_jsonl, write_manifest
 from .contracts import (
     BASELINE_VARIANT_ID,
     SCHEMA_VERSION,
     SCOPE,
     STATS_VERSION,
+    GdnTrial,
+    gdn_trial_variants,
     make_context_id,
     make_route_key,
     make_variant_id,
@@ -240,6 +243,26 @@ def create_demo(out_root: Path) -> dict[str, Any]:
     }
 
 
+def _patch_variants(adapter, context, patch):
+    trial = isinstance(patch, GdnTrial)
+    if trial and adapter.adapter_id != "gdn_decode_preprocess":
+        raise ValueError("--gdn-trial 仅用于 gdn_decode_preprocess")
+    if patch is None:
+        if adapter.adapter_id == "mm_allreduce":
+            raise ValueError("mm_allreduce 必须通过 --patch 提供真实非空候选补丁")
+        return None, None, adapter.default_variants(context, patch_sha256=None)
+    path = Path(patch.patch_path if trial else patch).resolve()
+    if not path.is_file():
+        raise ValueError(f"候选补丁文件不存在: {path}")
+    data = path.read_bytes()
+    if not data.strip():
+        raise ValueError(f"候选补丁文件为空: {path}")
+    sha = hashlib.sha256(data).hexdigest()
+    variants = (gdn_trial_variants(context["engine_commit"], sha) if trial
+                else adapter.default_variants(context, patch_sha256=sha))
+    return data, {"file": "candidate.patch", "sha256": sha}, variants
+
+
 def build_experiment(
     *,
     op: str | list[str] | tuple[str, ...],
@@ -254,11 +277,11 @@ def build_experiment(
     allow_derived_layout: bool = False,
     use_graph: bool = True,
     seed: int = 42,
-    patch_path: Path | None = None,
+    patch_path: Path | GdnTrial | None = None,
     step: int = 1,
     candidate_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Extract and freeze an operator_lab plan from real aligned TP2 profiles (CPU-only)."""
+    """Freeze a CPU-only plan from aligned TP2 profiles. GdnTrial opts into F/V timing."""
     from evidence import digest as file_digest
 
     op_list = [op] if isinstance(op, str) else list(op)
@@ -364,21 +387,7 @@ def build_experiment(
         missing_fields_report = ext.missing_fields_report
         source_kind = ext.source_kind
         diagnostics = ext.diagnostics
-        candidate_patch_meta = None
-        patch_bytes = None
-        patch_sha = None
-        if patch_path is not None:
-            pp = Path(patch_path).resolve()
-            if not pp.is_file():
-                raise ValueError(f"候选补丁文件不存在: {patch_path}")
-            patch_bytes = pp.read_bytes()
-            if not patch_bytes.strip():
-                raise ValueError(f"候选补丁文件为空: {patch_path}")
-            patch_sha = file_digest(pp)
-            candidate_patch_meta = {"file": "candidate.patch", "sha256": patch_sha}
-        elif primary.adapter_id == "mm_allreduce":
-            raise ValueError("mm_allreduce 必须通过 --patch 提供真实非空候选补丁")
-        variants = primary.default_variants(context, patch_sha256=patch_sha)
+        patch_bytes, candidate_patch_meta, variants = _patch_variants(primary, context, patch_path)
         operator_id_field = primary.adapter_id
 
     root = out_root.resolve()
@@ -502,6 +511,7 @@ def run_experiment(
 __all__ = [
     "audit_experiment",
     "build_experiment",
+    "compare_trials",
     "create_demo",
     "explain_case",
     "fit_experiment",

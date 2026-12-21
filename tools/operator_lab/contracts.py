@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from hub_records import canonical_sha256
@@ -12,6 +14,7 @@ SCHEMA_VERSION = 1
 STATS_VERSION = 1
 BASELINE_VARIANT_ID = "baseline"
 EPS = 1e-12
+GDN_TRIAL_FILE = "vllm_ascend/ops/triton/gdn_decode_preprocess_trial.py"
 
 CASE_STATUSES = (
     "unsupported",
@@ -153,6 +156,24 @@ def make_variant_id(
         }
     )
     return f"var-{name}-{canonical_sha256(payload)[:12]}"
+
+
+@dataclass(frozen=True)
+class GdnTrial:
+    """Opt into F/V measurement with a single new trial module."""
+    patch_path: Path
+
+
+def gdn_trial_variants(commit: str, patch_sha: str) -> list[dict]:
+    """Freeze the fused baseline version and trial identity in the batch inputs."""
+    name = "trial_gdn_decode_preprocess"
+    vid = make_variant_id(name=name, code_sha256=commit, build_id="gdn-trial",
+                          abi="fused_gdn_decode_preprocess_5tuple", effective_switches={}, patch_sha256=patch_sha)
+    return [
+        {"variant_id": BASELINE_VARIANT_ID, "name": "fused_gdn_decode_preprocess",
+         "role": "F", "engine_commit": commit, "numerical_reference": "unfused"},
+        {"variant_id": vid, "name": name, "role": "V", "patch_sha256": patch_sha},
+    ]
 
 
 def sample_key(sample: dict[str, Any]) -> tuple[str, str, str, str, int, int, str]:

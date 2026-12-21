@@ -417,6 +417,7 @@ def experiment_parser(description):
     parser.add_argument("--draft", action="store_true", help="learn 仅生成本地复盘草稿")
     parser.add_argument("--save-review", action="store_true", help="learn 将已复核的草稿保存到当前 Hub 的 notes")
     parser.add_argument("--rule", help="已复核的诊断建议")
+    parser.add_argument("--gdn-meta", action="store_true", help="仅 Decode profile 采集 GDN 输入布局，默认关闭")
     parser.add_argument("--reuse-profile", metavar="RUN|auto", help="复用本机原始采集，只有 auto 在未命中时新采集")
     parser.add_argument("--preview", action="store_true", help="只检查 profile 来源与启动预算，不创建实验或锁卡")
     parser.add_argument("--profile-rounds", type=int, help="Prefill 采集请求批次，默认 5，多 token 输出限 1 批")

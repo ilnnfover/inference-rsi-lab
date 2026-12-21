@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 import lab
 import node
+import profile_reuse
 from evidence import digest
 
 from .artifacts import (
@@ -27,6 +28,7 @@ from .artifacts import (
     write_manifest,
 )
 from .batches import batch_inputs, selected_variants, verify_batch_inputs
+from .contracts import GDN_TRIAL_FILE, gdn_trial_variants
 from .dispatch.audit import _collect_stage_evals
 from .dispatch.selector import select_discovery
 from .registry import get_adapter
@@ -159,6 +161,25 @@ def _check_checkout(engine: Path, context: dict[str, Any], patch_sha: str | None
         raise ValueError("引擎工作树与计划 candidate.patch 不一致")
 
 
+def _trial_environment(plan, source, worker):
+    """Only V may change. Bind the actual checkout, worker and runtime to the batch cost."""
+    commit = plan["context"]["engine_commit"]
+    if plan["variants"] != gdn_trial_variants(commit, plan["candidate_patch"]["sha256"]):
+        raise ValueError("GDN F/V 版本与冻结计划不符")
+    if lab.git(source, "diff", "--name-status", "HEAD").decode().splitlines() != [f"A\t{GDN_TRIAL_FILE}"]:
+        raise ValueError(f"GDN 试验补丁只能新增 {GDN_TRIAL_FILE}")
+    if digest(worker) != plan["code_digests"]["workers/gdn_preprocess_worker.py"]:
+        raise ValueError("GDN 试验 worker 与冻结计划不符")
+    runtime = lab.doctor(engine=source)
+    return {
+        "node_id": runtime["node"]["node_id"], "hardware_tag": runtime["node"]["hardware_tag"],
+        "devices": [runtime["logical_to_physical"][d] for d in plan["devices"].split(",")],
+        "versions": runtime["versions"], "extensions": runtime["extensions"],
+        "runtime": profile_reuse.runtime_settings(lab.NODE_CFG),
+        "f_sha256": digest(source / "vllm_ascend/ops/triton/gdn_decode_preprocess.py"),
+    }
+
+
 @contextmanager
 def _prepare_patched_checkout(root: Path, plan: dict[str, Any], *, engine_override: Path | None = None):
     """Validate the exact source and host before launch and before publishing."""
@@ -222,6 +243,22 @@ def preview_batch(root: Path, *, devices: str, stage: str = "discovery") -> dict
         "candidate_patch": plan.get("candidate_patch"),
         "worker": str(_resolve_worker_path(adapter_id)),
     }
+
+
+def _launch_env(plan, source_engine, env_override):
+    devices = plan["devices"]
+    if env_override is not None:
+        env = dict(env_override)
+    else:
+        baseline = plan["context"]["baseline"]
+        env = lab.runtime_env({"devices": devices, "baseline": baseline}, source_engine)
+        env.update(baseline.get("env") or {})
+    env.update(
+        ASCEND_QWEN_SOURCE=str(source_engine),
+        ASCEND_VLLM_HOST=str(lab.HOST),
+        ASCEND_RT_VISIBLE_DEVICES=devices,
+    )
+    return env
 
 
 def run_batch(
@@ -300,17 +337,9 @@ def run_batch(
     manifest = None
     try:
         with patch_cm as source_engine:
-            if env_override is not None:
-                env = dict(env_override)
-            else:
-                baseline = plan["context"]["baseline"]
-                env = lab.runtime_env({"devices": devices, "baseline": baseline}, source_engine)
-                env.update(baseline.get("env") or {})
-            env.update(
-                ASCEND_QWEN_SOURCE=str(source_engine),
-                ASCEND_VLLM_HOST=str(lab.HOST),
-                ASCEND_RT_VISIBLE_DEVICES=devices,
-            )
+            if plan["variants"][0].get("role") == "F":
+                cost["trial_environment"] = _trial_environment(plan, source_engine, worker)
+            env = _launch_env(plan, source_engine, env_override)
             owner = dict(node.identity(lab.NODE_CFG), scope="experiment", stage=f"operator-lab-{stage}", run=batch_id)
             lock = node.acquire_devices(ids, owner, lab.NODE_CFG["locks_dir"]) if acquire_lock else nullcontext()
             with lock:

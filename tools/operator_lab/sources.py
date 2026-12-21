@@ -9,6 +9,7 @@ from typing import Any
 
 import alignment
 import lab
+import profile_reuse
 from evidence import digest, validate_files
 from hub_records import canonical_sha256
 
@@ -25,16 +26,10 @@ class LoadedProfile:
     steps: dict[str, dict[str, Any]]
     pairs: list[dict[str, Any]]
     context_sig: dict[str, Any]
+    gdn_meta: list[dict[str, Any]] | None = None
 
 
-def profile_inputs(profile: Path):
-    """Validate and load one TP2 aligned profile directory.
-
-    Preserves the exact contract and error messages originally in operator_replay.py.
-    """
-    profile = Path(profile)
-    manifest_sha = digest(profile / "inputs.json")
-    manifest = lab.read(profile / "inputs.json")
+def _rank_paths(manifest):
     paths: dict[str, str] = {}
     for name in manifest:
         if name.endswith("/kernel_details.csv"):
@@ -44,9 +39,30 @@ def profile_inputs(profile: Path):
             paths[match[1]] = name
     if paths.keys() != {"0", "1"}:
         raise ValueError("缺少两卡 kernel_details.csv，请转整机验证")
+    return paths
+
+
+def _metadata(profile, manifest, plan, pairs):
+    if plan.get("gdn_meta") is True:
+        return profile_reuse.load_gdn_meta(profile, manifest, pairs)
+    if any(name in manifest for name in profile_reuse.GDN_FILES):
+        raise ValueError("GDN 元数据与采集计划不符")
+    return None
+
+
+def profile_inputs(profile: Path) -> tuple[dict, dict, dict, dict, dict, list]:
+    """Validate and load one TP2 aligned profile directory.
+
+    Preserves the exact contract and error messages originally in operator_replay.py.
+    """
+    profile = Path(profile)
+    manifest_sha = digest(profile / "inputs.json")
+    manifest = lab.read(profile / "inputs.json")
+    paths = _rank_paths(manifest)
     files = {k: manifest[k] for k in ("plan.json", "alignment.json", *paths.values())}
     if "profile.graph.json" in manifest:
         files["profile.graph.json"] = manifest["profile.graph.json"]
+    files.update({name: manifest[name] for name in profile_reuse.GDN_FILES if name in manifest})
     files["inputs.json"] = manifest_sha
     validate_files(profile, files)
     plan = lab.read(profile / "plan.json")
@@ -123,6 +139,7 @@ def load_profiles(profile_paths: list[Path]) -> tuple[list[LoadedProfile], list[
         files, paths, plan, graph, steps, pairs = profile_inputs(resolved)
         if plan.get("dynamic") or plan.get("workload_kind") == "dynamic" or plan.get("mode") not in ("live",):
             raise ValueError(f"动态或非固定采集不能作为配对回放源: {raw_path}")
+        meta = _metadata(resolved, files, plan, pairs)
         inputs_sha = files["inputs.json"]
         identity = canonical_sha256({"inputs_sha256": inputs_sha, "files": files})
         if identity in seen_ids:
@@ -155,6 +172,7 @@ def load_profiles(profile_paths: list[Path]) -> tuple[list[LoadedProfile], list[
                 steps=steps,
                 pairs=pairs,
                 context_sig=ctx_sig,
+                gdn_meta=meta,
             )
         )
     return loaded, dedup_report
