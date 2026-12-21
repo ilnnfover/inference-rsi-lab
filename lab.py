@@ -194,8 +194,8 @@ def _main(argv, *, capture_only=False, preview_retry=None):
     args = parser.parse_args(argv)
     # A matrix can preview the exact unfinished directory it will archive on resume.
     args.preview_retry = preview_retry if args.preview else None
-    if (args.reuse_profile is not None or args.preview) and args.cmd != "profile":
-        parser.error("--reuse-profile 和 --preview 仅用于 profile")
+    if any((args.reuse_profile is not None, args.preview, args.gdn_meta)) and args.cmd != "profile":
+        parser.error("--reuse-profile、--preview 和 --gdn-meta 仅用于 profile")
     if args.reuse_profile == "":
         parser.error("请指定采集编号或 auto")
     if args.quick and args.cmd != "verify":

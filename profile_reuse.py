@@ -11,6 +11,7 @@ from alignment import validate_capture
 from evidence import digest, evidence_files, validate_files
 from tools.quick_graphs import check_resolved
 
+GDN_FILES = ("raw/gdn-meta-0.json", "raw/gdn-meta-1.json")
 # Only these small files are needed by the worker and the matrix R0 comparison.
 LOCAL = ("profile.settings.json", "profile.graph.json", "profile-rounds.jsonl")
 REQUIRED = (*LOCAL, "plan.json", "profile.command.json", "alignment.json", "profile.json",
@@ -80,6 +81,65 @@ def _check_rounds(source, plan):
             raise ValueError("采集输入摘要、请求或输出与计划不一致")
 
 
+def _check_layout(layout, rows):
+    if not isinstance(layout, dict) or not isinstance(layout.get("dtype"), str):
+        raise ValueError("GDN 输入缺少 dtype")
+    for key in ("shape", "stride"):
+        values = layout.get(key)
+        if not isinstance(values, list) or len(values) != 2 or any(type(v) is not int or v < 1 for v in values):
+            raise ValueError(f"GDN {key} 需要两个正整数")
+    if layout["shape"][0] != rows:
+        raise ValueError("GDN shape 与 op_rows 不一致")
+
+
+def _check_gdn_record(record, tokens):
+    if not isinstance(record, dict) or record.get("branch") not in ("fused", "unfused"):
+        raise ValueError("GDN 预处理分支缺失")
+    step, rows = record.get("logical_step"), record.get("op_rows")
+    if type(rows) is not int or rows < 1 or (step is not None and step not in tokens):
+        raise ValueError("GDN op_rows 或逻辑步无效")
+    if "logical_step" not in record or "uniform" not in record:
+        raise ValueError("缺少 GDN 逻辑步或图信息")
+    if record.get("runtime_mode") not in ("FULL", "NONE", "PIECEWISE"):
+        raise ValueError("GDN 图模式无效")
+    for name in ("mixed_qkv_non_spec", "a", "b"):
+        _check_layout(record.get(name), rows)
+
+
+def load_gdn_meta(source: Path, files: dict[str, str], pairs: list[dict]) -> list[dict]:
+    """Read a bound TP2 capture or reject missing, conflicting or unaligned GDN records."""
+    if not all(name in files for name in GDN_FILES):
+        raise ValueError("缺少双卡 GDN 元数据，请用 --gdn-meta 重新采集")
+    validate_files(source, {name: files[name] for name in GDN_FILES})
+    tokens = {p["logical_step"]: p["ranks"]["0"]["anchor"]["tokens"] for p in pairs}
+    ranks = []
+    for rank, name in enumerate(GDN_FILES):
+        meta = _read(source / name)
+        header = dict(schema_version=1, rank=rank, valid_tokens=tokens, replay_descriptor="unknown")
+        records = meta.pop("records", None) if isinstance(meta, dict) else None
+        if (not isinstance(records, list) or not records
+                or json.dumps(meta, sort_keys=True) != json.dumps(header, sort_keys=True)):
+            raise ValueError(f"GDN 元数据缺失、版本或调度步不符: {name}")
+        for record in records:
+            _check_gdn_record(record, tokens)
+        ranks.append(records)
+    if ranks[0] != ranks[1]:
+        raise ValueError("双卡 GDN 元数据冲突")
+    return ranks[0]
+
+
+def _check_alignment(source, files, anchors, plan, original):
+    alignment = _read(source / "alignment.json")
+    if (alignment["status"] != "anchored" or alignment["matched_steps"] != len(anchors["0"])
+            or alignment["matched_steps"] != len(alignment["pairs"]) or alignment["excluded"]
+            or any(alignment["unmatched"].values()) or alignment["mapping_sha256"] != files["raw/step_map.json"]):
+        raise ValueError("原始双卡对齐不完整")
+    if plan.get("gdn_meta"):
+        if original.get("gdn_meta") is not True:
+            raise ValueError("原始采集未开启 --gdn-meta")
+        load_gdn_meta(source, files, alignment["pairs"])
+
+
 def _validate(source, plan):
     if source.is_symlink() or (source / "inputs.json").is_symlink() or (source / "profile.command.json").is_symlink():
         raise ValueError("不能复用符号链接")
@@ -119,11 +179,7 @@ def _validate(source, plan):
         if sum(Path(k).name == name for k in expected) != 2:
             raise ValueError(f"原始双卡证据缺少唯一的两份 {name}")
     coverage = validate_capture(plan, anchors)
-    alignment = _read(source / "alignment.json")
-    if (alignment["status"] != "anchored" or alignment["matched_steps"] != len(anchors["0"])
-            or alignment["matched_steps"] != len(alignment["pairs"]) or alignment["excluded"]
-            or any(alignment["unmatched"].values()) or alignment["mapping_sha256"] != files["raw/step_map.json"]):
-        raise ValueError("原始双卡对齐不完整")
+    _check_alignment(source, files, anchors, plan, original)
     if coverage is not None:
         validate_files(source, {"prefill_coverage.json": files["prefill_coverage.json"]})
         if _read(source / "prefill_coverage.json") != coverage:

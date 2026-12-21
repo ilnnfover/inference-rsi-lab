@@ -8,9 +8,11 @@ import sys
 from pathlib import Path
 
 from . import service
+from .contracts import GdnTrial
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Define CPU planning, read-only comparison and opt-in dual-rank execution."""
     parser = argparse.ArgumentParser(
         prog="python -m tools.operator_lab",
         description="Unified operator experiment and shape dispatch framework (S1+S2).",
@@ -34,7 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--min-abs-saved-us", type=float, default=0.0)
     p_build.add_argument("--allow-derived-layout", action="store_true", help="探索性标记缺失的 stride/图键为 derived（仍禁止 --experiment 导出）")
     p_build.add_argument("--no-graph", action="store_true")
-    p_build.add_argument("--patch", type=Path, help="候选引擎补丁路径（mm_allreduce 必需）")
+    p_build.add_argument("--gdn-trial", action="store_true", help="以固定融合版为基线测试 GDN 补丁入口，默认关闭")
+    p_build.add_argument("--patch", type=Path, help="候选引擎补丁路径（mm_allreduce 和 --gdn-trial 必需）")
 
     p_run = sub.add_parser("run", help="预览或执行双卡发现/留出批次（默认仅预览）")
     p_run.add_argument("root", type=Path)
@@ -43,6 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--candidate", type=Path, help="执行合成子图时显式指定与构建摘要匹配的可信本地候选")
     p_run.add_argument("--execute", action="store_true", help="获取设备锁并实际执行双卡 worker")
     p_run.add_argument("--timeout", type=float, default=240.0)
+
+    p_compare = sub.add_parser("compare", help="只读复算同口径 GDN F/V 试验，分阶段输出 JSON")
+    p_compare.add_argument("roots", nargs="+", type=Path)
 
     p_fit = sub.add_parser("fit", help="执行两阶段离线判定（发现冻结 + 留出复核）")
     p_fit.add_argument("root", type=Path)
@@ -64,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Emit JSON to stdout or a diagnostic to stderr, returning 1 on execution errors."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -71,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
             result = service.create_demo(args.out)
         elif args.command == "build":
             ops = args.op[0] if len(args.op) == 1 else args.op
+            if args.gdn_trial and args.patch is None:
+                raise ValueError("--gdn-trial 需要 --patch")
             result = service.build_experiment(
                 op=ops,
                 profiles=args.profiles,
@@ -83,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
                 min_abs_saved_us=args.min_abs_saved_us,
                 allow_derived_layout=args.allow_derived_layout,
                 use_graph=not args.no_graph,
-                patch_path=args.patch,
+                patch_path=GdnTrial(args.patch) if args.gdn_trial else args.patch,
                 step=args.step,
                 candidate_path=args.candidate,
             )
@@ -96,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_s=args.timeout,
                 candidate_path=args.candidate,
             )
+        elif args.command == "compare":
+            result = service.compare_trials(args.roots)
         elif args.command == "fit":
             result = service.fit_experiment(args.root)
         elif args.command == "explain":

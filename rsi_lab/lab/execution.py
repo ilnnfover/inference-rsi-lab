@@ -10,6 +10,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
 
 import analyst
 import catalog
@@ -257,6 +258,28 @@ def engine_config(lab):
     return cfg
 
 
+def _decode_options(plan, args):
+    if not 1 <= plan["batch"] <= plan["engine"]["max_num_seqs"] or plan["rounds"] < 3:
+        raise ValueError("batch 或 rounds 超出范围")
+    if (
+        plan["input_len"] < 1
+        or plan["output_len"] < 1
+        or plan["input_len"] + plan["output_len"] > plan["engine"]["max_model_len"]
+    ):
+        raise ValueError("input_len + output_len 超出上下文范围")
+    meta = getattr(args, "gdn_meta", False)
+    if plan["phase"] != "decode":
+        if meta:
+            raise ValueError("--gdn-meta 仅用于 Decode 采集")
+        return {}
+    if plan["output_len"] < 2 or not 1 <= args.decode_steps < plan["output_len"]:
+        raise ValueError("Decode output_len 需 >= 2 且 1 <= decode_steps < output_len")
+    options = {"decode_steps": args.decode_steps}
+    if meta:
+        options["gdn_meta"] = True
+    return options
+
+
 def _profile_plan(lab, args):
     replay = args.cmd == "demo"
     phase = "prefill" if replay else args.phase
@@ -288,18 +311,7 @@ def _profile_plan(lab, args):
             plan["task_id"] = args.task
         if getattr(args, "workspace", None):
             plan["workspace"] = args.workspace
-        if not 1 <= plan["batch"] <= plan["engine"]["max_num_seqs"] or plan["rounds"] < 3:
-            raise ValueError("batch 或 rounds 超出范围")
-        if (
-            plan["input_len"] < 1
-            or plan["output_len"] < 1
-            or plan["input_len"] + plan["output_len"] > plan["engine"]["max_model_len"]
-        ):
-            raise ValueError("input_len + output_len 超出上下文范围")
-        if phase == "decode":
-            plan["decode_steps"] = args.decode_steps
-            if plan["output_len"] < 2 or not 1 <= plan["decode_steps"] < plan["output_len"]:
-                raise ValueError("Decode output_len 需 >= 2 且 1 <= decode_steps < output_len")
+        plan.update(_decode_options(plan, args))
         if lab.git(lab.ENGINE, "status", "--porcelain").strip():
             raise ValueError("请从干净的引擎提交开始 Profiling")
         primary = args.primary or ("ttft_s" if phase == "prefill" else "tpot_s")
@@ -368,12 +380,15 @@ def start(lab, run, args, *, capture_only=False, prepared=None):
         lab.complete_profile(run, args.csv)
 
 
-def complete_profile(lab, run, csv_only):
+def complete_profile(lab: ModuleType, run: Path, csv_only: bool) -> None:
+    """Check the source and TP2 metadata before binding the finished capture in inputs.json."""
     plan = lab.read(run / "plan.json")
     source = profile_reuse.bound_source(run, plan) if "profile_source" in plan else run
     lab.handoff(run, source / "raw", csv_only)
     profile_reuse.check_binding(run, plan)
     inputs = lab.evidence_files(run)
+    if plan.get("gdn_meta") and source == run:
+        profile_reuse.load_gdn_meta(run, inputs, lab.read(run / "alignment.json")["pairs"])
     lab.save(run / "inputs.json", {k: v for k, v in inputs.items() if k != "diagnosis.json"})
     lab.save(
         run / "change.json",

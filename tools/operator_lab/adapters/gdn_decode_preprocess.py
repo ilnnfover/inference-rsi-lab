@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,8 @@ _BASELINE_CHAIN_TYPES = (
     "l2norm_fwd_kernel2",
     "l2norm_fwd_kernel2",
 )
+_CHAIN_BRANCH = {"baseline_7_chain": "unfused", "fused_preprocess": "fused"}
+_WindowSignature = tuple[int, int, int, int, int, str, str]
 
 
 def _classify_chain(mid_rows: list[dict[str, str]]) -> str:
@@ -121,12 +124,114 @@ def scan_gdn_decode_rank(path: Path, rank: str, steps: dict[str, Any]) -> list[d
     return windows
 
 
-def _pair_step_summary(windows: list[dict[str, Any]]) -> dict[str, list[tuple[int, int, int, int, int, str]]]:
-    by_step: dict[str, list[tuple[int, int, int, int, int, str]]] = {}
+def _pair_step_summary(windows: list[dict[str, Any]]) -> dict[str, list[_WindowSignature]]:
+    by_step: dict[str, list[_WindowSignature]] = {}
     for w in windows:
-        sig = (w["op_rows"], w["packed_width"], w["key_heads"], w["value_heads"], w["head_dim"], w["dtype"])
+        sig = (
+            w["op_rows"], w["packed_width"], w["key_heads"], w["value_heads"],
+            w["head_dim"], w["dtype"], w["chain_kind"],
+        )
         by_step.setdefault(w["logical_step"], []).append(sig)
     return by_step
+
+
+def _matching_record(profile, step, rows):
+    """Prefer this step's calls. FULL replay can only use an unambiguous capture layout."""
+    direct = [r for r in profile.gdn_meta if r["logical_step"] == step]
+    records = direct or [r for r in profile.gdn_meta if r["logical_step"] is None
+                         and r["runtime_mode"] == "FULL" and r["uniform"] is True]
+    matches = [r for r in records if r["op_rows"] == rows]
+    if not matches or any(r != matches[0] for r in matches):
+        raise ValueError(f"GDN 元数据缺失或布局不唯一: {profile.name}/{step}/{rows}")
+    return matches[0]
+
+
+def _layout(profile, step, static, width, derive):
+    rows, heads = static["op_rows"], static["value_heads"]
+    if profile.gdn_meta is None:
+        strides = {k: [n, 1] if derive else None
+                   for k, n in (("packed_stride", width), ("a_stride", heads), ("b_stride", heads))}
+        return strides, {}, "derived" if derive else "unknown"
+    record = _matching_record(profile, step, rows)
+    strides = {}
+    for key, size in (("mixed_qkv_non_spec", width), ("a", heads), ("b", heads)):
+        data = record[key]
+        if data["shape"] != [rows, size] or data["dtype"] != static["dtype"]:
+            raise ValueError(f"GDN {key} shape/dtype 与算子窗口不符")
+        name = "packed" if key == "mixed_qkv_non_spec" else key
+        strides[f"{name}_stride"] = data["stride"]
+    info = {"branch": record["branch"], "layout_source": "step" if record["logical_step"] else "capture",
+            "observed_mode": record["runtime_mode"], "uniform": record["uniform"]}
+    return strides, info, "observed"
+
+
+def _graph_fields(profile, info, derive):
+    # FULL needs a replay graph key. Keep its capture metadata on the occurrence only.
+    mode = info.get("observed_mode") if info.get("layout_source") == "step" else None
+    runtime = mode if mode in ("NONE", "PIECEWISE") else "UNKNOWN"
+    graph = dict(configured_graph_mode=profile.graph.get("cudagraph_mode") or "UNKNOWN", runtime_mode=runtime)
+    origins = dict(runtime_mode="observed" if runtime != "UNKNOWN" else "unknown",
+                   graph_key="derived" if derive else "unknown")
+    missing = [] if derive else [key for key, origin in origins.items() if origin == "unknown"]
+    return graph, origins, missing
+
+
+def _decode_case(profile, step, sig, context_id, allow_derived_layout):
+    rows, width, kh, vh, dim, raw_dtype, chain_kind = sig
+    dtype = "bfloat16" if raw_dtype == "DT_BF16" else raw_dtype.lower()
+    static = dict(op_rows=rows, key_heads=kh, value_heads=vh, head_dim=dim, dtype=dtype)
+    strides, info, origin = _layout(profile, step, static, width, allow_derived_layout)
+    if info and chain_kind in _CHAIN_BRANCH and info["branch"] != _CHAIN_BRANCH[chain_kind]:
+        raise ValueError(
+            f"GDN 元数据分支 {info['branch']} 与执行链 {chain_kind} 不符: {profile.name}/{step}/{rows}"
+        )
+    graph, origins, missing = _graph_fields(profile, info, allow_derived_layout)
+    rk, route = make_route_key(
+        runtime_mode=graph["runtime_mode"],
+        graph_key=f"gdn-preprocess-oprows-{rows}" if allow_derived_layout else None,
+        static_features=static,
+    )
+    inputs = dict(packed_shape=[rows, width], a_shape=[rows, vh], b_shape=[rows, vh],
+                  key_heads=kh, value_heads=vh, head_dim=dim, dtype=dtype)
+    inputs.update({k: v or "unknown" for k, v in strides.items()})
+    cid = make_case_id(
+        context_id=context_id, operator_id="gdn_decode_preprocess",
+        callsite="ops/gdn.py:_forward_core.decode_preprocess", phase="decode", inputs=inputs,
+        logical_tokens=None, op_rows=rows, graph_desc=graph,
+        extra={"layout_origin": origin} if info else None,
+    )
+    if origin == "unknown":
+        missing = [*strides, *missing]
+    origins.update(dict.fromkeys((*static, "logical_tokens", "packed_width"), "observed"))
+    origins.update(dict.fromkeys(strides, origin))
+    return {
+        "case_id": cid, "context_id": context_id, "operator_id": "gdn_decode_preprocess",
+        "route_key_id": rk, "route_key": route, "phase": "decode", "packed_width": width,
+        **static, **strides, **graph, "observed_logical_tokens": [],
+        "in_native_guard": 0 < rows <= MAX_FUSED_DECODE_TOKENS and dtype == "bfloat16" and dim == 128 and vh == 2 * kh,
+        "role": "production", "required_for_dispatch": True, "weight": 0.0,
+        "source_kind": "derived" if allow_derived_layout else "unknown",
+        "missing_required_fields": missing, "field_origins": origins, "occurrences": [],
+    }, info
+
+
+def _profile_windows(prof, chain_counts):
+    if prof.plan.get("phase") != "decode":
+        raise ValueError(f"gdn_decode_preprocess 仅支持 decode 采集，收到 {prof.name} phase={prof.plan.get('phase')!r}")
+    w0, w1 = [scan_gdn_decode_rank(prof.path / prof.paths[r], r, prof.steps[r]) for r in ("0", "1")]
+    if not w0 and not w1:
+        raise ValueError("双卡均缺少 GDN 预处理窗口（未在对齐步中发现）")
+    s0 = _pair_step_summary(w0)
+    if s0 != _pair_step_summary(w1) or len(s0) != len(prof.pairs):
+        raise ValueError(f"双卡 GDN 预处理窗口数量、形状或执行链不一致: {prof.name}")
+    chain_counts.update(w["chain_kind"] for w in w0)
+    for pair in prof.pairs:
+        step = pair["logical_step"]
+        tokens = int(pair["ranks"]["0"]["anchor"]["tokens"])
+        for sig, calls in sorted(Counter(s0[step]).items()):
+            if not 0 < tokens <= sig[0]:
+                raise ValueError(f"GDN 调度 token 数 {tokens} 与实际执行行数 {sig[0]} 不符")
+            yield step, tokens, sig, calls
 
 
 class GdnDecodePreprocessAdapter:
@@ -142,191 +247,44 @@ class GdnDecodePreprocessAdapter:
         context_id: str,
         allow_derived_layout: bool = False,
     ) -> ExtractionResult:
-        """Extract deduplicated GDN Decode preprocess cases grouped by op_rows.
-
-        Per v2.1 Section 5, independent stateless preprocess performance keys use op_rows
-        while observed logical_tokens are retained for padding correctness boundaries.
-        """
-        by_case: dict[str, dict[str, Any]] = {}
-        route_envelopes: dict[str, dict[str, Any]] = {}
-        missing_report: list[dict[str, Any]] = []
-        chain_counts: dict[str, int] = {}
-        total_business_calls = 0
-
+        """Group matching TP2 windows by operator inputs, retaining logical padding boundaries."""
+        by_case = {}
+        route_envelopes = {}
+        missing_report = []
+        chain_counts = Counter()
         for prof in profiles:
-            if prof.plan.get("phase") != "decode":
-                raise ValueError(f"gdn_decode_preprocess 仅支持 decode 采集，收到 {prof.name} phase={prof.plan.get('phase')!r}")
-            w0 = scan_gdn_decode_rank(prof.path / prof.paths["0"], "0", prof.steps["0"])
-            w1 = scan_gdn_decode_rank(prof.path / prof.paths["1"], "1", prof.steps["1"])
-            if not w0 and not w1:
-                raise ValueError("双卡均缺少 GDN 预处理窗口（未在对齐步中发现）")
-            s0, s1 = _pair_step_summary(w0), _pair_step_summary(w1)
-            if s0 != s1 or len(s0) != len(prof.pairs):
-                raise ValueError(f"双卡 GDN 预处理窗口数量或形状不一致: {prof.name}")
+            for step, tokens, sig, calls in _profile_windows(prof, chain_counts):
+                case, info = _decode_case(prof, step, sig, context_id, allow_derived_layout)
+                entry = by_case.setdefault(case["case_id"], case)
+                entry.setdefault("logical_tokens", tokens)
+                entry["weight"] += float(calls)
+                if tokens not in entry["observed_logical_tokens"]:
+                    entry["observed_logical_tokens"].append(tokens)
+                    entry["observed_logical_tokens"].sort()
+                entry["occurrences"].append({
+                    "profile": prof.name, "inputs_sha256": prof.inputs_sha256, "logical_step": step,
+                    "scheduled_tokens": tokens, "calls": calls, "rank_counts": {"0": calls, "1": calls}, **info,
+                })
 
-            for w in w0:
-                ck = w["chain_kind"]
-                chain_counts[ck] = chain_counts.get(ck, 0) + 1
-
-            for pair in prof.pairs:
-                logical_step = pair["logical_step"]
-                scheduled_tokens = int(pair["ranks"]["0"]["anchor"]["tokens"])
-                sigs = s0[logical_step]
-                # Group identical signatures within a step (typically 30 layers).
-                counts: dict[tuple[int, int, int, int, int, str], int] = {}
-                for sig in sigs:
-                    counts[sig] = counts.get(sig, 0) + 1
-
-                for (op_rows, packed_width, key_heads, value_heads, head_dim, raw_dtype), layer_calls in sorted(counts.items()):
-                    if not 0 < scheduled_tokens <= op_rows:
-                        raise ValueError(f"GDN 调度 token 数 {scheduled_tokens} 与实际执行行数 {op_rows} 不符")
-                    total_business_calls += layer_calls
-                    dtype_norm = "bfloat16" if raw_dtype == "DT_BF16" else raw_dtype.lower()
-                    configured_mode = str(prof.graph.get("cudagraph_mode") or "UNKNOWN")
-                    # Never write FULL_AND_PIECEWISE as runtime FULL without direct observation.
-                    runtime_mode = "UNKNOWN"
-                    layout_origin = "derived" if allow_derived_layout else "unknown"
-                    missing_fields = (
-                        []
-                        if allow_derived_layout
-                        else ["packed_stride", "a_stride", "b_stride", "runtime_mode", "graph_key"]
-                    )
-                    rk_id, rk_payload = make_route_key(
-                        runtime_mode=runtime_mode,
-                        graph_key=f"gdn-preprocess-oprows-{op_rows}" if allow_derived_layout else None,
-                        static_features={
-                            "op_rows": op_rows,
-                            "key_heads": key_heads,
-                            "value_heads": value_heads,
-                            "head_dim": head_dim,
-                            "dtype": dtype_norm,
-                        },
-                    )
-                    cid = make_case_id(
-                        context_id=context_id,
-                        operator_id=self.adapter_id,
-                        callsite="ops/gdn.py:_forward_core.decode_preprocess",
-                        phase="decode",
-                        inputs={
-                            "packed_shape": [op_rows, packed_width],
-                            "a_shape": [op_rows, value_heads],
-                            "b_shape": [op_rows, value_heads],
-                            "key_heads": key_heads,
-                            "value_heads": value_heads,
-                            "head_dim": head_dim,
-                            "dtype": dtype_norm,
-                            "packed_stride": [packed_width, 1] if allow_derived_layout else "unknown",
-                            "a_stride": [value_heads, 1] if allow_derived_layout else "unknown",
-                            "b_stride": [value_heads, 1] if allow_derived_layout else "unknown",
-                        },
-                        logical_tokens=None,
-                        op_rows=op_rows,
-                        graph_desc={
-                            "configured_graph_mode": configured_mode,
-                            "runtime_mode": runtime_mode,
-                        },
-                    )
-                    entry = by_case.get(cid)
-                    if entry is None:
-                        in_native_guard = (
-                            0 < op_rows <= MAX_FUSED_DECODE_TOKENS
-                            and dtype_norm == "bfloat16"
-                            and head_dim == 128
-                            and value_heads == 2 * key_heads
-                        )
-                        entry = {
-                            "case_id": cid,
-                            "context_id": context_id,
-                            "operator_id": self.adapter_id,
-                            "route_key_id": rk_id,
-                            "route_key": rk_payload,
-                            "phase": "decode",
-                            "logical_tokens": scheduled_tokens,
-                            "observed_logical_tokens": [scheduled_tokens],
-                            "op_rows": op_rows,
-                            "packed_stride": [packed_width, 1] if allow_derived_layout else None,
-                            "a_stride": [value_heads, 1] if allow_derived_layout else None,
-                            "b_stride": [value_heads, 1] if allow_derived_layout else None,
-                            "packed_width": packed_width,
-                            "key_heads": key_heads,
-                            "value_heads": value_heads,
-                            "head_dim": head_dim,
-                            "dtype": dtype_norm,
-                            "configured_graph_mode": configured_mode,
-                            "runtime_mode": runtime_mode,
-                            "in_native_guard": in_native_guard,
-                            "role": "production",
-                            "required_for_dispatch": True,
-                            "weight": 0.0,
-                            "source_kind": layout_origin,
-                            "missing_required_fields": missing_fields,
-                            "field_origins": {
-                                "op_rows": "observed",
-                                "logical_tokens": "observed",
-                                "packed_width": "observed",
-                                "key_heads": "observed",
-                                "value_heads": "observed",
-                                "head_dim": "observed",
-                                "dtype": "observed",
-                                "packed_stride": layout_origin,
-                                "a_stride": layout_origin,
-                                "b_stride": layout_origin,
-                                "runtime_mode": "unknown",
-                                "graph_key": layout_origin,
-                            },
-                            "occurrences": [],
-                        }
-                        by_case[cid] = entry
-                        env = route_envelopes.setdefault(
-                            rk_id,
-                            {
-                                "envelope_closed": False,
-                                "required_cases": [],
-                                "class_coverage": {
-                                    "min_valid_row_padding": "missing",
-                                    "full_row": "missing",
-                                    "runtime_layout_observed": "missing",
-                                },
-                            },
-                        )
-                        if cid not in env["required_cases"]:
-                            env["required_cases"].append(cid)
-                        if missing_fields:
-                            missing_report.append(
-                                {
-                                    "case_id": cid,
-                                    "op_rows": op_rows,
-                                    "missing_fields": missing_fields,
-                                    "note": "CSV 无法直接恢复动态 stride 与运行时图键；探索性独立回放可使用 --allow-derived-layout",
-                                }
-                            )
-                    entry["weight"] += float(layer_calls)
-                    if scheduled_tokens not in entry["observed_logical_tokens"]:
-                        entry["observed_logical_tokens"] = sorted(entry["observed_logical_tokens"] + [scheduled_tokens])
-                    entry["occurrences"].append(
-                        {
-                            "profile": prof.name,
-                            "inputs_sha256": prof.inputs_sha256,
-                            "logical_step": logical_step,
-                            "scheduled_tokens": scheduled_tokens,
-                            "calls": layer_calls,
-                            "rank_counts": {"0": layer_calls, "1": layer_calls},
-                        }
-                    )
-
-        for env in route_envelopes.values():
-            env["required_cases"].sort()
-        source_kind = "derived" if allow_derived_layout else "unknown"
+        workloads = [by_case[k] for k in sorted(by_case)]
+        for case in workloads:
+            env = route_envelopes.setdefault(case["route_key_id"], {
+                "envelope_closed": False, "required_cases": [],
+                "class_coverage": {"min_valid_row_padding": "missing", "full_row": "missing",
+                                   "runtime_layout_observed": "missing"},
+            })
+            env["required_cases"].append(case["case_id"])
+            if case["missing_required_fields"]:
+                missing_report.append({
+                    "case_id": case["case_id"], "op_rows": case["op_rows"],
+                    "missing_fields": case["missing_required_fields"],
+                    "note": "CSV 无法直接恢复动态 stride 与运行时图键；探索性独立回放可使用 --allow-derived-layout",
+                })
         return ExtractionResult(
-            workloads=[by_case[k] for k in sorted(by_case)],
-            route_envelopes=route_envelopes,
-            missing_fields_report=missing_report,
-            source_kind=source_kind,
-            diagnostics={
-                "profiles": len(profiles),
-                "total_business_calls": total_business_calls,
-                "chain_counts": chain_counts,
-            },
+            workloads=workloads, route_envelopes=route_envelopes, missing_fields_report=missing_report,
+            source_kind="derived" if allow_derived_layout else "unknown",
+            diagnostics={"profiles": len(profiles), "total_business_calls": chain_counts.total(),
+                         "chain_counts": dict(chain_counts)},
         )
 
     def default_variants(self, context: dict[str, Any], *, patch_sha256: str | None = None) -> list[dict[str, Any]]:

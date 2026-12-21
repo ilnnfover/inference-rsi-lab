@@ -6,7 +6,9 @@ import json
 import os
 import sys
 import time
+from functools import partial
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -132,284 +134,197 @@ def _time_fn(torch, fn, repeats: int) -> float:
     return (time.perf_counter() - t0) * 1e6
 
 
+class _Arms(NamedTuple):
+    baseline: Callable
+    candidate: Callable
+    hit: bool
+    status: str = "ok"
+    # NPUGraph holds device addresses. Keep both the captured inputs and outputs alive.
+    buffers: tuple = ()
+
+
+def _check_inputs(torch, inputs, snapshots):
+    if any(not torch.equal(x, saved) for x, saved in zip(inputs, snapshots, strict=True)):
+        raise ValueError("预处理修改了受保护输入张量")
+
+
+def _check_eager(torch, reference, kernels, args):
+    snapshots = [x.clone() for x in args[:-1]]
+    expected = reference(*args)
+    for kernel in kernels:
+        _check_five_tuple(torch, kernel(*args), expected)
+        _check_inputs(torch, args[:-1], snapshots)
+
+
+def _graph_pair(torch, reference, baseline, candidate, args):
+    # Retain graph output buffers until timing completes, including mutated-input replay.
+    inputs = args[:-1]
+    snapshots = [x.clone() for x in inputs]
+    graphs, outputs = [], []
+    for fn in (baseline, candidate):
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            outputs.append(fn(*args))
+        graphs.append(graph)
+        _check_inputs(torch, inputs, snapshots)
+    for mutate in (False, True):
+        if mutate:
+            for x in inputs[:3]:
+                x.mul_(0.5)
+        saved = [x.clone() for x in inputs] if mutate else snapshots
+        expected = reference(*args) if baseline is not reference else outputs[0]
+        for graph, output in zip(graphs, outputs, strict=True):
+            graph.replay()
+            _check_inputs(torch, inputs, saved)
+            if output is not expected:
+                _check_five_tuple(torch, output, expected)
+    for x, original in zip(inputs[:3], snapshots[:3], strict=True):
+        x.copy_(original)
+    return _Arms(graphs[0].replay, graphs[1].replay, True, buffers=(args, outputs))
+
+
+def _check_recurrent(torch, expected, actual, tokens, value_heads, dim):
+    valid = max(1, tokens - 1)
+    lengths = build_decode_seq_lengths(torch, valid, tokens, device="npu")
+    indices = torch.arange(tokens, dtype=torch.int32, device="npu")
+    if int(indices[:valid].max().item()) >= tokens:
+        raise ValueError("ssm_state_indices 越界")
+    state = torch.randn((tokens + 1, value_heads, dim, dim), dtype=torch.float32, device="npu") * 0.05
+    other = state.clone()
+    untouched = state[valid:].clone()
+
+    def consume(outputs, slots):
+        q, k, v, g, beta = outputs
+        return torch.ops._C_ascend.npu_recurrent_gated_delta_rule(
+            query=q, key=k, value=v, g=g, beta=beta, state=slots, scale=dim ** -0.5,
+            actual_seq_lengths=lengths, ssm_state_indices=indices,
+        )
+
+    ref, out = consume(expected, state), consume(actual, other)
+    torch.npu.synchronize()
+    if not torch.equal(other[valid:], untouched):
+        raise ValueError("未触碰或 padding 状态槽被改写")
+    torch.testing.assert_close(out[:valid], ref[:valid], atol=1.6e-2, rtol=1.6e-2)
+    torch.testing.assert_close(other[:valid], state[:valid], atol=1.6e-2, rtol=1.6e-2)
+
+
+def _prepare_case(torch, wl, *, use_graph, trial, fallback, diagnostic):
+    from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+    from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
+    from vllm_ascend.ops.triton.gdn_decode_preprocess import (
+        fused_gdn_decode_preprocess as fused,
+        fused_gdn_decode_preprocess_supported as supported,
+    )
+
+    tokens, kh, vh, dim = wl["op_rows"], wl["key_heads"], wl["value_heads"], wl["head_dim"]
+    dtype, norm = resolve_torch_dtype(torch, wl.get("dtype", "bfloat16"))
+    allocate = partial(allocate_gdn_inputs, torch, tokens=tokens, key_heads=kh, value_heads=vh,
+                       dim=dim, device="npu", dtype_name=norm)
+    packed, a, b = allocate(packed_stride=wl.get("packed_stride"), a_stride=wl.get("a_stride"),
+                            b_stride=wl.get("b_stride"))
+    a_log = torch.randn(vh, dtype=torch.float32, device="npu")
+    dt_bias = torch.randn(vh, dtype=dtype, device="npu")
+    args = (packed, a, b, a_log, dt_bias, kh)
+
+    def reference(packed, a, b, a_log, dt_bias, key_heads):
+        q, k, v = packed.split((key_heads * dim, key_heads * dim, vh * dim), dim=1)
+        q = l2norm_fwd(q.contiguous().view(tokens, key_heads, dim))
+        k = l2norm_fwd(k.contiguous().view(tokens, key_heads, dim))
+        g, beta = fused_gdn_gating_patch(a_log, a.contiguous(), b.contiguous(), dt_bias)
+        return q, k, v.contiguous().view(tokens, vh, dim), g.squeeze(0), beta.squeeze(0)
+
+    run_ref = partial(reference, *args)
+    if not check_gdn_native_guard(wl, packed, a, b, supported_fn=supported):
+        if trial:
+            raise ValueError("GDN 试验超出 F 支持范围")
+        if use_graph:
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                output = run_ref()
+            return _Arms(graph.replay, graph.replay, False, buffers=(args, output))
+        return _Arms(run_ref, run_ref, False)
+
+    # Legacy R/F timing stays separate from trial F/V. Held-out fallback measures F/F only.
+    baseline = fused if trial else reference
+    candidate = trial if trial and not fallback else fused
+    kernels = (fused, trial) if trial and not fallback else (fused,)
+    try:
+        _check_eager(torch, reference, kernels, args)
+        nc = allocate(packed_stride=[(2 * kh + vh + 1) * dim, 1], a_stride=[2 * vh, 1], b_stride=[2 * vh, 1])
+        _check_eager(torch, reference, kernels, (*nc, a_log, dt_bias, kh))
+        if use_graph:
+            arms = _graph_pair(torch, reference, baseline, candidate, args)
+        else:
+            arms = _Arms(partial(baseline, *args), partial(candidate, *args), True)
+        if hasattr(torch.ops._C_ascend, "npu_recurrent_gated_delta_rule"):
+            for kernel in kernels:
+                _check_recurrent(torch, reference(*args), kernel(*args), tokens, vh, dim)
+    except Exception as exc:
+        diagnostic.write_text(str(exc) + "\n", encoding="utf-8")
+        if trial:
+            raise
+        return _Arms(run_ref, run_ref, False, status="failed")
+    return arms
+
+
+def _pairs(torch, batch, common, variant, arms, runs):
+    repeats = batch["repeats"]
+    for pid in range(batch["rounds"]):
+        order = "AB" if pid % 2 == 0 else "BA"
+        for arm, fn in (arms if order == "AB" else reversed(arms)):
+            yield {
+                **common, "variant_id": variant, "pair_id": pid, "arm": arm, "order": order,
+                "seed": common["seed"] + pid, "repeats": repeats, "elapsed_us": _time_fn(torch, fn, repeats),
+                "hit": arm == "candidate" and runs.hit,
+                "numerical_status": runs.status if arm == "candidate" else "ok",
+            }
+
+
 def main(folder: Path, rank: int) -> None:
+    """Run one isolated rank. Trial errors leave diagnostics and abort before sample publication."""
     import torch
     import torch_npu  # noqa: F401
 
     if os.environ.get("VLLM_CACHE_ROOT") != os.environ.get("RSI_REPLAY_CACHE"):
         raise RuntimeError("回放缓存未隔离")
-
-    # Initialize the NPU device context BEFORE importing Triton/FLA ops,
-    # because flash_linear_attention.ops.utils queries rtGetSocVersion at import time.
+    # Triton and FLA query the device at import time.
     torch.npu.set_device(rank)
-
     from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
     init_device_properties_triton()
+    batch = json.loads((folder / "batch_plan.json").read_text(encoding="utf-8"))
+    trial = None
+    if batch["variants"][0].get("role") == "F":
+        from vllm_ascend.ops.triton import gdn_decode_preprocess_trial as module
 
-    from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
-    from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
-    from vllm_ascend.ops.triton.gdn_decode_preprocess import (
-        fused_gdn_decode_preprocess,
-        fused_gdn_decode_preprocess_supported,
-    )
-
-    batch_plan = json.loads((folder / "batch_plan.json").read_text(encoding="utf-8"))
-    batch_id = batch_plan["batch_id"]
-    stage = batch_plan["stage"]
-    rounds = int(batch_plan["rounds"])
-    warmups = int(batch_plan["warmups"])
-    repeats = int(batch_plan["repeats"])
-    use_graph = bool(batch_plan.get("use_graph", True))
-    seed_base = int(batch_plan["seed"])
-    selected_only = batch_plan.get("selected_variants_only")
-    fused_variants = [v for v in batch_plan["variants"] if v["variant_id"] not in ("baseline", "__aa__")]
-
-    rows: list[dict] = []
-
+        trial = module.trial_gdn_decode_preprocess
+        path = Path(os.environ["ASCEND_QWEN_SOURCE"]) / "vllm_ascend/ops/triton/gdn_decode_preprocess_trial.py"
+        if Path(module.__file__).resolve() != path or trial.__module__ != module.__name__:
+            raise ValueError("GDN 试验入口必须由隔离补丁定义")
+    selected = batch.get("selected_variants_only")
+    rows = []
     with torch.inference_mode():
-        for case_idx, wl in enumerate(batch_plan["workloads"]):
-            case_id = wl["case_id"]
-            rk_id = wl["route_key_id"]
-            tokens = int(wl["op_rows"])
-            key_heads = int(wl.get("key_heads", 8))
-            value_heads = int(wl.get("value_heads", 16))
-            dim = int(wl.get("head_dim", 128))
-            packed_width = (2 * key_heads + value_heads) * dim
-            src_sha = wl.get("occurrences", [{}])[0].get("inputs_sha256", "unknown")
-
-            dtype_obj, dtype_norm = resolve_torch_dtype(torch, wl.get("dtype", "bfloat16"))
-            torch.manual_seed(seed_base + case_idx * 100 + rank)
-            # Allocate timed inputs with the EXACT declared dtype and layout/strides from workload.
-            packed, a, b = allocate_gdn_inputs(
-                torch,
-                tokens=tokens,
-                key_heads=key_heads,
-                value_heads=value_heads,
-                dim=dim,
-                packed_stride=wl.get("packed_stride"),
-                a_stride=wl.get("a_stride"),
-                b_stride=wl.get("b_stride"),
-                device="npu",
-                dtype_name=dtype_norm,
-            )
-            a_log = torch.randn(value_heads, dtype=torch.float32, device="npu")
-            dt_bias = torch.randn(value_heads, dtype=dtype_obj, device="npu")
-
-            packed_snap = packed.clone()
-            a_snap = a.clone()
-            b_snap = b.clone()
-
-            def baseline_fn():
-                q, k, v = packed.split((key_heads * dim, key_heads * dim, value_heads * dim), dim=1)
-                q = l2norm_fwd(q.contiguous().view(tokens, key_heads, dim))
-                k = l2norm_fwd(k.contiguous().view(tokens, key_heads, dim))
-                g, beta = fused_gdn_gating_patch(a_log, a.contiguous(), b.contiguous(), dt_bias)
-                return q, k, v.contiguous().view(tokens, value_heads, dim), g.squeeze(0), beta.squeeze(0)
-
-            def candidate_fn():
-                return fused_gdn_decode_preprocess(packed, a, b, a_log, dt_bias, key_heads)
-
-            in_guard = check_gdn_native_guard(
-                wl,
-                packed,
-                a,
-                b,
-                supported_fn=fused_gdn_decode_preprocess_supported,
-            )
-
-            numerical_status = "ok"
-            if in_guard:
-                try:
-                    # 1. Exact declared-layout parity check.
-                    expected = baseline_fn()
-                    actual_eager = candidate_fn()
-                    _check_five_tuple(torch, actual_eager, expected)
-                    if not (torch.equal(packed, packed_snap) and torch.equal(a, a_snap) and torch.equal(b, b_snap)):
-                        raise ValueError("预处理修改了受保护输入张量")
-
-                    # 2. Separate non-contiguous view correctness check (outside timed tensors).
-                    nc_packed, nc_a, nc_b = allocate_gdn_inputs(
-                        torch,
-                        tokens=tokens,
-                        key_heads=key_heads,
-                        value_heads=value_heads,
-                        dim=dim,
-                        packed_stride=[packed_width + dim, 1],
-                        a_stride=[2 * value_heads, 1],
-                        b_stride=[2 * value_heads, 1],
-                        device="npu",
-                    )
-                    nc_q, nc_k, nc_v = nc_packed.split((key_heads * dim, key_heads * dim, value_heads * dim), dim=1)
-                    nc_ref = (
-                        l2norm_fwd(nc_q.contiguous().view(tokens, key_heads, dim)),
-                        l2norm_fwd(nc_k.contiguous().view(tokens, key_heads, dim)),
-                        nc_v.contiguous().view(tokens, value_heads, dim),
-                        *tuple(x.squeeze(0) for x in fused_gdn_gating_patch(a_log, nc_a.contiguous(), nc_b.contiguous(), dt_bias)),
-                    )
-                    nc_act = fused_gdn_decode_preprocess(nc_packed, nc_a, nc_b, a_log, dt_bias, key_heads)
-                    _check_five_tuple(torch, nc_act, nc_ref)
-
-                    # 3. NPUGraph capture + mutated replay check (test_qwen35_gdn_decode_preprocess parity).
-                    if use_graph:
-                        base_g = torch.npu.NPUGraph()
-                        with torch.npu.graph(base_g):
-                            base_out = baseline_fn()
-                        cand_g = torch.npu.NPUGraph()
-                        with torch.npu.graph(cand_g):
-                            cand_out = candidate_fn()
-                        base_g.replay()
-                        cand_g.replay()
-                        _check_five_tuple(torch, cand_out, base_out)
-                        packed.mul_(0.5)
-                        a.mul_(0.5)
-                        b.mul_(0.5)
-                        base_g.replay()
-                        cand_g.replay()
-                        torch.npu.synchronize()
-                        _check_five_tuple(torch, cand_out, base_out)
-                        packed.copy_(packed_snap)
-                        a.copy_(a_snap)
-                        b.copy_(b_snap)
-                        run_base = base_g.replay
-                        run_cand = cand_g.replay
-                    else:
-                        run_base = baseline_fn
-                        run_cand = candidate_fn
-
-                    # 4. Consumption-chain check using engine per-segment actual_seq_lengths format
-                    # and validating BOTH active updated state slots AND untouched padding slots.
-                    if hasattr(torch.ops._C_ascend, "npu_recurrent_gated_delta_rule"):
-                        valid_tokens = max(1, tokens - 1) if tokens > 1 else tokens
-                        seq_lens = build_decode_seq_lengths(torch, valid_tokens, tokens, device="npu")
-                        indices = torch.arange(tokens, dtype=torch.int32, device="npu")
-                        if int(indices[:valid_tokens].max().item()) >= tokens:
-                            raise ValueError("ssm_state_indices 越界")
-                        state_ref = torch.randn((tokens + 1, value_heads, dim, dim), dtype=torch.float32, device="npu") * 0.05
-                        state_cand = state_ref.clone()
-                        untouched_before = state_ref[valid_tokens:].clone()
-                        q_r, k_r, v_r, g_r, b_r = baseline_fn()
-                        q_c, k_c, v_c, g_c, b_c = candidate_fn()
-                        out_r = torch.ops._C_ascend.npu_recurrent_gated_delta_rule(
-                            query=q_r, key=k_r, value=v_r, g=g_r, beta=b_r,
-                            state=state_ref, scale=dim ** -0.5,
-                            actual_seq_lengths=seq_lens, ssm_state_indices=indices,
-                        )
-                        out_c = torch.ops._C_ascend.npu_recurrent_gated_delta_rule(
-                            query=q_c, key=k_c, value=v_c, g=g_c, beta=b_c,
-                            state=state_cand, scale=dim ** -0.5,
-                            actual_seq_lengths=seq_lens, ssm_state_indices=indices,
-                        )
-                        torch.npu.synchronize()
-                        if not torch.equal(state_cand[valid_tokens:], untouched_before):
-                            raise ValueError("未触碰或 padding 状态槽被改写")
-                        torch.testing.assert_close(out_c[:valid_tokens], out_r[:valid_tokens], atol=1.6e-2, rtol=1.6e-2)
-                        torch.testing.assert_close(state_cand[:valid_tokens], state_ref[:valid_tokens], atol=1.6e-2, rtol=1.6e-2)
-                except Exception as exc:
-                    numerical_status = "failed"
-                    (folder / f"rank-{rank}.numerical").write_text(str(exc) + "\n", encoding="utf-8")
-                    run_base = baseline_fn
-                    run_cand = baseline_fn
-            else:
-                if use_graph:
-                    base_g = torch.npu.NPUGraph()
-                    with torch.npu.graph(base_g):
-                        _ = baseline_fn()
-                    run_base = base_g.replay
-                else:
-                    run_base = baseline_fn
-                run_cand = run_base
-
-            for _ in range(max(3, warmups)):
-                run_base()
-                if in_guard and numerical_status == "ok":
-                    run_cand()
+        for index, wl in enumerate(batch["workloads"]):
+            seed = batch["seed"] + index * 100
+            torch.manual_seed(seed + rank)
+            target = selected.get(wl["route_key_id"], "baseline") if selected is not None else None
+            fallback = target == "baseline"
+            runs = _prepare_case(torch, wl, use_graph=batch["use_graph"], trial=trial, fallback=fallback,
+                                 diagnostic=folder / f"rank-{rank}.numerical")
+            for _ in range(max(3, batch["warmups"])):
+                runs.baseline()
+                if runs.hit:
+                    runs.candidate()
             torch.npu.synchronize()
-
-            for pair_id in range(rounds):
-                order = "AB" if pair_id % 2 == 0 else "BA"
-                arms = [("a0", run_base), ("a1", run_base)]
-                if order == "BA":
-                    arms.reverse()
-                for arm_name, fn in arms:
-                    rows.append(
-                        {
-                            "batch_id": batch_id,
-                            "stage": stage,
-                            "case_id": case_id,
-                            "variant_id": "__aa__",
-                            "rank": rank,
-                            "pair_id": pair_id,
-                            "arm": arm_name,
-                            "order": order,
-                            "seed": seed_base + case_idx * 100 + pair_id,
-                            "repeats": repeats,
-                            "elapsed_us": _time_fn(torch, fn, repeats),
-                            "hit": False,
-                            "numerical_status": "ok",
-                            "source_sha256": src_sha,
-                        }
-                    )
-
-            if selected_only is not None:
-                target_vid = selected_only.get(rk_id, "baseline")
-                if target_vid == "baseline":
-                    for pair_id in range(rounds):
-                        order = "AB" if pair_id % 2 == 0 else "BA"
-                        arms = [("baseline", run_base), ("fallback", run_base)]
-                        if order == "BA":
-                            arms.reverse()
-                        for arm_name, fn in arms:
-                            rows.append(
-                                {
-                                    "batch_id": batch_id,
-                                    "stage": stage,
-                                    "case_id": case_id,
-                                    "variant_id": "baseline",
-                                    "rank": rank,
-                                    "pair_id": pair_id,
-                                    "arm": arm_name,
-                                    "order": order,
-                                    "seed": seed_base + case_idx * 100 + pair_id,
-                                    "repeats": repeats,
-                                    "elapsed_us": _time_fn(torch, fn, repeats),
-                                    "hit": False,
-                                    "numerical_status": "ok",
-                                    "source_sha256": src_sha,
-                                }
-                            )
-                    continue
-                target_variants = [v for v in fused_variants if v["variant_id"] == target_vid]
-            else:
-                target_variants = fused_variants
-
-            for var in target_variants:
-                vid = var["variant_id"]
-                for pair_id in range(rounds):
-                    order = "AB" if pair_id % 2 == 0 else "BA"
-                    arms = [("baseline", run_base), ("candidate", run_cand)]
-                    if order == "BA":
-                        arms.reverse()
-                    for arm_name, fn in arms:
-                        rows.append(
-                            {
-                                "batch_id": batch_id,
-                                "stage": stage,
-                                "case_id": case_id,
-                                "variant_id": vid,
-                                "rank": rank,
-                                "pair_id": pair_id,
-                                "arm": arm_name,
-                                "order": order,
-                                "seed": seed_base + case_idx * 100 + pair_id,
-                                "repeats": repeats,
-                                "elapsed_us": _time_fn(torch, fn, repeats),
-                                "hit": bool(arm_name == "candidate" and in_guard and numerical_status == "ok"),
-                                "numerical_status": numerical_status if arm_name == "candidate" else "ok",
-                                "source_sha256": src_sha,
-                            }
-                        )
-
+            common = dict(batch_id=batch["batch_id"], stage=batch["stage"], rank=rank, seed=seed,
+                          case_id=wl["case_id"], source_sha256=wl["occurrences"][0]["inputs_sha256"])
+            aa = (("a0", runs.baseline), ("a1", runs.baseline))
+            rows.extend(_pairs(torch, batch, common, "__aa__", aa, runs))
+            targets = [target] if selected is not None else [v["variant_id"] for v in batch["variants"]
+                                                           if v["variant_id"] not in ("baseline", "__aa__")]
+            alt = ("fallback", runs.baseline) if fallback else ("candidate", runs.candidate)
+            for vid in targets:
+                rows.extend(_pairs(torch, batch, common, vid, (("baseline", runs.baseline), alt), runs))
     _write_jsonl(folder / "samples" / f"rank-{rank}.jsonl", rows)
 
 

@@ -120,6 +120,40 @@ class Reuse(unittest.TestCase):
     def profile(self, name, *args):
         return lab._main(["profile", name, "--csv", "--batch", "1", *args])
 
+    def test_gdn_meta_requires_bound_pair_and_rejects_legacy_or_modified_raw(self):
+        args = ["--phase", "decode", "--input-len", "8", "--decode-steps", "1"]
+        self.profile("old", *args)
+        args.append("--gdn-meta")
+        preview = ["--preview", "--reuse-profile", "auto"]
+        (info,) = self.profile("new", *args, *preview)
+        self.assertEqual(info["planned_engine_starts"], 1)
+
+        def capture(folder, arm, plan):
+            self.execute(folder, arm, plan)
+            self.assertIs(plan["gdn_meta"], True)
+            for rank in (0, 1):
+                lab.save(folder / f"raw/gdn-meta-{rank}.json", {
+                    "schema_version": 1, "rank": rank, "valid_tokens": {"0": 1},
+                    "replay_descriptor": "unknown", "records": [{
+                        "op_rows": 1, "logical_step": None, "runtime_mode": "FULL", "uniform": True,
+                        "branch": "unfused",
+                        **{key: {"shape": [1, width], "stride": [width, 1], "dtype": "bfloat16"}
+                           for key, width in (("mixed_qkv_non_spec", 4096), ("a", 16), ("b", 16))},
+                    }],
+                })
+
+        self.launch.side_effect = capture
+        self.profile("new", *args, "--reuse-profile", "auto")
+        manifest = lab.read(self.root / "new/inputs.json")
+        name = "raw/gdn-meta-1.json"
+        self.assertEqual(manifest[name], lab.digest(self.root / "new" / name))
+        (hit,) = self.profile("again", *args, *preview)
+        self.assertEqual(hit["profile_source"]["run"], "new")
+        (self.root / "new" / name).write_text("{}")
+        (miss,) = self.profile("again", *args, *preview)
+        self.assertEqual(miss["planned_engine_starts"], 1)
+        self.assertEqual(self.launch.call_count, 2)
+
     def test_named_reuse_rebuilds_handoff_without_copying_results_or_claiming_devices(self):
         self.profile("first", "--agent", "alice")
         source = self.root / "first"
