@@ -60,6 +60,8 @@ python -m tools.operator_lab render "${ROOT}-explore" --test-only
 
 ### 2.1 GDN 增量试验
 
+见 [910B2 双卡实测报告](gdn_trial_report.md)，包含 D4、D2 的真实布局与三个候选相对固定融合版的计时结果。
+
 `--gdn-meta` 和 `--gdn-trial` 分别控制采集与回放，默认都关闭。以下命令以 D4 为例。先预览，再按需去掉 `--preview` 采集。复用命中时把原始目录传给 `--profile`。
 
 ```bash
