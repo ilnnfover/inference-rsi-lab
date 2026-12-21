@@ -183,8 +183,8 @@ def _graph_pair(torch, reference, baseline, candidate, args):
     return _Arms(graphs[0].replay, graphs[1].replay, True, buffers=(args, outputs))
 
 
-def _check_recurrent(torch, expected, actual, tokens, value_heads, dim):
-    valid = max(1, tokens - 1)
+def _check_recurrent(torch, expected, actual, wl, *, valid):
+    tokens, value_heads, dim = wl["op_rows"], wl["value_heads"], wl["head_dim"]
     lengths = build_decode_seq_lengths(torch, valid, tokens, device="npu")
     indices = torch.arange(tokens, dtype=torch.int32, device="npu")
     if int(indices[:valid].max().item()) >= tokens:
@@ -208,7 +208,42 @@ def _check_recurrent(torch, expected, actual, tokens, value_heads, dim):
     torch.testing.assert_close(other[:valid], state[:valid], atol=1.6e-2, rtol=1.6e-2)
 
 
-def _prepare_case(torch, wl, *, use_graph, trial, fallback, diagnostic):
+def _check_states(torch, wl, kernels, args, run_ref, *, check_trial):
+    rows = wl["op_rows"]
+    if not hasattr(torch.ops._C_ascend, "npu_recurrent_gated_delta_rule"):
+        if check_trial:
+            print(f"rows={rows} recurrent=skipped: npu_recurrent_gated_delta_rule unavailable")
+        return
+
+    # Legacy R/F and F-only holdout keep the original single padding check.
+    counts = {max(1, rows - 1)}
+    if check_trial:
+        counts.add(rows)
+        counts.update(wl.get("observed_logical_tokens") or [wl.get("logical_tokens", rows)])
+    for valid in sorted(counts):
+        try:
+            for kernel in kernels:
+                _check_recurrent(torch, run_ref(), kernel(*args), wl, valid=valid)
+        except Exception as exc:
+            raise ValueError(f"valid={valid}: {exc}") from exc
+    if check_trial:
+        print(f"rows={rows} recurrent=passed valid={sorted(counts)}")
+
+
+def _check_trial_rows(wl, allocate, eager, params, supported):
+    for rows in (1, 33, 128, 129):
+        try:
+            inputs = allocate(tokens=rows, packed_stride=None, a_stride=None, b_stride=None)
+            if rows <= 128:
+                eager((*inputs, *params))
+            elif check_gdn_native_guard(dict(wl, op_rows=rows), *inputs, supported_fn=supported):
+                raise ValueError("GDN 试验未拒绝越界输入")
+        except Exception as exc:
+            check = "guard" if rows == 129 else "eager"
+            raise ValueError(f"{check} rows={rows}: {exc}") from exc
+
+
+def _prepare_case(torch, wl, *, use_graph, trial, fallback, diagnostic, checked):
     from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
     from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
     from vllm_ascend.ops.triton.gdn_decode_preprocess import (
@@ -224,19 +259,23 @@ def _prepare_case(torch, wl, *, use_graph, trial, fallback, diagnostic):
                             b_stride=wl.get("b_stride"))
     a_log = torch.randn(vh, dtype=torch.float32, device="npu")
     dt_bias = torch.randn(vh, dtype=dtype, device="npu")
-    args = (packed, a, b, a_log, dt_bias, kh)
+    params = (a_log, dt_bias, kh)
+    args = (packed, a, b, *params)
 
     def reference(packed, a, b, a_log, dt_bias, key_heads):
+        rows = packed.shape[0]
         q, k, v = packed.split((key_heads * dim, key_heads * dim, vh * dim), dim=1)
-        q = l2norm_fwd(q.contiguous().view(tokens, key_heads, dim))
-        k = l2norm_fwd(k.contiguous().view(tokens, key_heads, dim))
+        q = l2norm_fwd(q.contiguous().view(rows, key_heads, dim))
+        k = l2norm_fwd(k.contiguous().view(rows, key_heads, dim))
         g, beta = fused_gdn_gating_patch(a_log, a.contiguous(), b.contiguous(), dt_bias)
-        return q, k, v.contiguous().view(tokens, vh, dim), g.squeeze(0), beta.squeeze(0)
+        return q, k, v.contiguous().view(rows, vh, dim), g.squeeze(0), beta.squeeze(0)
 
     run_ref = partial(reference, *args)
     if not check_gdn_native_guard(wl, packed, a, b, supported_fn=supported):
         if trial:
-            raise ValueError("GDN 试验超出 F 支持范围")
+            message = f"guard rows={tokens}: GDN 试验超出 F 支持范围"
+            diagnostic.write_text(message + "\n", encoding="utf-8")
+            raise ValueError(message)
         if use_graph:
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph):
@@ -245,22 +284,32 @@ def _prepare_case(torch, wl, *, use_graph, trial, fallback, diagnostic):
         return _Arms(run_ref, run_ref, False)
 
     # Legacy R/F timing stays separate from trial F/V. Held-out fallback measures F/F only.
+    check_trial = bool(trial) and not fallback
     baseline = fused if trial else reference
-    candidate = trial if trial and not fallback else fused
-    kernels = (fused, trial) if trial and not fallback else (fused,)
+    kernels = (fused, trial) if check_trial else (fused,)
+    candidate = kernels[-1]
+    eager = partial(_check_eager, torch, reference, kernels)
+    check = f"eager rows={tokens}"
     try:
-        _check_eager(torch, reference, kernels, args)
+        eager(args)
+        check = f"noncontiguous rows={tokens}"
         nc = allocate(packed_stride=[(2 * kh + vh + 1) * dim, 1], a_stride=[2 * vh, 1], b_stride=[2 * vh, 1])
-        _check_eager(torch, reference, kernels, (*nc, a_log, dt_bias, kh))
+        eager((*nc, *params))
         if use_graph:
+            check = f"graph rows={tokens}"
             arms = _graph_pair(torch, reference, baseline, candidate, args)
         else:
             arms = _Arms(partial(baseline, *args), partial(candidate, *args), True)
-        if hasattr(torch.ops._C_ascend, "npu_recurrent_gated_delta_rule"):
-            for kernel in kernels:
-                _check_recurrent(torch, reference(*args), kernel(*args), tokens, vh, dim)
+        # Draw synthetic inputs only after the seeded case and its graph are ready.
+        key = (kh, vh, dim, norm)
+        if check_trial and key not in checked:
+            check = "boundary"
+            _check_trial_rows(wl, allocate, eager, params, supported)
+            checked.add(key)
+        check = f"recurrent rows={tokens}"
+        _check_states(torch, wl, kernels, args, run_ref, check_trial=check_trial)
     except Exception as exc:
-        diagnostic.write_text(str(exc) + "\n", encoding="utf-8")
+        diagnostic.write_text(f"{check}: {exc}\n", encoding="utf-8")
         if trial:
             raise
         return _Arms(run_ref, run_ref, False, status="failed")
@@ -303,6 +352,7 @@ def main(folder: Path, rank: int) -> None:
             raise ValueError("GDN 试验入口必须由隔离补丁定义")
     selected = batch.get("selected_variants_only")
     rows = []
+    checked = set()
     with torch.inference_mode():
         for index, wl in enumerate(batch["workloads"]):
             seed = batch["seed"] + index * 100
@@ -310,7 +360,7 @@ def main(folder: Path, rank: int) -> None:
             target = selected.get(wl["route_key_id"], "baseline") if selected is not None else None
             fallback = target == "baseline"
             runs = _prepare_case(torch, wl, use_graph=batch["use_graph"], trial=trial, fallback=fallback,
-                                 diagnostic=folder / f"rank-{rank}.numerical")
+                                 diagnostic=folder / f"rank-{rank}.numerical", checked=checked)
             for _ in range(max(3, batch["warmups"])):
                 runs.baseline()
                 if runs.hit:

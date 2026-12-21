@@ -62,6 +62,23 @@ python -m tools.operator_lab render "${ROOT}-explore" --test-only
 
 见 [910B2 双卡实测报告](gdn_trial_report.md)，包含 D4、D2 的真实布局与三个候选相对固定融合版的计时结果。
 
+**开工前估算收益。** 后续选题时任选一条命令。`assess` 只读，不调用模型，无需也不接受 `--preview`。`RUN_ID` 取原始采集名，勿传 Operator Lab 试验目录。
+
+```bash
+# RUN_ID 是 runs/ 下的原始采集名。已有匹配的选题回执时使用这一条。
+python lab.py agent "$RUN_ID" assess --choice primary
+
+# 没有回执时，使用已有的方案 JSON。R0_DIR 指向同工况原生基线所在的完整实验目录。
+python lab.py agent "$RUN_ID" assess --case "$CASE_JSON" --baseline "$R0_DIR"
+```
+
+方案 JSON 至少含仓库相对路径 `target`、方法标识 `method` 和算子名列表 `ops`，须符合 `opportunity.validate_case`。不指定基线时可省略 `--baseline`。开工前在已有实验记录里用一两行回答下面两个问题。
+
+1. **值得投入吗？** 写明主测、对照、当前实现、每步调用次数和耗时来源。沿用 `decision`（`reject` 停止、`probe` 补证、`implement` 进入实现）、`reason`、`required_ms_per_hit`（每个命中区间需节省的毫秒数）和 `coverage_known`。缺匹配基线或覆盖数据时对应项记为未知，不补造数据，也不为填表启动模型。
+2. **假设局部耗时再降 10% 或 20%，每步能省多少？** 同场景、同实现下按「每步调用次数 × 单次耗时 × 假设降幅」逐卡计算，或取配对慢卡值，不将两卡相加。仅用于排优先级，不能当作 TPOT 实测、硬上界或自动淘汰门槛。
+
+例如 #136 主测 D4（对照 D2）每卡 960 个窗口 / 32 步 = 30 次/步。原采集观察到未融合链，F 来自独立回放。假设固定融合 F 仍每步调用 30 次，按 V1 对照臂 F 的 13.54 μs/次估算，降幅 10% / 20% 约省 40.62 / 81.24 μs/步。原生整机基线 R0、未融合数值参考 R 和固定融合 F 的耗时不可混用。
+
 `--gdn-meta` 和 `--gdn-trial` 分别控制采集与回放，默认都关闭。以下命令以 D4 为例。先预览，再按需去掉 `--preview` 采集。复用命中时把原始目录传给 `--profile`。
 
 ```bash
@@ -78,9 +95,16 @@ python -m tools.operator_lab compare "$ROOT"
 python -m tools.operator_lab compare "$ROOT" runs/.operator-lab/gdn-v2
 ```
 
+复盘时在原记录中写一行即可，无需采集 msProf。
+
+> 假设与唯一改动｜主测和对照的 gain、δ、AB/BA、正向比例｜证据能解释什么｜下一步或停止条件
+
+`compare` 对实际测到 V 的行以小数输出 `ab_median`、`ba_median`、`pos_fraction`、`p10_gain`、`p90_gain` 和 `margin`（`gain − noise_floor`）。只测 F 的留出回退行这六项均为 `null`。例如 #136 D2/V1 的 `gain=+1.63%` 低于 `δ=9.87%`，`ab=+2.56%`、`ba=-1.06%` 方向相反，正向比例 5/8，`margin≈-0.0824`。证据不足以判胜，停止沿此方案推进。
+
 - **元数据**只在 Decode 采集进程内观察。结束时写入 `raw/gdn-meta-{0,1}.json`（版本 1），由 `inputs.json` 绑定。每卡记录三路输入的形状、类型和元素步长、执行行数、分支、图模式及 `uniform`。有效 token 按逻辑步取自调度锚点。优先取同一步的实测布局。FULL 图回放不经过 Python 时，只匹配当前采集内行数相符且布局唯一的捕获记录，`layout_source=capture`，逐步图描述符仍为 `unknown`。两卡不齐、冲突、摘要变化或布局有歧义时拒绝使用。布局实测不会自动闭合覆盖范围。
 - **补丁**只新增 `vllm_ascend/ops/triton/gdn_decode_preprocess_trial.py`，在其中定义 `trial_gdn_decode_preprocess(packed, a, b, a_log, dt_bias, key_heads)`，返回 `(query, key, value, g, beta)`。在隔离开发副本用 `git add -N` 标记新文件后导出 `git diff --binary HEAD > v1.patch`。只执行可信补丁。构建不导入代码，执行时在临时检出中应用补丁。`--candidate` 保留给合成子图。
 - **计时**以未融合的 R 做数值对照，固定提交的融合版 F 做基线和 A/A 双臂，补丁入口 V 做候选。F 和 V 分别对拍 R，检查有限值、形状、类型、输入保护和图回放。失败立即停止，诊断留在 `attempts/`。关闭试验时沿用原 R/F 对比。
+- **计时外检查**仅在实际执行 V 时增加。逐卡用相同头数、头维和类型对拍 1、33、128 行，129 行只查越界拒绝。原 case 按观测到的有效 token 数、满行和一个 Padding 边界去重检查下游状态。逐卡 `rank-*.log` 中 `recurrent=skipped` 表示下游算子不可用，`recurrent=passed` 表示检查通过。合成边界不参与统计或覆盖判定。#136 原 V1 补丁只接受 8、32 行，无法通过新增边界检查，历史批次仍可只读复算。
 - **复算**支持仅有 discovery 的目录，无需先写入选择结果。留出按已有 `fit → run --stage heldout --execute → fit → audit` 流程复核。冻结基线时仅测 F，留出行显示 `fallback` 和 `v_us=null`。只读 `compare` 按阶段和 case 分组，按配对降幅排序，输出 JSON，含补丁摘要、双卡命中、每次调用的微秒数、降幅和噪声地板（小数）、状态与原因。F、设备、环境、负载、图模式及计时参数须一致。主测 `repeats=20` 标注热缓存，`repeats=1` 单独比较。缺证、篡改或错配时向 stderr 报错并返回非零。结果保留 `acceptance_passed: null`。
 
 构建时逐步核对两卡的执行链。能识别的未融合七算子链和融合预处理链还须与所选元数据的 `branch` 一致。冲突时停止构建。
