@@ -13,7 +13,7 @@ def _process_costs(report: dict, first: str) -> dict:
     rows = report["arms"]
     cost = {r["arm"]: positive(r["process_s"]) / 30 for r in rows}
     return {
-        "process_card_min": sum(cost.values()),
+        "process_card_min": report["observed_process_card_min"],
         "pair_process_card_min": cost["R0"] + cost[first],
         "seconds": {key: sum(r[key] for r in rows) for key in startup.TIMINGS},
     }
@@ -133,13 +133,21 @@ def summarize(rows):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "Print one JSON report to stdout. Costs use TP2 process time and exclude gaps. "
+            "Each arm must be complete with positive elapsed time. Invalid arguments exit 2, "
+            "invalid evidence exits nonzero without a partial report."
+        ),
+    )
     parser.add_argument(
         "--case",
         nargs=2,
         action="append",
         metavar=("SUBMISSION", "RUN_DIR"),
         required=True,
+        help="bound development submission and its original run directory (repeat per distinct run)",
     )
     args = parser.parse_args()
     print(
