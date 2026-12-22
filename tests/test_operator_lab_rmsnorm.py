@@ -12,7 +12,7 @@ import unittest
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import lab
 from evidence import digest
@@ -446,6 +446,25 @@ class Clock:
 
 
 class RmsNormContractTests(unittest.TestCase):
+    def test_split_candidate_adds_before_separate_rms_and_preserves_tuple(self):
+        from examples.operator_lab.rmsnorm_split import run
+
+        x = MagicMock(spec=["__add__"])
+        residual, gamma = object(), object()
+        residual_sum = x.__add__.return_value
+        y, rstd = object(), object()
+        rms = Mock(return_value=(y, rstd))
+        case = {"op": "rmsnorm", "kernel": "AddRmsNormBias"}
+        inputs = {"x": x, "residual": residual, "gamma": gamma}
+        with patch.dict(sys.modules, torch_npu=SimpleNamespace(npu_rms_norm=rms)):
+            result = run(case, inputs)
+            with self.assertRaises(ValueError):
+                run(dict(case, kernel="RmsNorm"), inputs)
+        x.__add__.assert_called_once_with(residual)
+        rms.assert_called_once_with(residual_sum, gamma, epsilon=1e-6)
+        self.assertEqual(result, (y, rstd, residual_sum))
+        self.assertIs(inputs["residual"], residual)
+
     def test_wrong_tuple_alias_layout_and_mutated_inputs_are_rejected(self):
         data = {
             "x": Tensor((4, 2048), "bf"),

@@ -117,7 +117,7 @@ CSV 中实际记录的形状、ND 格式和类型标为 `observed`。缺失的�
 以下预览只做文件校验和计划构建。省略 `--step all` 时沿用旧单步行为。
 
 ```bash
-C=examples/operator_lab/rmsnorm_fp32.py
+C=examples/operator_lab/rmsnorm_split.py
 python -m tools.subgraph_replay "$D4" --op rmsnorm --step 1 --candidate "$C"
 python -m tools.operator_lab build --op rmsnorm --step all --no-graph \
   --profile "$D4" --profile "$TAIL" --out "$OUT" --candidate "$C" \
@@ -126,12 +126,18 @@ python -m tools.operator_lab run "$OUT" --candidate "$C"
 ```
 
 只有下列两条 `run --execute` 占用双卡。显式指定可信文件，按构建 SHA 校验，
-仅发现阶段在隔离的 rank 进程加载候选。示例将残差相加和 RMS 计算分解为 FP32 运算。
+仅发现阶段在隔离的 rank 进程加载候选。示例先在 BF16 下计算残差和，
+再以该结果和 gamma 调用独立的 `npu_rms_norm`，同时返回这份残差和。
 参考为旧 worker 的 `npu_add_rms_norm`，epsilon 为 1e-6。对 BF16 y、FP32 rstd、
 BF16 残差和依次使用旧绝对与相对容差 0.016、1e-5、0.016。
 检查形状、类型、步幅、有限性、别名与输入不变性。
 每臂在计时外对拍并记录三项 `max_abs_error` 和 `max_scaled_error`，
 后者为各元素绝对误差除以 `atol + rtol * abs(reference)` 后取最大值，超过 1 即失败。
+
+保留 `examples/operator_lab/rmsnorm_fp32.py` 作为不合格反例。
+在 `rms143-discovery-01` 中，双卡首例预热的 rstd 绝对误差为 0.000169575，
+归一化误差为 9.857，超过 1，发现阶段停止。该批次不参与拟合。
+更换候选需另建目录并重新绑定摘要，沿用同一容差和采样方案。
 
 ```bash
 python -m tools.operator_lab run "$OUT" --candidate "$C" --execute
