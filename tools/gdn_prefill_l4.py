@@ -118,13 +118,8 @@ def capture(root, arm, p, settings, rec, prompt, reference):
     assert {f.relative_to(d).as_posix() for f in d.rglob("*") if f.is_file()} == set(files) | {"inputs.json"}
     q = read(d / "plan.json")
     assert q == l4_capture.profile_plan(p, rec, arm, settings)
-    cmd = read(d / "profile.command.json")
-    assert cmd["devices"] == p["devices"] and cmd["exit_code"] == 0 and cmd["cmd"][-1] == "profile"
-    assert (
-        cmd["source_kind"] == "candidate"
-        and cmd["source"] == p["environment"]["source"]
-        and cmd["commit"] == rec["base_commit"]
-    )
+    evidence.check_launch(d, "profile", q)
+    assert q["environment"]["commit"] == rec["base_commit"]
     assert read(d / "profile.settings.json") == settings
     configs = [
         ast.literal_eval(x.removeprefix("additional_config "))

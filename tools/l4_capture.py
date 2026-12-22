@@ -198,6 +198,7 @@ def _capture_pair(run, root, plan, rec, engine):
             print(lab.now(), "capture", path, flush=True)
             check_source(run, plan, rec, engine)
             lab.execute(path, "profile", q, engine=engine)
+            evidence.check_launch(path, "profile", q)
             check_source(run, plan, rec, engine)
             if read(path / "profile.settings.json") != arms[arm]:
                 raise ValueError("采集开关不匹配")

@@ -12,6 +12,23 @@ from tests.multiagent_fixture import GRAPH, MultiAgentFixture
 
 
 class ProfileCapture(MultiAgentFixture):
+    @staticmethod
+    def _write_profile(path, plan):
+        save(path / "profile.command.json", {
+            "cmd": ["bash", str(lab.ROOT / "launch.sh"), str(path), "profile"],
+            "exit_code": 0,
+            "devices": plan["devices"],
+            "source": plan["environment"]["source"],
+            "source_kind": "candidate",
+            "commit": plan["environment"]["commit"],
+        })
+        save(path / "profile.settings.json", plan["baseline"])
+        save(path / "profile.graph.json", GRAPH)
+        write_arm(path / "profile-rounds.jsonl", n=1)
+        (path / "raw").mkdir()
+        for i in range(2):
+            save(path / "raw" / f"anchors-{i}.json", {"1": {}})
+
     def test_post_measurement_profiles_bound_to_formal_run(self):
         from tools import l4_capture
 
@@ -53,12 +70,7 @@ class ProfileCapture(MultiAgentFixture):
             self.assertEqual(str(engine), plan["environment"]["source"])
             self.assertEqual(q["baseline"], arms[path.name])
             calls.append(q["activation_arm"])
-            lab.save(path / "profile.settings.json", q["baseline"])
-            lab.save(path / "profile.graph.json", GRAPH)
-            write_arm(path / "profile-rounds.jsonl", n=1)
-            (path / "raw").mkdir()
-            for i in range(2):
-                lab.save(path / "raw" / f"anchors-{i}.json", {"1": {}})
+            self._write_profile(path, q)
 
         def export(path, raw, csv_only, source):
             self.assertEqual(source, engine)
@@ -125,7 +137,8 @@ class ProfileCapture(MultiAgentFixture):
             key = "reference" if source else "B1" if candidate(arm) else "B0"
             save(run / f"{arm}.settings.json", lab.read(run / "arms.json")[key])
             save(run / f"{arm}.command.json", {
-                "cmd": [arm], "exit_code": 0, "devices": plan["devices"], "commit": plan["environment"]["commit"],
+                "cmd": ["bash", str(lab.ROOT / "launch.sh"), str(run), arm],
+                "exit_code": 0, "devices": plan["devices"], "commit": plan["environment"]["commit"],
                 "source_kind": "clean" if source else "candidate", "source": str(source or engine),
             })
 
@@ -152,12 +165,7 @@ class ProfileCapture(MultiAgentFixture):
             self.assertEqual(q["baseline"], lab.read(run / "arms.json")[path.name])
             self.assertEqual(lab.git(engine, "diff", "--binary", "HEAD"), (run / "candidate.patch").read_bytes())
             calls.append((q["activation_arm"], engine))
-            save(path / "profile.settings.json", q["baseline"])
-            save(path / "profile.graph.json", GRAPH)
-            write_arm(path / "profile-rounds.jsonl", n=1)
-            (path / "raw").mkdir()
-            for i in range(2):
-                save(path / "raw" / f"anchors-{i}.json", {"1": {}})
+            self._write_profile(path, q)
 
         def export(path, raw, csv_only, source):
             self.assertTrue(source.exists())
@@ -199,6 +207,51 @@ class ProfileCapture(MultiAgentFixture):
         (run / "manifest.json").write_text(json.dumps(manifest))
         with self.assertRaisesRegex(ValueError, "逐臂证据"):
             l4_capture.bound_measurement(run)
+
+    def test_measurement_rejects_another_command_even_with_a_matching_label(self):
+        from tools import l4_capture
+
+        run = self._single_combination()
+        l4_capture.bound_measurement(run)
+        name = "01-1-B0.command.json"
+        receipt = lab.read(run / name)
+        manifest = lab.read(run / "manifest.json")
+        shell, script, folder, arm = receipt["cmd"]
+        for cmd in (
+            [arm],
+            ["sh", script, folder, arm],
+            [shell, "/other/launch.sh", folder, arm],
+            [shell, script, "/other/combo", arm],
+            [shell, script, folder, "--extra", arm],
+        ):
+            with self.subTest(cmd=cmd), self.assertRaisesRegex(ValueError, "实测配置"):
+                hub._write_atomic(run / name, dict(receipt, cmd=cmd))
+                manifest[name] = digest(run / name)
+                hub._write_atomic(run / "manifest.json", manifest)
+                l4_capture.bound_measurement(run)
+
+    def test_profile_from_another_arm_stops_before_export(self):
+        from tools import l4_capture
+
+        run = self._single_combination()
+
+        def misplaced(path, arm, plan, *, engine):
+            self._write_profile(path, plan)
+            receipt = path / "profile.command.json"
+            bad = lab.read(receipt)
+            bad["cmd"][2] = str(path.parent / "B1")
+            hub._write_atomic(receipt, bad)
+
+        with (
+            patch.object(lab, "execute", misplaced),
+            patch.object(l4_capture.alignment, "validate_capture"),
+            patch.object(lab, "align_profile", side_effect=AssertionError("wrong receipt reached export")) as export,
+            self.assertRaisesRegex(ValueError, "实测配置"),
+        ):
+            l4_capture.capture(run)
+        export.assert_not_called()
+        self.assertFalse((self.runs / ".l4/combo/captured.json").exists())
+        self.assertFalse(node.inspect_locks(self.locks))
 
     def test_combination_capture_rejects_stale_environment_or_different_patch(self):
         from tools import l4_capture

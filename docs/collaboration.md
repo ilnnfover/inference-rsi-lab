@@ -187,6 +187,7 @@ python -m tools.gdn_prefill_l4 single01 --write
 python lab.py advance-baseline single01 --workspace next01 --confirm --evidence runs/single01/l4.json
 ```
 
+本机的计时和归因回执必须完整记录 `bash <原仓库>/launch.sh <该臂实验目录> <标签>`。检查启动脚本路径与内容摘要、实验目录和全部参数。移动仓库或实验目录后，请先恢复原路径再核验，勿修改清单。
 采集工具核对组合计时原件、源码、开关、设备和实测图，按同一补丁重建临时工作区。B0 和 B1 共用该目录，各采集一次并比对原 R0 首轮输出，导出后清理工作区。采集不会增加计时样本或独立票。只使用本次组合的归因文件，不执行 `attest`。原独立复验继续使用原工作区。
 
 ### 自复验与多开关组合

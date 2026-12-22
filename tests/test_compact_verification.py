@@ -30,7 +30,8 @@ class CompactVerification(MultiAgentFixture):
         save(run / f"{arm}.settings.json", arms[key])
         save(run / f"{arm}.command.json", {
             "source_kind": "clean" if source else "candidate", "devices": plan["devices"],
-            "commit": self.base_commit, "exit_code": 0, "cmd": [arm], "source": str(source or engine),
+            "commit": self.base_commit, "exit_code": 0, "source": str(source or engine),
+            "cmd": ["bash", str(lab.ROOT / "launch.sh"), str(run), arm],
         })
         write_arm(run / f"{arm}.jsonl", tpot=self.factor.get(arm, .9 if candidate(arm) else 1.))
 
