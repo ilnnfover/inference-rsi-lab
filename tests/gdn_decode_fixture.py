@@ -108,17 +108,19 @@ def _csv(path, rank, anchors, arm, *, fallback):
 
 def _kernel_rows(rank, step, batch, layer, fused):
     rows = window(fused, step)
+    tail = rows[-1]["Input Shapes"]
+    rows[-1]["Input Shapes"] = tail.replace(";33;32;", f";{batch + 1};{batch};")
     for j, row in enumerate(rows):
         row["Device_id"] = rank
         row["Duration(us)"] = "1"
         row["Task ID"] = str(layer * 10 + j)
-        row["Start Time(us)"] = str(layer * 30 + j * 3)
+        row["Start Time(us)"] = str((int(step) - 1) * 1000 + layer * 30 + j * 3)
         for key in ("Output Shapes", "Input Shapes"):
             row[key] = row[key].replace("32,", f"{batch},")
     return rows
 
 
-def _raw(path, plan, arm, *, fallback):
+def _raw(path, plan, arm, *, fallback, kv_offset=0):
     raw = path / "raw"
     raw.mkdir()
     batch = plan["batch"]
@@ -132,7 +134,7 @@ def _raw(path, plan, arm, *, fallback):
             "graph": GRAPH["cudagraph_mode"],
             "tokens": batch,
             "spec_tokens": 0,
-            "kv_lengths": [plan["input_len"] + i + n % 2 for n in range(batch)],
+            "kv_lengths": [plan["input_len"] + kv_offset + i + n % 2 for n in range(batch)],
             "prompt_lengths": [plan["input_len"]] * batch,
         }
         for i in range(plan["decode_steps"])
@@ -149,7 +151,7 @@ def _raw(path, plan, arm, *, fallback):
     evidence.save(path / "alignment.json", aligned)
 
 
-def profiles(run, *, fallback=False):
+def profiles(run, *, fallback=False, kv_offset=0):
     root = run.parent / ".l4" / run.name
     plan, arms = lab.read(run / "plan.json"), lab.read(run / "arms.json")
     with (run / "R0.jsonl").open() as source:
@@ -166,7 +168,7 @@ def profiles(run, *, fallback=False):
         _launch(path, "profile", plan, arms[arm])
         evidence.save(path / "plan.json", l4_capture.profile_plan(plan, record, arm, arms[arm]))
         evidence.save(path / "profile-rounds.jsonl", first)
-        _raw(path, plan, arm, fallback=fallback)
+        _raw(path, plan, arm, fallback=fallback, kv_offset=kv_offset)
         evidence.save(path / "inputs.json", evidence.evidence_files(path))
         inputs[arm] = evidence.digest(path / "inputs.json")
     evidence.save(root / "captured.json", inputs)

@@ -4,6 +4,7 @@ import collections
 import csv
 import json
 import math
+import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -21,58 +22,75 @@ ORIGINAL = ("Slice",) * 3 + ("ConcatD", GATING, "l2norm_fwd_kernel2", "l2norm_fw
 MARKERS = {CONV, CORE, FUSED, GATING}
 
 
-def _check_layout(conv, recur, batch):
-    prefix = f"{batch},8,128;" * 2 + f"{batch},16,128;{batch},16;"
+def _check_layout(rows, batch):
+    conv, recur = rows[0], rows[-1]
+    model = conv["Model ID"]
+    # CANN reports 4294967295 for a Triton kernel with no assigned model.
     if (
-        conv["Model ID"] != recur["Model ID"]
-        or conv["Model ID"] in ("", "N/A", "4294967295")
-        or conv["Output Shapes"].strip('"') != f"{batch},4096"
-        or conv["Output Data Types"] != "DT_BF16"
-        or not recur["Input Shapes"].strip('"').startswith(prefix)
-        or not recur["Input Data Types"].startswith("DT_BF16;" * 4)
+        model in ("", "N/A", "4294967295")
+        or model != recur["Model ID"]
+        or any(r["Model ID"] not in (model, "4294967295") for r in rows[1:-1])
+        or any(r["Step Id"] != conv["Step Id"] for r in rows[1:])
     ):
-        raise ValueError("GDN 卷积与递归的模型、形状或精度不符")
+        raise ValueError("GDN 窗口跨模型或步号缺失、不一致")
+    prefix = f"{batch},8,128;" * 2 + f"{batch},16,128;{batch},16;"
+    tail = rf"([1-9][0-9]*),16,128,128;{batch + 1};{batch};{batch},16"
+    match = re.fullmatch(prefix + tail, recur["Input Shapes"].strip('"'))
+    if (
+        conv["Output Shapes"].strip('"') != f"{batch},4096"
+        or conv["Output Data Types"] != "DT_BF16"
+        or not match
+        or int(match[1]) < batch
+        or recur["Input Data Types"] != "DT_BF16;" * 4 + "FLOAT;INT32;INT32;FLOAT"
+    ):
+        raise ValueError("GDN 卷积与递归的形状或精度不符")
 
 
-def _timing(rows):
-    try:
-        times = [Decimal(row["Start Time(us)"]) for row in rows]
-        durations = [float(row["Duration(us)"]) for row in rows]
-    except InvalidOperation as exc:
-        raise ValueError("GDN 窗口时间无效") from exc
-    if not all(math.isfinite(d) and d > 0 for d in durations):
-        raise ValueError("GDN 核耗时无效")
-    if not all(t.is_finite() for t in times) or times != sorted(set(times)):
-        raise ValueError("GDN 预处理窗口时间顺序无效")
-    width = times[-1] - times[0] - Decimal(rows[0]["Duration(us)"])
-    if width <= 0:
-        raise ValueError("GDN 预处理窗口不完整")
-    return sum(durations[1:-1]), float(width)
+def _serial_rows(rows):
+    # Check the entire stream before filtering steps. Blank step IDs can hide a conversion.
+    streams = {r["Stream ID"] for r in rows if r["Type"] in MARKERS}
+    ends = {}
+    for row in rows:
+        stream = row["Stream ID"]
+        if stream not in streams:
+            continue
+        try:
+            start = Decimal(row["Start Time(us)"])
+            duration = Decimal(row["Duration(us)"])
+        except InvalidOperation as exc:
+            raise ValueError("GDN 窗口时间无效") from exc
+        if not start.is_finite() or not math.isfinite(duration) or duration <= 0:
+            raise ValueError("GDN 窗口时间或核耗时无效")
+        if start < ends.get(stream, 0):
+            raise ValueError("GDN 同流事件乱序或时间重叠")
+        ends[stream] = start + duration
+        yield row
 
 
 def _window(rows, arm, batch):
     conv, recur = rows[0], rows[-1]
-    _check_layout(conv, recur, batch)
+    _check_layout(rows, batch)
     types = tuple(row["Type"] for row in rows[1:-1])
     if types not in (ORIGINAL, (FUSED,)):
         raise ValueError(f"{arm} 未知预处理路径或额外转换 {types}")
     hit = types == (FUSED,)
     if hit and arm == "B0":
         raise ValueError("B0 误入融合路径")
-    duration, width = _timing(rows)
+    start = Decimal(conv["Start Time(us)"]) + Decimal(conv["Duration(us)"])
+    end = Decimal(recur["Start Time(us)"])
     return {
         "stream": conv["Stream ID"],
         "first_task": conv["Task ID"],
         "last_task": recur["Task ID"],
         "path": "fused" if hit else "original",
-        "kernel_us": duration,
-        "window_us": width,
+        "kernel_us": sum(float(row["Duration(us)"]) for row in rows[1:-1]),
+        "window_us": float(end - start),
     }
 
 
 def _windows(rows, arm, batch):
     pending = {}
-    for row in rows:
+    for row in _serial_rows(rows):
         stream, op = row["Stream ID"], row["Type"]
         if op == CONV:
             if stream in pending or not stream or stream == "N/A":
@@ -81,7 +99,7 @@ def _windows(rows, arm, batch):
         elif stream in pending:
             pending[stream].append(row)
             if op == CORE:
-                yield _window(pending.pop(stream), arm, batch)
+                yield row["Step Id"], _window(pending.pop(stream), arm, batch)
         elif op in MARKERS:
             raise ValueError(f"同流窗口外出现 {op}")
     if pending:
@@ -92,7 +110,12 @@ def parse_step(rows: list[dict], arm: str, layers: int, *, batch: int = 32) -> d
     """Count complete single-rank windows and durations in μs. Reject any unknown path."""
     if arm not in ARMS or layers < 1 or len({(r["Device_id"], r["Step Id"]) for r in rows}) != 1:
         raise ValueError("预处理窗口需要单卡单步记录")
-    windows = list(_windows(rows, arm, batch))
+    if not rows[0]["Step Id"]:
+        raise ValueError("GDN 缺少步号")
+    return _step_summary([w for _, w in _windows(rows, arm, batch)], arm, layers)
+
+
+def _step_summary(windows, arm, layers):
     if len({(w["stream"], w["first_task"], w["last_task"]) for w in windows}) != len(windows):
         raise ValueError("同一步出现重复的 GDN 窗口")
     if len(windows) != layers:
@@ -115,18 +138,22 @@ def _table(path):
 
 
 def _rank(path, arm, rank, anchors, layers):
-    groups = collections.defaultdict(list)
-    for row in _table(path):
+    rows = list(_table(path))
+    for row in rows:
         if row["Device_id"] != rank:
             raise ValueError("kernel_details 来自其他 rank")
         step = row["Step Id"]
-        if step in anchors:
-            groups[step].append(row)
-        elif step or row["Type"] in MARKERS:
+        if step not in anchors and (step or row["Type"] in MARKERS):
             raise ValueError("存在未锚定的逻辑步或 GDN 边界")
+    batch = next(iter(anchors.values()))["batch"]
+    groups = collections.defaultdict(list)
+    for step, window in _windows(rows, arm, batch):
+        groups[step].append(window)
+    if list(groups) != list(anchors):
+        raise ValueError("GDN 窗口的步序与锚点不一致")
     steps = []
     for i, (step, anchor) in enumerate(anchors.items(), 1):
-        item = parse_step(groups[step], arm, layers, batch=anchor["batch"])
+        item = _step_summary(groups[step], arm, layers)
         steps.append(
             dict(
                 item,
@@ -159,8 +186,7 @@ def _read(path):
     return json.loads(path.read_bytes())
 
 
-def _aligned_files(path, plan):
-    raw = path / "raw"
+def _checked_anchors(raw, plan):
     anchors = {r: _read(raw / f"anchors-{r}.json") for r in RANKS}
     alignment.validate_capture(plan, anchors)
     graph = plan["engine"]["compilation_config"]["cudagraph_mode"]
@@ -170,6 +196,16 @@ def _aligned_files(path, plan):
         or any(a["spec_tokens"] or a["graph"] != graph for a in anchors["0"].values())
     ):
         raise ValueError("GDN 需要相同的双卡非推测解码窗口")
+    # Prefill emits the first output. The final Decode step consumes the penultimate one.
+    max_kv = plan["input_len"] + plan["output_len"] - 2
+    if any(max(a["kv_lengths"]) > max_kv for a in anchors["0"].values()):
+        raise ValueError("GDN 历史 KV 超过本轮请求可达长度")
+    return anchors
+
+
+def _aligned_files(path, plan):
+    raw = path / "raw"
+    anchors = _checked_anchors(raw, plan)
     steps = {r: _step_table(raw, r, anchors[r]) for r in RANKS}
     aligned = alignment.align(raw, steps)
     aligned["mapping_sha256"] = digest(raw / "step_map.json")

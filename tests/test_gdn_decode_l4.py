@@ -11,6 +11,7 @@ import catalog
 import evidence
 import lab
 import split_batch
+from tests import gdn_decode_fixture as fixture
 from tests.gdn_decode_fixture import configure, profiles, window
 from tools import gdn_decode_l4 as decode
 
@@ -23,6 +24,42 @@ class DecodeWindows(unittest.TestCase):
         self.assertEqual((actual["hits"], actual["kernel_us"]), (1, 2.5))
         missed = decode.parse_step(window(), "B1", 1)
         self.assertEqual((missed["hits"], missed["fallback"]), (0, 1))
+
+    def test_serial_windows_reject_backdated_events_and_overlap(self):
+        rows = window(True)
+        cast = {**rows[1], "Type": "Cast", "Start Time(us)": "3.5", "Duration(us)": "0.5"}
+        with self.assertRaises(ValueError):
+            decode.parse_step([*rows, cast], "B1", 1)
+        for index, duration in ((0, "3.1"), (1, "100000")):
+            changed = window(True)
+            changed[index]["Duration(us)"] = duration
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                decode.parse_step(changed, "B1", 1)
+        rows[1]["Duration(us)"] = "3"
+        other = {**cast, "Stream ID": "32"}
+        self.assertEqual(decode.parse_step([*rows, other], "B1", 1)["hits"], 1)
+
+    def test_recurrent_layout_and_model_are_complete(self):
+        rows = window(True)
+        rows[1]["Model ID"] = "4294967295"  # Unspecified Triton model.
+        rows[-1]["Input Shapes"] = rows[-1]["Input Shapes"].replace("1151", "1024")
+        self.assertEqual(decode.parse_step(rows, "B1", 1)["hits"], 1)
+        for key, old, new in (
+            ("Input Shapes", "1151,16,128,128;33;32;32,16", ""),
+            ("Input Shapes", "1151", "0"),
+            ("Input Shapes", "1151,16", "1151,8"),
+            ("Input Shapes", "33;32", "32;33"),
+            ("Input Shapes", ";32;32,16", ";32;32,8"),
+            ("Input Data Types", "FLOAT;INT32;INT32;FLOAT", ""),
+            ("Input Data Types", "INT32", "FLOAT"),
+        ):
+            changed = window(True)
+            changed[-1][key] = changed[-1][key].replace(old, new)
+            with self.subTest(key=key, old=old), self.assertRaises(ValueError):
+                decode.parse_step(changed, "B1", 1)
+        rows[1]["Model ID"] = "999"
+        with self.assertRaises(ValueError):
+            decode.parse_step(rows, "B1", 1)
 
     def test_reject_unexpected_paths_and_missing_layers(self):
         for field, value, index in [
@@ -195,6 +232,50 @@ class DecodeOriginals(unittest.TestCase):
                 )
             with self.subTest(key=key, stage="export"), self.assertRaises(ValueError):
                 split_batch.attribution(self.run, self.result, self.flag, None)
+
+    def test_unanchored_rows_cannot_hide_an_extra_kernel(self):
+        original = fixture._kernel_rows
+        root = self.run.parent / ".l4" / self.run.name
+
+        def inject(rank, step, batch, layer, fused):
+            rows = original(rank, step, batch, layer, fused)
+            if (rank, step, layer, fused) == ("1", "1", 0, True):
+                cast = {
+                    **rows[1],
+                    "Type": "Cast",
+                    "Step Id": "",
+                    "Task ID": "9",
+                    "Start Time(us)": start,
+                    "Duration(us)": "0.5",
+                }
+                rows.insert(index, cast)
+            return rows
+
+        with patch.object(fixture, "_kernel_rows", inject):
+            for index, start in ((3, "8"), (1, "2"), (3, "2")):
+                root.rename(root.with_name(f"control-{index}-{start}"))
+                profiles(self.run)
+                with self.subTest(index=index, start=start):
+                    if start == "8":
+                        docs, _ = evidence.decode_originals(self.run, self.sha, self.flag)
+                        self.assertEqual(docs[1]["summary"]["B1"], 960)
+                    else:
+                        with self.assertRaises(ValueError):
+                            evidence.decode_originals(self.run, self.sha, self.flag)
+
+    def test_decode_kv_must_fit_remaining_output(self):
+        root = self.run.parent / ".l4" / self.run.name
+        # Last pre-step KV can be 1024 + 128 - 2. The prompt yields the first output.
+        for offset in (94, 95, 3072):
+            root.rename(root.with_name(f"control-{offset}"))
+            profiles(self.run, kv_offset=offset)
+            with self.subTest(offset=offset):
+                if offset == 94:
+                    docs, _ = evidence.decode_originals(self.run, self.sha, self.flag)
+                    self.assertEqual(max(docs[0]["B1"]["steps"][-1]["kv_before"]), 1150)
+                else:
+                    with self.assertRaises(ValueError):
+                        evidence.decode_originals(self.run, self.sha, self.flag)
 
     def test_rehashed_csv_with_extra_transform_stops_reconstruction(self):
         root = self.run.parent / ".l4" / self.run.name
