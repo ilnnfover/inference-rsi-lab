@@ -9,15 +9,7 @@ from pathlib import Path
 import hub
 import node
 from evidence import MIN_CONFIRM_BLOCKS, confirmation_signal, digest, save, validate_files
-
-
-def _read(path):
-    if not path.is_file():
-        return {}
-    data = json.loads(path.read_text())
-    if not isinstance(data, dict):
-        raise TypeError(f"记录格式错误 {path.name}")
-    return data
+from rsi_lab.runs import measurement_started, read_record as _read, review_parent as _review_parent
 
 
 def failure_category(error, stage):
@@ -93,35 +85,32 @@ def _retry_command(run, plan):
         args.extend(["--profile-rounds", str(plan["profile_rounds"])])
     if plan.get("task_id"):
         args.extend(["--task", plan["task_id"]])
+    if plan.get("profile_source"):
+        args.extend(["--reuse-profile", node.sanitize_id(plan["profile_source"]["run"])])
+    elif (run.name != "auto" and (run / "profile.command.json").is_file() and (run / "inputs.json").is_file()
+          and "profile_runtime" in plan):
+        args.extend(["--reuse-profile", node.sanitize_id(run.name)])
     return args
 
 
-def measurement_started(run):
-    markers = ("arms.json", "R0.settings.json", "R0.jsonl", "R0.log", "result.json", "manifest.json")
-    return any((run / name).exists() for name in markers)
+def _retry_status(run, plan, cfg):
+    """Check the current submission, not just the old local run's progress."""
+    sub, _ = hub.load_submission(plan["verification_of"])
+    if (plan.get("submission_patch_sha256", sub["patch_sha256"]) != sub["patch_sha256"]
+            or plan.get("task_id", sub["task_id"]) != sub["task_id"]):
+        raise ValueError("中断实验与当前提交不匹配")
+    task = hub.get_task(sub["task_id"])
+    hub.check_baseline(task)
+    verifier = node.identity(cfg, agent=(plan.get("node") or {}).get("agent_id"))
+    status = hub.verification_status(sub, task, verifier, runs_dir=run.parent, formal_workload=plan)
+    if status["eligible"]:
+        hub.assert_workload_matches(task, plan, context="中断复验", formal=True)
+        if hub.scenario(plan) != hub.scenario(sub["workload"]):
+            raise ValueError("中断复验与提交场景不一致")
+    return status
 
 
-def _review_parent(run, plan):
-    scope = run / "scope.json"
-    env = plan.get("environment")
-    if scope.is_symlink() or (run / "plan.json").is_symlink():
-        raise ValueError("实验归属不能使用符号链接")
-    if scope.is_file():
-        record = _read(scope)
-        if "local_parent" not in record:
-            raise ValueError("实验缺少父工作区记录")
-        parent = record["local_parent"]
-        if plan and plan.get("environment", {}).get("local_parent") != parent:
-            raise ValueError("实验计划与父工作区记录不一致")
-    elif (isinstance(env, dict) and env) or plan.get("mode") == "replay":
-        # Older runs only carry their scope in the completed plan.
-        parent = (env or {}).get("local_parent")
-    else:
-        raise ValueError("无法确认实验所属父工作区，只能保留本地草稿")
-    return node.sanitize_id(parent, "父工作区") if parent is not None else None
-
-
-def _next(run, locks_dir, verifications):
+def _next(run, locks_dir, verifications, cfg):
     plan = _read(run / "plan.json")
     change = _read(run / "change.json")
     diagnosis = _read(run / "diagnosis.json")
@@ -135,6 +124,12 @@ def _next(run, locks_dir, verifications):
             "run": run.name, "stage": stage, "reason": reason, "needs_npu": npu,
             "command": shlex.join(["python", "lab.py", *prefix, *args]) if args else None,
         }
+
+    def current_stage(status):
+        stage = status["stage"]
+        item = step(stage, f"当前提交阶段为 {stage}，不再按旧计划重试，请查看 board")
+        item.update(failures=status["failures"], token_alerts=status["token_alerts"])
+        return item
 
     if plan.get("mode") == "replay":
         return step("done", "离线回放结束")
@@ -160,10 +155,23 @@ def _next(run, locks_dir, verifications):
             if (record["attribution_verdict"] != attribution["verdict"]
                     or record["attribution_sha256"] != digest(run / "attribution.json")):
                 return step("inspect", "本机与共享归因不一致")
+        if plan.get("verification_of") and plan.get("submission_patch_sha256") and record:
+            if parent != (cfg or {}).get("local_parent"):
+                return step("inspect", "请在原父工作区核对复验状态", ["next", run.name])
+            status = _retry_status(run, plan, cfg)
+            if status["stage"] not in ("attest", "attest_self"):
+                return current_stage(status)
         if attribution or record.get("attribution_verdict"):
             decision = attribution.get("verdict") or record["attribution_verdict"]
             draft = ["learn", run.name, "--draft"] if decision in ("not_activated", "correctness_failed") else None
             return step("done", f"归因已完成 {decision}", draft)
+        if not plan.get("verification_of") and not plan.get("combination"):
+            manifest_sha = digest(run / "manifest.json")
+            for sub in hub.list_submissions(task_id=plan.get("task_id")):
+                if (sub.get("source_run") == run.name
+                        and (sub.get("dev_result") or {}).get("manifest_sha256") == manifest_sha):
+                    hub.load_submission(sub["submission_id"])
+                    return step("submitted", "开发计时已交接，查看独立复验进度", ["board"])
         if plan.get("blocks", 0) < MIN_CONFIRM_BLOCKS:
             return step("retest", "一组仅供初筛。提交候选后用 verify-submission 另起至少两组 ABBA 复验")
         if not confirmation_signal(result, plan["blocks"]):
@@ -175,12 +183,35 @@ def _next(run, locks_dir, verifications):
     holder = _device_owner(plan, locks_dir)
     if holder.get("run") == run.name:
         return step("running", "本轮正在占用设备，等待当前进程结束")
+    if plan.get("verification_of"):
+        if parent != (cfg or {}).get("local_parent"):
+            return step("inspect", "请在原父工作区核对复验状态", ["next", run.name])
+        status = _retry_status(run, plan, cfg)
+        if not status["eligible"]:
+            return current_stage(status)
+        previous = plan.get("confirmation_decision") or {}
+        if (previous.get("recommendation") == "defer"
+                or hub.confirmation_budget(status, plan)["recommendation"] == "defer"):
+            return step("defer", "历史信号不足，先检查预筛或安排抽检，不能自动重试", ["board"])
+    if plan.get("combination"):
+        if parent != (cfg or {}).get("local_parent"):
+            return step("inspect", "请在原父工作区复核组合", ["next", run.name])
+        for part in plan["combination"]:
+            sub, task, _, _ = hub.promotion_evidence(part["id"], hub.HUB, runs_dir=run.parent,
+                                                      allow_self=len(plan["combination"]) == 1)
+            if (task.get("promoted_submission") != part["id"] or sub["patch_sha256"] != part["patch_sha256"]
+                    or sub["flag"] != part["flag"]):
+                return step("inspect", "组合中的晋升版本或开关已变化，请核对后重新规划")
     if measurement_started(run):
-        return step("interrupted", "计时已开始但缺少完整结案记录，保留现场并使用新编号",
-                    _retry_command(run, plan), True)
+        retry = _retry_command(run, plan)
+        if "--reuse-profile" in retry:
+            return step("interrupted", "保留中断现场，先在干净基线上复用原始采集，计时须重新完整执行", retry)
+        return step("interrupted", "计时已开始但缺少完整结案记录，保留现场并使用新编号", retry, True)
     if plan.get("verification_of") or plan.get("combination"):
         return step("retry", "隔离工作区实验未进入计时，用新编号重试", _retry_command(run, plan), True)
     if not (run / "inputs.json").is_file() and plan:
+        if plan.get("profile_source"):
+            return step("retry", "采集复用交接中断，以原来源重新检查，不启动引擎", _retry_command(run, plan))
         return step("retry", "尚未完成采集交接，检查运行环境并保留原始数据", _retry_command(run, plan), True)
     if not plan and not (run / "ask-msagent.md").is_file():
         return step("inspect", "实验计划未生成，检查失败记录", ["learn", run.name, "--draft"])
@@ -196,13 +227,43 @@ def _next(run, locks_dir, verifications):
         str(change.get(key) or "").strip() for key in ("change", "test")
     ):
         return step("implement", "完成候选实现与数值测试，记录 change、test 和 numerical_passed")
-    command = ["verify", run.name, *workspace]
+    # A positive Quick hands off to an independent verifier. Inspect only the
+    # latest registered attempt, including failures, before suggesting NPU work.
+    from tools import pipeline
+
+    attempt = pipeline.latest_attempt(run.parent / ".pipeline", run.name, required=False)
+    if attempt:
+        if holder.get("stage") == "pipeline-quick" and holder.get("run") == attempt[0].name:
+            return step("running", "本轮 Quick 正在运行，等待预筛完成")
+        result = pipeline.report(run.name)
+        if result.get("handoff"):
+            return step("submitted", "该预筛已经交接，查看独立复验进度", ["board"])
+        row = next(c for c in result["candidates"] if c["run"] == run.name)
+        if row["recommendation"] != "verify":
+            return step("inspect" if row["recommendation"] == "blocked" else "defer",
+                        f"Quick 建议 {row['recommendation']}，先看预筛证据，暂不追加计时",
+                        ["pipeline", "report", run.name])
+        if not plan.get("task_id"):
+            return step("submit", "Quick 已通过，核对任务和交接条件后用 submit --from-quick 提交",
+                        ["pipeline", "report", run.name])
+    if plan.get("task_id"):
+        task = hub.get_task(plan["task_id"])
+        if task["status"] in ("closed", "promoted"):
+            return step("done", "任务已经结束，无需追加计时或交接", ["board"])
+        try:
+            hub.check_task_owner(task, node.identity())
+        except ValueError as exc:
+            return step("inspect", f"先核对任务状态与验收结论，暂停计时和交接。{exc}", ["board"])
+    if attempt:
+        return step("submit", "Quick 已通过，核对任务的验收场景后直接交接，跳过开发 ABBA",
+                    ["submit", run.name, "--task", plan["task_id"], "--from-quick"])
+    command = ["pipeline", "screen", run.name]
     if holder:
         return step("waiting", "设备占用记录显示其他实验仍在运行，释放后重试", command, True)
-    return step("verify", "完成前置检查，可使用原编号开始计时", command, True)
+    return step("screen", "先做 Quick。若任务要求整请求收益，预筛前指定 --min-e2e-gain", command, True)
 
 
-def next_runs(root, name, locks_dir, records):
+def next_runs(root, name, locks_dir, records, *, cfg=None):
     paths = [root / node.sanitize_id(name, "run")] if name else sorted(root.glob("*"))
     verifications = {(v.get("submission_id"), v["run_id"]): v for v in records if v.get("run_id")}
     rows = []
@@ -212,7 +273,7 @@ def next_runs(root, name, locks_dir, records):
         if not any((run / f).is_file() for f in ("plan.json", "ask-msagent.md", "failures.jsonl")):
             continue
         try:
-            item = _next(run, locks_dir, verifications)
+            item = _next(run, locks_dir, verifications, cfg)
             if item["stage"] in ("retry", "interrupted", "inspect"):
                 category = _last_error(run).get("category")
                 if category:
@@ -291,14 +352,52 @@ def _decisions(run, draft, has_result):
             if source not in snapshots[name]:
                 raise ValueError("历史来源不在原始提示中")
         seen.add(source)
-        if not entry["reason"] or (entry["action"] == "retried" and not entry["changed"]):
-            raise ValueError("请说明决策原因和重试条件变化")
-        if entry["outcome"] not in ("", "supported", "neutral", "misleading", "inconclusive"):
-            raise ValueError("经验复盘结果无效")
-        if entry["outcome"] and not has_result:
-            entry["outcome"] = "inconclusive"
+        _review_fields(entry, has_result)
         decisions.append(dict(entry, prompts=prompts))
     return decisions
+
+
+def _review_fields(entry, has_result):
+    if not entry["reason"] or (entry["action"] == "retried" and not entry["changed"]):
+        raise ValueError("请说明决策原因和重试条件变化")
+    if entry["outcome"] not in ("", "supported", "neutral", "misleading", "inconclusive"):
+        raise ValueError("经验复盘结果无效")
+    if entry["outcome"] and not has_result:
+        entry["outcome"] = "inconclusive"
+
+
+def _agent_decisions(run, plan, draft):
+    """Allow manual redaction and outcome review, retaining the actual source, stage and action."""
+    if not draft.get("agent_decisions"):
+        return [], []
+    import coding
+    report = coding.report(run, plan)
+    records = {r["stage"]: r for r in report["stages"]}
+    choices = {(r["stage"], row["source"]): row["action"]
+               for r in records.values() for row in r["decisions"]}
+    decisions, refs = [], set()
+    for row in draft["agent_decisions"]:
+        entry = _fields(row, "stage", "record_sha256", "source", "action", "reason", "changed", "outcome")
+        if not entry["action"]:
+            continue
+        stage = entry["stage"]
+        if (choices.pop((stage, entry["source"]), None) != entry["action"]
+                or records[stage]["record_sha256"] != entry["record_sha256"]):
+            raise ValueError("请保留 Agent 原始阶段、来源、取舍和调用摘要")
+        record = records[stage]
+        refs.add(f"runs/.coding/{run.name}/{stage}/record.json#{entry['record_sha256']}")
+        proofs = []
+        measured = False
+        for key in record["subsequent"]:
+            obs = report["observations"][key]
+            if obs["stage"] == "measurement":
+                measured = True
+            if obs["stage"] == "verification" and obs["independent"] and obs["primary_gain"] is not None:
+                proofs.append(f"{key}#{obs['evidence_sha256']}")
+        refs.update(proofs)
+        _review_fields(entry, measured or proofs)
+        decisions.append(dict(entry, identity=record["identity"], verification_refs=proofs))
+    return decisions, sorted(refs)
 
 
 def _context(plan):
@@ -410,9 +509,10 @@ def save_review(run, author, parent=None):
         raise ValueError("复盘须在原实验的本机父工作区执行")
     proof = _proof(run, plan)
     decisions = _decisions(run, draft, bool(proof))
+    agent_decisions, agent_refs = _agent_decisions(run, plan, draft)
     context = _context(plan)
     improvement = _improvement(run, draft, context, parent)
-    if not decisions and not improvement:
+    if not decisions and not agent_decisions and not improvement:
         raise ValueError("没有需要保存的决策或改进")
     # A change template exists as soon as profiling finishes, even before any test.
     # Other machines can see the references but cannot inspect the local files.
@@ -438,6 +538,14 @@ def save_review(run, author, parent=None):
     if improvement:
         refs.extend(row["evidence"] for row in improvement["followups"] if row["evidence"])
     payload = {"history_refs": decisions, "improvement": improvement, "context": context}
+    indexing = {}
+    if agent_decisions:
+        import experience
+        meta = experience._metadata(run, plan)
+        tags = sorted(set([meta["flag"], meta["method"], *meta["hot_ops"]]) - {""})
+        indexing = dict(task_id=meta["task_id"], target=meta["target"], tags=tags)
+        payload["agent_decisions"] = agent_decisions
+        refs.extend(agent_refs)
     if failure in file_refs:
         payload["failure_evidence"] = file_refs[failure]
     key = hub.canonical_sha256([author["node_id"], run.name])[:16]
@@ -452,6 +560,10 @@ def save_review(run, author, parent=None):
         for row in old["rsi"]["history_refs"]:
             if current.get(row["source"]) != row["prompts"]:
                 raise ValueError("请保留已有决策记录及原始提示")
+        retained = {(r["stage"], r["source"], r["record_sha256"]) for r in agent_decisions}
+        for row in old["rsi"].get("agent_decisions", []):
+            if (row["stage"], row["source"], row["record_sha256"]) not in retained:
+                raise ValueError("请保留已有 Agent 决策记录")
         previous = old["rsi"].get("improvement")
         if previous and (not improvement or previous["problem"] != improvement["problem"]):
             raise ValueError("已有改进请保留，放弃时标记 withdrawn")
@@ -459,18 +571,29 @@ def save_review(run, author, parent=None):
             past = {row["run"] for row in previous["followups"]}
             if past.difference(row["run"] for row in improvement["followups"]):
                 raise ValueError("请保留已有的复查记录")
-        hub._write_atomic(path, dict(old, body=body, rsi=payload, evidence_refs=refs, updated_at=node.utc_now()))
+        hub._write_atomic(path, dict(old, body=body, rsi=payload, evidence_refs=refs, updated_at=node.utc_now(),
+                                     **indexing))
     else:
         hub.add_note(note_id, kind="decision", title=f"研发复盘 {run.name}", body=body,
                      phase=plan.get("phase", "both"), run_id=run.name, author=author,
-                     evidence_refs=refs, rsi=payload)
+                     evidence_refs=refs, rsi=payload, **indexing)
     return path
 
 
 def draft_lesson(run):
     """Keep one editable note outside the run's immutable manifest."""
     dest = run.parent / ".drafts" / f"{run.name}.json"
+    import coding
+    agent_decisions = coding.choices(run)
     if dest.exists():
+        if agent_decisions:
+            draft = _read(dest)
+            rows = draft.setdefault("agent_decisions", [])
+            seen = {(row["stage"], row["source"]) for row in rows}
+            additions = [row for row in agent_decisions if (row["stage"], row["source"]) not in seen]
+            if additions:
+                rows.extend(additions)
+                hub._write_atomic(dest, draft)
         return dest
     plan = _read(run / "plan.json")
     diagnosis = _read(run / "diagnosis.json")
@@ -500,7 +623,7 @@ def draft_lesson(run):
             kind = "execution_error"
         facts.append({"kind": kind, "stage": error.get("stage"), "source": "failures.jsonl"})
     sources = history_refs(run)
-    if not facts and not sources:
+    if not facts and not sources and not agent_decisions:
         raise ValueError("没有可复盘的结果或失败记录")
     snapshots = {name for prompts in sources.values() for name in prompts}
     draft = {
@@ -517,6 +640,8 @@ def draft_lesson(run):
             "stage": "", "change_ref": "", "test": "", "followups": [],
         },
     }
+    if agent_decisions:
+        draft["agent_decisions"] = agent_decisions
     dest.parent.mkdir(exist_ok=True)
     try:
         save(dest, draft)

@@ -1,5 +1,8 @@
 """Audit the first-chunk Qwen3.5 GDN TP2 kernel chains for the documented CANN 9.1 fixture."""
 
+if not __debug__:
+    raise RuntimeError("Run without Python optimization so all consistency checks execute.")
+
 import argparse
 import ast
 import hashlib
@@ -16,9 +19,6 @@ import node
 import worker
 from evidence import digest, table
 from tools import l4_capture
-
-if not __debug__:
-    raise RuntimeError("Run without Python optimization so all consistency checks execute.")
 
 
 F = "qwen35_gdn_prefill_fused"
@@ -61,15 +61,21 @@ def tokens(row, n):
     return out
 
 
-def original(run):
+def _formal_inputs(run):
     p, rec, result = l4_capture.bound_measurement(run)
     arms = read(run / "arms.json")
     assert rec["acceptance_passed"] is result["acceptance_passed"] is None
     assert rec["requests"] == result["requests"] == 896 and not result["mismatches"] and p["blocks"] == 2
     change = rec if "combination" in p else read(run / "change.json")
-    assert change["numerical_passed"] is True and rec["flag"] == change["flag"] == F
-    assert p["phase"] == "prefill" and p["order"] == evidence.schedule(2)
+    if change["numerical_passed"] is not True or rec["flag"] != F or change["flag"] != F:
+        raise ValueError("缺少本轮 GDN 首块开关或数值检查")
+    assert p["phase"] == "prefill" and p["order"] == evidence.schedule(2, p.get("protocol", "legacy"))
     assert (p["batch"], p["input_len"], p["output_len"], p["rounds"], p["blocks"]) == (32, 1024, 1, 7, 2)
+    return p, arms, rec, result, change["numerical_passed"]
+
+
+def original(run):
+    p, arms, rec, result, numerical_passed = _formal_inputs(run)
     eng, env = p["engine"], p["environment"]
     assert eng["dtype"] == "bfloat16" and eng["tensor_parallel_size"] == 2
     assert not eng["enable_prefix_caching"] and eng["max_num_batched_tokens"] == 8192
@@ -101,7 +107,7 @@ def original(run):
         if label == "R0":
             ref = outputs
         assert outputs == ref, label
-    return p, arms, rec, result, layers, prompts[0], ref[0], change["numerical_passed"]
+    return p, arms, rec, result, layers, prompts[0], ref[0], numerical_passed
 
 
 def capture(root, arm, p, settings, rec, prompt, reference):
@@ -504,13 +510,19 @@ def rank_arm(root, arm, rank, anchors, step_path, layers, *, combination):
     return block
 
 
+def _capture_source(root, plan):
+    if "combination" in plan:
+        # Both capture plans and receipts must point at the same rebuilt tree.
+        source = read(root / "B0/plan.json")["environment"]["source"]
+        return l4_capture.relocated(plan, source), "RMS inputs and output are recorded in the kernel CSV."
+    return plan, "RMS shape is bounded by neighboring output copy and projection."
+
+
 def build(run):
     root = run.parent / ".l4" / run.name
     assert read(root / "captured.json") == {k: digest(root / k / "inputs.json") for k in ARMS}
     p, arms, rec, result, layers, prompt, ref, numerical_passed = original(run)
-    if "combination" in p:
-        # Both plans and command receipts must refer to the same rebuilt tree.
-        p = l4_capture.relocated(p, read(root / "B0/plan.json")["environment"]["source"])
+    p, shape_basis = _capture_source(root, p)
     for arm in ARMS:
         l4_capture.check_graph(run, root / arm)
     captures = {arm: capture(root, arm, p, arms[arm], rec, prompt, ref) for arm in ARMS}
@@ -535,7 +547,7 @@ def build(run):
     for rank in RANKS:
         final = {
             "run_id": run.name,
-            "submission_id": rec["submission_id"] if "combination" in p else p["verification_of"],
+            "submission_id": rec["submission_id"],
             "rank": int(rank),
             "physical_device": p["environment"]["runtime"]["logical_to_physical"][p["devices"].split(",")[int(rank)]],
             "flag": F,
@@ -548,11 +560,7 @@ def build(run):
             "layer_numbering": "Zero-based positions in the observed ChunkGatedDeltaRule / FusedInferAttentionScore sequence, checked against config. CSV has no layer ID.",
             "event_coordinates": "CSV lines start at 1 including header. Trace index is zero-based in trace_view.json. Start and duration in us. Paths relative to the paired profiles directory.",
             "count_unit": "One complete first-chunk GDN path per anchored step and linear layer. B0 original is the control. Only B1 original would be fallback.",
-            "shape_basis": (
-                "Primary shape is packed BF16 after convolution. RMS inputs and output are recorded in the kernel CSV."
-                if "combination" in p else
-                "Primary shape is packed BF16 after convolution. RMS shape is bounded by neighboring output copy and projection."
-            ),
+            "shape_basis": "Primary shape is packed BF16 after convolution. " + shape_basis,
             "duration_basis": "Sum kernel_details.csv Duration(us) of the three exclusive Triton kernels. Common core, copies and both kinds of ZerosLike excluded.",
             "duration_ops": list(EXCLUSIVE),
             "numerical": dict(

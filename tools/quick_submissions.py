@@ -76,6 +76,7 @@ class ArmSet:
             or lab.git(self.engine, "diff", "--binary", "HEAD") != self.patch
         ):
             raise ValueError("环境或补丁发生变化，停止预筛")
+        lab.profile_reuse.check_runtime(self.plan, lab.NODE_CFG)
 
 
 def can_reuse_model_info(engine, baseline, candidate):
@@ -103,10 +104,15 @@ def prepare(folder, common, engine, subs, path, shared):
         dest.mkdir(parents=True)
         lab.save(dest / "review.json", review)
         workloads.append(dict(wl, submission_id=sub["submission_id"]))
+    return candidate_arm(folder, common, engine, workloads, flag, path, subs[0]["patch_sha256"], shared)
+
+
+def candidate_arm(folder, common, engine, workloads, flag, path, patch_sha256, shared):
+    """Freeze a reviewed patch and its ordered workload list in an isolated tree."""
     plan = dict(
         common, screen_workloads=workloads, rounds=sum(w["rounds"] for w in workloads),
         order=["00-0-B1"] if shared else ["R0", "00-0-B1"], flag=flag,
-        patch_sha256=subs[0]["patch_sha256"],
+        patch_sha256=patch_sha256,
     )
     plan["environment"] = lab.snapshot(plan, engine=engine)
     patch = lab._apply_patch(engine, path, plan["patch_sha256"])
@@ -145,7 +151,8 @@ def results(folder, plan, references=None):
         pair = compare_files(base / "R0.jsonl", base / "00-0-B1.jsonl", wl)
         key = wl["primary"]
         row = {
-            **({"case": wl["case"]} if plan.get("pipeline") else {"submission_id": wl["submission_id"]}),
+            **({"case": wl["case"]} if plan.get("pipeline") or plan.get("region_screen")
+               else {"submission_id": wl["submission_id"]}),
             "phase": wl["phase"], "primary": key,
             "requests": pair["requests"], "planned": pair["planned"], "mismatches": pair["mismatches"],
             "gain_vs_R0": None,
@@ -316,6 +323,7 @@ def screen(ids, devices, *, shared=False, text_only=False, check_text=False, reu
         "baseline": lab.catalog.switches(), "sweep": folder.name,
         "screen_script_sha256": lab.digest(Path(__file__)),
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
+        "profile_runtime": lab.profile_reuse.runtime_settings(cfg),
     }
     if compact_graphs:
         workloads = [s["workload"] for subs, _ in batches for s in subs]

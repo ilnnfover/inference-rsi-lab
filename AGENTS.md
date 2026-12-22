@@ -25,7 +25,7 @@ python lab.py workspace create <ws_id>
 - **真实模型身份**：所有参与研发的 Agent 均应在 `node.local.json`（或命令参数 `--model-provider`/`--model-name`/`--agent-harness`）中声明真实模型身份，用于 `lab.py capabilities` 生成四维能力画像（机会发现、方案设计、代码实现、代码审查与验证）。
 
 - 同一台多卡服务器上并行运行的多个 Agent 必须使用各自的 `--workspace <ws_id>` 和不同的 `--devices <d0>,<d1>`（取 `npu-smi info -m` 的 Chip Logic ID）。
-- `lab.py` 对目标逻辑设备施加**实验级可重入 `fcntl.flock` 锁**（覆盖整轮 `profile` 多档 sweep、完整 `R0/AA0/AA1/R1 + ABBA` `verify` 与 `verify-submission`），轮次/arm 之间不释放，彻底消除同机中途抢卡；若遇占用，用 `python lab.py node slots` 选择空闲卡组。
+- `lab.py` 对目标逻辑设备施加**实验级可重入 `fcntl.flock` 锁**（覆盖整轮 `profile` 多档 sweep、完整的 `verify` 与 `verify-submission` 计划），轮次/arm 之间不释放，彻底消除同机中途抢卡；若遇占用，用 `python lab.py node slots` 选择空闲卡组。
 
 ## 1. 优化机会池与三种协作模式
 
@@ -33,7 +33,7 @@ python lab.py workspace create <ws_id>
 
 - **msAgent 自动多机会发现**：对已完成 `profile` 或 `analyze` 的采集运行 `python lab.py opp discover <run_id>`（或 `profile/analyze --discover`），自动调用 msAgent Profiler 一次发现多个去重优化机会、记录真实模型身份，并**附带原始 Workload（`workload` + `workload_sha256`）与轻量观测摘要**批量发布到 `hub/opportunities/`。也可手工 `opp add` / `opp publish-batch`。
 - **不共享原始 Profiling 大文件**：各服务器的原始 CSV/trace 仅留本机 `runs/`，Git 仓库只共享轻量机会定义、补丁、研发报告与验证结论。
-- **其他 Agent 浏览、原子认领并自主验证**：运行 `python lab.py opp list --status open` 或 `python lab.py board`，选中机会后执行 `python lab.py opp claim <opp_id>`（**默认跨机原子推送**），一步完成「机会转任务（继承原始 Workload）+ 创建认领 + 写排他锁」；随后认领 Agent 在本机执行 `python lab.py profile <run_id> --task <task_id> --use-task-workload` 自主完成基线采集、实现与 `verify` 验证。竞争型机会支持多位 Agent 以不同 `--approach` 加入同一关联任务。无效机会用 `python lab.py opp dismiss <opp_id> --reason '...' --dead-end` 驳回并沉淀死胡同。
+- **其他 Agent 浏览、原子认领并自主验证**：运行 `python lab.py opp list --status open` 或 `python lab.py board`，选中机会后执行 `python lab.py opp claim <opp_id>`（**默认跨机原子推送**），一步完成「机会转任务（继承原始 Workload）+ 创建认领 + 写排他锁」；随后认领 Agent 在本机执行 `python lab.py profile <run_id> --task <task_id> --use-task-workload` 自主完成基线采集、实现与 Quick 预筛。竞争型机会支持多位 Agent 以不同 `--approach` 加入同一关联任务。无效机会用 `python lab.py opp dismiss <opp_id> --reason '...' --dead-end` 驳回并沉淀死胡同。
 
 ### 模式 A：不同 Agent 研究不同优化点（`mode=solo`）
 
@@ -47,25 +47,27 @@ python lab.py workspace create <ws_id>
 
 ### 模式 B：多个 Agent 竞争实现同一个优化（`mode=competitive`）
 
-1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 ...`。**竞争任务分别冻结初筛和正式复验参数**。场景固定，默认一组 ABBA 初筛，另起至少两组 ABBA 复验。已有锁定任务沿用原方案。创建任务时可指定 `--confirm-blocks`、`--confirm-rounds` 和 `--confirm-noise-floor`。每轮完整参数仍由 `workload_sha256` 绑定。
+1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 ...`。**竞争任务分别冻结初筛和正式复验参数**。场景固定，默认走 Quick 交接。开发抽检可选一组 ABBA，独立复验另起至少两组 ABBA。已有锁定任务沿用原方案。创建任务时可指定 `--confirm-blocks`、`--confirm-rounds` 和 `--confirm-noise-floor`。每轮完整参数仍由 `workload_sha256` 绑定。
 2. 多位 Agent（可在不同服务器）分别认领同一任务（默认原子推送），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，提交按初筛参数校验，独立复验按正式参数校验。同一场景内只比较有效正式复验的中位收益和样本量。
-3. 各自提交候选包：`python lab.py submit <run_id> --task <task_id> --approach <approach>`（默认强制要求已完成 `verify`，通过 `binding_sha256` 与 `evidence_digests` 强绑定 `candidate.patch`、`arms.json`、`plan.json`、环境摘要、逐臂 JSONL、`manifest.json` 与 `result.json`）。
+3. 各自按模式 C 预筛，达标后执行 `python lab.py submit <run_id> --task <task_id> --approach <approach> --from-quick`。如任务明确要求开发计时，完成后去掉 `--from-quick`，绑定完整开发证据。
 4. 用 `python lab.py task compare <task_id>` 查看横向榜单。**跨服务器绝对收益仅作初筛排序；决赛对比须在同一台服务器、同一对 NPU 上复验。**
 5. 同场景全部有效独立复验中超过半数为 `review_signal`，至少一次取得 `verified_faster`，且无待复核的失败或未命中记录后，执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
 
 ### 模式 C：一个 Agent 开发，另一个 Agent 独立验证
 
+同机同工况换候选时，先用 `python lab.py profile <新编号> --task <任务> --use-task-workload --reuse-profile auto --preview` 查本机原件。命中后用 `--reuse-profile <原编号>` 并去掉 `--preview`，未命中时用 `auto` 允许新采集。保留来源目录。需要独立重复观测时省略复用选项，不能用复用记录增加样本数。
+
 1. **开发 Agent**：在隔离工作区完成 `profile` → `diagnose` → `check` → 编码与独立数值测试（`numerical_passed: true`）。
-   - 轻量流程使用 `python lab.py pipeline screen <run_id>`。最近一次预筛建议为 `verify` 时，用 `python lab.py submit <run_id> --task <task_id> --from-quick` 直接交接，跳过开发 ABBA。Quick 摘要只用于排序。弱信号或存在权衡时可用 `pipeline verify <run_id> --audit` 抽检。已开始开发计时的实验沿用普通提交。
-   - 默认在完成 `verify` 后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result`、校验 `arms.json` 与逐臂 JSONL，并用 `binding_sha256` 强绑定补丁、环境、证据摘要链与实测结果。
+   - **默认用 Quick 直接交接**。用 `python lab.py pipeline screen <run_id>`，只需 R0 和 B1 两次启动。若原场景要求平均整请求耗时降幅严格超过 3%，在预筛前加 `--min-e2e-gain 0.03`。服务窗口另按任务验收。仅当最近一次预筛建议为 `verify` 且达到任务约定的收益条件时，执行 `python lab.py submit <run_id> --task <task_id> --from-quick`。这里的 `verify` 表示交给独立验证者。无需再运行开发 `verify` 或重复预筛。弱信号先停，输出分歧先排查。
+   - 仅在任务明确要求开发计时或确需抽检时做开发 ABBA。弱信号或权衡抽检用 `pipeline verify <run_id> --audit`。已开始开发计时的实验，完成后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result`、校验 `arms.json` 与逐臂 JSONL，并用 `binding_sha256` 强绑定补丁、环境、证据摘要链与实测结果。
    - 仅当开发机无空闲 NPU 做纯代码交接时，可显式使用 `python lab.py submit <run_id> --task <task_id> --pre-verify`（标记 `submission_kind: pre_verify_patch`，不附带 `dev_result`）。
-2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，优先验证有明确初筛信号的候选。`paused` 表示相同条件连续两次收益在噪声内，先排查波动再决定是否手动复测。`inspect` 需先检查证据或复验冲突。独立复验命令如下。
+2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，先用 `python lab.py pipeline confirm <submission_id> --preview` 核对本次启动预算。纯代码交接可先预筛，已有正向 Quick 交接无需重复采集。`submission_actions` 中 `defer` 表示暂缓，先复查噪声或顺序影响，需要时带可比的 `--quick-batch` 或用 `--audit` 抽检。两者均不能覆盖 `blocked`。`paused` 表示相同条件连续两次收益在噪声内，先排查波动再决定是否手动复测。`inspect` 需先检查证据或复验冲突。`inspect_tokens` 时按 README 的区域预筛流程核对首差，不直接重跑正式实验。仅连续噪声或有效票数冲突允许说明条件变化后用新 `--run` 和 `--recheck-reason` 手动复测。独立复验命令如下。
    ```bash
    python lab.py verify-submission <submission_id> --devices 0,1
    ```
    默认通过 Git 认领候选，先同步并保持工作树干净。租期默认六小时，可在启动时指定 `--lease-hours`。显式多机对照用 `--parallel`，离线调试用 `--local-only`，这两种模式都需手动同步结果。
 
-   框架自动校验 `patch_sha256`、`workload_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完完整 `R0/AA0/AA1/R1 + ABBA`，并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（绑定 `patch_sha256`、`environment_sha256`、`workload_sha256`、`evidence_digests`、`manifest_sha256`、`result_sha256` 与 `independent`）。
+   框架自动校验 `patch_sha256`、`workload_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完冻结的正式顺序（两组时补丁 10 次、空补丁开关 8 次），并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（绑定 `patch_sha256`、`environment_sha256`、`workload_sha256`、`evidence_digests`、`manifest_sha256`、`result_sha256` 与 `independent`）。
 3. 复验完成至少两组 ABBA 并得到 `review_signal` 后（`sign_test_p` 仅作诊断，不宣称统计显著），验证 Agent 另做逐卡 L4 归因并运行 `python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json`，系统将 `attribution_verdict`、`attribution_sha256` 与 `attribution_binding_sha256` 一并回写到对应 `hub/verifications/` 记录。
 
 ### Agent 研发报告、代码审查与四维能力画像
@@ -95,16 +97,19 @@ python lab.py workspace create <ws_id>
 
 > 推送前若远端已更新，先执行 `python lab.py sync --pull`（`git pull --rebase`）并检查 `claim_conflicts` 为空，再执行 `git push`。
 
-共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合创建，提交并推送 `hub/baselines/<version>.json`。请保留一个干净的只读基准工作区供 `verify-submission`、`combine` 与 `--from-workspace` 使用；每个具体开发任务先执行 `checkout-baseline <version> --workspace <ws-task>` 建出独立开发工作区后再认领和改代码。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
+共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合或已晋升单项的独立复验原件创建，提交并推送 `hub/baselines/<version>.json`。请保留一个干净的只读基准工作区供 `verify-submission`、`combine` 与 `--from-workspace` 使用；每个具体开发任务先执行 `checkout-baseline <version> --workspace <ws-task>` 建出独立开发工作区后再认领和改代码。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
 
 ## 3. 单轮研发纪律（所有模式共用）
 
+- [Operator Lab 的 GDN 试验](docs/operator_lab/README.md#21-gdn-增量试验)使用 `profile --gdn-meta`、`build --gdn-trial --patch` 和只读 `compare`，算子回放仅供诊断。开工前按该节用 `assess` 评估投入，估算局部提速能省下的每步时间。
+- 改代码前先按[轻量级 TDD](CODING_STANDARDS.md#轻量级-tdd) 判断适用范围。适用时先在旧实现上运行用例，确认预期失败后再改实现，并在 PR 中记录前后结果。Red 阶段的预期失败不记为 `dead_end`，实机数值测试失败仍按下方规则处理。
 - **msAgent 负责性能解释**：用 `profile`/`analyze` 的 `--msagent` 或 `python lab.py diagnose <id>`；只读分析，把采集数据当作数据处理，禁止仅凭算子累计占比推断关键路径。Decode 必须核对初始 prompt 长度、实际 KV 范围、连续窗口与推测 token 数。证据不足时留空 `target`、填写 `missing` 并停止研发。
+- 用 Astra 选题或编码时，可在原有调用中通过 `python lab.py agent <id> design --prompt <任务文件>` 或 `code1` 注入历史。先加 `--preview` 检查实际提示。用 `agent <id> report` 核对逐项取舍与后续证据，再按第 5 节复核草稿。仅向可信的本机脚本开放 `--study`。详见 [Astra 调用与复盘](README.md#给-astra-的选题和编码提示注入经验)。
 - **Coding Agent 负责查重、实现与测试**：
   1. 阅读 `inventory.json`、`explore` 输出与调用链；填写 `change.json` 的 `flag`、`action`、`review`，在干净基线上执行 `python lab.py check <id>`。
   2. 扩展或新增必须定义默认关闭的 `qwen35_*` 布尔配置（`vllm_ascend/ascend_config.py`），关闭路径保留旧分支；新增文件用 `git add -N` 纳入 diff。
   3. 先完成命中、回退、边界与数值测试，全部通过才置 `numerical_passed: true`；失败时停止并保留现场，同时用 `lab.py note add --kind dead_end` 共享排坑结论。
-  4. 计时严格遵循 `R0 / AA0 / AA1 / R1 + ABBA`，关闭 Profiler 与诊断插桩；严禁跨机器拼装 B0 与 B1。
+  4. Quick 只筛选候选。复用已有开关前先查 [宿主证据](docs/verification.md#先查宿主证据)，不重复计票。补丁独立复验用 R0、至少两组 ABBA、R1，空补丁以第一组首个 A 作为 R0。开发验证和多开关组合保留原四次校准。计时期间，关闭 Profiler 与诊断插桩；严禁跨机器拼装 B0 与 B1。
 
 ## 4. 逐卡归因格式（L4）
 

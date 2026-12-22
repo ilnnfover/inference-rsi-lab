@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "note_id": "deadend-decode-gmm-swap-replay",
+  "kind": "dead_end",
+  "phase": "decode",
+  "target": "ops/fused_moe/routed_experts.py",
+  "task_id": "",
+  "run_id": "",
+  "title": "交换 Cube 操作数",
+  "body": "GroupedMatmul 仅开发预筛，Qwen3.5-35B-A3B BF16 TP2 EP关，32路 7680→512。用 WᵀXᵀ 交换操作数，保持原权重布局。两机单卡回放真实行数与合成张量，12步×40层×20对。耗时分别增加 41.37% 和 42.13%，局部逐位相同，未测端到端。重试需实测降低含转置和写回的两次投影总耗时。",
+  "tags": [
+    "GMM",
+    "qwen35_decode_swap_gmm"
+  ],
+  "evidence_refs": [
+    "base=432430529560260f942b880c609c590fe2ba7752",
+    "host=f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+    "patch_sha256=6d8e88773ddf17f3cf4268aaa48cf4044425587bda872cb798783268709e07f3",
+    "routes_sha256=a1533c6e0dbb085c7a144300bad20d6c7bdbaaa43ff99e76c9cc8ef32a106d24",
+    "paired_us_1_sha256=a978bc009169bfab7e46a4a06310ea9d19283a05858f84b2a116c5de238b0e53",
+    "paired_us_2_sha256=b5d8dd0a616731fd9fadbe7ebdf9b696e5ae876f62f51b687bbcf0e2a3c77b39"
+  ],
+  "author": {
+    "node_id": "r4-local-86",
+    "agent_id": "astra-ab-A",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6.3-astra",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6.3-astra@codex"
+  },
+  "created_at": "2026-12-18T04:16:45.694418+00:00"
+}

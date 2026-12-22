@@ -237,6 +237,20 @@ class AccountingTests(unittest.TestCase):
             self.assertIsNone(policy["break_even_card_minutes_per_avoided"])
             self.assertEqual(policy["estimated_net_card_minutes_saved"], -10)
 
+    def test_vetoed_results_are_neither_hits_nor_savings(self):
+        rows = [{"submission_id": s, "next": "needs_full_verify", "gain": -.03, "noise_floor": .01}
+                for s in ("old", "tie", "new")]
+        batch = {"batch_id": "one", "card_minutes": 5, "starts": 5, "timings": {}, "rows": rows}
+        with (patch.object(value, "load_batch", return_value=batch),
+              patch.object(value, "outcome", side_effect=["invalidated", "disputed", "no_formal"])):
+            result = value.analyze([Path("one")])
+        self.assertEqual(result["excluded_from_savings"], ["old", "tie"])
+        self.assertEqual((result["confirmed_count"], result["without_formal_count"]), (0, 1))
+        for policy in result["scenarios"].values():
+            self.assertIsNone(policy["miss_rate_before_audit"])
+            self.assertEqual(policy["deferred_before_audit"], ["new"])
+            self.assertEqual(policy["break_even_card_minutes_per_avoided"], 5)
+
     def test_independent_matching_formal_only(self):
         sub = {"workload": {}, "task_id": "task"}
         record = {"schema_version": 3, "independent": True, "verdict": "review_signal", "workload_sha256": "exact"}
@@ -249,6 +263,11 @@ class AccountingTests(unittest.TestCase):
             patch.object(lab.hub, "evaluate_submission", return_value={"confirmed": [record]}) as gate,
         ):
             self.assertEqual(value.outcome("s"), "verified_faster")
+            gate.return_value.update(failures=["counterexample:tokens"], stage="revise")
+            self.assertEqual(value.outcome("s"), "invalidated")
+            gate.return_value.update(failures=[], stage="inspect")
+            self.assertEqual(value.outcome("s"), "disputed")
+            gate.return_value.update(stage="promote")
             record["independent"] = False
             self.assertEqual(value.outcome("s"), "no_formal")
             record.update(independent=True, workload_sha256="two-block")

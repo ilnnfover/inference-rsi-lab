@@ -12,7 +12,8 @@ from tools import quick_graphs, startup
 from tools import quick_submissions as quick
 
 SHUTDOWN_PROBES = ("shutdown", "shutdown-gc", "shutdown-runtime")
-INSPECTION_PROBES = ("overlap-model-info", "overlap-model-info-reverse")
+PIPELINE_INSPECTION = ("pipeline-model-info", "pipeline-model-info-reverse")
+INSPECTION_PROBES = ("overlap-model-info", "overlap-model-info-reverse", *PIPELINE_INSPECTION)
 GRAPH_PROBES = ("compact-graphs", *INSPECTION_PROBES)
 
 
@@ -43,10 +44,11 @@ def variants(engine, threads, shards=None, diagnostic=None, *, workloads=None):
             yield "start", "aot", lazy
             yield "compact", "aot", quick_graphs.compact_engine(lazy, workloads)
         elif diagnostic in INSPECTION_PROBES:
-            compact = quick_graphs.compact_engine(lazy, workloads)
+            # Development Quick must match the original profiling grid.
+            config = lazy if diagnostic in PIPELINE_INSPECTION else quick_graphs.compact_engine(lazy, workloads)
             order = ("overlap", "serial") if diagnostic.endswith("-reverse") else ("serial", "overlap")
             for name in order:
-                yield name, "aot", compact
+                yield name, "aot", config
         elif diagnostic == "tp2-cpu":
             yield "start", "aot", lazy
             for name in ("serial", "parallel", "again"):
@@ -189,6 +191,8 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
         "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"])),
     }
     scripts = [Path(__file__), Path(startup.__file__)]
+    if diagnostic in PIPELINE_INSPECTION:
+        common["pipeline"] = True
     if diagnostic in GRAPH_PROBES:
         scripts.extend([Path(quick_graphs.__file__), Path(__file__).with_name("quick_graph_worker.py")])
     preparation = nullcontext()

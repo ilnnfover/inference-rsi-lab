@@ -21,6 +21,10 @@ def bound_result(run):
     sub, _ = hub.load_submission(sid)
     rec = read(hub.HUB / "verifications" / f"{sid}__{run.name}.json")
     hub.validate_verification_record(rec, sub)
+    if rec["attribution_verdict"] is None:
+        status = hub.verification_status(sub, hub.get_task(sub["task_id"]), plan["node"], runs_dir=run.parent)
+        if status["stage"] != "attest":
+            raise ValueError(f"当前阶段 {status['stage']}，暂停归因采集，请先核对已知失败记录 {status['failures']}")
     result = lab.validate_result(run)
     if "R0.graph.json" not in read(run / "manifest.json") or not evidence.matching_graphs(run / "R0.graph.json"):
         raise ValueError("正式复验缺少已绑定的 R0 图配置")
@@ -50,6 +54,10 @@ def bound_measurement(run):
     if (len(plan["combination"]) != 1 or "verification_of" in plan or plan.get("quick")
             or plan["mode"] != "live" or plan["environment"].get("local_parent")):
         raise ValueError("组合采集只支持原基线上已独立晋升的单开关")
+    return _bound_combination(run, plan)
+
+
+def _bound_combination(run, plan):
     sid = plan["combination"][0]["id"]
     parts, _, workload = lab._combination([sid], hub.HUB)
     sub, _ = hub.load_submission(sid)
@@ -68,24 +76,7 @@ def bound_measurement(run):
     if not evidence.confirmation_signal(result, plan["blocks"]):
         raise ValueError("组合未完成正式验证或没有正向信号")
     manifest = read(run / "manifest.json")
-    required = {"plan.json", "arms.json", "candidate.patch", "change.json", "result.json"}
-    for arm in plan["order"]:
-        required.update(f"{arm}.{suffix}" for suffix in ("graph.json", "settings.json", "jsonl", "command.json"))
-    if not required <= manifest.keys():
-        raise ValueError("组合缺少已绑定的逐臂证据")
-    clean = read(run / "R0.command.json")["source"]
-    if not clean or clean == env["source"]:
-        raise ValueError("组合基线必须使用独立的干净源码")
-    for arm in plan["order"]:
-        reference = arm in ("R0", "R1")
-        key = "reference" if reference else "B1" if evidence.candidate(arm) else "B0"
-        cmd = read(run / f"{arm}.command.json")
-        if (cmd["cmd"][-1] != arm or cmd["exit_code"] != 0 or cmd["devices"] != plan["devices"]
-                or cmd["commit"] != env["commit"] or cmd["source_kind"] != ("clean" if reference else "candidate")
-                or cmd["source"] != (clean if reference else env["source"])
-                or read(run / f"{arm}.settings.json") != arms[key]
-                or not evidence.matching_graphs(run / "R0.graph.json", run / f"{arm}.graph.json")):
-            raise ValueError(f"组合 {arm} 的实测配置或来源不符")
+    evidence.check_measurement_arms(run, plan, arms, manifest)
     binding = {
         "scope": "combination", "run_id": run.name, "submission_id": sid, "flag": flag,
         "base_commit": env["commit"], "patch_sha256": parts[0]["patch_sha256"],
@@ -172,12 +163,14 @@ def capture(run):
     if (plan["node"] != node.identity(lab.NODE_CFG)
             or ("combination" not in plan and rec["attribution_verdict"] is not None)):
         raise ValueError("请由原独立复验者或原组合实验者在归因前执行")
-    sid = rec["submission_id"] if "combination" in plan else plan["verification_of"]
+    sid = rec["submission_id"]
     sub, _ = hub.load_submission(sid)
     status = hub.evaluate_submission(sub, hub.list_verifications(sub["submission_id"]), hub.get_task(sub["task_id"]))
     if status["failures"]:
         raise ValueError(f"请先核对已知失败记录 {status['failures']}")
     root = run.parent / ".l4" / run.name
+    if root.exists() or root.is_symlink():
+        raise FileExistsError(f"已有归因采集目录 {root}")
     with capture_workspace(plan) as (engine, active):
         _capture_pair(run, root, active, rec, engine)
     if bound_measurement(run)[:2] != (plan, rec):

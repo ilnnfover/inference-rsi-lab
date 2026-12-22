@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "note_id": "insight-opt05-mix33-tp2-c8",
+  "kind": "insight",
+  "phase": "both",
+  "target": "Qwen3.5-35B-A3B TP2 C8 HTTP",
+  "task_id": "",
+  "run_id": "",
+  "title": "mix33 组合使 4K 八路平均完整请求耗时下降 20.23%，16K 下降 9.98% 且首 token 等待增加",
+  "body": "第五轮 opt05。Qwen3.5-35B-A3B，Ascend 910B2 物理 5/6，BF16 TP2，vllm-ascend 432430529560，vLLM f18cf803c5f6。沿用同一构建，服务均为最长上下文 32768，最大序列 16，每批上限 8192，显存比例 0.95，分块预填充，无 EP、前缀缓存或推测。mix33 是已有开关组合。FULL_AND_PIECEWISE 在原 1,2,4,8,16 上追加 32,44,48,64,92,96,128,131,168,192,240,256,282,288,512,1024,2048,3072,4096,4115,4116,4117,4118,4120,4122,4224,4242,4352，保留 5 个纯解码整图，开启 additional_config.qwen35_gdn_decode_preprocess、VLLM_HUST_D4_CONV_PACK=1 和 HCCL_OP_EXPANSION_MODE=AIV。日志 33+5 档，两卡各打包 30 层。只测整套，不归因为某个算子。第一轮测的 GDN 单项已包括在内，D4 打包是另外的开关。没有新引擎补丁。\n预先冻结 C8 平均完整响应时延、4K 主场景两对各降至少 10%，16K 另报。四次全新 HTTP 服务 A B B A，每档每次预热 60 秒、发压 300 秒后排空，实际输入 4115/16407，保留 EOS。4K 两对耗时下降 21.29% 和 19.16%，中位 20.23%，吞吐提高 24.73%，TTFT/TPOT 降低 12.88%/21.97%。16K 两对下降 10.24% 和 9.72%，中位 9.98% 未达标，吞吐提高 10.45%，TPOT 下降 16.00%，TTFT 增加 6.74%。16K 按 2 秒发起间隔分组，补位请求更集中，平均发起提前量大于首词相对每组开始的提前量。运行阶段无服务错误，部分退出有清理日志，均已关停。原始 SSE 独立复算正式 2301 条，含预热和固定校验 2859 条，无失败、命中缓存或抢占，均输出 256 token。每次固定贪心 16 条生成 ID、文本和终止匹配。连续窗口不返回生成 ID，动态输出存在差异且全部触顶，不能证明回答质量。MMLU-Pro 只跑基线，不做质量结论。非五数据集验收，acceptance_passed=null。\n后续单项只做低成本验证，试验组预热 20 秒，两次参照组取正式窗口前 65 秒，受排空边界影响。混合图档位由 33 增至 44，覆盖上限由 4352 提至 8192 时，相对 mix33 两次 65 秒参照的 16K 耗时降幅为 +1.01%/+1.93%，未通过预筛。保留 33 档图，每批 token 上限由 8192 提至 16464 后 16/16 条固定输出不同，停止。8 路 40 层联合微基准中稀疏分发、预计算常量及跨层三平面查表复用合计只省 545 微秒/步，低于 890 微秒门槛。TP2 分段归约换回实际路由仍有专家 114 变 0 反例。",
+  "tags": [
+    "aiv",
+    "c8",
+    "gdn",
+    "mix33",
+    "opt05",
+    "piecewise",
+    "service",
+    "tp2"
+  ],
+  "evidence_refs": [
+    "runs/.rounds/opt05/delivery/REPORT.md#a7b26cfd067f0ee6b4649e2aed15e6552f5caa44e4091b42e49e6a4c75062baa",
+    "runs/.rounds/opt05/delivery/profile.json#526ab0eaa9fa503d564c2e9573925afc880ab09571ed9b910e7a7686c8f05209",
+    "runs/.rounds/opt05/delivery/metrics.json#2be8d988182946b2812889083ee76fa06d62a6a56441a5e3797dbde561e2a329",
+    "runs/.rounds/opt05/formal-mix33-frozen.json#addedd00ff0b62650f4373584e25907fc1a1850054b150a33f5adab6df37a168",
+    "runs/.rounds/opt05/formal-mix33/plan.json#37bdf70da7796e26c689e412228a7d51727307ea7be01ba4a89f037d428ad109",
+    "runs/.rounds/opt05/formal-mix33-verified.json#6cf1d8e4f8810ff58137cd3dd6d5f58b6498b8467168501544133e8bd2deee06",
+    "runs/.rounds/opt05/scout-concurrency/abba.json#7f2e9279c34eeb53dc93008f6bcc0a91a510ef1613a0d7026595923cfb649c13",
+    "runs/.rounds/opt05/scout-concurrency/next/all.json#f3083e73898b472b990395a3b13b8a9d5179e13a1e0373e47ceb48fae7d83072",
+    "runs/.rounds/opt05/formal-stability.json#9f85aeab4f3d63ccf8a828126ad8658e193442fe629fa1de3a35cad3a16efc8b",
+    "runs/.rounds/opt05/waves.json#18a5df8aea766cf6cb2e12614cf7f94d9f60e86da7f7ab0305825146c1390033",
+    "runs/.rounds/opt05/probes/largegraph-result.json#f229bf860353dd2a3a8fd66e200b06fdbe123596a78fe4da1b8cf83eaa4b2b77",
+    "runs/.rounds/opt05/probes/wide-result.json#e55cf318aff13f84c2ed9c1bb55830b38d37cf91d6416099d9935668f0a4a348",
+    "runs/.rounds/opt05/scout-decode/next/bench/joint-7237miyw/results.json#433fa11405c7f2476a0393222c4facd9a64af8678f2fff1aa986dcfcc4b1ed9d",
+    "runs/.rounds/opt05/scout-decode/probe-xfvsdgzl/results.json#9de5bdefb5ef4fc8c4b07c7acc8b4d100c7f73d32661ed1bd51676cf66201a56"
+  ],
+  "author": {
+    "node_id": "coder-user-hust-lss-auto-7ccc789768-8frnf",
+    "agent_id": "coder_50-auto",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-17T06:15:37.822852+00:00"
+}

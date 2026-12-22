@@ -65,9 +65,9 @@ class LocalProgress(unittest.TestCase):
         with node.acquire_devices(["2", "3"], {"run": "busy"}, self.locks):
             self.assertEqual(self.status()["stage"], "waiting")
         ready = self.status()
-        self.assertEqual(ready["stage"], "verify")
+        self.assertEqual(ready["stage"], "screen")
         self.assertTrue(ready["needs_npu"])
-        self.assertEqual(ready["command"], "python lab.py verify d1 --workspace w1")
+        self.assertEqual(ready["command"], "python lab.py pipeline screen d1")
         save(self.run / "arms.json", {})
         with node.acquire_devices(["2", "3"], {"run": "d1"}, self.locks):
             self.assertEqual(self.status()["stage"], "running")
@@ -80,11 +80,22 @@ class LocalProgress(unittest.TestCase):
         save(self.run / "arms.json", {})
         plan = dict(self.plan, verification_of="sub", blocks=6, rounds=9, node={"agent_id": "v"})
         hub._write_atomic(self.run / "plan.json", plan)
-        self.assertEqual(self.status()["command"], "python lab.py verify-submission sub --run d1-retry "
-                         "--devices 2,3 --blocks 6 --rounds 9 --agent v")
+        missing = self.status()
+        self.assertEqual((missing["stage"], missing["command"], missing["needs_npu"]), ("inspect", None, False))
+        status = {"eligible": True, "stage": "verify", "screening": None, "latest_independent": None}
+        with patch.object(lab.progress, "_retry_status", return_value=status):
+            self.assertEqual(self.status()["command"], "python lab.py verify-submission sub --run d1-retry "
+                             "--devices 2,3 --blocks 6 --rounds 9 --agent v")
+            # A one-off Quick audit must not silently become an unscreened, automatic retry.
+            decision = {"recommendation": "defer", "audit": True, "defer_reason": "quick_within_floor"}
+            hub._write_atomic(self.run / "plan.json", dict(plan, confirmation_decision=decision))
+            retry = self.status()
+            self.assertEqual((retry["stage"], retry["needs_npu"]), ("defer", False))
         (self.runs / "d1-retry").mkdir()
         hub._write_atomic(self.run / "plan.json", dict(self.plan, combination=[{"id": "a"}, {"id": "b"}]))
-        self.assertEqual(self.status()["command"], "python lab.py combine a b --run d1-retry2 --devices 2,3")
+        self.assertEqual(self.status()["stage"], "inspect")
+        self.assertEqual(lab.progress._retry_command(self.run, lab.read(self.run / "plan.json")),
+                         ["combine", "a", "b", "--run", "d1-retry2", "--devices", "2,3"])
 
     def test_screen_does_not_request_premature_attribution(self):
         hub._write_atomic(self.run / "plan.json", dict(self.plan, blocks=1))

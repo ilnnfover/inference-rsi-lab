@@ -17,6 +17,7 @@ from pathlib import Path
 import alignment
 import lab
 from tools import quick_submissions as quick
+from tools.operator_lab import runner as _lab_runner, sources as _lab_sources
 
 WORKER = Path(__file__).with_name("mmar_worker.py")
 FLAG = "qwen35_mm_allreduce_fused"
@@ -48,44 +49,7 @@ def trace_counts(path, rank, steps):
 
 
 def profile_inputs(profile):
-    manifest_sha = lab.digest(profile / "inputs.json")
-    manifest = lab.read(profile / "inputs.json")
-    paths = {}
-    for name in manifest:
-        if name.endswith("/kernel_details.csv"):
-            match = re.search(r"_tp([01])_.*_rank([01])_", name)
-            if not match or match[1] != match[2] or match[1] in paths:
-                raise ValueError("无法唯一确定 TP2 采集来源")
-            paths[match[1]] = name
-    if paths.keys() != {"0", "1"}:
-        raise ValueError("缺少两卡 kernel_details.csv，请转整机验证")
-    files = {k: manifest[k] for k in ("plan.json", "alignment.json", *paths.values())}
-    if "profile.graph.json" in manifest:
-        files["profile.graph.json"] = manifest["profile.graph.json"]
-    files["inputs.json"] = manifest_sha
-    lab.validate_files(profile, files)
-    plan = lab.read(profile / "plan.json")
-    aligned = lab.read(profile / "alignment.json")
-    graph = (lab.read(profile / "profile.graph.json") if "profile.graph.json" in files
-             else plan["engine"]["compilation_config"])
-    sizes = graph.get("cudagraph_capture_sizes")
-    if not isinstance(sizes, list) or not sizes or any(type(s) is not int or s <= 0 for s in sizes):
-        raise ValueError("缺少有效的采集图档位，需重新采集")
-    pairs = aligned["pairs"]
-    if (aligned["status"] != "anchored" or not pairs or aligned["matched_steps"] != len(pairs)
-            or aligned["excluded"] or any(aligned["unmatched"].values())):
-        raise ValueError("双卡采集窗口缺失或未对齐，请转整机验证")
-    steps = {r: {pair["ranks"][r]["step"]: pair["ranks"][r]["anchor"] for pair in pairs} for r in paths}
-    alignment.validate_capture(plan, steps)
-    for pair in pairs:
-        a, b = (dict(pair["ranks"][r]["anchor"]) for r in ("0", "1"))
-        for anchor in (a, b):
-            for field in ("start_us", "end_us"):
-                anchor.pop(field, None)
-        if (a != b or a["logical_step"] != pair["logical_step"] or not a["request_hash"]
-                or a["graph"] != graph["cudagraph_mode"]):
-            raise ValueError("双卡调度上下文不一致")
-    return files, paths, plan, graph, steps, pairs
+    return _lab_sources.profile_inputs(profile)
 
 
 def extract(profile, sub):
@@ -180,42 +144,19 @@ def shadow(traces, subs, results):
     return rows
 
 
-def launch(folder, trial, *, worker=WORKER):
+def launch(folder, trial, *, worker=WORKER, timeout_s=240.0):
     env = lab.runtime_env(trial.plan, trial.engine)
     env.update(trial.plan["baseline"]["env"])
-    script = """
-        set -eo pipefail
-        source "$RSI_RUNTIME_ENV"
-        cd /tmp
-        export VLLM_CACHE_ROOT="$RSI_REPLAY_CACHE"
-        export PYTHONPATH="$ASCEND_QWEN_SOURCE:$ASCEND_VLLM_HOST:${PYTHONPATH:-}"
-        export VLLM_WORKER_MULTIPROC_METHOD=spawn OMP_NUM_THREADS=1 VLLM_PLUGINS="$RSI_VLLM_PLUGINS"
-        exec python -B "$1" "$2" "$3"
-    """
-    with ExitStack() as stack:
-        env["RSI_REPLAY_CACHE"] = stack.enter_context(tempfile.TemporaryDirectory(prefix="replay-cache-"))
-        processes = []
-        try:
-            for rank in (0, 1):
-                log = stack.enter_context((folder / f"rank-{rank}.log").open("xb"))
-                processes.append(subprocess.Popen(
-                    ["bash", "-c", script, "replay", str(worker), str(folder), str(rank)], env=env,
-                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                ))
-            deadline = time.monotonic() + 240
-            while True:
-                codes = [p.poll() for p in processes]
-                if any(codes) or time.monotonic() > deadline:
-                    raise RuntimeError("回放超时或某个 rank 失败，检查 rank-*.log")
-                if None not in codes:
-                    break
-                time.sleep(0.1)
-        finally:
-            for p in processes:
-                if p.poll() is None:
-                    with suppress(ProcessLookupError):
-                        os.killpg(p.pid, signal.SIGKILL)
-                p.wait()
+    _lab_runner.launch_dual_rank(
+        folder,
+        env=env,
+        worker=worker,
+        timeout_s=timeout_s,
+        popen_fn=subprocess.Popen,
+        killpg_fn=os.killpg,
+        monotonic_fn=time.monotonic,
+        sleep_fn=time.sleep,
+    )
 
 
 def replay_plan(traces, devices, patch_sha256, extract_only=False):

@@ -31,6 +31,7 @@ DEFAULTS = {
     "mcp_python": "/root/.venvs/msprof-mcp/bin/python",
     "runs_dir": str(ROOT / "runs"),
     "evidence_dir": "",
+    "history_hubs": [],
     "workspaces_dir": str(ROOT / "workspaces"),
     "locks_dir": str(ROOT / ".locks"),
     "vllm_plugins": DEFAULT_PLUGINS,
@@ -92,6 +93,10 @@ def load_config(config_path=None):
         val = os.environ.get(env_key)
         if val:
             cfg[key] = val
+    if "RSI_HISTORY_HUBS" in os.environ:
+        cfg["history_hubs"] = [p for p in os.environ["RSI_HISTORY_HUBS"].split(os.pathsep) if p]
+    if not isinstance(cfg["history_hubs"], list):
+        cfg["history_hubs"] = []
     slots_env = os.environ.get("RSI_NPU_SLOTS")
     if slots_env:
         cfg["npu_slots"] = [s.strip() for s in slots_env.split(";") if s.strip()]
@@ -118,6 +123,11 @@ def save_config(updates, config_path=None):
         sanitize_id(current["node_id"], "node_id")
     if current.get("agent_id"):
         sanitize_id(current["agent_id"], "agent_id")
+    if "history_hubs" in updates:
+        paths = [Path(p).resolve(strict=True) for p in updates["history_hubs"]]
+        if any(p.name != "hub" or ".local-hubs" in p.parts or not p.is_dir() for p in paths):
+            raise ValueError("历史来源须为普通 Lab 的 hub 目录")
+        current["history_hubs"] = [str(p) for p in paths]
     if "npu_slots" in current and (
         not isinstance(current["npu_slots"], list)
         or not all(isinstance(s, str) and s.strip() for s in current["npu_slots"])

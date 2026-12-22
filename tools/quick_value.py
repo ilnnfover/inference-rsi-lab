@@ -108,7 +108,9 @@ def check_graphs(root, summary, base, groups):
         expected = {"baseline/R0.graph.json", "baseline/R1.graph.json"}
         expected.update(f"{group.name}/00-0-B1.graph.json" for group in groups)
     else:
-        expected = {"R0.graph.json", "00-0-B1.graph.json"}
+        # Development Quick keeps the pair in candidate-0, submitted Quick at root.
+        expected = {(groups[0] / f"{arm}.graph.json").relative_to(root).as_posix()
+                    for arm in ("R0", "00-0-B1")}
     if set(summary.get("graph_sha256", {})) != expected:
         raise ValueError("预筛的图配置摘要不完整")
     lab.validate_files(root, summary["graph_sha256"])
@@ -137,7 +139,7 @@ def inspection_digest(folder, overlap):
     return digest
 
 
-def load_batch(root):
+def load_batch(root, *, hub_root=None):
     summary = lab.read(root / "quick.json")
     if (summary["scope"] != "quick_screen" or summary["acceptance_passed"] is not None
             or "workloads" not in summary):
@@ -180,6 +182,7 @@ def load_batch(root):
         env = plan["environment"]
         if (plan["order"] != (["00-0-B1"] if shared else ["R0", "00-0-B1"])
                 or plan["engine"] != base["engine"] or plan["baseline"] != base["baseline"]
+                or plan.get("profile_runtime") != base.get("profile_runtime")
                 or plan.get("compact_graphs") != base.get("compact_graphs")
                 or plan.get("overlap_model_info") != base.get("overlap_model_info")
                 or env != dict(base["environment"], source=env["source"])):
@@ -192,7 +195,7 @@ def load_batch(root):
                 lab.validate_files(folder, {f"{i}/R0.jsonl": lab.digest(ref / "R0.jsonl")})
         # Historical quick.json may predate reference-order and drift fixes.
         for row, wl in zip(quick.results(folder, plan, refs), plan["screen_workloads"], strict=True):
-            sub, _ = lab.hub.load_submission(row["submission_id"])
+            sub, _ = lab.hub.load_submission(row["submission_id"], hub_root=hub_root)
             check_submission(sub, wl, plan)
             rows.append({"submission_id": row["submission_id"], "next": row["next"],
                          "gain": row["gain_vs_R0"], "noise_floor": wl["noise_floor"]})
@@ -298,6 +301,11 @@ def outcome(sid):
     target = lab.hub.confirmation(sub["workload"], task.get("confirmation"))
     records = lab.hub.list_verifications(submission_id=sid)
     evidence = lab.hub.evaluate_submission(sub, records, task)
+    # An old L4 hit remains in the evidence trail even after a counterexample or a disputed vote.
+    if evidence.get("failures") or evidence.get("stage") == "revise":
+        return "invalidated"
+    if evidence.get("stage") == "inspect":
+        return "disputed"
     matching = [r for r in records if r.get("schema_version", 1) >= 3 and r["independent"]
                 and r["workload_sha256"] == lab.hub.workload_sha256(target)]
     if any(r in evidence["confirmed"] for r in matching):
@@ -349,8 +357,10 @@ def analyze(paths, *, pairs=(), audit_count=0, verify_minutes=None):
     for name, sign in (("at_or_below_negative_noise_floor", -1), ("not_above_noise_floor", 1)):
         deferred = []
         for sid, rows in observed.items():
-            # Unknown, unstable, token mismatches and conflicting repeats
-            # always retain full verification. Never average across machines.
+            # Do not credit the screen for confirmations already blocked by the evidence gate.
+            if outcomes[sid] in ("invalidated", "disputed"):
+                continue
+            # Never average across machines or infer savings from incomparable screens.
             if all(r["next"] == "needs_full_verify" and r["gain"] is not None
                    and r["gain"] <= sign * r["noise_floor"] for r in rows):
                 deferred.append(sid)
@@ -362,6 +372,8 @@ def analyze(paths, *, pairs=(), audit_count=0, verify_minutes=None):
         "observations": sum(map(len, observed.values())), "unique_submissions": len(observed),
         "screen_card_minutes": minutes, "measured_net_card_minutes_saved": None,
         "confirmed_count": sum(label == "verified_faster" for label in outcomes.values()),
+        "without_formal_count": sum(label == "no_formal" for label in outcomes.values()),
+        "excluded_from_savings": sorted(s for s, label in outcomes.items() if label in ("invalidated", "disputed")),
         "outcomes": outcomes, "assumed_verification_card_minutes": verify_minutes,
         "scenarios": scenarios,
     }

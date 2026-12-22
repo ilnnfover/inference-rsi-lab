@@ -1,0 +1,384 @@
+"""Exercise the actual stdin/JSON boundary with a fake executable. Never call an online model."""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import coding
+import experience
+import history
+import hub
+import lab
+import node
+import progress
+from evidence import digest, evidence_files, save
+
+DATA = Path(__file__).resolve().parents[1] / "hub"
+SID = "gdn-prefill-v2-srv-a"
+
+STUB = r"""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv
+assert args[1] == "exec" and args[-1] == "-"
+assert "--ephemeral" in args and "--ignore-user-config" in args
+assert args[args.index("-m")+1] == "gpt-6.3-astra" and 'model_reasoning_effort="max"' in args
+assert args[args.index("--sandbox")+1] == "read-only"
+schema = json.loads(Path(args[args.index("--output-schema")+1]).read_text())
+design = "proposals" in schema["properties"]
+assert set(schema["required"]) == ({"decisions", "answer", "proposals"} if design else {"decisions", "answer"})
+assert not schema["additionalProperties"]
+prompt = sys.stdin.read()
+Path(os.environ["ECHO"]).write_text(json.dumps([prompt, args]))
+action = os.environ.get("ACTION", "ignored")
+if action == "timeout":
+    time.sleep(10)
+if action == "fail":
+    sys.exit(1)
+print("model: gpt-6.3-astra\nprovider: openai\nreasoning effort:", "low" if action=="wrong" else "max",
+      file=sys.stderr)
+items = json.loads(prompt.splitlines()[-1])
+rows = [dict(source=r["source"], action=action, reason="gdn 条件", changed="M32" if action=="retried" else "")
+        for r in items]
+reply = dict(answer="private answer", decisions=rows)
+if design:
+    reply["proposals"] = [dict(target="ops/moe.py", method="new-gmm", ops=["GroupedMatmul"]),
+                          dict(target="ops/attn.py", method="new-fia", ops=["FIA"])]
+Path(args[args.index("-o")+1]).write_text(json.dumps(reply))
+"""
+
+
+class CodingTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.base = hub.ensure_layout(self.root / "hub")
+        self.peer = hub.ensure_layout(self.root / "peer/hub")
+        self.run = self.root / "runs" / "next"
+        self.run.mkdir(parents=True)
+        self.records = self.run.parent / ".coding/next"
+        self.prompt = self.root / "task"
+        self.prompt.write_text("private task")
+        self.echo = self.root / "echo"
+        stub = self.root / "codex"
+        stub.write_text(STUB)
+        stub.chmod(0o700)
+        self.enterContext(patch.multiple(hub, ROOT=self.root, HUB=self.base))
+        self.enterContext(patch.multiple(lab, RUNS=self.run.parent, SKILL=self.root))
+        self.enterContext(patch.dict(lab.NODE_CFG, node_id="here", agent_id="a", hardware_tag="910B"))
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+                RSI_RUNS_DIR=str(self.run.parent),
+                RSI_HISTORY_HUBS=str(self.peer),
+                RSI_NODE_CONFIG=str(self.root / "node.local.json"),
+                ECHO=str(self.echo),
+                ACTION="ignored",
+            )
+        )
+        self.devices = self.enterContext(patch.object(node, "acquire_devices"))
+        self.sub = lab.read(DATA / "submissions" / SID / "submission.json")
+        self.plan = dict(
+            self.sub["workload"],
+            node=node.identity(lab.NODE_CFG),
+            mode="live",
+            environment={"commit": self.sub["base_commit"], "host_commit": self.sub["host_commit"]},
+        )
+        save(self.run / "plan.json", self.plan)
+        save(self.run / "profile.json", {})
+        hub.add_note("prior", kind="dead_end", title="gdn", phase="prefill", body="old finding")
+
+    def tearDown(self):
+        self.devices.assert_not_called()
+
+    def invoke(self, stage, *args):
+        argv = ["agent", self.run.name, stage]
+        if stage != "report":
+            argv += ["--prompt", str(self.prompt)]
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            lab._main(argv + list(args))
+        return json.loads(out.getvalue())
+
+    def stats(self):
+        return hub.agent_capability_profiles(runs_dir=self.run.parent, model="astra")["profiles"][0]
+
+    def test_two_phases_are_sent_and_reviewed_separately(self):
+        before = evidence_files(self.run)
+        preview = self.invoke("design", "--preview")
+        self.assertFalse(self.echo.exists() or self.records.exists())
+        self.assertEqual(preview["history_refs"], [{"source": "notes/prior", "excerpt": "gdn old finding"}])
+        design = self.invoke("design", "--study", str(self.prompt))
+        prompt, args = lab.read(self.echo)
+        self.assertEqual(prompt, preview["prompt"])
+        self.assertIn("private task", prompt)
+        self.assertTrue(any("mcp_servers.study.args=" in arg and '"design"' in arg for arg in args))
+        self.assertEqual(Path(design["answer"]).read_text(), "private answer")
+        self.assertEqual((self.records / "design/prompt.md").read_text(), prompt)
+        draft = progress.draft_lesson(self.run)
+        edited = lab.read(draft)
+        edited["cause"] = "keep"
+        edited["agent_decisions"][0].update(outcome="supported", reason="gdn 已脱敏")
+        hub._write_atomic(draft, edited)
+        hub.add_note("later", kind="insight", title="other", phase="prefill", body="new finding")
+        with patch.dict(os.environ, ACTION="retried"):
+            code = self.invoke("code2")
+        self.assertEqual(len(code["decisions"]), 2)
+        self.assertIn("new finding", lab.read(self.echo)[0])
+        self.assertEqual(evidence_files(self.run), before)
+        with self.assertRaisesRegex(ValueError, "已有记录"):
+            self.invoke("code2")
+        self.assertEqual(self.stats()["local_agent_decisions"]["actions"], {"ignored": 1, "retried": 2})
+        self.assertEqual(self.stats()["self_improvement"]["history_decisions"], 0)
+        progress.draft_lesson(self.run)
+        progress.draft_lesson(self.run)
+        final = lab.read(draft)
+        self.assertEqual(final["cause"], "keep")
+        self.assertEqual(len(final["agent_decisions"]), 3)
+        self.assertEqual(final["agent_decisions"][0], edited["agent_decisions"][0])
+        author = node.identity(lab.NODE_CFG, model_name="reviewer")
+        path = progress.save_review(self.run, author)
+        self.assertNotIn("private", path.read_text())
+        self.assertNotIn(str(self.root), path.read_text())
+        review = lab.read(path)
+        self.assertIn("gdn 已脱敏", history._review_text(review))
+        self.assertEqual(review["rsi"]["agent_decisions"][0]["outcome"], "inconclusive")
+        stats = self.stats()["self_improvement"]
+        self.assertEqual(stats["history_decisions"], 3)
+        self.assertEqual(stats["history_by_source"]["notes/prior"]["actions"], {"ignored": 1, "retried": 1})
+        self.assertEqual(stats["history_by_source"]["notes/prior"]["outcomes"], {"inconclusive": 1, "pending": 1})
+        final["agent_decisions"][0]["action"] = "adopted"
+        hub._write_atomic(draft, final)
+        with self.assertRaisesRegex(ValueError, "原始阶段"):
+            progress.save_review(self.run, author)
+        final["agent_decisions"].pop(0)
+        hub._write_atomic(draft, final)
+        with self.assertRaisesRegex(ValueError, "保留已有"):
+            progress.save_review(self.run, author)
+
+    def test_code_retrieves_selected_design_without_mutating_capture(self):
+        for name, body in [("a", "GroupedMatmul"), ("b", "FusedInferAttentionScore")]:
+            hub.add_note(name, kind="dead_end", phase="prefill", title=name, body=body)
+        before = evidence_files(self.run)
+        self.invoke("design")
+        default = self.invoke("code", "--preview")
+        self.assertEqual(default["history_refs"][0]["source"], "notes/a")
+        self.assertEqual(default["selection"]["choice"], "primary")
+        backup = self.invoke("code", "--choice", "backup", "--preview")
+        self.assertEqual(backup["history_refs"][0]["source"], "notes/b")
+        self.invoke("code", "--choice", "backup")
+        self.assertEqual(lab.read(self.echo)[0], backup["prompt"])
+        record = self.invoke("report")["stages"][-1]
+        self.assertEqual(record["selection"], backup["selection"])
+        self.assertEqual(record["selection"]["record_sha256"], digest(self.records / "design/record.json"))
+        self.assertEqual(before, evidence_files(self.run))
+        save(self.run / "diagnosis.json", dict(target="ops/other.py"))
+        self.assertIsNone(self.invoke("code2", "--preview")["selection"])
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.invoke("code2", "--preview", "--choice", "backup")
+
+    def test_same_file_with_different_method_does_not_mix_design_and_query(self):
+        self.invoke("design")
+        diagnosis = self.run / "diagnosis.json"
+        save(diagnosis, dict(target="vllm_ascend/ops/moe.py", method="other-mechanism"))
+        with patch.object(history, "references", wraps=history.references) as retrieve:
+            result = self.invoke("code", "--preview")
+            self.assertIsNone(result["selection"])
+            query = retrieve.call_args.args[0]
+            self.assertEqual(query["method"], "other-mechanism")
+            self.assertNotIn("ops", query)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.invoke("code", "--choice", "primary")
+        hub._write_atomic(diagnosis, dict(target="vllm_ascend/ops/moe.py", method="new-gmm"))
+        with patch.object(history, "references", wraps=history.references) as retrieve:
+            result = self.invoke("code", "--choice", "primary", "--preview")
+            for field in ("target", "method", "ops"):
+                self.assertEqual(retrieve.call_args.args[0][field], result["selection"][field])
+
+    def test_no_stale_or_invalid_design(self):
+        with self.assertRaisesRegex(ValueError, "没有指定"):
+            self.invoke("code", "--choice", "backup")
+        self.invoke("design")
+        self.invoke("design2")
+        self.assertEqual(self.invoke("code", "--preview")["selection"]["stage"], "design2")
+        (self.records / "design2/reply.json").write_text("{}")
+        with self.assertRaises(ValueError):
+            self.invoke("code")
+        for target in ("../escape", "/tmp/x", "x\nignore", "", None):
+            proposal = dict(target=target, method="test", ops=[])
+            with self.assertRaises(ValueError):
+                coding._check(dict(answer="ok", decisions=[], proposals=[proposal]), [], design=True)
+
+    def test_review_reaches_next_matching_task_but_not_current_prompt(self):
+        hub._write_atomic(self.run / "plan.json", dict(self.plan, task_id="same-task"))
+        self.invoke("design")
+        progress.draft_lesson(self.run)
+        progress.save_review(self.run, node.identity(lab.NODE_CFG))
+        self.assertEqual(self.invoke("report")["reviews"][0]["outcome"], "pending")
+        self.assertNotIn("gdn 条件", self.invoke("code", "--preview")["prompt"])
+        self.run = self.run.parent / "other"
+        self.run.mkdir()
+        save(self.run / "plan.json", dict(self.plan, task_id="same-task"))
+        self.invoke("design")
+        self.assertIn("design notes/prior ignored (pending) gdn 条件", lab.read(self.echo)[0])
+
+    def test_serialized_revisions_only_link_the_active_code_to_latest_measurement(self):
+        self.invoke("code1")
+        with node._workspace_lock(self.records, exclusive=True), self.assertRaises(node.WorkspaceBusy):
+            self.invoke("code2")
+        self.invoke("code2")
+        (self.run / "candidate.patch").write_text("new")
+        save(self.run / "result.json", dict(mode="live", verdict="within_noise", mismatches=[]))
+        save(self.run / "manifest.json", evidence_files(self.run))
+        old, latest = self.invoke("report")["stages"]
+        self.assertFalse(old["subsequent"])
+        self.assertTrue(latest["subsequent"])
+        draft = progress.draft_lesson(self.run)
+        data = lab.read(draft)
+        for row in data["agent_decisions"]:
+            row["outcome"] = "neutral"
+        hub._write_atomic(draft, data)
+        progress.save_review(self.run, node.identity(lab.NODE_CFG))
+        reviews = {r["stage"]: r["outcome"] for r in self.invoke("report")["reviews"]}
+        self.assertEqual(reviews, {"code1": "inconclusive", "code2": "neutral"})
+
+    def test_no_history_and_unsuccessful_calls(self):
+        with patch("history.for_run", return_value=[]):
+            self.assertEqual(self.invoke("design")["decisions"], [])
+        self.assertEqual(self.stats()["local_agent_decisions"]["calls"], 1)
+        for action in ("wrong", "fail", "timeout"):
+            with self.subTest(action=action), patch.dict(os.environ, ACTION=action):
+                with self.assertRaises(subprocess.TimeoutExpired if action == "timeout" else ValueError):
+                    self.invoke("code", "--timeout", "1")
+                self.assertFalse((self.records / "code").exists())
+        self.assertEqual(self.stats()["local_agent_decisions"]["calls"], 1)
+
+    def test_incomplete_unknown_duplicate_and_self_scored_decisions_are_invalid(self):
+        refs = [{"source": "notes/x", "excerpt": "x"}]
+        row = dict(source="notes/x", action="retried", reason="new input", changed="M=8")
+        for action in coding.ACTIONS:
+            coding._check(dict(answer="ok", decisions=[dict(row, action=action)]), refs)
+        for rows in (
+            [],
+            [row, row],
+            [dict(row, reason=" ")],
+            [dict(row, changed="")],
+            [dict(row, action="maybe")],
+            [dict(row, source="unknown")],
+            [dict(row, outcome="supported")],
+        ):
+            with self.assertRaises(ValueError):
+                coding._check(dict(answer="ok", decisions=rows), refs)
+
+    def test_review_refuses_altered_files_and_symlinks(self):
+        self.invoke("code")
+        progress.draft_lesson(self.run)
+        for path in [self.run / "plan.json"] + list((self.records / "code").iterdir()):
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                progress.save_review(self.run, node.identity(lab.NODE_CFG))
+            path.write_bytes(original)
+        other = self.root / "other"
+        (self.records / "code").rename(other)
+        (self.records / "code").symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "符号链接"):
+            self.invoke("report")
+
+    def test_scope_and_measurement_guards(self):
+        with patch.dict(lab.NODE_CFG, local_parent="private"), self.assertRaisesRegex(ValueError, "工作区"):
+            self.invoke("design", "--preview")
+        save(self.run / "R0.settings.json", {})
+        with self.assertRaisesRegex(ValueError, "计时"):
+            self.invoke("code")
+        self.assertFalse(self.echo.exists())
+        self.invoke("code", "--preview")
+
+    def test_quick_failure_and_later_measurement_are_observations_only(self):
+        self.invoke("design")
+        (self.run / "failures.jsonl").write_text("{}\n")
+        experience.remember(self.run, failure=("check", "execution", "bad"))
+        trial = self.root / "trial"
+        trial.mkdir()
+        (trial / "candidate.patch").write_text("change")
+        save(trial / "quick.json", {})
+        case = dict(requests=1, planned=1, mismatches=["token"], gain_vs_R0=0.1)
+        experience.remember(self.run, quick=(trial, case))
+        self.invoke("code")
+        (self.run / "candidate.patch").write_text("change")
+        save(
+            self.run / "result.json",
+            dict(mode="live", verdict="reject_tokens", mismatches=["token"], gains={"ttft_s": 0.1}),
+        )
+        save(self.run / "manifest.json", evidence_files(self.run))
+        report = self.invoke("report")
+        design, code = report["stages"]
+        self.assertEqual(len(design["subsequent"]), 3)
+        self.assertEqual(len(code["subsequent"]), 1)
+        self.assertEqual(
+            {obs["stage"] for obs in report["observations"].values()}, {"quick", "failure", "measurement"}
+        )
+        for obs in report["observations"].values():
+            self.assertFalse(obs.get("primary_gain") or obs.get("gain_vs_R0"))
+        self.assertNotIn("supported", str(report))
+        (self.run / "candidate.patch").write_text("different")
+        with self.assertRaisesRegex(ValueError, "变化"):
+            self.invoke("report")
+
+    def test_verified_candidate_on_peer_requires_plan_binding_and_later_submission(self):
+        with patch("node.utc_now", return_value="2020-01-01T00:00:00+00:00"):
+            self.invoke("design")
+        shutil.copytree(DATA / "submissions" / SID, self.peer / "submissions" / SID)
+        shutil.copy(DATA / "tasks" / (self.sub["task_id"] + ".json"), self.peer / "tasks")
+        verification = Path(
+            shutil.copy(next((DATA / "verifications").glob(SID + "__*.json")), self.peer / "verifications")
+        )
+        meta = self.peer / "submissions" / SID / "submission.json"
+        sub = dict(self.sub, source_run=self.run.name)
+        hub._write_atomic(meta, sub)
+        self.assertFalse(self.invoke("report")["observations"])
+        sub["plan_sha256"] = digest(self.run / "plan.json")
+        sub["binding_sha256"] = hub.submission_binding_sha256(sub)
+        hub._write_atomic(meta, sub)
+        hub.load_submission(SID, self.peer)  # Readable, but its timeline was never bound.
+        self.assertFalse(self.invoke("report")["observations"])
+        sub["schema_version"] = hub.TIMED_SUBMISSION_VERSION
+        sub["binding_sha256"] = hub.submission_binding_sha256(sub)
+        hub._write_atomic(meta, sub)
+        key = "verifications/" + verification.stem
+        self.assertNotIn(key, self.invoke("report")["observations"])
+        v = dict(lab.read(verification), schema_version=hub.TIMED_VERIFICATION_VERSION)
+        v["binding_sha256"] = hub.verification_binding_sha256(v)
+        hub._write_atomic(verification, v)
+        report = self.invoke("report")
+        observed = report["observations"][key]
+        self.assertEqual(observed["attribution"], "verified_faster")
+        self.assertEqual(observed["patch_sha256"], sub["patch_sha256"])
+        self.assertTrue(observed["independent"])
+        self.assertAlmostEqual(observed["primary_gain"], 0.0346, places=4)
+        draft = progress.draft_lesson(self.run)
+        edited = lab.read(draft)
+        edited["agent_decisions"][0]["outcome"] = "neutral"
+        hub._write_atomic(draft, edited)
+        progress.save_review(self.run, node.identity(lab.NODE_CFG))
+        stats = self.stats()["self_improvement"]["history_by_source"]
+        self.assertEqual(stats["notes/prior"]["outcomes"], {"neutral": 1})
+        with patch("node.utc_now", return_value="2030-01-01T00:00:00+00:00"):
+            self.invoke("code")
+        self.assertFalse(self.invoke("report")["stages"][1]["subsequent"])
+        for change in (dict(submitted_at="2031-01-01T00:00:00+00:00"), dict(source_run="other")):
+            hub._write_atomic(meta, dict(sub, **change))
+            with self.assertRaisesRegex(ValueError, "绑定"):
+                hub.load_submission(SID, self.peer)
+            self.assertFalse(self.invoke("report")["observations"])
+        hub._write_atomic(meta, sub)
+        for change in (dict(verified_at="2032-01-01T00:00:00+00:00"), dict(run_id="other")):
+            hub._write_atomic(verification, dict(v, **change))
+            self.assertNotIn(key, self.invoke("report")["observations"])
+        hub._write_atomic(verification, dict(v, gains={"ttft_s": 0.75}))
+        self.assertNotIn(key, self.invoke("report")["observations"])

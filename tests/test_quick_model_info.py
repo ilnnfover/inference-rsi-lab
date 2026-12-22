@@ -130,6 +130,23 @@ class OverlapModelInfo(unittest.TestCase):
                 pass
         self.spawn.assert_called_once()
 
+    def test_pipeline_prepares_only_live_fast_start_r0_with_default_worker(self):
+        engine = dict(self.plan["engine"], safetensors_load_strategy="lazy")
+        plan = dict(self.plan, engine=engine, mode="live", pipeline=True)
+        for change in ({"mode": "replay"}, {"compact_graphs": {}}, {"engine": self.plan["engine"]},
+                       {"engine": dict(engine, compilation_config={"cudagraph_capture_sizes": [1, 2]})},
+                       {"engine": dict(engine, worker_cls="custom")}):
+            with self.assertRaisesRegex(ValueError, "开发预筛"), worker.overlap_model_info(plan | change, "R0"):
+                self.fail("expected invalid pipeline configuration")
+        for arm in ("00-0-B1", "R1"):
+            with worker.overlap_model_info(plan, arm):
+                pass
+        self.spawn.assert_not_called()
+        with worker.overlap_model_info(plan, "R0"):
+            expected = self.prepare_cache().read_bytes()
+        self.assertEqual(self.dest.read_bytes(), expected)
+        self.spawn.assert_called_once()
+
     def test_scope_config_and_default(self):
         with worker.overlap_model_info({}, "R0"):
             pass
