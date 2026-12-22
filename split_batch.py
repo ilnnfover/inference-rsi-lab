@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import math
 import re
 import subprocess
 import sys
@@ -15,7 +14,7 @@ import delivery
 import hub
 import node
 import split_checks
-from evidence import assess_attribution, digest, save, schedule
+from evidence import assess_attribution, digest, positive_archive_metrics, rank_hit, save, schedule
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "registry/evidence.json").read_text())
@@ -152,39 +151,46 @@ def lookup(root, commit, key=None, *, phase=None, target=None, query=None):
 
 
 def _positive_measurement(measurement, workload):
-    if (measurement.get("verdict") != "review_signal" or measurement.get("stopped_at") is not None
-            or measurement.get("token_mismatches") != 0
-            or measurement.get("requests") != 2 * workload["blocks"] * workload["rounds"] * workload["batch"]):
-        return False
-    metrics = [m for m in measurement.get("metrics", []) if m.get("name") == workload["primary"]]
-    if len(metrics) != 1:
-        return False
-    gain, noise = metrics[0].get("gain"), metrics[0].get("noise")
-    return (all(type(n) in (float, int) and math.isfinite(n) for n in (gain, noise))
-            and gain > noise >= workload["noise_floor"])
+    requests = 2 * workload["blocks"] * workload["rounds"] * workload["batch"]
+    return (
+        isinstance(measurement, dict)
+        and measurement.get("verdict") == "review_signal"
+        and "stopped_at" in measurement and measurement["stopped_at"] is None
+        and type(measurement.get("token_mismatches")) is int and measurement["token_mismatches"] == 0
+        and type(measurement.get("requests")) is int and measurement["requests"] == requests
+        and positive_archive_metrics(measurement.get("metrics"), workload)
+    )
 
 
 def _complete_attribution(proof, source, manifest):
-    ranks = proof.get("ranks") or {}
-    if proof.get("verdict") != "verified_faster" or proof.get("hit") is not True or set(ranks) != {"0", "1"}:
+    if not isinstance(proof, dict) or proof.get("verdict") != "verified_faster" or proof.get("hit") is not True:
         return False
-    digests = [manifest, proof.get("sha256"), source.get("result_sha256")]
-    for rank in ranks.values():
-        expected = rank.get("expected")
-        if (type(expected) is not int or expected <= 0 or rank.get("B1") != expected
-                or rank.get("B0") != 0 or rank.get("fallback") != 0):
+    ranks = proof.get("ranks")
+    if not isinstance(ranks, dict) or ranks.keys() != {"0", "1"}:
+        return False
+    try:
+        if not all(rank_hit(rank) for rank in ranks.values()):
             return False
-        digests.append(rank.get("sha256"))
-    return all(re.fullmatch("[0-9a-f]{64}", str(h)) for h in digests)
+    except ValueError:
+        return False
+    # A summary lacks the original rank files. Ambiguous pairs require fresh measurements.
+    left, right = ranks["0"], ranks["1"]
+    if left["sha256"] == right["sha256"] or left["shape"] != right["shape"]:
+        return False
+    digests = [manifest, proof.get("sha256"), left["sha256"], right["sha256"]]
+    digests.extend(source.get(k) for k in ("agent_sha256", "environment_sha256", "result_sha256"))
+    return all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in digests)
 
 
 def _positive_archive(row, workload, arms_sha):
     """Only a bound, independent single-switch result can replace a planned confirmation."""
-    source = row.get("provenance") or {}
+    source = row.get("provenance")
+    if not isinstance(source, dict):
+        return False
     manifest = row.get("manifest_sha256")
     return (
         row.get("schema") == "rsi-research/v2" and row.get("status") == "measured"
-        and row.get("scope") == "in_process_diagnostic" and row.get("acceptance_passed") is None
+        and row.get("scope") == "in_process_diagnostic" and row.get("acceptance_passed", False) is None
         and row.get("verdict") == "verified_faster"
         and source.get("verification") == "independent" and source.get("arms_sha256") == arms_sha
         and source.get("patch_sha256") == hashlib.sha256(b"").hexdigest()
@@ -222,7 +228,7 @@ def _history_environment(config, engine):
 
 
 def _matching_history(config, flag, workload, engine, data, op, pin):
-    if op["numerical_passed"] is False or op["activation_passed"] is False:
+    if op["numerical_passed"] is not True or op["activation_passed"] is not True:
         return None
     hosts = {"vllm": pin["host"], "vllm-ascend": pin["development"]}
     rows = [r for r in data["history"] if r.get("operator") == op["operator"]
