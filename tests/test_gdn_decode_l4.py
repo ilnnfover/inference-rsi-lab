@@ -263,6 +263,35 @@ class DecodeOriginals(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             evidence.decode_originals(self.run, self.sha, self.flag)
 
+    def test_swapped_windows_cannot_cancel_across_steps(self):
+        original = fixture._kernel_rows
+        root = self.run.parent / ".l4" / self.run.name
+
+        def swapped(rank, step, batch, layer, fused):
+            if (rank, layer, fused) != ("1", 1, True) or step not in ("1", "2"):
+                return original(rank, step, batch, layer, fused)
+            other = "2" if step == "1" else "1"
+            # In the control only CSV order changes. The events retain their device times.
+            source = other if case == "interleaved" else step
+            rows = original(rank, source, batch, layer, fused)
+            for row in rows:
+                row["Step Id"] = other
+                if case != "same_stream":
+                    row["Stream ID"] = "4" + step
+            return rows
+
+        with patch.object(fixture, "_kernel_rows", swapped):
+            for case in ("interleaved", "same_stream", "different_streams"):
+                root.rename(root.with_name(case))
+                profiles(self.run)
+                with self.subTest(case=case):
+                    if case == "interleaved":
+                        docs, _ = evidence.decode_originals(self.run, self.sha, self.flag)
+                        self.assertEqual(docs[1]["summary"]["B1"], 960)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "步序"):
+                            evidence.decode_originals(self.run, self.sha, self.flag)
+
     def test_decode_kv_must_fit_remaining_output(self):
         root = self.run.parent / ".l4" / self.run.name
         # Last pre-step KV can be 1024 + 128 - 2. The prompt yields the first output.

@@ -137,6 +137,25 @@ def _table(path):
         yield from csv.DictReader(source)
 
 
+def _check_step_order(rows, anchors):
+    # Windows are already paired and serial on each stream. On this rank, streams share
+    # a clock but their CSV rows may interleave. Only disjoint windows imply an order.
+    starts = collections.defaultdict(list)
+    ends = collections.defaultdict(list)
+    for row in rows:
+        step = row["Step Id"]
+        if row["Type"] == CONV:
+            starts[step].append(Decimal(row["Start Time(us)"]))
+        elif row["Type"] == CORE:
+            end = Decimal(row["Start Time(us)"]) + Decimal(row["Duration(us)"])
+            ends[step].append(end)
+    latest_start = Decimal("-Infinity")
+    for step in anchors:
+        if not ends[step] or min(ends[step]) <= latest_start:
+            raise ValueError("GDN 窗口的步序与锚点不一致")
+        latest_start = max(latest_start, max(starts[step]))
+
+
 def _rank(path, arm, rank, anchors, layers):
     rows = list(_table(path))
     for row in rows:
@@ -149,8 +168,7 @@ def _rank(path, arm, rank, anchors, layers):
     groups = collections.defaultdict(list)
     for step, window in _windows(rows, arm, batch):
         groups[step].append(window)
-    if list(groups) != list(anchors):
-        raise ValueError("GDN 窗口的步序与锚点不一致")
+    _check_step_order(rows, anchors)
     steps = []
     for i, (step, anchor) in enumerate(anchors.items(), 1):
         item = _step_summary(groups[step], arm, layers)
