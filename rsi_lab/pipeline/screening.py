@@ -347,15 +347,33 @@ def recompute(pipeline: ModuleType, folder: Path) -> dict:
 def _report_summary(folder, batch, results, billing, options, compact):
     selection = coverage.check_selection(batch)
     if selection:
-        keys = ("selection_source", "selection_reason", "covered_cases", "uncovered_cases",
-                "covered_baseline_us", "evidence_summary", "skipped", "skipped_evidence")
+        keys = (
+            "selection_source",
+            "selection_reason",
+            "covered_cases",
+            "uncovered_cases",
+            "covered_baseline_us",
+            "evidence_summary",
+            "skipped",
+            "skipped_evidence",
+        )
         for entry, result in zip(batch["candidates"], results, strict=True):
             result.update({k: entry[k] for k in keys if k in entry})
     replay_minutes = sum(e["replay"].get("card_minutes", 0) for e in batch["candidates"])
-    return dict(trial=folder.name, scope=batch["scope"], acceptance_passed=None, fast_start=batch["fast_start"],
-                workloads=batch["workloads"], candidates=results, quick=billing, replay_card_minutes=replay_minutes,
-                total_card_minutes=billing["card_minutes"] + replay_minutes, **options, **compact,
-                **selection)
+    return dict(
+        trial=folder.name,
+        scope=batch["scope"],
+        acceptance_passed=None,
+        fast_start=batch["fast_start"],
+        workloads=batch["workloads"],
+        candidates=results,
+        quick=billing,
+        replay_card_minutes=replay_minutes,
+        total_card_minutes=billing["card_minutes"] + replay_minutes,
+        **options,
+        **compact,
+        **selection,
+    )
 
 
 def load_trial(pipeline, name, trial=None):

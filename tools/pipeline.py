@@ -126,13 +126,19 @@ def _distinct_candidates(names):
 def _select_candidate(candidate, cases, limit, overlap):
     run = lab.RUNS / node.sanitize_id(candidate.name, "run")
     plan = lab.read(run / "plan.json")
-    if run.is_symlink() or lab.progress._review_parent(run, plan) != lab.NODE_CFG.get("local_parent"):
+    if run.is_symlink() or lab.progress._review_parent(run, plan) != lab.NODE_CFG.get(
+        "local_parent"
+    ):
         raise ValueError("请在原采集的父工作区运行")
-    if overlap and (plan["engine"].get("worker_cls")
-                    or "cudagraph_capture_sizes" in plan["engine"].get("compilation_config", {})):
+    if overlap and (
+        plan["engine"].get("worker_cls")
+        or "cudagraph_capture_sizes" in plan["engine"].get("compilation_config", {})
+    ):
         raise ValueError("开发预筛并行检查需要默认图配置与快速启动")
     info = matrix.candidate(run, plan)
-    evidence = coverage.collect(run, plan, info["replay_adapter"]["adapter_id"], roots=candidate.evidence_roots)
+    evidence = coverage.collect(
+        run, plan, info["replay_adapter"]["adapter_id"], roots=candidate.evidence_roots
+    )
     entry = matrix.select(run, plan, cases, limit, evidence_map=evidence.mapping, info=info)
     if evidence.mapping:
         entry["evidence_summary"]["sources"] = evidence.sources
@@ -141,9 +147,17 @@ def _select_candidate(candidate, cases, limit, overlap):
     return entry, plan
 
 
-def plan_batch(names: list[str | Candidate], *, cases: list[str] | None = None, limit: int = 3,
-               fast_start: bool = False, skip_replay: bool = False, overlap_model_info: bool = False,
-               compact_graphs: bool = False, min_e2e_gain: float | None = None) -> dict:
+def plan_batch(
+    names: list[str | Candidate],
+    *,
+    cases: list[str] | None = None,
+    limit: int = 3,
+    fast_start: bool = False,
+    skip_replay: bool = False,
+    overlap_model_info: bool = False,
+    compact_graphs: bool = False,
+    min_e2e_gain: float | None = None,
+) -> dict:
     """Freeze a read-only Quick selection. Invalid named archives fail before trial registration."""
     candidates = _distinct_candidates(names)
     if overlap_model_info and not fast_start:
@@ -181,9 +195,14 @@ def plan_batch(names: list[str | Candidate], *, cases: list[str] | None = None, 
         engine = quick_graphs.compact_engine(dict(plan["engine"], language_model_only=True), workloads)
         batch["compact_graphs"] = engine["compilation_config"]["cudagraph_capture_sizes"]
     batch["selection_scripts"] = {
-        name: digest(lab.ROOT / name) for name in (
-            "tools/pipeline.py", "tools/pipeline_matrix.py", "tools/profile_matrix.py",
-            "tools/operator_lab/planner.py", "rsi_lab/pipeline/coverage.py", "tools/quick_graphs.py",
+        name: digest(lab.ROOT / name)
+        for name in (
+            "tools/pipeline.py",
+            "tools/pipeline_matrix.py",
+            "tools/profile_matrix.py",
+            "tools/operator_lab/planner.py",
+            "rsi_lab/pipeline/coverage.py",
+            "tools/quick_graphs.py",
         )
     }
     batch["selection_sha256"] = coverage.selection_digest(batch)
@@ -373,10 +392,16 @@ def build_parser() -> argparse.ArgumentParser:
         choice = cmd.add_mutually_exclusive_group()
         choice.add_argument("--limit", type=int, default=3, help="每个候选的自动场景上限，含原实验")
         choice.add_argument("--cases", nargs="+", help="在原实验外指定固定场景")
-        cmd.add_argument("--evidence-root", action="append", metavar="[RUN=]DIR",
-                         help="只读指定 Operator Lab 归档，可重复。默认自动发现兼容的已分析批次")
+        cmd.add_argument(
+            "--evidence-root",
+            action="append",
+            metavar="[RUN=]DIR",
+            help="只读指定 Operator Lab 归档，可重复。默认自动发现兼容的已分析批次",
+        )
         if stage == "screen":
-            cmd.add_argument("--expect-selection-sha256", help="校验 plan 输出的选点摘要，漂移时在登记前停止")
+            cmd.add_argument(
+                "--expect-selection-sha256", help="校验 plan 输出的选点摘要，漂移时在登记前停止"
+            )
         cmd.add_argument("--skip-replay", action="store_true")
         cmd.add_argument("--compact-graphs", action="store_true", help="按整批固定负载精简图捕获，需 --fast-start")
         cmd.add_argument("--fast-start", action="store_true", help="仅为本次 Quick 启用快速启动")
@@ -442,11 +467,20 @@ def main(argv: list[str]) -> None:
         mode = "test-only" if args.test_only else "experiment"
         return lab._print_json(op_service.render_policy(args.root, mode=mode))
     if args.stage in ("plan", "screen"):
-        batch = plan_batch(_candidates(args.runs, args.evidence_root), cases=args.cases,
-                           limit=args.limit, min_e2e_gain=args.min_e2e_gain,
-                           fast_start=args.fast_start, skip_replay=args.skip_replay,
-                           overlap_model_info=args.overlap_model_info, compact_graphs=args.compact_graphs)
-        if args.stage == "screen" and args.expect_selection_sha256 not in (None, batch["selection_sha256"]):
+        batch = plan_batch(
+            _candidates(args.runs, args.evidence_root),
+            cases=args.cases,
+            limit=args.limit,
+            min_e2e_gain=args.min_e2e_gain,
+            fast_start=args.fast_start,
+            skip_replay=args.skip_replay,
+            overlap_model_info=args.overlap_model_info,
+            compact_graphs=args.compact_graphs,
+        )
+        if args.stage == "screen" and args.expect_selection_sha256 not in (
+            None,
+            batch["selection_sha256"],
+        ):
             raise ValueError("选点摘要已变化，请重新预览并核对证据和场景")
         # Keep cost projections out of the frozen Quick protocol and historical replay.
         output = (dict(batch, budget=preview_budget(batch)) if args.stage == "plan"

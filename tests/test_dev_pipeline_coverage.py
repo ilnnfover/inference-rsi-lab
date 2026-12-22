@@ -15,8 +15,11 @@ from tests.test_operator_lab_s2 import _FAKE_WORKER_SRC, _make_profile, _write_c
 from tools import pipeline, profile_matrix, quick_graphs
 from tools.operator_lab import artifacts, runner, service
 
-GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=quick_graphs.DEFAULT,
-             max_cudagraph_capture_size=512)
+GRAPH = dict(
+    cudagraph_mode="FULL_AND_PIECEWISE",
+    cudagraph_capture_sizes=quick_graphs.DEFAULT,
+    max_cudagraph_capture_size=512,
+)
 
 
 def _capture(root: Path, name: str, source: dict, batch: int, prompt: int, rows: int) -> Path:
@@ -32,15 +35,25 @@ def _capture(root: Path, name: str, source: dict, batch: int, prompt: int, rows:
         step = f"step-{i + 1}"
         ranks = {}
         for rank, record in pair["ranks"].items():
-            anchor = dict(record["anchor"], logical_step=step, kv_lengths=[prompt + i] * batch,
-                          prompt_lengths=[prompt] * batch)
+            anchor = dict(
+                record["anchor"],
+                logical_step=step,
+                kv_lengths=[prompt + i] * batch,
+                prompt_lengths=[prompt] * batch,
+            )
             ranks[rank] = dict(step=str(i + 1), anchor=anchor)
         pairs.append(dict(pair, ranks=ranks, logical_step=step))
     artifacts.save_json(path / "alignment.json", dict(aligned, matched_steps=32, pairs=pairs))
     for csv_path in path.rglob("kernel_details.csv"):
         with csv_path.open(encoding="utf-8-sig", newline="") as stream:
-            kernels = [r for r in csv.DictReader(stream) if r["Type"] not in ("MatMulV2", "hcom_allReduce_")]
-        _write_csv(csv_path, [dict(row, **{"Step Id": str(i + 1)}) for i in range(32) for row in kernels])
+            kernels = [
+                r
+                for r in csv.DictReader(stream)
+                if r["Type"] not in ("MatMulV2", "hcom_allReduce_")
+            ]
+        _write_csv(
+            csv_path, [dict(row, **{"Step Id": str(i + 1)}) for i in range(32) for row in kernels]
+        )
     files = evidence_files(path)
     files.pop("inputs.json")
     artifacts.save_json(path / "inputs.json", files)
@@ -56,20 +69,36 @@ class PipelineCoverage(unittest.TestCase):
         self.root = self.dev.root
         self.dev.snapshot = self._snapshot
         self.enterContext(patch.object(lab, "snapshot", self._snapshot))
-        self.run = self.dev.create("source", target="gdn", flag="qwen35_gdn_decode_preprocess", batch=32,
-                                   node=dict(node_id="node", hardware_tag="Ascend910B2"),
-                                   profile_runtime=profile_reuse.runtime_settings(self.dev.cfg))
+        self.run = self.dev.create(
+            "source",
+            target="gdn",
+            flag="qwen35_gdn_decode_preprocess",
+            batch=32,
+            node=dict(node_id="node", hardware_tag="Ascend910B2"),
+            profile_runtime=profile_reuse.runtime_settings(self.dev.cfg),
+        )
         self.plan = lab.read(self.run / "plan.json")
         self.archive = self.root / ".operator-lab" / "observations"
 
     def _snapshot(self, plan, engine=None, host=None):
         snapshot = dev.Pipeline.snapshot(self.dev, plan, engine, host)
-        runtime = dict(node=dict(node_id="node", hardware_tag="Ascend910B2"),
-                       logical_to_physical={"0": "5", "1": "6"}, versions={"torch": "x"},
-                       extensions={"native": "sha"}, pin={})
-        return dict(snapshot, runtime=runtime, registry="reg", model_files={"config": "sha"},
-                    weights_stat={"weights": [20, 11]}, runner="worker", launcher="sh",
-                    code={"step_worker.py": "step", "worker.py": "worker", "alignment.py": "align"})
+        runtime = dict(
+            node=dict(node_id="node", hardware_tag="Ascend910B2"),
+            logical_to_physical={"0": "5", "1": "6"},
+            versions={"torch": "x"},
+            extensions={"native": "sha"},
+            pin={},
+        )
+        return dict(
+            snapshot,
+            runtime=runtime,
+            registry="reg",
+            model_files={"config": "sha"},
+            weights_stat={"weights": [20, 11]},
+            runner="worker",
+            launcher="sh",
+            code={"step_worker.py": "step", "worker.py": "worker", "alignment.py": "align"},
+        )
 
     def _build(self):
         # D2 has 8 requests but 16 measured rows. D3 is a measured counterexample.
@@ -78,18 +107,34 @@ class PipelineCoverage(unittest.TestCase):
             batch, prompt = profile_matrix.FIXED[key]
             profiles.append(_capture(self.root, f"capture-{rows}", self.plan, batch, prompt, rows))
         profiles.append(_capture(self.root, "off-grid", self.plan, 31, 1024, 64))
-        service.build_experiment(op="gdn_decode_preprocess", profiles=[*profiles, profiles[1]],
-                                 out_root=self.archive, allow_derived_layout=True)
+        service.build_experiment(
+            op="gdn_decode_preprocess",
+            profiles=[*profiles, profiles[1]],
+            out_root=self.archive,
+            allow_derived_layout=True,
+        )
         worker = self.root / "fake.py"
-        worker.write_text(_FAKE_WORKER_SRC.replace(
-            'for arm, val in (("baseline", 20.0), ("candidate", 12.0)):',
-            """ref = {1: 5, 16: 10, 24: 15, 32: 20, 128: 40, 200: 100}.get(wl["op_rows"], 10)
+        worker.write_text(
+            _FAKE_WORKER_SRC.replace(
+                'for arm, val in (("baseline", 20.0), ("candidate", 12.0)):',
+                """ref = {1: 5, 16: 10, 24: 15, 32: 20, 128: 40, 200: 100}.get(wl["op_rows"], 10)
                 gain = 1.5 if wl["op_rows"] == 24 else 0.6
-                for arm, val in (("baseline", ref), ("candidate", ref * gain)):"""))
-        runner.run_batch(self.archive, execute=True, worker_override=worker, env_override={}, acquire_lock=False,
-                         use_env_wrapper=False)
+                for arm, val in (("baseline", ref), ("candidate", ref * gain)):""",
+            )
+        )
+        runner.run_batch(
+            self.archive,
+            execute=True,
+            worker_override=worker,
+            env_override={},
+            acquire_lock=False,
+            use_env_wrapper=False,
+        )
         service.fit_experiment(self.archive)
-        return {w["op_rows"]: w["case_id"] for w in artifacts.load_jsonl(self.archive / "workloads.jsonl")}
+        return {
+            w["op_rows"]: w["case_id"]
+            for w in artifacts.load_jsonl(self.archive / "workloads.jsonl")
+        }
 
     def _cli(self, stage, *args):
         with patch.object(lab, "_print_json") as output:
@@ -98,7 +143,9 @@ class PipelineCoverage(unittest.TestCase):
 
     def _preview(self, *args):
         before = evidence_files(self.root)
-        with patch.object(node, "acquire_devices", side_effect=AssertionError("preview acquired devices")):
+        with patch.object(
+            node, "acquire_devices", side_effect=AssertionError("preview acquired devices")
+        ):
             result = self._cli("plan", *args)
         self.assertEqual(evidence_files(self.root), before)
         self.assertEqual(result["budget"]["quick_starts"], 2)
@@ -136,7 +183,9 @@ class PipelineCoverage(unittest.TestCase):
         self.assertEqual(entry["covered_baseline_us"], 1120)
         self.assertEqual(entry["workloads"][1]["new_cases"], [ids[16]])
         self.assertEqual(len(entry["evidence_summary"]["sources"]), 1)
-        self.assertEqual(entry["covered_cases"], self._preview("--cases", "D1", "D2")["covered_cases"])
+        self.assertEqual(
+            entry["covered_cases"], self._preview("--cases", "D1", "D2")["covered_cases"]
+        )
         limited = self._preview(*args, "--limit", 1)
         self.assertEqual(limited["covered_cases"], [ids[32]])
         self.assertEqual(limited["covered_baseline_us"], 640)
@@ -156,8 +205,12 @@ class PipelineCoverage(unittest.TestCase):
         result = self._cli("screen", *args, "--expect-selection-sha256", plan["selection_sha256"])
         self.assertEqual(result["selection_sha256"], plan["selection_sha256"])
         self.assertEqual(result["workloads"], plan["workloads"])
-        self.assertEqual(result["candidates"][0]["evidence_summary"], plan["candidates"][0]["evidence_summary"])
-        self.assertEqual([r["selected_as"] for r in result["candidates"][0]["cases"]], ["source", "D5"])
+        self.assertEqual(
+            result["candidates"][0]["evidence_summary"], plan["candidates"][0]["evidence_summary"]
+        )
+        self.assertEqual(
+            [r["selected_as"] for r in result["candidates"][0]["cases"]], ["source", "D5"]
+        )
         self.assertEqual([arm for arm, *_ in self.dev.calls], ["R0", pipeline.B1])
         shutil.rmtree(self.archive)
         shutil.rmtree(self.root / "capture-128")
@@ -174,10 +227,14 @@ class PipelineCoverage(unittest.TestCase):
     def test_tampered_named_archive_or_raw_input_rejected_even_with_explicit_cases(self):
         self._build()
         args = ("--evidence-root", self.archive, "--cases", "D1")
-        batch, = (self.archive / "batches").iterdir()
+        (batch,) = (self.archive / "batches").iterdir()
         csv_file = next((self.root / "capture-128").rglob("kernel_details.csv"))
-        for path in (self.archive / "selection.json", self.archive / "workloads.jsonl",
-                     batch / "samples/rank-0.jsonl", csv_file):
+        for path in (
+            self.archive / "selection.json",
+            self.archive / "workloads.jsonl",
+            batch / "samples/rank-0.jsonl",
+            csv_file,
+        ):
             data = path.read_bytes()
             path.write_bytes(b"{}\n")
             with self.subTest(path=path.name), self.assertRaises(ValueError):
@@ -197,10 +254,13 @@ class PipelineCoverage(unittest.TestCase):
             self._cli("screen", *args, "--expect-selection-sha256", plan["selection_sha256"])
         source = self.run / "plan.json"
         manifest = lab.read(self.run / "inputs.json")
-        for changed in (dict(self.plan, devices="1,0"), dict(self.plan, phase="prefill"),
-                        dict(self.plan, environment=dict(self.plan["environment"], commit="other")),
-                        dict(self.plan, profile_runtime={"runtime_env_sha256": "other"}),
-                        dict(self.plan, compact_graphs=[1, 512])):
+        for changed in (
+            dict(self.plan, devices="1,0"),
+            dict(self.plan, phase="prefill"),
+            dict(self.plan, environment=dict(self.plan["environment"], commit="other")),
+            dict(self.plan, profile_runtime={"runtime_env_sha256": "other"}),
+            dict(self.plan, compact_graphs=[1, 512]),
+        ):
             artifacts.save_json(source, changed)
             artifacts.save_json(self.run / "inputs.json", {**manifest, "plan.json": digest(source)})
             with self.subTest(keys=changed.keys()), self.assertRaisesRegex(ValueError, "算子证据"):
@@ -239,8 +299,15 @@ class PipelineCoverage(unittest.TestCase):
 
     def test_completed_heldout_policy_requires_audited_evidence_and_keeps_unknown_graph(self):
         self._build()
-        runner.run_batch(self.archive, stage="heldout", execute=True, worker_override=self.root / "fake.py",
-                         env_override={}, acquire_lock=False, use_env_wrapper=False)
+        runner.run_batch(
+            self.archive,
+            stage="heldout",
+            execute=True,
+            worker_override=self.root / "fake.py",
+            env_override={},
+            acquire_lock=False,
+            use_env_wrapper=False,
+        )
         service.fit_experiment(self.archive)
         summary = self._preview("--evidence-root", self.archive)["evidence_summary"]
         self.assertTrue(summary["sources"][0]["policy_sha256"])

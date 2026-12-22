@@ -49,12 +49,22 @@ def candidate(run: Path, plan: dict) -> dict:
     change = lab.read(run / "change.json")
     target = diag["target"].removeprefix("vllm_ascend/")
     flag = change.get("flag") or ""
-    resolution = resolve_operator({
-        "target": target, "method": diag["method"], "flag": flag,
-        "phase": plan["phase"], "required_capabilities": ["pipeline_replay"],
-    })
-    return dict(flag=flag, target=target, method=diag["method"], replay_supported=resolution.status == "resolved",
-                replay_adapter=resolution.as_dict())
+    resolution = resolve_operator(
+        {
+            "target": target,
+            "method": diag["method"],
+            "flag": flag,
+            "phase": plan["phase"],
+            "required_capabilities": ["pipeline_replay"],
+        }
+    )
+    return dict(
+        flag=flag,
+        target=target,
+        method=diag["method"],
+        replay_supported=resolution.status == "resolved",
+        replay_adapter=resolution.as_dict(),
+    )
 
 
 def _choose(original, engine, info, cases, evidence_map, context):
@@ -63,9 +73,14 @@ def _choose(original, engine, info, cases, evidence_map, context):
             raise ValueError("场景编号重复")
         return dict(order=cases, reason="显式指定", selection_source="explicit")
     return op_planner.plan_controls(
-        original, info["target"], info["method"], info["flag"],
+        original,
+        info["target"],
+        info["method"],
+        info["flag"],
         evidence_map=evidence_map if evidence_map and evidence_map["scenarios"] else None,
-        expected_context_id=context, engine=engine, fallback_controls_fn=controls,
+        expected_context_id=context,
+        engine=engine,
+        fallback_controls_fn=controls,
     )
 
 
@@ -80,7 +95,7 @@ def _workloads(original, engine, planned, limit):
         if case not in profile_matrix.FIXED:
             raise ValueError("Quick 只支持固定 P、D 场景，M1/M2 另做动态诊断")
         try:
-            row, = profile_matrix.scenarios("quick", [case], engine)
+            (row,) = profile_matrix.scenarios("quick", [case], engine)
         except ValueError as exc:
             if explicit:
                 raise
@@ -103,9 +118,12 @@ def _explain_rows(source, selected, scenarios):
         entries = scenarios.get(sid, [])
         new = {c["case_id"]: c for c in entries if c["case_id"] not in seen}
         seen.update(new)
-        row.update(covered_cases=sorted({c["case_id"] for c in entries}), new_cases=sorted(new),
-                   priority_tags=sorted({t for c in new.values() for t in c.get("priority_tags", [])}),
-                   new_baseline_us=math.fsum(c["baseline_weight_us"] for c in new.values()))
+        row.update(
+            covered_cases=sorted({c["case_id"] for c in entries}),
+            new_cases=sorted(new),
+            priority_tags=sorted({t for c in new.values() for t in c.get("priority_tags", [])}),
+            new_baseline_us=math.fsum(c["baseline_weight_us"] for c in new.values()),
+        )
     return seen
 
 
@@ -122,13 +140,23 @@ def _coverage(original, selected, skipped, evidence_map, context):
             skipped[sid] = "已由原实验覆盖"
         elif sid not in chosen and sid not in skipped:
             skipped[sid] = "无新增覆盖" if all(c["case_id"] in seen for c in rows) else "未指定"
-    return dict(covered_cases=covered, uncovered_cases=uncovered,
-                covered_baseline_us=math.fsum(row["new_baseline_us"] for row in selected),
-                evidence_summary=dict(evidence_map, mapped_scenarios=sorted(scenarios)))
+    return dict(
+        covered_cases=covered,
+        uncovered_cases=uncovered,
+        covered_baseline_us=math.fsum(row["new_baseline_us"] for row in selected),
+        evidence_summary=dict(evidence_map, mapped_scenarios=sorted(scenarios)),
+    )
 
 
-def select(run: Path, plan: dict, cases: list[str] | None = None, limit: int = 3,
-           evidence_map: dict | None = None, *, info: dict | None = None) -> dict:
+def select(
+    run: Path,
+    plan: dict,
+    cases: list[str] | None = None,
+    limit: int = 3,
+    evidence_map: dict | None = None,
+    *,
+    info: dict | None = None,
+) -> dict:
     """Select fixed controls read-only. Refuse incompatible inputs even for explicit cases."""
     if limit < 1:
         raise ValueError("自动选择至少保留原实验")
@@ -148,11 +176,19 @@ def select(run: Path, plan: dict, cases: list[str] | None = None, limit: int = 3
     if evidence_map is not None:
         explanation = _coverage(original, selected, skipped, evidence_map, context)
     return {
-        "run": run.name, "workspace": plan.get("workspace"), "devices": plan["devices"],
-        **info, "workloads": selected, "skipped": skipped, **explanation,
-        "selection_source": planned["selection_source"], "selection_reason": planned["reason"],
-        "optional_development_order": lab.schedule(original["blocks"]), "handoff_starts": 0,
-        "follow_up": ["M1", "M2"], "acceptance_passed": None,
+        "run": run.name,
+        "workspace": plan.get("workspace"),
+        "devices": plan["devices"],
+        **info,
+        "workloads": selected,
+        "skipped": skipped,
+        **explanation,
+        "selection_source": planned["selection_source"],
+        "selection_reason": planned["reason"],
+        "optional_development_order": lab.schedule(original["blocks"]),
+        "handoff_starts": 0,
+        "follow_up": ["M1", "M2"],
+        "acceptance_passed": None,
     }
 
 

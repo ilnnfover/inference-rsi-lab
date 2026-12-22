@@ -37,9 +37,16 @@ class _Archive(NamedTuple):
 
 def _check_profile(profile, source, graph):
     plan = profile.plan
-    if any(k in plan for k in ("profile_source", "compact_graphs", "quick", "verification_of", "combination")):
+    if any(
+        k in plan
+        for k in ("profile_source", "compact_graphs", "quick", "verification_of", "combination")
+    ):
         raise ValueError("需要原始固定采集，禁止混用精简图或复用副本")
-    if plan["phase"] != source["phase"] or "profile.graph.json" not in profile.files or profile.graph != graph:
+    if (
+        plan["phase"] != source["phase"]
+        or "profile.graph.json" not in profile.files
+        or profile.graph != graph
+    ):
         raise ValueError("原采集阶段或实测图配置不一致")
     # Compare execution, including the device mapping and capture code, across different workloads.
     workload = hub.canonical_workload(plan)
@@ -72,14 +79,22 @@ def _profiles(run, source, plan):
 
 def _check_plan(root, plan, source, adapter):
     artifacts.check_version_header(plan)
-    if (type(plan["stats_version"]) is not int or plan["stats_version"] != contracts.STATS_VERSION
-            or plan["fixture_only"] is not False or plan["replay_only"] is not False
-            or plan["adapter_version"] != adapter.adapter_version or plan["backend"] != adapter.backend
-            or plan["operator_id"] != adapter.adapter_id or plan["adapter_ids"] != [adapter.adapter_id]):
+    if (
+        type(plan["stats_version"]) is not int
+        or plan["stats_version"] != contracts.STATS_VERSION
+        or plan["fixture_only"] is not False
+        or plan["replay_only"] is not False
+        or plan["adapter_version"] != adapter.adapter_version
+        or plan["backend"] != adapter.backend
+        or plan["operator_id"] != adapter.adapter_id
+        or plan["adapter_ids"] != [adapter.adapter_id]
+    ):
         raise ValueError("算子身份、版本或来源不兼容")
-    if (plan["context_id"] != planner.context_id_for_plan(source)
-            or plan["context"] != sources.extract_context_signature(source)
-            or plan["devices"] != source["devices"]):
+    if (
+        plan["context_id"] != planner.context_id_for_plan(source)
+        or plan["context"] != sources.extract_context_signature(source)
+        or plan["devices"] != source["devices"]
+    ):
         raise ValueError("算子归档环境、设备、提交或基线不一致")
     worker = adapter.worker_path()
     if plan["code_digests"][f"workers/{worker.name}"] != digest(worker):
@@ -110,17 +125,24 @@ def _check_cost(root, manifest, plan, source):
     if "cost.json" not in manifest["files"] or batch["fixture_only"] is not False:
         raise ValueError("算子批次缺少真实双卡成本")
     cost = artifacts.load_json(root / "batches" / batch["batch_id"] / "cost.json")
-    if (cost["batch_id"] != batch["batch_id"] or cost["stage"] != batch["stage"]
-            or cost["status"] != "completed" or cost["rank_exit_codes"] != {"0": 0, "1": 0}):
+    if (
+        cost["batch_id"] != batch["batch_id"]
+        or cost["stage"] != batch["stage"]
+        or cost["status"] != "completed"
+        or cost["rank_exit_codes"] != {"0": 0, "1": 0}
+    ):
         raise ValueError("算子双卡批次未成功完成")
     if plan["variants"][0].get("role") != "F":
         return None
     trial = cost["trial_environment"]
     runtime = source["environment"]["runtime"]
     devices = [runtime["logical_to_physical"][d] for d in source["devices"].split(",")]
-    if (trial["runtime"] != source["profile_runtime"] or trial["devices"] != devices
-            or any(trial[key] != runtime["node"][key] for key in ("node_id", "hardware_tag"))
-            or any(trial[key] != runtime[key] for key in ("versions", "extensions"))):
+    if (
+        trial["runtime"] != source["profile_runtime"]
+        or trial["devices"] != devices
+        or any(trial[key] != runtime["node"][key] for key in ("node_id", "hardware_tag"))
+        or any(trial[key] != runtime[key] for key in ("versions", "extensions"))
+    ):
         raise ValueError("GDN 试验环境或设备不一致")
     return trial["f_sha256"]
 
@@ -151,28 +173,41 @@ def _decisions(root, plan, workloads, source):
 
 
 def _read_archive(root, run, source, adapter):
-    if root.is_symlink() or any((root / f).is_symlink() for f in ("plan.json", "workloads.jsonl", "selection.json")):
+    if root.is_symlink() or any(
+        (root / f).is_symlink() for f in ("plan.json", "workloads.jsonl", "selection.json")
+    ):
         raise ValueError("算子归档不允许符号链接")
     plan = artifacts.load_json(root / "plan.json")
     _check_plan(root, plan, source, adapter)
     loaded, scenarios = _profiles(run, source, plan)
-    extraction = adapter.extract_workloads(loaded, context_id=plan["context_id"],
-                                           allow_derived_layout=plan["allow_derived_layout"])
+    extraction = adapter.extract_workloads(
+        loaded, context_id=plan["context_id"], allow_derived_layout=plan["allow_derived_layout"]
+    )
     workloads = artifacts.load_jsonl(root / "workloads.jsonl")
-    if (extraction.source_kind != plan["source_kind"]
-            or hub.canonical_sha256(workloads) != hub.canonical_sha256(extraction.workloads)):
+    if extraction.source_kind != plan["source_kind"] or hub.canonical_sha256(
+        workloads
+    ) != hub.canonical_sha256(extraction.workloads):
         raise ValueError("算子 occurrence 与双卡原件复算不一致")
     routes, evals, baseline, summary = _decisions(root, plan, workloads, source)
-    summary.update(plan_sha256=hub.canonical_sha256(plan), workloads_sha256=hub.canonical_sha256(workloads),
-                   profiles=[dict(name=p.name, inputs_sha256=p.inputs_sha256,
-                                  scenario=scenarios[p.inputs_sha256]) for p in loaded])
+    summary.update(
+        plan_sha256=hub.canonical_sha256(plan),
+        workloads_sha256=hub.canonical_sha256(workloads),
+        profiles=[
+            dict(name=p.name, inputs_sha256=p.inputs_sha256, scenario=scenarios[p.inputs_sha256])
+            for p in loaded
+        ],
+    )
     return _Archive(plan, workloads, scenarios, routes, evals, baseline, summary)
 
 
 def _observed_graph(workload):
     route = workload["route_key"]
-    if (workload["source_kind"] == "observed" and workload["field_origins"].get("graph_key") == "observed"
-            and route["runtime_mode"] == "FULL" and route["graph_key"]):
+    if (
+        workload["source_kind"] == "observed"
+        and workload["field_origins"].get("graph_key") == "observed"
+        and route["runtime_mode"] == "FULL"
+        and route["graph_key"]
+    ):
         return hub.canonical_sha256(route["graph_key"])
     return None
 
@@ -180,8 +215,11 @@ def _observed_graph(workload):
 def _guard_boundary(workload, envelope):
     if workload["case_id"] in envelope.get("boundary_cases", ()) or workload["role"] == "boundary":
         return True
-    return (workload["operator_id"] == "gdn_decode_preprocess"
-            and workload["op_rows"] in (1, MAX_FUSED_DECODE_TOKENS, MAX_FUSED_DECODE_TOKENS + 1))
+    return workload["operator_id"] == "gdn_decode_preprocess" and workload["op_rows"] in (
+        1,
+        MAX_FUSED_DECODE_TOKENS,
+        MAX_FUSED_DECODE_TOKENS + 1,
+    )
 
 
 def _priorities(workloads, routes, envelopes, evals):
@@ -223,12 +261,21 @@ class _Case:
     def entry(self, cid: str) -> dict:
         median = statistics.median(self.timings) if self.timings else None
         calls = sum(self.calls.values())
-        return dict(case_id=cid, route_key=self.route_key, op_rows=self.op_rows, priority_tags=sorted(self.tags),
-                    calls=calls, median_ref_us=median, baseline_weight_us=median * calls if median else 0.0)
+        return dict(
+            case_id=cid,
+            route_key=self.route_key,
+            op_rows=self.op_rows,
+            priority_tags=sorted(self.tags),
+            calls=calls,
+            median_ref_us=median,
+            baseline_weight_us=median * calls if median else 0.0,
+        )
 
 
 def _merge_cases(cases, archive):
-    tags = _priorities(archive.workloads, archive.routes, archive.plan["route_envelopes"], archive.evals)
+    tags = _priorities(
+        archive.workloads, archive.routes, archive.plan["route_envelopes"], archive.evals
+    )
     for w in archive.workloads:
         cid = w["case_id"]
         case = cases.setdefault(cid, _Case(w["route_key_id"], w["op_rows"]))
@@ -263,18 +310,28 @@ def _mapping(source, archives):
             scenarios[sid].append(case.entry(cid))
     uncovered = sorted(required.difference(cid for cid, case in cases.items() if case.scenarios))
     context = planner.context_id_for_plan(source)
-    return dict(context_id=context, scenarios=dict(scenarios), uncovered_cases=uncovered, gaps=sorted(gaps),
-                evidence_digest=planner.compute_evidence_digest(context, scenarios, uncovered))
+    return dict(
+        context_id=context,
+        scenarios=dict(scenarios),
+        uncovered_cases=uncovered,
+        gaps=sorted(gaps),
+        evidence_digest=planner.compute_evidence_digest(context, scenarios, uncovered),
+    )
 
 
 def _roots(runs):
-    for pattern in (".operator-lab/*/selection.json", ".pipeline/trial-*/candidate-*/replay/selection.json"):
+    for pattern in (
+        ".operator-lab/*/selection.json",
+        ".pipeline/trial-*/candidate-*/replay/selection.json",
+    ):
         for path in sorted(runs.glob(pattern)):
             if path.resolve().is_relative_to(runs.resolve()):
                 yield path.parent
 
 
-def collect(run: Path, plan: dict, adapter_id: str | None, *, roots: tuple[Path, ...] = ()) -> Evidence:
+def collect(
+    run: Path, plan: dict, adapter_id: str | None, *, roots: tuple[Path, ...] = ()
+) -> Evidence:
     """Read fitted archives now. Named sources must validate. Automatic skips remain visible."""
     if not adapter_id:
         if roots:
@@ -295,22 +352,51 @@ def collect(run: Path, plan: dict, adapter_id: str | None, *, roots: tuple[Path,
     if not archives:
         return Evidence(None, [], skipped)
     ordered = [archives[key] for key in sorted(archives)]
-    if len({(a.baseline, a.plan["allow_derived_layout"], a.plan["use_graph"]) for a in ordered}) != 1:
+    if (
+        len({(a.baseline, a.plan["allow_derived_layout"], a.plan["use_graph"]) for a in ordered})
+        != 1
+    ):
         if roots:
             raise ValueError("不能混用不同算子基线、布局推导或回放图设置")
-        skipped["archives"] = "归档基线、布局推导或回放图设置不同，请用 --evidence-root 指定可比来源"
+        skipped["archives"] = (
+            "归档基线、布局推导或回放图设置不同，请用 --evidence-root 指定可比来源"
+        )
         return Evidence(None, [], skipped)
     return Evidence(_mapping(plan, ordered), [a.summary for a in ordered], skipped)
 
 
 def selection_digest(batch: dict) -> str:
     """Bind the shared order, graph mode and every candidate's evidence as known before replay."""
-    keys = ("run", "plan_sha256", "environment_sha256", "flag", "target", "method", "workloads",
-            "selection_source", "selection_reason", "covered_cases", "uncovered_cases", "covered_baseline_us",
-            "evidence_summary", "skipped", "skipped_evidence", "min_e2e_gain")
+    keys = (
+        "run",
+        "plan_sha256",
+        "environment_sha256",
+        "flag",
+        "target",
+        "method",
+        "workloads",
+        "selection_source",
+        "selection_reason",
+        "covered_cases",
+        "uncovered_cases",
+        "covered_baseline_us",
+        "evidence_summary",
+        "skipped",
+        "skipped_evidence",
+        "min_e2e_gain",
+    )
     entries = [{k: row[k] for k in keys if k in row} for row in batch["candidates"]]
-    options = ("workloads", "fast_start", "compact_graphs", "skip_replay", "overlap_model_info", "selection_scripts")
-    return hub.canonical_sha256(dict(candidates=entries, **{k: batch[k] for k in options if k in batch}))
+    options = (
+        "workloads",
+        "fast_start",
+        "compact_graphs",
+        "skip_replay",
+        "overlap_model_info",
+        "selection_scripts",
+    )
+    return hub.canonical_sha256(
+        dict(candidates=entries, **{k: batch[k] for k in options if k in batch})
+    )
 
 
 def check_selection(batch: dict) -> dict:
