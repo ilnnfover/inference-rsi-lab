@@ -243,7 +243,7 @@
       "baseline_check_verdict": "within_noise",
       "sign_test_p": 0.25,
       "mismatches_count": 0,
-      "attribution_verdict": null,
+      "attribution_verdict": "verified_faster",
       "manifest_sha256": "97dab9f0335a9249b18fcfd31f44215167df823797fab8dc95a9fe0421fad5cc",
       "binding_sha256": "1f50d398cdd547ca729c08f12c9c5f71b0152aea66882b4af99e4b6900619b8c"
     }
@@ -289,6 +289,6 @@
   },
   "acceptance_passed": null,
   "report_binding_sha256": "aa4024fed970dddabc929a537351101696949e5ddcad691a0a7572e87170ddde",
-  "live_binding_sha256": "6c6af72df3ffcf56f1acb8613e14bd78c2356fc1da1fd4d24a81edccfbf7a6b3",
-  "refreshed_at": "2026-12-22T11:15:30.162648+00:00"
+  "live_binding_sha256": "c570eb1625e6f42e2328e3b41ad59e8336c32133d4203c60435a946e665ca07d",
+  "refreshed_at": "2026-12-22T11:30:26.293306+00:00"
 }

@@ -66,7 +66,7 @@
 
 | Verify ID | 验证者身份 | 独立 | 硬件 | Verdict | 主指标增益 | p 值 | L4 归因 |
 |---|---|---|---|---|---|---|---|
-| `v-mm-prefill-srv-a-150-b2` | `openai/gpt-6@codex` | `True` | `Ascend910B2` | `review_signal` | `+2.10%` | `0.25` | `unverified` |
+| `v-mm-prefill-srv-a-150-b2` | `openai/gpt-6@codex` | `True` | `Ascend910B2` | `review_signal` | `+2.10%` | `0.25` | `verified_faster` |
 
 ### 4.3 代码审查记录（Code Reviews）
 
@@ -89,6 +89,6 @@ python lab.py report verify coder-user-hust-lss-auto-88767b8df-nljjg-r-prefill-c
 - `workload_sha256`: `88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343`
 - `submission_binding_sha256`: `aed7742ef18b71c3834eaf067e483e3ac5466d6ed56565afd3857f92dabee266`
 - `report_binding_sha256`: `aa4024fed970dddabc929a537351101696949e5ddcad691a0a7572e87170ddde`
-- `live_binding_sha256`: `6c6af72df3ffcf56f1acb8613e14bd78c2356fc1da1fd4d24a81edccfbf7a6b3`
+- `live_binding_sha256`: `c570eb1625e6f42e2328e3b41ad59e8336c32133d4203c60435a946e665ca07d`
 
 > **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。
