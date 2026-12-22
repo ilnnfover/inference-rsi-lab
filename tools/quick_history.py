@@ -11,7 +11,11 @@ from tools import startup
 
 def _process_costs(report: dict, first: str) -> dict:
     rows = report["arms"]
-    cost = {r["arm"]: positive(r["process_s"]) / 30 for r in rows}
+    cost = {}
+    for row in rows:
+        # Startup diagnostics allow zero seconds. History requires positive time on every arm.
+        positive(row["process_s"])
+        cost[row["arm"]] = row["process_card_min"]
     return {
         "process_card_min": report["observed_process_card_min"],
         "pair_process_card_min": cost["R0"] + cost[first],
@@ -147,7 +151,7 @@ if __name__ == "__main__":
         action="append",
         metavar=("SUBMISSION", "RUN_DIR"),
         required=True,
-        help="bound development submission and its original run directory (repeat per distinct run)",
+        help="bound development submission and original run directory (repeat per distinct run)",
     )
     args = parser.parse_args()
     print(

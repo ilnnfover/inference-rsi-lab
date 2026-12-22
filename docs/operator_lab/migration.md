@@ -61,20 +61,20 @@
 | `quick_screen` / `_screen_pair` | `lab.py` 绑定 `rsi_lab/lab/execution.py`，`verify --quick` 调用，`quick_value.load_pair` 复算 | `experience.remember` 记本机摘要。`rsi_lab/lab/submissions.py` 交接只读 Pipeline 的 `handoff`，再由 `publishing_handoff` 核对最新登记 |
 | `quick_batches` | `python -m tools.quick_batches` → `quick_submissions.load_groups/screen`、`quick_value.load_batch`、`quick_requests.Request` | 默认预览。显式 `--run` 才执行，`--request-id` 只复用完整批次前缀 |
 | `region_screen` / `region_report` | `python -m tools.region_screen`、`python -m tools.region_report`，`hub._region_alerts` 延迟导入 `region_report.pending` | 前者默认预览，`--execute` 实测。后者复算，显式 `--resolve` 加 `--reason` 才写本机复核凭据 |
-| `quick_value` / `quick_history` / `quick_graphs` | 前两者可用 `python -m tools.<模块>`。复算工具与 Pipeline 共用 `quick_value.cost` 和 `check_graphs`，`quick_history` 读 `startup.single_report` | `quick_graphs.WORKER` 以字符串 `tools.quick_graph_worker.CompactGraphWorker` 加载，按步调用 `check_step` |
+| `quick_value` / `quick_history` / `quick_graphs` | `python -m tools.quick_value` 与 Pipeline、区域报告共用 `quick_value.cost` 和 `check_graphs`。`python -m tools.quick_history` 读 `startup.single_report` | `quick_graphs.WORKER` 以字符串 `tools.quick_graph_worker.CompactGraphWorker` 加载，按步调用 `check_step` |
 
 ### #145 的兼容边界
 
-- **本地开发与已提交候选**。 `lab._pipeline()` 导入 `tools.pipeline`，该模块也支持直接脚本启动，在原名称下绑定 `rsi_lab.pipeline.screening`。
+- **本地开发与已提交候选**通过不同入口冻结身份。`lab._pipeline()` 导入 `tools.pipeline`，该模块也支持直接脚本启动，在原名称下绑定 `rsi_lab.pipeline.screening`。
   本地 `prepare_local` 用 `lab.checked_candidate` 和原采集图冻结工作区。已提交候选从 Hub 验证提交、任务和补丁，经 `prepare` 调用 `candidate_arm` 在隔离工作区应用补丁。
   两条路径已经共用 `ArmSet`、`reference`、`measure` 和 `results`。不合并准备步骤，避免改变候选身份。
-- **未完成的确认或重试**。基点的 `quick_submissions.py` SHA256 为
+- **确认与重试**仍依赖基点的脚本和运行环境。`quick_submissions.py` 的 SHA256 为
   `886b04ef8bc1adda6907208bdfe7ceebfc0538be8d3ac66cee679ba9be8c3e49`。
   `lab.snapshot` 还覆盖根目录 `*.py` 和 `rsi_lab/**/*.py`。
   `confirm --quick-batch` 复查当前脚本、设备、基线、环境快照、运行时文件以及插件与继承配置，压缩模式另核对 `quick_graphs.py`、`quick_graph_worker.py`。
   命名请求还绑定 `quick_batches.py`、`quick_requests.py`、`quick_submissions.py`、`quick_value.py` 及可选压缩脚本。
   `region_screen.py` 记录自身摘要，`startup_probe.py` 和 `spawn_probe.py` 也记录 `startup.py`。这些文件均保留原字节。
-- **只读复算**。用 `pipeline report RUN --trial TRIAL` 查旧批次，不改变最新登记。
+- **查阅历史批次**可用 `python lab.py pipeline report RUN --trial TRIAL`，不改变最新登记。
   `quick_value.load_batch` 可复算早于运行时绑定的历史成本，`check_graphs` 按旧规划器摘要选用原网格。
   能复算成本不授予复验资格。版本不符时保留原件，在可信的原版本和匹配的环境核验，禁止修改历史摘要或执行归档内的脚本。
   本次仅在 `quick_history.history` 迁移已绑定开发记录的进程成本，与 #138 协议、选点和执行路径分开。
@@ -102,7 +102,22 @@
 | C2 | `tools/pipeline.py`、`quick_submissions.py` | `rsi_lab/pipeline/screening.py` 与既有公共函数 | Pipeline、本地与提交预筛 | `pipeline.json`、`quick.json`、脚本摘要 | 保持最新登记、共享基线和两种绑定 | `test_dev_pipeline`、`test_multiagent_confirmation` | 旧批次待确认 | **保留** | 无 | 无改动 |
 | C3 | `quick_batches.py`、`quick_requests.py` | 既有 `plan`、`Request` | 提交排批与恢复 | `requests/ID/state.json` | 同补丁多负载，冲突分批，完整批次只计一次 | `test_quick_batches`、`test_multiagent_batches` | 脚本或输入变化会拒绝复用 | **保留** | 无 | 无改动 |
 | C4 | `region_screen.py`、`region_report.py` | 既有 `quick.results`、`quick_value.cost` | 区域预筛、Hub 本机提醒 | `summary.json`、`manifest.json` | K+2、双端漂移、token 首差、精确范围解除 | `test_region_screen` | 不得清除 Hub 反例 | **保留** | 无 | 无改动 |
-| C5 | `quick_history.history` | `_process_costs` | `python -m tools.quick_history --case SUBMISSION RUN_DIR` | 绑定的开发记录 | 全轮与首对进程卡分钟分列 | `test_quick_history`、`test_quick_value`、`test_quick_graphs` | 启动报告允许零秒，历史复算仍拒绝 | **迁移计费代码** | 暂不删除，保留 `quick_value` 和图校验 | 撤销迁移提交 |
+| C5 | `quick_history.history` | `startup.single_report` → `_process_costs` | `python -m tools.quick_history --case SUBMISSION RUN_DIR` | 绑定的开发记录 | 全轮与首对进程卡分钟分列 | `test_quick_history`、`test_quick_value`、`test_quick_graphs` | 启动报告允许零秒，历史复算仍拒绝 | **已复用启动报告** | 删除逐臂换算和全轮求和，保留批次投入收益和图校验 | 见下文 |
+
+### C5 回归与撤销
+
+`history` 在旧开发顺序、逐臂证据和原结果通过校验后读取同一份启动报告。
+每臂仍要求 `complete` 且进程耗时为正。全轮读取 `observed_process_card_min`，
+首对只加 R0 和 00-0-B1 的 `process_card_min`。预热等分项仍以秒汇总。
+`quick_value.cost` 按持锁时间核算整批，另有旧单对计费分支，保留原实现。
+
+- `tests/test_quick_history.py` 用不同耗时的 12 臂复算，全轮 510 秒即 17 卡分钟，首对 120 秒即 4 卡分钟。
+  非首对臂耗时为 0 或缺失均拒绝，原件不变。首次迁移前与删除重复代码后用同一组用例复核。
+- `tests/test_dev_pipeline.py` 核对旧命令的两臂、目录、经验、失败记录和无交接资格。
+  `tests/test_multiagent_confirmation.py` 用副本中的错误脚本摘要验证预览被拒，原件仍能预览。
+- 回滚时在干净的 #145 候选分支核对最近三笔分别为删除、切换、迁移，再执行
+  `git revert --no-commit HEAD HEAD~1 HEAD~2`。在独立分支上以
+  `git diff --exit-code 6cbbd0a --` 核对恢复的文件，重跑表中六组 Quick 回归。无状态文件、脚本摘要或历史原件需要迁移。
 
 ## 6. S0 冻结的脱敏兼容样例
 
@@ -131,7 +146,7 @@
 3. **合成子图回放**：`adapters/subgraphs.py` 薄封装并委托 `tools/subgraph_replay.py` + `tools/subgraph_replay_worker.py`（`replay_only=true`），聚合口径“先中位后最大”与新 `stats.py` 逐轮慢卡口径并存（见 `compat/legacy.py`）。
 4. **Pipeline 证据字段**：`tools/pipeline.py:380`、`experience.py:154-155`、`history.py:291-292` 仍保留旧 `operator_replay_gain_by_rows` 读写路径，与新 `operator_replay_summary` 并存。
 5. **控制场景选择**：`tools/pipeline_matrix.py:controls` 保留为 `planner.plan_controls` 在未提供 `evidence_map` 时的 `keyword_fallback`。
-6. **C1–C5 Quick 体系**。保留各命令和兼容入口。仅 C5 历史进程成本按第 5 节处理。
+6. **C1–C5 Quick 体系**保留各命令和兼容入口。仅 C5 历史进程成本按第 5 节处理。
 
 ## 9. S0–S6 历史回滚命令
 
