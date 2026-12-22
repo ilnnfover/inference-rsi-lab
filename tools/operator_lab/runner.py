@@ -12,6 +12,8 @@ import tempfile
 import time
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -19,6 +21,7 @@ import lab
 import node
 import profile_reuse
 from evidence import digest
+from hub_records import canonical_sha256
 
 from .artifacts import (
     check_version_header,
@@ -31,6 +34,7 @@ from .batches import batch_inputs, selected_variants, verify_batch_inputs
 from .contracts import GDN_TRIAL_FILE, gdn_trial_variants
 from .dispatch.audit import _collect_stage_evals
 from .dispatch.selector import select_discovery
+from .probe_records import ProbeLaunch, record_attempt
 from .registry import get_adapter
 from .replay_inputs import load_batch_inputs
 from .stats import load_and_validate_batch_samples
@@ -46,12 +50,27 @@ exec python -B "$1" "$2" "$3"
 """
 
 
+@dataclass(frozen=True)
+class _LockDeadline:
+    stop_s: float
+
+
+def _wait_for_workers(processes, deadline, monotonic, sleep):
+    while True:
+        codes = [p.poll() for _, p in processes]
+        if any(codes) or monotonic() >= deadline:
+            raise RuntimeError("回放超时或某个 rank 失败，检查 rank-*.log")
+        if None not in codes:
+            return
+        sleep(0.1)
+
+
 def launch_dual_rank(
     folder: Path,
     *,
     env: dict[str, str],
     worker: Path,
-    timeout_s: float = 240.0,
+    timeout_s: float | _LockDeadline = 240.0,
     ranks: tuple[int, ...] = (0, 1),
     script: str = DEFAULT_LAUNCH_SCRIPT,
     popen_fn: Callable[..., Any] | None = None,
@@ -66,6 +85,7 @@ def launch_dual_rank(
     monotonic = monotonic_fn or time.monotonic
     sleep = sleep_fn or time.sleep
 
+    deadline = timeout_s.stop_s if isinstance(timeout_s, _LockDeadline) else None
     launch_env = dict(env)
     exit_codes: dict[str, int] = {}
     with ExitStack() as stack:
@@ -73,6 +93,8 @@ def launch_dual_rank(
         processes = []
         try:
             for rank in ranks:
+                if deadline is not None and monotonic() >= deadline:
+                    raise RuntimeError("启动双卡回放超时，检查 rank-*.log")
                 log = stack.enter_context((folder / f"rank-{rank}.log").open("xb"))
                 if use_env_wrapper:
                     cmd = ["bash", "-c", script, "replay", str(worker), str(folder), str(rank)]
@@ -90,14 +112,9 @@ def launch_dual_rank(
                         ),
                     )
                 )
-            deadline = monotonic() + timeout_s
-            while True:
-                codes = [p.poll() for _, p in processes]
-                if any(codes) or monotonic() > deadline:
-                    raise RuntimeError("回放超时或某个 rank 失败，检查 rank-*.log")
-                if None not in codes:
-                    break
-                sleep(0.1)
+            if deadline is None:
+                deadline = monotonic() + timeout_s
+            _wait_for_workers(processes, deadline, monotonic, sleep)
         finally:
             for rank, p in processes:
                 if p.poll() is None:
@@ -171,6 +188,10 @@ def _trial_environment(plan, source, worker):
         raise ValueError(f"GDN 试验补丁只能新增 {GDN_TRIAL_FILE}")
     if digest(worker) != plan["code_digests"]["workers/gdn_preprocess_worker.py"]:
         raise ValueError("GDN 试验 worker 与冻结计划不符")
+    return _gdn_runtime(plan, source)
+
+
+def _gdn_runtime(plan, source):
     runtime = lab.doctor(engine=source)
     return {
         "node_id": runtime["node"]["node_id"], "hardware_tag": runtime["node"]["hardware_tag"],
@@ -219,6 +240,7 @@ def preview_batch(root: Path, *, devices: str, stage: str = "discovery") -> dict
     root = root.resolve()
     plan, workloads = load_batch_inputs(root)
     adapter_id = plan["operator_id"]
+    _check_launch(root, plan, workloads, None)
     spec = get_adapter(adapter_id)
     inputs = batch_inputs(plan, workloads, stage)
     rounds, repeats = inputs["rounds"], inputs["repeats"]
@@ -260,38 +282,62 @@ def _launch_env(plan, source_engine, env_override):
     return env
 
 
-def run_batch(
-    root: Path,
-    *,
-    devices: str = "0,1",
-    stage: str = "discovery",
-    execute: bool = False,
-    timeout_s: float = 240.0,
-    worker_override: Path | None = None,
-    env_override: dict[str, str] | None = None,
-    acquire_lock: bool = True,
-    use_env_wrapper: bool = True,
-    selected_variants_only: dict[str, str] | None = None,
-    engine_override: Path | None = None,
-) -> dict[str, Any]:
-    """Preview or execute one immutable TP2 discovery/held-out batch with atomic publishing."""
-    if stage not in ("discovery", "heldout"):
-        raise ValueError(f"非法 stage: {stage!r}")
-    root = root.resolve()
-    ids = lab._parse_tp2_devices(devices)
-    if not execute:
-        return preview_batch(root, devices=devices, stage=stage)
+def _check_launch(root, plan, workloads, probe):
+    nested = root.parent.name == "probes" and (root.parent.parent / "plan.json").is_file()
+    if probe is None:
+        if "probe" in plan or nested:
+            raise ValueError("补测子批次只能通过父目录 probe 命令执行")
+        return
+    if not nested or "probe" not in plan:
+        raise ValueError("probe 仅能执行已冻结的补测子计划")
+    if canonical_sha256(plan) != probe.plan_sha256 or canonical_sha256(workloads) != probe.workloads_sha256:
+        raise ValueError("补测启动前计划或输入已变化")
+    if not probe.environment or probe.remaining_s < 1:
+        raise ValueError("补测缺少环境绑定或预算不足")
 
-    plan, workloads = load_batch_inputs(root)
-    adapter_id = plan["operator_id"]
-    worker = worker_override or _resolve_worker_path(adapter_id)
-    if not worker.is_file():
-        raise ValueError(f"worker 脚本不存在: {worker}")
 
-    if devices != plan["devices"]:
-        raise ValueError("执行设备与冻结计划不一致")
-    _check_existing_stage_batch(root, stage)
+def _bind_environment(plan, source, worker, *, cpu_only, probe):
+    if plan["operator_id"] != "gdn_decode_preprocess":
+        return {}
+    if cpu_only:
+        environment = {"backend": "cpu_test_worker"}
+    elif plan["variants"][0].get("role") == "F":
+        environment = _trial_environment(plan, source, worker)
+    else:
+        environment = _gdn_runtime(plan, source)
+    if probe and environment != probe.environment:
+        raise ValueError("补测与发现集运行环境不一致，已在锁卡前停止")
+    return {"trial_environment": environment}
 
+
+def _time_locked(launch, cost, *, timeout_s, probe):
+    start = time.monotonic()
+    if probe:
+        timeout_s = _LockDeadline(start + min(timeout_s, probe.remaining_s - 0.5))
+    try:
+        cost["rank_exit_codes"] = launch(timeout_s=timeout_s)
+    finally:
+        locked_s = max(0.0, time.monotonic() - start)
+        cost.update(locked_s=locked_s, card_minutes=locked_s / 30.0)
+        if probe:
+            cost["budget_overrun_s"] = max(0.0, locked_s - probe.remaining_s)
+    if cost.get("budget_overrun_s"):
+        raise RuntimeError("补测清理后占用时间超出剩余预算")
+
+
+def _save_failure(attempt_dir, cost, manifest, error, *, probe):
+    save_json(attempt_dir / "cost.json", dict(cost, status="failed", error=str(error)))
+    if probe:
+        files = ["batch_plan.json", "cost.json"]
+        files.extend(p.name for p in attempt_dir.glob("rank-*.numerical"))
+        files.extend(f"samples/{p.name}" for p in (attempt_dir / "samples").glob("rank-*.jsonl"))
+        write_manifest(attempt_dir, files, kind="operator_lab_failed_probe")
+    elif manifest is not None:
+        manifest["files"]["cost.json"] = digest(attempt_dir / "cost.json")
+        save_json(attempt_dir / "manifest.json", manifest)
+
+
+def _batch_plan(root, plan, workloads, stage, selected_variants_only):
     # Enforce discovery-before-heldout ordering [125-P2-1].
     selection_sha256: str | None = None
     discovery_digest: str | None = None
@@ -308,24 +354,69 @@ def run_batch(
     # Stage execution inside root/attempts/<batch_id> so failures never pollute root/batches/ [125-P2-2].
     short_id = uuid.uuid4().hex[:8]
     batch_id = f"batch-{stage}-{short_id}"
-    attempt_dir = root / "attempts" / batch_id
-    batch_plan = {
+    return {
         **batch_inputs(plan, workloads, stage),
         "batch_id": batch_id,
         "selected_variants_only": selected_variants_only,
         "selection_sha256": selection_sha256,
         "discovery_digest": discovery_digest,
     }
+
+
+def run_batch(
+    root: Path,
+    *,
+    devices: str = "0,1",
+    stage: str | ProbeLaunch = "discovery",
+    execute: bool = False,
+    timeout_s: float = 240.0,
+    worker_override: Path | None = None,
+    env_override: dict[str, str] | None = None,
+    acquire_lock: bool = True,
+    use_env_wrapper: bool = True,
+    selected_variants_only: dict[str, str] | None = None,
+    engine_override: Path | None = None,
+) -> dict[str, Any]:
+    """Preview or publish a TP2 batch. A probe needs the parent loop's bound launch and lock.
+
+    Ordinary discovery and heldout accept the original string stages. Probe failures keep
+    their input and cost digests alongside their diagnostics for explicit retry.
+    """
+    probe = stage if isinstance(stage, ProbeLaunch) else None
+    if probe:
+        stage = "discovery"
+    if stage not in ("discovery", "heldout"):
+        raise ValueError(f"非法 stage: {stage!r}")
+    root = root.resolve()
+    ids = lab._parse_tp2_devices(devices)
+    if not execute:
+        return preview_batch(root, devices=devices, stage=stage)
+
+    plan, workloads = load_batch_inputs(root)
+    _check_launch(root, plan, workloads, probe)
+    adapter_id = plan["operator_id"]
+    worker = worker_override or _resolve_worker_path(adapter_id)
+    if not worker.is_file():
+        raise ValueError(f"worker 脚本不存在: {worker}")
+
+    if devices != plan["devices"]:
+        raise ValueError("执行设备与冻结计划不一致")
+    _check_existing_stage_batch(root, stage)
+
+    batch_plan = _batch_plan(root, plan, workloads, stage, selected_variants_only)
+    batch_id = batch_plan["batch_id"]
+    attempt_dir = root / "attempts" / batch_id
     (attempt_dir / "samples").mkdir(parents=True, exist_ok=False)
     save_json(attempt_dir / "batch_plan.json", batch_plan)
 
-    if engine_override is None and worker_override is not None and env_override is not None:
+    if probe:
+        record_attempt(attempt_dir)
+    cpu_only = engine_override is None and worker_override is not None and env_override is not None
+    if cpu_only:
         patch_cm = nullcontext(lab.ENGINE)  # CPU-only test worker without an engine.
     else:
         patch_cm = _prepare_patched_checkout(root, plan, engine_override=engine_override)
 
-    locked_s = 0.0
-    exit_codes: dict[str, int] = {}
     published_dir = root / "batches" / batch_id
     cost = {
         "batch_id": batch_id, "stage": stage, "model_starts": 0,
@@ -334,20 +425,13 @@ def run_batch(
     manifest = None
     try:
         with patch_cm as source_engine:
-            if plan["variants"][0].get("role") == "F":
-                cost["trial_environment"] = _trial_environment(plan, source_engine, worker)
+            cost.update(_bind_environment(plan, source_engine, worker, cpu_only=cpu_only, probe=probe))
             env = _launch_env(plan, source_engine, env_override)
             owner = dict(node.identity(lab.NODE_CFG), scope="experiment", stage=f"operator-lab-{stage}", run=batch_id)
             lock = node.acquire_devices(ids, owner, lab.NODE_CFG["locks_dir"]) if acquire_lock else nullcontext()
+            launch = partial(launch_dual_rank, attempt_dir, env=env, worker=worker, use_env_wrapper=use_env_wrapper)
             with lock:
-                start = time.monotonic()
-                try:
-                    exit_codes = launch_dual_rank(
-                        attempt_dir, env=env, worker=worker, timeout_s=timeout_s, use_env_wrapper=use_env_wrapper,
-                    )
-                finally:
-                    locked_s = max(0.0, time.monotonic() - start)
-                    cost.update(locked_s=locked_s, card_minutes=locked_s / 30.0, rank_exit_codes=exit_codes)
+                _time_locked(launch, cost, timeout_s=timeout_s, probe=probe)
 
         save_json(attempt_dir / "cost.json", dict(cost, status="completed"))
         relpaths = ["batch_plan.json", "cost.json", "samples/rank-0.jsonl", "samples/rank-1.jsonl"]
@@ -368,11 +452,10 @@ def run_batch(
                 raise ValueError("执行期间计划或工作负载已变化")
             published_dir.parent.mkdir(exist_ok=True)
             os.replace(attempt_dir, published_dir)
-    except Exception as exc:
-        save_json(attempt_dir / "cost.json", dict(cost, status="failed", error=str(exc)))
-        if manifest is not None:
-            manifest["files"]["cost.json"] = digest(attempt_dir / "cost.json")
-            save_json(attempt_dir / "manifest.json", manifest)
+    except (Exception, KeyboardInterrupt) as exc:
+        _save_failure(attempt_dir, cost, manifest, exc, probe=probe)
+        if cost.get("budget_overrun_s"):
+            raise RuntimeError(f"补测超出预算 {cost['budget_overrun_s']:.6f} 秒，已记账: {exc}") from exc
         raise
     return {
         "status": "completed",
@@ -380,7 +463,7 @@ def run_batch(
         "batch_dir": str(published_dir),
         "stage": stage,
         "sample_count": len(samples),
-        "card_minutes": locked_s / 30.0,
+        "card_minutes": cost["card_minutes"],
         "model_starts": 0,
-        "rank_exit_codes": exit_codes,
+        "rank_exit_codes": cost["rank_exit_codes"],
     }

@@ -100,7 +100,6 @@ def _probe_case(base, rows, family):
         inputs=layout,
         logical_tokens=rows,
         op_rows=rows,
-        extra={"probe_family": family},
     )
     return {
         "case_id": cid,
@@ -177,11 +176,29 @@ def next_cases(points: list[Point]) -> list[dict[str, Any]]:
     proposals = []
     for family, measured in families.items():
         proposals.extend(_proposals(family, measured))
-    proposals.sort(key=lambda x: (x["priority"], -x["value_score"], x["op_rows"], x["case_id"]))
+    return _unique_inputs(proposals, points)
+
+
+def _unique_inputs(proposals, points):
+    # worker 只收到合成的满行输入。同图填充和满行的建议保留各自来源，但只启动一次。
+    attempted = {p.case["case_id"] for p in points}
+    scores = {p.case["case_id"]: p.score for p in points}
+    proposals.sort(key=lambda x: (x["priority"], -x["value_score"], x["case_id"]))
     unique = {}
     for probe in proposals:
-        unique.setdefault(probe["case_id"], probe)
-    return list(unique.values())
+        cid = probe["case_id"]
+        if cid in attempted:
+            continue
+        job = unique.setdefault(cid, probe)
+        job.setdefault("sources", []).append(
+            {"reason": probe["reason"], "endpoints": probe["endpoints"]}
+        )
+        job["endpoints"] = sorted(set(job["endpoints"]) | set(probe["endpoints"]))
+        job["value_score"] = sum(scores[endpoint] for endpoint in job["endpoints"])
+    return sorted(
+        unique.values(),
+        key=lambda x: (x["priority"], -x["value_score"], x["op_rows"], x["case_id"]),
+    )
 
 
 def _proposals(family, measured):

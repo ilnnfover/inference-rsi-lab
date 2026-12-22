@@ -32,6 +32,7 @@ from .contracts import (
 )
 from .dispatch.audit import audit_experiment
 from .dispatch.render import render_policy
+from .probe_records import ProbeLaunch
 from .registry import resolve as resolve_adapter
 from .replay_inputs import gdn_build_digest, requires_gdn_binding
 from .report import explain_case
@@ -493,7 +494,7 @@ def run_experiment(
     root: Path,
     *,
     devices: str | None = None,
-    stage: str = "discovery",
+    stage: str | ProbeLaunch = "discovery",
     execute: bool = False,
     timeout_s: float = 240.0,
     engine_override: Path | None = None,

@@ -25,6 +25,7 @@ from .dispatch.audit import (
     verify_heldout_bindings,
 )
 from .dispatch.selector import discovery_probes, select_discovery, verify_heldout
+from .probe_records import unverified_cases
 from .report import render_dispatch_markdown
 
 
@@ -239,6 +240,7 @@ class ProbeEvidence:
     discovery: dict[tuple[str, str], dict[str, Any]]
     requests: list[dict[str, Any]]
     incorrect: list[str]
+    unverified: list[str]
     cost: dict[str, Any]
 
 
@@ -270,7 +272,7 @@ def read_probe_evidence(
         if row["status"] == "incorrect"
     }
     cost = _discovery_cost(root, plan, disc, held)
-    return ProbeEvidence(selection, discovery, requests, sorted(incorrect), cost)
+    return ProbeEvidence(selection, discovery, requests, sorted(incorrect), unverified_cases(discovery, heldout), cost)
 
 
 def _probe_requests(workloads, selection, discovery):

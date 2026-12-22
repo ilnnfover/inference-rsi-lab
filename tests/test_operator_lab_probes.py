@@ -253,28 +253,7 @@ class ProbeTests(unittest.TestCase):
             launch.assert_not_called()
 
     def test_real_parent_export_denied_after_bad_boundary_without_overwriting_policy(self):
-        from tools.operator_lab.contracts import make_route_key
-
-        # Simulate a closed, observed production key and an otherwise eligible parent.
-        profile = _make_profile(self.folder, "p", batch=8, op_rows=8)
-        service.build_experiment(
-            op="gdn_decode_preprocess",
-            profiles=[profile],
-            out_root=self.root,
-            allow_derived_layout=True,
-        )
-        plan = artifacts.load_json(self.root / "plan.json")
-        case = artifacts.load_jsonl(self.root / "workloads.jsonl")[0]
-        rk, route = make_route_key(runtime_mode="FULL", graph_key="fixture-observed")
-        case.update(route_key_id=rk, route_key=route, source_kind="observed", runtime_mode="FULL")
-        case["field_origins"] = dict.fromkeys(case["field_origins"], "observed")
-        closed = {"envelope_closed": True, "required_cases": [case["case_id"]]}
-        plan.update(source_kind="observed", route_envelopes={rk: closed})
-        artifacts.save_json(self.root / "plan.json", plan)
-        artifacts.save_jsonl(self.root / "workloads.jsonl", [case])
-        for stage in ("discovery", "heldout"):
-            self.cpu_batch(self.root, devices="0,1", stage=stage, execute=True)
-            service.fit_experiment(self.root)
+        self.observed_parent()
         self.assertEqual(
             service.audit_experiment(self.root, require_experiment_eligible=True)["status"], "ok"
         )
@@ -314,3 +293,165 @@ class ProbeTests(unittest.TestCase):
                 dict(cases[1], **change), {"status": "win", "metrics": {"median_gain": 0.1}}, 20
             )
             self.assertNotIn(6, [c["op_rows"] for c in next_cases([first, second])])
+
+    def observed_parent(self, valid=(3, 4), *, fit=True):
+        from tests.test_operator_lab_gdn_graph import _graph_profile
+
+        profiles = [_graph_profile(self.folder, f"p{n}", n, rows=2 if n == 2 else 4) for n in valid]
+        service.build_experiment(op="gdn_decode_preprocess", profiles=profiles, out_root=self.root)
+        self.worker.write_text(_FAKE_WORKER_SRC)
+        for stage in ("discovery", "heldout") if fit else ("discovery",):
+            self.cpu_batch(self.root, devices="0,1", stage=stage, execute=True)
+            if fit:
+                service.fit_experiment(self.root)
+
+    def test_graph_padding_and_full_rows_share_probe_cost_and_keep_origins(self):
+        self.observed_parent()
+        preview = self.cli("--max-points", "2")
+        self.assertEqual([p["op_rows"] for p in preview["next_cases"]], [3, 5])
+        for case in preview["next_cases"]:
+            self.assertEqual(len(case["endpoints"]), 2)
+            self.assertEqual(case["value_score"], 40)
+        result = self.cli("--execute", "--max-points", "2")
+        self.assertEqual(result["measured_points"], 2)
+        self.assertEqual([r["op_rows"] for r in result["rounds"][0]["results"]], [3, 5])
+        self.assertEqual(service.render_policy(self.root, mode="experiment")["status"], "rendered")
+
+    def test_parent_marker_blocks_export_and_scheduling(self):
+        self.observed_parent()
+        folder = self.root / "attempts" / "failed"
+        folder.mkdir()
+        (folder / "rank-1.numerical").touch()
+        self.assertEqual(self.cli()["stop_reason"], "manual_review")
+        with self.assertRaisesRegex(ValueError, "数值"):
+            service.render_policy(self.root, mode="experiment")
+
+    def test_gdn_open_key_blocks_mixed_experiment_export(self):
+        self.observed_parent((2, 3))
+        self.assertTrue(self.cli()["recapture"])
+        with self.assertRaises(ValueError):
+            service.render_policy(self.root, mode="experiment")
+
+    def test_skipped_rank_invalidates_probe_and_parent_export(self):
+        self.observed_parent()
+        self.worker.write_text(
+            _FAKE_WORKER_SRC.replace(
+                '"numerical_status": "ok"', '"numerical_status": "skipped" if rank else "ok"'
+            )
+        )
+        self.assertEqual(self.cli("--execute")["stop_reason"], "manual_review")
+        with self.assertRaisesRegex(ValueError, "补测"):
+            service.render_policy(self.root, mode="experiment")
+
+    def test_renamed_or_removed_bad_child_never_reprobes_or_exports(self):
+        self.observed_parent()
+        self.worker.write_text(
+            _FAKE_WORKER_SRC.replace('"numerical_status": "ok"', '"numerical_status": "failed"')
+        )
+        self.cli("--execute")
+        child = self.root / "probes" / "round-0001"
+        for dest in (child.parent / "round1", self.folder / "elsewhere"):
+            child.rename(dest)
+            with patch.object(runner, "launch_dual_rank") as launch:
+                self.cli("--execute", expected=1)
+                launch.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "补测"):
+                service.render_policy(self.root, mode="experiment")
+            child = dest
+
+    def test_tampered_failed_cost_denies_retry(self):
+        self.build()
+        self.worker.write_text(_FAKE_WORKER_SRC.replace('"repeats": 1', '"repeats": 2'))
+        self.cli("--execute", expected=1)
+        path = next(self.root.glob("probes/*/attempts/*/cost.json"))
+        artifacts.save_json(path, dict(artifacts.load_json(path), locked_s=0, card_minutes=0))
+        with patch.object(runner, "launch_dual_rank") as launch:
+            self.cli("--retry-failed", "--execute", expected=1)
+            launch.assert_not_called()
+
+    def test_child_regular_run_rejected_before_either_stage(self):
+        self.build()
+        self.worker.write_text("raise SystemExit(1)")
+        self.cli("--execute", expected=1)
+        child = self.root / "probes" / "round-0001"
+        before = self.snapshot()
+        with patch.object(runner, "launch_dual_rank") as launch:
+            for stage in ("discovery", "heldout"):
+                with self.assertRaisesRegex(ValueError, "probe"):
+                    self.cpu_batch(child, devices="0,1", stage=stage, execute=True)
+            launch.assert_not_called()
+        self.assertEqual(before, self.snapshot())
+
+    def test_slow_startup_consumes_deadline_no_second_rank(self):
+        import time
+
+        self.build()
+        self.outcomes({6: 12})
+        popen = subprocess.Popen
+
+        def delayed(*args, **kwargs):
+            time.sleep(0.57)
+            return popen(*args, **kwargs)
+
+        with patch.object(runner.subprocess, "Popen", side_effect=delayed) as startups:
+            self.cli("--execute", "--max-card-minutes", "0.035", expected=1)
+            self.assertEqual(startups.call_count, 1)
+        result = self.cli("--max-card-minutes", "0.035")
+        self.assertEqual(result["measured_points"], 0)
+        self.assertGreater(result["card_minutes"], 0.56 / 30)
+        self.assertEqual(result["stop_reason"], "max_card_minutes")
+
+    def test_environment_drift_before_both_real_worker_modes(self):
+        from tests.test_operator_lab_gdn import GdnTrial
+
+        fixture = GdnTrial()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        regular = fixture.root / "regular"
+        service.build_experiment(
+            op="gdn_decode_preprocess",
+            profiles=[fixture.prof],
+            out_root=regular,
+            allow_derived_layout=True,
+            use_graph=False,
+        )
+        for root in (fixture.build("cpu", derive=True), regular):
+            fixture.runtime["versions"] = {"torch": "cpu"}
+            fixture.run_stage(root)
+            fixture.runtime["versions"] = {"torch": "drift"}
+            with patch.object(runner, "launch_dual_rank") as launch:
+                result = fixture.cli("probe", root, "--execute", expected=1)
+                self.assertIn("环境", result["error"])
+                launch.assert_not_called()
+            self.assertFalse(list(root.glob("probes/*/batches/*")))
+
+    def test_late_cleanup_recorded_as_overrun_not_a_win(self):
+        import time
+
+        self.build()
+
+        def delayed_cleanup(*args, **kwargs):
+            time.sleep(1.08)
+            return {"0": 0, "1": 0}
+
+        with patch.object(runner, "launch_dual_rank", side_effect=delayed_cleanup) as launch:
+            args = ("--max-card-minutes", "0.035", "--execute")
+            self.assertIn("超出预算", self.cli(*args, expected=1)["error"])
+            stopped = self.cli(*args, "--retry-failed")
+            self.assertEqual(launch.call_count, 1)
+        self.assertEqual(stopped["stop_reason"], "budget_overrun")
+        self.assertGreater(stopped["budget_overrun_s"], 0)
+        self.assertGreater(stopped["card_minutes"], 0.035)
+        self.assertEqual(stopped["measured_points"], 0)
+        self.assertFalse(list(self.root.glob("probes/*/batches/*")))
+
+    def test_parent_marker_after_publication_does_not_erase_spent_cost(self):
+        self.observed_parent()
+        report = self.cli("--execute")
+        marker = self.root / "attempts" / "failed"
+        marker.mkdir()
+        (marker / "rank-1.numerical").touch()
+        held = self.cli("--execute")
+        self.assertEqual(held["stop_reason"], "manual_review")
+        self.assertEqual(held["card_minutes"], report["card_minutes"])
+        self.assertEqual(held["rounds"], report["rounds"])

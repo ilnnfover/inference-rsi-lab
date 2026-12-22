@@ -18,6 +18,7 @@ from ..artifacts import (
 )
 from ..batches import verify_batch_inputs
 from ..contracts import BASELINE_VARIANT_ID, require_finite_payload
+from ..probe_records import numerical_diagnostic, probe_rounds, unverified_cases
 from ..replay_inputs import load_batch_inputs
 from ..stats import (
     evaluate_case_variant,
@@ -194,7 +195,7 @@ def _collect_stage_evals(
             fb_by_case.setdefault(cid, []).append(s)
         # Keep explicit control-arm failures in the stage evaluations even
         # when noise or fallback metrics cannot be computed.
-        if vid not in ("__aa__", BASELINE_VARIANT_ID) or s.get("numerical_status") == "failed":
+        if vid not in ("__aa__", BASELINE_VARIANT_ID) or s.get("numerical_status") != "ok":
             var_by_key.setdefault((cid, vid), []).append(s)
 
     thresholds = plan.get("thresholds") or {}
@@ -298,7 +299,7 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
             raise ValueError(f"策略键 {rk} 引用了未知实现 {route['selected_variant']!r}")
 
     if require_experiment_eligible:
-        _check_probe_safety(root, plan, workloads, selection, policy)
+        _check_probe_safety(root, plan, workloads, selection, policy, (disc_evals, held_evals))
 
     # Read-only verification of exports/policy_table.py by deterministic regeneration (NEVER exec_module!).
     export_checked = False
@@ -346,28 +347,26 @@ def probe_parent_sha256(plan: dict, workloads: list[dict], selection: dict) -> s
     return canonical_sha256({"plan": plan, "workloads": workloads, "selection": selection})
 
 
-def _check_probe_safety(root, plan, workloads, selection, policy):
+def _check_probe_safety(root, plan, workloads, selection, policy, stages):
     if policy.get("global_blocked"):
         raise ValueError("存在未解决的数值或状态错误，禁止导出实验策略")
+    if plan["operator_id"] != "gdn_decode_preprocess":
+        return
+    if numerical_diagnostic(root) or unverified_cases(*stages):
+        raise ValueError("GDN 数值或状态检查未通过，禁止导出实验策略")
+    if any(not route["envelope_closed"] for route in policy["routes"].values()):
+        raise ValueError("GDN 必测类缺证，禁止导出实验策略")
     parent = probe_parent_sha256(plan, workloads, selection)
-    for index, child in enumerate(sorted((root / "probes").glob("round-*")), start=1):
-        if child.is_symlink() or child.name != f"round-{index:04d}":
-            raise ValueError("补测轮次不连续或包含符号链接")
+    for child in probe_rounds(root):
         current = load_json(child / "plan.json")
         cases = load_jsonl(child / "workloads.jsonl")
-        if current["probe"]["parent_sha256"] != parent or any(
-            child.glob("attempts/*/rank-*.numerical")
-        ):
+        if current["probe"]["parent_sha256"] != parent or numerical_diagnostic(child):
             raise ValueError("补测父摘要冲突或存在数值反例，禁止导出")
         rows, _, sha, batches = _collect_stage_evals(current, cases, child, "discovery")
         frozen = select_discovery(current, cases, rows, discovery_digest=sha)
         if (
-            len(batches) != 1
-            or frozen.get("numerical_failures")
+            len(batches) != 1 or frozen.get("numerical_failures") or unverified_cases(rows)
             or frozen != load_json(child / "selection.json")
         ):
             raise ValueError("补测未完成、选择冲突或存在数值反例，禁止导出")
-        heldout, _, _, _ = _collect_stage_evals(current, cases, child, "heldout")
-        if any(row["status"] == "incorrect" for row in heldout.values()):
-            raise ValueError("补测留出存在数值反例，禁止导出")
         parent = probe_parent_sha256(current, cases, frozen)

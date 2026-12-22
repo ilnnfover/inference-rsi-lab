@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from evidence import digest
+from hub_records import canonical_sha256
 
 from . import service
 from .analysis import ProbeEvidence, read_probe_evidence
@@ -25,12 +26,12 @@ from .artifacts import (
 )
 from .contracts import (
     STATS_VERSION,
-    is_finite_number,
     is_positive_finite,
     is_positive_int,
 )
 from .dispatch.audit import probe_parent_sha256
 from .probe_planner import Point, next_cases
+from .probe_records import ProbeLaunch, card_minutes, numerical_diagnostic, probe_rounds
 
 
 @dataclass(frozen=True)
@@ -60,13 +61,7 @@ class _Progress:
     card_minutes: float = 0.0
     estimate: float = 0.0
     measured: int = 0
-
-
-def _cost(cost):
-    minutes = cost["card_minutes"]
-    if not is_finite_number(minutes) or minutes < 0 or minutes != cost["locked_s"] / 30:
-        raise ValueError("双卡成本缺失或与占用秒数不符")
-    return minutes
+    environment: dict = field(default_factory=dict)
 
 
 def _requests(workloads, evidence):
@@ -104,7 +99,10 @@ def _record(progress: _Progress, plan: dict, workloads: list, evidence: ProbeEvi
     progress.manual.extend(
         {"case_id": cid, "reason": "numerical_or_state_failure"} for cid in evidence.incorrect
     )
-    progress.estimate = max(1 / 30, _cost(evidence.cost))
+    progress.manual.extend(
+        {"case_id": cid, "reason": "unverified_evidence"} for cid in evidence.unverified
+    )
+    progress.estimate = max(1 / 30, card_minutes(evidence.cost))
     variant = plan["variants"][1]["variant_id"]
     results = []
     for case in workloads:
@@ -125,13 +123,13 @@ def _record(progress: _Progress, plan: dict, workloads: list, evidence: ProbeEvi
         )
     if "probe" not in plan:
         return
-    progress.card_minutes += _cost(evidence.cost)
+    progress.card_minutes += card_minutes(evidence.cost)
     progress.measured += len(workloads)
     progress.rounds.append(
         {
             **plan["probe"],
             "batch_id": evidence.cost["batch_id"],
-            "card_minutes": _cost(evidence.cost),
+            "card_minutes": card_minutes(evidence.cost),
             "discovery_digest": evidence.selection["discovery_digest"],
             "results": results,
         }
@@ -159,9 +157,12 @@ def _source(root, progress):
     evidence = read_probe_evidence(root, plan, workloads)
     progress.recapture, progress.manual = _requests(workloads, evidence)
     _record(progress, plan, workloads, evidence)
-    if list((root / "attempts").glob("*/rank-*.numerical")):
+    if numerical_diagnostic(root):
         progress.manual.append({"reason": "numerical_diagnostic"})
-    return plan, evidence.cost.get("trial_environment")
+    progress.environment = evidence.cost.get("trial_environment") or {}
+    if not progress.environment:
+        progress.manual.append({"reason": "missing_discovery_environment"})
+    return plan
 
 
 def _child_plan(plan, progress, cases):
@@ -197,15 +198,11 @@ def _publish_plan(root, child, plan, workloads):
 def _previous_attempts(child, progress):
     attempts = sorted((child / "attempts").glob("*"))
     for attempt in attempts:
-        if not (attempt / "cost.json").is_file():
-            raise ValueError(f"{attempt.name} 中断，成本未知，请先核实现场")
         cost = load_json(attempt / "cost.json")
-        if cost["status"] != "failed" or cost["batch_id"] != attempt.name:
-            raise ValueError("发现未发布或未完成的补测，请核实原始批次")
-        progress.card_minutes += _cost(cost)
-        progress.failures.append({"batch_id": attempt.name, "card_minutes": _cost(cost)})
-        if list(attempt.glob("rank-*.numerical")):
-            progress.manual.append({"batch_id": attempt.name, "reason": "numerical_diagnostic"})
+        progress.card_minutes += card_minutes(cost)
+        progress.failures.append({"batch_id": attempt.name, "card_minutes": card_minutes(cost)})
+    if numerical_diagnostic(child):
+        progress.manual.append({"round": child.name, "reason": "numerical_diagnostic"})
     return bool(attempts)
 
 
@@ -227,6 +224,8 @@ def _load_round(child, plan, workloads, progress):
 def _stop(progress, cases):
     if progress.manual:
         return "manual_review"
+    if progress.card_minutes > progress.budget.max_card_minutes:
+        return "budget_overrun"
     if len(progress.rounds) >= progress.budget.max_rounds:
         return "max_rounds"
     if progress.measured >= progress.budget.max_points:
@@ -251,6 +250,9 @@ def _report(progress, reason, cases):
         "measured_points": progress.measured,
         "attempted_batches": len(progress.rounds) + len(progress.failures),
         "card_minutes": progress.card_minutes,
+        "budget_overrun_s": max(
+            0.0, (progress.card_minutes - progress.budget.max_card_minutes) * 30
+        ),
         "model_starts": 0,
         "estimated_rank_starts": 2 if not reason else 0,
         "estimated_card_minutes": progress.estimate if cases else 0,
@@ -287,33 +289,26 @@ def _resume_or_launch(child, plan, workloads, progress, *, execute, retry_failed
         raise ValueError("回放代码与冻结计划不一致，请用当前版本新建实验")
     if not child.exists():
         _publish_plan(child.parent.parent, child, plan, workloads)
-    remaining_s = (progress.budget.max_card_minutes - progress.card_minutes) * 30
-    service.run_experiment(child, execute=True, timeout_s=min(240.0, remaining_s - 0.5))
+    launch = ProbeLaunch(
+        plan_sha256=canonical_sha256(plan),
+        workloads_sha256=canonical_sha256(workloads),
+        environment=progress.environment,
+        remaining_s=(progress.budget.max_card_minutes - progress.card_minutes) * 30,
+    )
+    service.run_experiment(child, stage=launch, execute=True)
     return True, None
 
 
-def _existing_rounds(branch):
-    if branch.is_symlink() or any(p.is_symlink() for p in branch.rglob("*")):
-        raise ValueError("补测目录拒绝符号链接")
-    existing = sorted(branch.glob("round-*"))
-    for index, child in enumerate(existing, start=1):
-        if not child.is_dir() or child.name != f"round-{index:04d}":
-            raise ValueError("补测轮次不连续")
-    return len(existing)
-
-
 def _iterate(root, progress, execute, retry_failed):
-    plan, environment = _source(root, progress)
+    plan = _source(root, progress)
     branch = root / "probes"
-    existing = _existing_rounds(branch)
+    existing = len(probe_rounds(root))
     while True:
         cases = next_cases(progress.points)[: progress.budget.max_points - progress.measured]
         reason = _stop(progress, cases)
         index = len(progress.rounds) + 1
         child = branch / f"round-{index:04d}"
-        if reason:
-            if index <= existing and not progress.manual:
-                raise ValueError("已有批次超出冻结预算或缺少父批次")
+        if reason and index > existing:
             return _report(progress, reason, cases if reason == "max_card_minutes" else [])
         child_plan = _child_plan(plan, progress, cases)
         workloads = [c["workload"] for c in cases]
@@ -323,8 +318,8 @@ def _iterate(root, progress, execute, retry_failed):
         if not published:
             return _report(progress, reason, cases)
         evidence = read_probe_evidence(child, child_plan, workloads)
-        if evidence.cost.get("trial_environment") != environment:
-            raise ValueError("补测与发现集运行环境不一致")
+        if evidence.cost.get("trial_environment") != progress.environment:
+            progress.manual.append({"round": child.name, "reason": "environment_drift"})
         if execute and not (child / "selection.json").exists():
             service.fit_experiment(child)
         _record(progress, child_plan, workloads, evidence)
