@@ -225,6 +225,8 @@ def _history(record):
 
 def _cost(lab, row):
     result = {"timing_starts": 0, "l4_starts": 0, "card_minutes": 0}
+    if row.get("protected_by"):
+        return dict(result, next="保留已启用的守卫，单独复核同文件的交互，不自动覆盖")
     if row["reusable"]:
         return dict(result, next="直接复用同轮计时与逐卡归因，不补测")
     if "manifest_sha256" not in row:
@@ -269,6 +271,14 @@ def _candidate(lab, sid, devices, requested):
             raise ValueError("缺少指定卡组和编号的独立正式原件")
         row["run"] = max(eligible, key=lambda v: (v["verified_at"], v["verify_id"]))["run_id"]
         _originals(lab, row, [sid], [])
+        enabled = catalog.read("baseline")["enabled"]
+        row["protected_by"] = [
+            item["id"]
+            for item in catalog.inventory()
+            if item["id"] in enabled and Path(item["target"]) == Path(row["target"])
+        ]
+        if row["protected_by"]:
+            raise ValueError(f"候选会覆盖已启用项 {row['protected_by']} 的守卫文件 {row['target']}")
         row["reusable"] = not row["blockers"]
     except INVALID as exc:
         row["blockers"].append(f"{exc}")

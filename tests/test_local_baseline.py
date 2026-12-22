@@ -34,6 +34,7 @@ class LocalBaseline(MultiAgentFixture):
         self.explicit_combine = lab.combine
         self.enterContext(patch.object(lab, "combine", side_effect=AssertionError))
         self.factor = {}
+        self.targets = {}
         self.args = ["plan", "gdn", "--workspace", "v1"]
         self.run = self.runs / "formal"
 
@@ -59,7 +60,7 @@ class LocalBaseline(MultiAgentFixture):
         return self.cli("baseline", *args)
 
     def _submit(self, name):
-        target = f"ops/{name}.py"
+        target = self.targets.get(name, f"ops/{name}.py")
         flag = f"qwen35_{name}"
         hub.create_task(name, title=name, phase="decode", target=target)
         hub.claim_task(name, author=node.identity(self.node_cfg))
@@ -238,6 +239,65 @@ for module in ("lab", "hub", "rsi_lab.lab.workspace"):
         with self.assertRaisesRegex(ValueError, "审批"):
             self.baseline(*apply)
         self.assertEqual(original, {p: lab.evidence_files(p) for p in original})
+        self.launch.assert_not_called()
+
+    def test_new_flag_cannot_replace_an_enabled_selector_even_if_its_name_is_a_prefix(self):
+        self.candidate()
+        first = self.baseline(*self.approve(self.args))["current"]
+        self.base_commit = first["development"]
+        self.targets["gdn_v2"] = "ops/gdn.py"
+        review = catalog.review
+
+        def declare_overlap(engine, diagnosis, change, phase, **kwargs):
+            change["review"] = "Same module, alternate path for row 1"
+            return review(engine, diagnosis, change, phase, **kwargs)
+
+        with lab.local_parent("v1"):
+            self.seed_engine = lab.ENGINE
+            with patch.object(catalog, "review", side_effect=declare_overlap):
+                self.candidate("gdn_v2", "second")
+        args = ["plan", "gdn_v2", "--workspace", "v2"]
+        with patch.object(node, "acquire_devices", side_effect=AssertionError):
+            report = self.baseline(*args)
+            self.assertIsNone(report["approval_sha256"])
+            self.assertIn("ops/gdn.py", str(report["blockers"]))
+            self.assertFalse(report["candidates"][0]["reusable"])
+            with self.assertRaisesRegex(ValueError, "审批"):
+                self.baseline(*args, "--approve", "a" * 64)
+            self.assertFalse((self.workspaces / "v2").exists())
+            self.assertEqual(self.baseline("status")["current"], first)
+        self.launch.assert_not_called()
+
+    def test_inherited_selector_bytes_are_checked_in_the_new_tree_before_switch_and_use(self):
+        self.candidate()
+        first = self.baseline(*self.approve(self.args))["current"]
+        self.base_commit = first["development"]
+        with lab.local_parent("v1"):
+            self.seed_engine = lab.ENGINE
+            self.candidate("moe", "second")
+        args = ["plan", "moe", "--workspace", "v2"]
+        approved = self.approve(args)
+        original = lab.advance_baseline
+        engine = self.workspaces / "v2/engine"
+        target = engine / "vllm_ascend/ops/gdn.py"
+        source = (self.seed_engine / "vllm_ascend/ops/gdn.py").read_text()
+
+        def replace_selector(*args, **kwargs):
+            original(*args, **kwargs)
+            lab.git(engine, "update-index", "--assume-unchanged", "vllm_ascend/ops/gdn.py")
+            target.write_text(source.replace("qwen35_gdn", "qwen35_gdn_v2"))
+            self.assertFalse(lab.git(engine, "status", "--porcelain").strip())
+
+        with patch.object(lab, "advance_baseline", side_effect=replace_selector):
+            with self.assertRaisesRegex(ValueError, "守卫.*ops/gdn.py"):
+                self.baseline(*approved)
+        self.assertEqual(self.baseline("status")["current"], first)
+        target.write_text(source)
+        self.assertEqual(self.baseline(*approved)["current"]["enabled"], ["gdn", "moe"])
+        target.write_text(source.replace("rows == 1", "rows in (1, 8)"))
+        with self.assertRaisesRegex(ValueError, "守卫.*ops/gdn.py"):
+            self.cli("current", "inventory")
+        self.assertEqual(self.baseline(*self.approve(["rollback"]))["current"], first)
         self.launch.assert_not_called()
 
     def test_invalid_scope_and_missing_combo_never_remeasure(self):

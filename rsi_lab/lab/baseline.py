@@ -109,9 +109,29 @@ def _proof(lab, report):
     )
 
 
+def _selectors(report):
+    return [
+        dict(
+            target=row["target"],
+            flag=row["flag"],
+            sha256=row["scope"][row["flag"]]["selector_sha256"],
+        )
+        for row in report["candidates"]
+    ]
+
+
+def _check_selectors(lab, selectors):
+    """Check every approved selector against the chosen tree, including inherited switches."""
+    for item in selectors:
+        target = lab.ENGINE / "vllm_ascend" / item["target"]
+        if target.resolve() != target or lab.digest(target) != item["sha256"]:
+            raise ValueError(f"实际守卫与实测源码不一致 {item['flag']} {item['target']}")
+
+
 def _check_lineage(lab, state, depth=None):
     """Reopen each approved ticket and its originals in the Hub of that specific parent."""
     versions = state["versions"][:depth]
+    selectors = []
     if len(state["layers"]) != len(state["versions"]) - 1:
         raise ValueError("本机父版本链不完整")
     for previous, child, layer in zip(versions, versions[1:], state["layers"]):
@@ -129,6 +149,10 @@ def _check_lineage(lab, state, depth=None):
                 raise ValueError("继承依据失效 " + "，".join(checked["blockers"]))
             if _proof(lab, checked) != layer["proof_sha256"]:
                 raise ValueError("继承的独立票或实测原件已变化，请回滚")
+            selectors.extend(_selectors(checked))
+    with _select(lab, versions[-1]):
+        _check_selectors(lab, selectors)
+    return selectors
 
 
 def _rollback(lab, state, report):
@@ -181,7 +205,7 @@ def _plan(lab, state, request):
         _rollback(lab, state, report)
     else:
         try:
-            _check_lineage(lab, state)
+            report["inherited_selectors"] = _check_lineage(lab, state)
         except INVALID as exc:
             report["blockers"].append(str(exc))
             return report
@@ -327,11 +351,7 @@ def _verify_new(lab, report):
         patch = lab.git(lab.ENGINE, "diff", "--binary", "HEAD^", "HEAD")
         if hashlib.sha256(patch).hexdigest() != fields["patch_sha256"]:
             raise ValueError("目标工作区源码与实测补丁不符")
-        for row in report["candidates"]:
-            target = lab.ENGINE / "vllm_ascend" / row["target"]
-            selector = row["scope"][row["flag"]]["selector_sha256"]
-            if target.resolve() != target or lab.digest(target) != selector:
-                raise ValueError("新版本实际守卫与实测源码不一致")
+        _check_selectors(lab, [*report["inherited_selectors"], *_selectors(report)])
         runtime = lab.doctor()
         original = lab.read(run / "plan.json")["environment"]["runtime"]
         for key in ("versions", "extensions", "logical_to_physical"):
