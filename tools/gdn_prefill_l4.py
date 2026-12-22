@@ -61,15 +61,21 @@ def tokens(row, n):
     return out
 
 
-def original(run):
-    p, rec, result = l4_capture.bound_result(run)
+def _formal_inputs(run):
+    p, rec, result = l4_capture.bound_measurement(run)
     arms = read(run / "arms.json")
     assert rec["acceptance_passed"] is result["acceptance_passed"] is None
     assert rec["requests"] == result["requests"] == 896 and not result["mismatches"] and p["blocks"] == 2
-    assert read(run / "change.json")["numerical_passed"] is True
-    assert rec["flag"] == read(run / "change.json")["flag"] == F
+    change = rec if "combination" in p else read(run / "change.json")
+    if change["numerical_passed"] is not True or rec["flag"] != F or change["flag"] != F:
+        raise ValueError("缺少本轮 GDN 首块开关或数值检查")
     assert p["phase"] == "prefill" and p["order"] == evidence.schedule(2, p.get("protocol", "legacy"))
     assert (p["batch"], p["input_len"], p["output_len"], p["rounds"], p["blocks"]) == (32, 1024, 1, 7, 2)
+    return p, arms, rec, result, change["numerical_passed"]
+
+
+def original(run):
+    p, arms, rec, result, numerical_passed = _formal_inputs(run)
     eng, env = p["engine"], p["environment"]
     assert eng["dtype"] == "bfloat16" and eng["tensor_parallel_size"] == 2
     assert not eng["enable_prefix_caching"] and eng["max_num_batched_tokens"] == 8192
@@ -101,7 +107,7 @@ def original(run):
         if label == "R0":
             ref = outputs
         assert outputs == ref, label
-    return p, arms, rec, result, layers, prompts[0], ref[0]
+    return p, arms, rec, result, layers, prompts[0], ref[0], numerical_passed
 
 
 def capture(root, arm, p, settings, rec, prompt, reference):
@@ -112,13 +118,8 @@ def capture(root, arm, p, settings, rec, prompt, reference):
     assert {f.relative_to(d).as_posix() for f in d.rglob("*") if f.is_file()} == set(files) | {"inputs.json"}
     q = read(d / "plan.json")
     assert q == l4_capture.profile_plan(p, rec, arm, settings)
-    cmd = read(d / "profile.command.json")
-    assert cmd["devices"] == p["devices"] and cmd["exit_code"] == 0 and cmd["cmd"][-1] == "profile"
-    assert (
-        cmd["source_kind"] == "candidate"
-        and cmd["source"] == p["environment"]["source"]
-        and cmd["commit"] == rec["base_commit"]
-    )
+    evidence.check_launch(d, "profile", q)
+    assert q["environment"]["commit"] == rec["base_commit"]
     assert read(d / "profile.settings.json") == settings
     configs = [
         ast.literal_eval(x.removeprefix("additional_config "))
@@ -265,7 +266,16 @@ BASE = PREFIX + [
 FIRST = PREFIX + [PRE, "ZerosLike", "TensorMove", CORE, WRITE, "TensorMove", NORM, "MatMulV3"]
 
 
-def classify(rows, i):
+def check_output_norm(row, *, combination):
+    if combination:
+        # The current TP2 capture exposes core_attn_out, mixed_qkvz and the RMS weight.
+        tensor(row, f"{OUT};8192,6144;128", "8192,2048", ";".join([BF] * 3), BF)
+    else:
+        # The original independent fixture only has neighboring copy/projection shapes.
+        tensor(row, "N/A", "N/A", "N/A", "N/A")
+
+
+def classify(rows, i, *, combination=False):
     matches = []
     for label, pattern in (("original", BASE), ("first_chunk", FIRST)):
         start = i - pattern.index(CORE)
@@ -299,8 +309,7 @@ def classify(rows, i):
         tensor(w[9], STATE, STATE, BF, BF)
         tensor(w[12], STATE + ";8", CACHE, BF + ";INT32", "FLOAT")
         tensor(w[13], OUT, OUT, BF, BF)
-        # ACL graph gives no direct RMS shape. Preserve N/A and the neighboring projection evidence.
-        tensor(w[14], "N/A", "N/A", "N/A", "N/A")
+        check_output_norm(w[14], combination=combination)
     else:
         tensor(w[14], CACHE + ";1;4;8", STATE, "FLOAT;INT64;INT64;INT32", "FLOAT")
         tensor(w[15], "8", STATE, "BOOL", "FLOAT")
@@ -339,7 +348,7 @@ def signature(w):
     ]
 
 
-def rank_arm(root, arm, rank, anchors, step_path, layers):
+def rank_arm(root, arm, rank, anchors, step_path, layers, *, combination):
     base = step_path.parent
     d = root / arm
     source_paths = [
@@ -395,7 +404,7 @@ def rank_arm(root, arm, rank, anchors, step_path, layers):
         for layer, (i, x) in enumerate(boundary):
             if x["Type"] == FULL:
                 continue
-            label, w = classify(rows, i)
+            label, w = classify(rows, i, combination=combination)
             occupied = {item["line"] for item in w}
             assert not (used & occupied)
             used.update(occupied)
@@ -496,10 +505,19 @@ def rank_arm(root, arm, rank, anchors, step_path, layers):
     return block
 
 
+def _capture_source(root, plan):
+    if "combination" in plan:
+        # Both capture plans and receipts must point at the same rebuilt tree.
+        source = read(root / "B0/plan.json")["environment"]["source"]
+        return l4_capture.relocated(plan, source), "RMS inputs and output are recorded in the kernel CSV."
+    return plan, "RMS shape is bounded by neighboring output copy and projection."
+
+
 def build(run):
     root = run.parent / ".l4" / run.name
     assert read(root / "captured.json") == {k: digest(root / k / "inputs.json") for k in ARMS}
-    p, arms, rec, result, layers, prompt, ref = original(run)
+    p, arms, rec, result, layers, prompt, ref, numerical_passed = original(run)
+    p, shape_basis = _capture_source(root, p)
     for arm in ARMS:
         l4_capture.check_graph(run, root / arm)
     captures = {arm: capture(root, arm, p, arms[arm], rec, prompt, ref) for arm in ARMS}
@@ -514,7 +532,7 @@ def build(run):
         "B1_vs_B0": differences(on, off),
     }
     passed = (
-        read(run / "change.json")["numerical_passed"] is True
+        numerical_passed is True
         and not result["mismatches"]
         and not any(mismatches.values())
     )
@@ -524,7 +542,7 @@ def build(run):
     for rank in RANKS:
         final = {
             "run_id": run.name,
-            "submission_id": p["verification_of"],
+            "submission_id": rec["submission_id"],
             "rank": int(rank),
             "physical_device": p["environment"]["runtime"]["logical_to_physical"][p["devices"].split(",")[int(rank)]],
             "flag": F,
@@ -537,7 +555,7 @@ def build(run):
             "layer_numbering": "Zero-based positions in the observed ChunkGatedDeltaRule / FusedInferAttentionScore sequence, checked against config. CSV has no layer ID.",
             "event_coordinates": "CSV lines start at 1 including header. Trace index is zero-based in trace_view.json. Start and duration in us. Paths relative to the paired profiles directory.",
             "count_unit": "One complete first-chunk GDN path per anchored step and linear layer. B0 original is the control. Only B1 original would be fallback.",
-            "shape_basis": "Primary shape is packed BF16 after convolution. Signatures preserve raw N/A. RMS shape is bounded by neighboring output copy and projection, not directly recorded.",
+            "shape_basis": "Primary shape is packed BF16 after convolution. " + shape_basis,
             "duration_basis": "Sum kernel_details.csv Duration(us) of the three exclusive Triton kernels. Common core, copies and both kinds of ZerosLike excluded.",
             "duration_ops": list(EXCLUSIVE),
             "numerical": dict(
@@ -550,13 +568,13 @@ def build(run):
                 prompt_sha256=prompt,
                 ordered_token_lists_sha256=array_hash(ref),
                 requests_per_arm=len(ref),
-                change_numerical_passed=read(run / "change.json")["numerical_passed"],
+                change_numerical_passed=numerical_passed,
                 **mismatches,
             ),
             "generator_sha256": digest(Path(__file__)),
         }
         for arm, (anc, paths, _) in captures.items():
-            final[arm] = rank_arm(root, arm, rank, anc[rank], paths[rank], layers)
+            final[arm] = rank_arm(root, arm, rank, anc[rank], paths[rank], layers, combination="combination" in p)
         b0, b1 = (final[arm]["totals"] for arm in ARMS)
         assert b0["hits"] == 0 and b0["original"] == b0["expected"] == b1["expected"] == b1["hits"]
         assert b1["fallback"] == 0
@@ -588,18 +606,19 @@ def main():
     print(json.dumps(record, indent=2))
     if not opts.write:
         return
+    plan, current, _ = l4_capture.bound_measurement(run)
     if (
-        rec["verifier"] != node.identity(lab.NODE_CFG)
-        or rec["attribution_verdict"] is not None
+        rec != current or plan["node"] != node.identity(lab.NODE_CFG)
+        or ("combination" not in plan and rec["attribution_verdict"] is not None)
         or (run / "attribution.json").exists()
         or any((run / n).exists() or (run / n).is_symlink() for n in files)
     ):
-        raise ValueError("仅原复验者可生成新材料，不能覆盖已有归因")
+        raise ValueError("仅原实验者可生成新材料，不能覆盖已有归因或使用已变化的证据")
     for name, payload in files.items():
         with (run / name).open("xb") as out:
             out.write(payload)
     verdict, hit = evidence.assess_attribution(result, record, rec["manifest_sha256"], F, evidence_dir=run)
-    print("Local check", verdict, hit, "Review the per-rank files before attest.")
+    print("Local check", verdict, hit, "Review each rank before attestation or baseline advancement.")
 
 
 if __name__ == "__main__":

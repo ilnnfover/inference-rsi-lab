@@ -56,6 +56,53 @@ def matching_graphs(reference, *others):
     return True
 
 
+def check_measurement_arms(run: Path, plan: dict, arms: dict, manifest: dict) -> None:
+    """Match each launch to its recorded source, settings, device pair and resolved graph."""
+    required = {"plan.json", "arms.json", "candidate.patch", "change.json", "result.json"}
+    for label in plan["order"]:
+        required.update(f"{label}.{suffix}" for suffix in ("command.json", "settings.json", "graph.json", "jsonl"))
+    if not required <= manifest.keys():
+        raise ValueError("缺少已绑定的逐臂证据")
+    env = plan["environment"]
+    reference = json.loads((run / "R0.command.json").read_bytes())
+    clean = reference.get("source") if isinstance(reference, dict) else None
+    if not isinstance(clean, str) or not clean or clean == env["source"]:
+        raise ValueError("基线必须使用独立的干净源码")
+    graphs = []
+    for label in plan["order"]:
+        reference = label in ("R0", "R1")
+        check_launch(run, label, plan, clean_source=clean if reference else None)
+        key = "reference" if reference else "B1" if candidate(label) else "B0"
+        if json.loads((run / f"{label}.settings.json").read_bytes()) != arms[key]:
+            raise ValueError(f"{label} 的实测配置或来源不符")
+        graphs.append(run / f"{label}.graph.json")
+    mode = plan["engine"]["compilation_config"]["cudagraph_mode"]
+    if not matching_graphs(*graphs) or json.loads(graphs[0].read_bytes())["cudagraph_mode"] != mode:
+        raise ValueError("实测配置与计划不符或逐臂实测图不一致")
+
+
+def check_launch(run: Path, label: str, plan: dict, *, clean_source: str | None = None) -> None:
+    """Require an exact local timing or profile receipt. Raise ValueError on a binding mismatch."""
+    env = plan["environment"]
+    launcher = Path(__file__).resolve().with_name("launch.sh")
+    command = json.loads((run / f"{label}.command.json").read_bytes())
+    expected = {
+        "cmd": ["bash", str(launcher), str(run), label],
+        "devices": plan["devices"],
+        "commit": env["commit"],
+        "source_kind": "clean" if clean_source is not None else "candidate",
+        "source": clean_source if clean_source is not None else env["source"],
+    }
+    if (
+        not isinstance(command, dict)
+        or type(command.get("exit_code")) is not int
+        or command["exit_code"] != 0
+        or env.get("launcher") != digest(launcher)
+        or any(command.get(k) != v for k, v in expected.items())
+    ):
+        raise ValueError(f"{label} 的实测配置或来源不符")
+
+
 def save(path, data):
     with path.open("x") as f:
         json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)

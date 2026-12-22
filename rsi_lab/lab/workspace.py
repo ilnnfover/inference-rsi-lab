@@ -10,10 +10,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import catalog
-from evidence import candidate, matching_graphs
 import hub
 import node
 import profile_reuse
+from evidence import check_measurement_arms
 
 
 def _combination(lab, ids, hub_root, *, local_only=False):
@@ -69,26 +69,6 @@ def _apply_combination(lab, engine, parts, patches):
     return lab.git(engine, "diff", "--binary", "HEAD")
 
 
-def _check_arms(lab, run, plan, arms, manifest):
-    graphs = []
-    for label in plan["order"]:
-        required = [f"{label}.{suffix}" for suffix in ("command.json", "settings.json", "graph.json", "jsonl")]
-        if not set(required).issubset(manifest):
-            raise ValueError(f"复验缺少逐臂原件 {label}")
-        command = lab.read(run / required[0])
-        clean = label in ("R0", "R1")
-        key = "reference" if clean else "B1" if candidate(label) else "B0"
-        if (command["devices"] != plan["devices"] or command["exit_code"] != 0
-                or command["source_kind"] != ("clean" if clean else "candidate")
-                or command["commit"] != plan["environment"]["commit"]
-                or lab.read(run / required[1]) != arms[key]):
-            raise ValueError(f"复验启动记录或开关不一致 {label}")
-        graphs.append(run / required[2])
-    if (not matching_graphs(*graphs)
-            or lab.read(graphs[0])["cudagraph_mode"] != plan["engine"]["compilation_config"]["cudagraph_mode"]):
-        raise ValueError("复验逐臂实测图不一致")
-
-
 def _single_proof(lab, run, plan, part, hub_root):
     sid = part["id"]
     _, _, passing, _ = hub.promotion_evidence(sid, hub_root, runs_dir=lab.RUNS)
@@ -113,7 +93,7 @@ def _single_proof(lab, run, plan, part, hub_root):
                    profile_runtime=profile_reuse.runtime_settings(lab.NODE_CFG), node=node.identity(lab.NODE_CFG))
     if not profile_reuse.same_execution(plan, current):
         raise ValueError("复验环境、设备或模型已变化")
-    _check_arms(lab, run, plan, lab.read(run / "arms.json"), manifest)
+    check_measurement_arms(run, plan, lab.read(run / "arms.json"), manifest)
     return lab.read(path)["evidence"]
 
 

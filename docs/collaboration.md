@@ -172,6 +172,24 @@ python lab.py advance-baseline verify-gdn-b --workspace next01 --confirm
 证据异常先查原件。需要重新测量可显式执行 `combine --remeasure`，同时重新采集组合 L4。缺少本机匹配记录时走原组合流程。
 私有父版本隔离和 `--share` 规则不变。独立复验与多开关组合不能混用归因。
 
+### 单开关组合实测后的双卡归因
+
+如果 `combine` 返回 `reuse_run`，直接按上节推进，跳过本节。只有已经完成组合实测、拿到 `review_signal` 的单开关实验才需要下面的操作。需要主动重测时可用 `python lab.py combine sub-gdn --run single01 --remeasure`。已有组合实测目录时无需再计时。
+
+由原组合实验者在原节点执行。仅支持原始基线上已独立晋升的单开关。GDN 首块的形状要求见[归因与复盘](verification.md#归因与复盘)。
+
+```bash
+python -m tools.l4_capture single01
+# 后两条归因生成命令只适用于 GDN Prefill 首块
+python -m tools.gdn_prefill_l4 single01
+python -m tools.gdn_prefill_l4 single01 --write
+# 人工核对两卡原件后执行
+python lab.py advance-baseline single01 --workspace next01 --confirm --evidence runs/single01/l4.json
+```
+
+本机的计时和归因回执必须完整记录 `bash <原仓库>/launch.sh <该臂实验目录> <标签>`。检查启动脚本路径与内容摘要、实验目录和全部参数。移动仓库或实验目录后，请先恢复原路径再核验，勿修改清单。
+采集工具核对组合计时原件、源码、开关、设备和实测图，按同一补丁重建临时工作区。B0 和 B1 共用该目录，各采集一次并比对原 R0 首轮输出，导出后清理工作区。采集不会增加计时样本或独立票。只使用本次组合的归因文件，不执行 `attest`。原独立复验继续使用原工作区。
+
 ### 自复验与多开关组合
 
 单 Agent 可以用同一身份执行正式复验，逐卡归因达标后用 `--allow-self` 晋升。登记的 `verification_level` 为 `self`，`task compare` 显示 `self_verified`，独立复验成绩只取独立证据。单个候选可以在自复验所在节点推进本机基线。

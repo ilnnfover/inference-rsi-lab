@@ -30,7 +30,8 @@ class CompactVerification(MultiAgentFixture):
         save(run / f"{arm}.settings.json", arms[key])
         save(run / f"{arm}.command.json", {
             "source_kind": "clean" if source else "candidate", "devices": plan["devices"],
-            "commit": self.base_commit, "exit_code": 0,
+            "commit": self.base_commit, "exit_code": 0, "source": str(source or engine),
+            "cmd": ["bash", str(lab.ROOT / "launch.sh"), str(run), arm],
         })
         write_arm(run / f"{arm}.jsonl", tpot=self.factor.get(arm, .9 if candidate(arm) else 1.))
 
@@ -109,6 +110,28 @@ class CompactVerification(MultiAgentFixture):
         self.launch.assert_not_called()
         self.assertEqual(result["reuse_run"], "formal")
         self.assertFalse((self.runs / "redundant").exists())
+
+    def test_explicit_remeasurement_uses_only_its_own_l4(self):
+        from tools import l4_capture
+
+        sub = self._candidate("gdn", workload={"blocks": 1})
+        self.verify(sub)
+        proof, = self._proofs(self.run_dir, [sub["flag"]])
+        lab.attest(self.run_dir, proof)
+        hub.promote_submission("gdn")
+        self.launch.reset_mock()
+        lab.combine(["gdn"], "repeat", remeasure=True)
+        run = self.runs / "repeat"
+        self.assertEqual([call.args[1] for call in self.launch.call_args_list], lab.schedule(2))
+        plan, binding, _ = l4_capture.bound_measurement(run)
+        self.assertEqual(binding["scope"], "combination")
+        self.assertEqual(binding["manifest_sha256"], lab.digest(run / "manifest.json"))
+        self.assertNotIn("verification_of", plan)
+        with self.assertRaises(ValueError):
+            lab.advance_baseline(run, "wrong", [proof], confirm=True)
+        own = self._proofs(run, [sub["flag"]])
+        self.assertEqual(lab.advance_baseline(run, "next", own, confirm=True)["enabled"], ["gdn"])
+        self.assertEqual(len(hub.list_verifications("gdn")), 1)
 
     def archive(self):
         sb = lab.split_batch

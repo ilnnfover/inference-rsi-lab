@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from contextlib import contextmanager
 
 import alignment
 import catalog
@@ -43,6 +44,67 @@ def bound_result(run):
     ):
         raise ValueError("需要可复算、有独立正向信号的原始正式复验")
     return plan, rec, result
+
+
+def bound_measurement(run):
+    """Keep combination evidence local and distinct from independent Hub verification."""
+    plan = read(run / "plan.json")
+    if "combination" not in plan:
+        return bound_result(run)
+    if (len(plan["combination"]) != 1 or "verification_of" in plan or plan.get("quick")
+            or plan["mode"] != "live" or plan["environment"].get("local_parent")):
+        raise ValueError("组合采集只支持原基线上已独立晋升的单开关")
+    return _bound_combination(run, plan)
+
+
+def _bound_combination(run, plan):
+    sid = plan["combination"][0]["id"]
+    parts, _, workload = lab._combination([sid], hub.HUB)
+    sub, _ = hub.load_submission(sid)
+    hub.validate_submission_change(sub["change"])
+    flag = parts[0]["flag"]
+    env = plan["environment"]
+    arms = {"reference": catalog.switches(), "B0": catalog.switches(flag), "B1": catalog.switches(flag, True)}
+    if (plan["combination"] != parts or hub.workload_sha256(plan) != hub.workload_sha256(workload)
+            or plan["order"] != evidence.schedule(plan["blocks"]) or plan["baseline"] != arms["reference"]
+            or read(run / "arms.json") != arms or read(run / "change.json") != {"flags": [flag]}
+            or digest(run / "candidate.patch") != parts[0]["patch_sha256"] or sub["change"]["flag"] != flag
+            or env["commit"] != sub["base_commit"] or env["host_commit"] != sub["host_commit"]
+            or env["registry"] != catalog.fingerprint()):
+        raise ValueError("组合的补丁、工作负载、开关或基线已变化")
+    result = lab.validate_result(run)
+    if not evidence.confirmation_signal(result, plan["blocks"]):
+        raise ValueError("组合未完成正式验证或没有正向信号")
+    manifest = read(run / "manifest.json")
+    evidence.check_measurement_arms(run, plan, arms, manifest)
+    binding = {
+        "scope": "combination", "run_id": run.name, "submission_id": sid, "flag": flag,
+        "base_commit": env["commit"], "patch_sha256": parts[0]["patch_sha256"],
+        "manifest_sha256": digest(run / "manifest.json"), "result_sha256": digest(run / "result.json"),
+        "workload_sha256": hub.workload_sha256(plan), "requests": result["requests"],
+        "acceptance_passed": result["acceptance_passed"], "numerical_passed": sub["change"]["numerical_passed"],
+    }
+    return plan, binding, result
+
+
+def relocated(plan, source):
+    if "combination" not in plan:
+        raise ValueError("独立复验须使用原工作区")
+    return dict(plan, environment=dict(plan["environment"], source=str(source)))
+
+
+@contextmanager
+def capture_workspace(plan):
+    if "combination" not in plan:
+        yield node.workspace_engine(plan["workspace"], lab.NODE_CFG), plan
+        return
+    # combine removes its temporary tree. Rebuild from the same reviewed bytes,
+    # then let check_source compare every other field against the frozen snapshot.
+    with node.temporary_workspace("l4-", catalog.read("baseline"), cfg=lab.NODE_CFG, seed_repo=lab.ENGINE) as ws:
+        parts = plan["combination"]
+        _, path = hub.load_submission(parts[0]["id"])
+        lab._apply_combination(ws.engine, parts, [path])
+        yield ws.engine, relocated(plan, ws.engine)
 
 
 def check_source(run, plan, rec, engine):
@@ -97,15 +159,27 @@ def check_graph(run, path):
 
 
 def capture(run):
-    plan, rec, _ = bound_result(run)
-    if plan["node"] != node.identity(lab.NODE_CFG) or rec["attribution_verdict"] is not None:
-        raise ValueError("请由原独立复验者在归因前执行")
-    sub, _ = hub.load_submission(plan["verification_of"])
+    plan, rec, _ = bound_measurement(run)
+    if (plan["node"] != node.identity(lab.NODE_CFG)
+            or ("combination" not in plan and rec["attribution_verdict"] is not None)):
+        raise ValueError("请由原独立复验者或原组合实验者在归因前执行")
+    sid = rec["submission_id"]
+    sub, _ = hub.load_submission(sid)
     status = hub.evaluate_submission(sub, hub.list_verifications(sub["submission_id"]), hub.get_task(sub["task_id"]))
     if status["failures"]:
         raise ValueError(f"请先核对已知失败记录 {status['failures']}")
-    engine = node.workspace_engine(plan["workspace"], lab.NODE_CFG)
     root = run.parent / ".l4" / run.name
+    if root.exists() or root.is_symlink():
+        raise FileExistsError(f"已有归因采集目录 {root}")
+    with capture_workspace(plan) as (engine, active):
+        _capture_pair(run, root, active, rec, engine)
+    if bound_measurement(run)[:2] != (plan, rec):
+        raise ValueError("采集期间原始正式测量已改变")
+    save(root / "captured.json", {k: digest(root / k / "inputs.json") for k in ("B0", "B1")})
+    print("Profiles only. Review activation and fallback before attribution.", root)
+
+
+def _capture_pair(run, root, plan, rec, engine):
     owner = dict(plan["node"], scope="experiment", stage="L4-activation", sweep="l4-" + run.name, run=run.name)
     with (run / "R0.jsonl").open() as source:
         ref = json.loads(source.readline())
@@ -124,6 +198,7 @@ def capture(run):
             print(lab.now(), "capture", path, flush=True)
             check_source(run, plan, rec, engine)
             lab.execute(path, "profile", q, engine=engine)
+            evidence.check_launch(path, "profile", q)
             check_source(run, plan, rec, engine)
             if read(path / "profile.settings.json") != arms[arm]:
                 raise ValueError("采集开关不匹配")
@@ -149,10 +224,6 @@ def capture(run):
             raise ValueError("存在未映射的逻辑步")
         check_graph(run, path)
         save(path / "inputs.json", evidence.evidence_files(path))
-    if bound_result(run)[:2] != (plan, rec):
-        raise ValueError("采集期间原始正式复验已改变")
-    save(root / "captured.json", {k: digest(root / k / "inputs.json") for k in ("B0", "B1")})
-    print("Profiles only. Review activation and fallback before attest.", root)
 
 
 if __name__ == "__main__":
