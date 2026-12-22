@@ -106,34 +106,218 @@ def _check_gdn_record(record, tokens):
     step, rows = record.get("logical_step"), record.get("op_rows")
     if type(rows) is not int or rows < 1 or (step is not None and step not in tokens):
         raise ValueError("GDN op_rows 或逻辑步无效")
-    if "logical_step" not in record or "uniform" not in record:
-        raise ValueError("缺少 GDN 逻辑步或图信息")
+    if record.keys() != {"logical_step", "uniform", "branch", "runtime_mode", "op_rows",
+                         "mixed_qkv_non_spec", "a", "b"}:
+        raise ValueError("GDN 布局字段与版本不符")
     if record.get("runtime_mode") not in ("FULL", "NONE", "PIECEWISE"):
         raise ValueError("GDN 图模式无效")
     for name in ("mixed_qkv_non_spec", "a", "b"):
         _check_layout(record.get(name), rows)
 
 
-def load_gdn_meta(source: Path, files: dict[str, str], pairs: list[dict]) -> list[dict]:
-    """Read a bound TP2 capture or reject missing, conflicting or unaligned GDN records."""
-    if not all(name in files for name in GDN_FILES):
-        raise ValueError("缺少双卡 GDN 元数据，请用 --gdn-meta 重新采集")
-    validate_files(source, {name: files[name] for name in GDN_FILES})
+def _same_json(a, b):
+    # Python equality treats True and 1 as identical. Rank-local evidence must not.
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _descriptor(data):
+    if not isinstance(data, dict):
+        raise ValueError("GDN 图描述符缺失")
+    rows, loras = data.get("num_tokens"), data.get("num_active_loras")
+    if type(rows) is not int or rows < 1 or type(loras) is not int or loras < 0:
+        raise ValueError("GDN 图描述符行数或 LoRA 数量无效")
+    expected = dict(num_tokens=rows, num_reqs=rows, uniform=True, has_lora=loras > 0,
+                    num_active_loras=loras)
+    if not _same_json(data, expected):
+        raise ValueError("GDN 图描述符与单 token FULL Decode 不符")
+    return rows
+
+
+def _dispatch_table(meta, plan, graph):
+    table = meta.get("dispatch_map")
+    if not isinstance(table, list) or len(table) != 128:
+        raise ValueError("GDN 缺少完整的 1–128 行调度映射")
+    engine = plan["engine"]
+    check_resolved(engine, graph)
+    sizes = graph["cudagraph_capture_sizes"]
+    if sizes != sorted(set(sizes)) or sizes[0] < 1 or sizes[-1] != graph["max_cudagraph_capture_size"]:
+        raise ValueError("GDN 采集图档位冲突")
+    padding = [_check_dispatch_entry(valid, entry, engine, sizes) for valid, entry in enumerate(table, 1)]
+    if padding not in (list(range(1, 129)), [n + n % 2 for n in range(1, 129)]):
+        raise ValueError("GDN 序列并行 padding 规则不一致")
+    return table
+
+
+def _check_dispatch_entry(valid, entry, engine, sizes):
+    if not isinstance(entry, dict) or entry.get("runtime_mode") != "FULL":
+        raise ValueError("GDN 调度映射不属于 FULL Decode")
+    tokens = entry.get("dispatch_tokens")
+    if type(tokens) is not int or tokens not in (valid, valid + valid % 2):
+        raise ValueError("GDN TP2 调度 padding 无效")
+    desc = entry.get("descriptor")
+    if _descriptor(desc) != next(size for size in sizes if size >= tokens):
+        raise ValueError("GDN 调度映射与生效图档位不符")
+    if desc["has_lora"] and engine.get("enable_lora") is not True:
+        raise ValueError("GDN LoRA 与引擎配置冲突")
+    return tokens
+
+
+def _check_capture_layout(layout, tokens, rows, calls):
+    _check_gdn_record(layout, tokens)
+    if (layout["logical_step"] is not None or layout["runtime_mode"] != "FULL"
+            or layout["uniform"] is not True or layout["op_rows"] != rows or not calls):
+        raise ValueError("GDN 捕获布局与图描述符不符")
+
+
+def _capture_index(meta, tokens):
+    captures = meta.get("captures")
+    if not isinstance(captures, list):
+        raise ValueError("GDN 缺少捕获记录")
+    index = {}
+    for pos, capture in enumerate(captures, 1):
+        if not isinstance(capture, dict) or capture.get("event") != "capture":
+            raise ValueError("GDN 建图与重放事件混淆")
+        instance, calls = capture.get("graph_instance"), capture.get("calls")
+        if type(instance) is not int or instance != pos or type(calls) is not int or calls < 0:
+            raise ValueError("GDN 图实例编号或调用数无效")
+        rows = _descriptor(capture.get("descriptor"))
+        layout = capture.get("layout")
+        if layout is not None:
+            _check_capture_layout(layout, tokens, rows, calls)
+        elif calls:
+            raise ValueError("GDN 捕获调用缺少布局")
+        index[instance] = capture
+    return index
+
+
+def _check_selection(event, table, desc, valid):
+    _descriptor(desc)
+    if event.get("runtime_mode") != "FULL":
+        raise ValueError("GDN 重放模式与 FULL 图不符")
+    selected = event.get("selected")
+    if selected is not None and (
+        not isinstance(selected, dict) or selected.get("runtime_mode") != "FULL"
+        or not _same_json(selected.get("descriptor"), desc)
+    ):
+        raise ValueError("GDN 实际图与分发选择冲突")
+    expected = table[valid - 1] if valid <= len(table) else None
+    if expected is not None and selected is not None and not _same_json(expected, selected):
+        raise ValueError("GDN 实际分发与有效 token 的调度映射不符")
+    return selected, expected
+
+
+def _replay_record(event, captures, table):
+    step, valid = event["logical_step"], event["valid_tokens"]
+    desc, instance = event.get("descriptor"), event.get("graph_instance")
+    selected, expected = _check_selection(event, table, desc, valid)
+    if instance is None or selected is None:
+        return dict(logical_step=step, event="unknown")
+    if type(instance) is not int or instance not in captures:
+        raise ValueError("GDN 重放图实例与建图记录不符")
+    capture = captures[instance]
+    if not _same_json(capture["descriptor"], desc):
+        raise ValueError("GDN 重放与建图描述符冲突")
+    reachable = [n for n, row in enumerate(table, 1) if row["descriptor"] == desc]
+    return dict(capture["layout"] or {}, logical_step=step, event="replay", descriptor=desc,
+                graph_instance=instance, calls=capture["calls"], dispatch_tokens=selected["dispatch_tokens"],
+                expected_descriptor=expected["descriptor"] if expected else None, reachable_tokens=reachable)
+
+
+def _step_record(event, captures, table):
+    kind = event.get("event")
+    if kind == "replay":
+        return _replay_record(event, captures, table)
+    if kind not in ("unknown", "direct"):
+        raise ValueError("GDN 建图事件不能作为调度步重放")
+    step = event["logical_step"]
+    records = event.get("records")
+    if kind == "unknown" and not records:
+        return dict(logical_step=step, event=kind)
+    if not isinstance(records, list) or not records or any(r != records[0] for r in records):
+        raise ValueError("GDN 步内直接调用布局冲突")
+    record = records[0]
+    _check_gdn_record(record, {step: event["valid_tokens"]})
+    if record["logical_step"] != step or record["runtime_mode"] == "FULL" or kind != "direct":
+        raise ValueError("GDN 直接调用与重放混淆")
+    return dict(record, event=kind, calls=len(records))
+
+
+def _graph_records(meta, tokens, plan, graph):
+    table = _dispatch_table(meta, plan, graph)
+    captures = _capture_index(meta, tokens)
+    events, tail = meta.get("events"), meta.get("tail")
+    if not isinstance(events, list) or not isinstance(tail, list):
+        raise ValueError("GDN 缺少逐步调度事件")
+    seen = {}
+    last = plan["batch"]
+    for i, event in enumerate(events + tail):
+        if not isinstance(event, dict):
+            raise ValueError("GDN 调度事件无效")
+        step, valid = event.get("logical_step"), event.get("valid_tokens")
+        if not isinstance(step, str) or not step or step in seen or type(valid) is not int or valid <= 0:
+            raise ValueError("GDN 调度步重复或无效")
+        if i < len(events):
+            if tokens.get(step) != valid:
+                raise ValueError("GDN 逐步有效 token 与锚点不符")
+        elif step in tokens or valid >= last:
+            raise ValueError("GDN 收尾步与采集窗口冲突")
+        else:
+            last = valid
+        seen[step] = _step_record(event, captures, table)
+    return [seen.get(step, dict(logical_step=step, event="unknown")) for step in tokens]
+
+
+def _gdn_tokens(pairs):
     tokens = {p["logical_step"]: p["ranks"]["0"]["anchor"]["tokens"] for p in pairs}
+    if len(tokens) != len(pairs) or any(type(t) is not int or t < 1 for t in tokens.values()):
+        raise ValueError("GDN 重复逻辑步或有效 token 无效")
+    for pair in pairs:
+        step = pair["logical_step"]
+        for rank in ("0", "1"):
+            anchor = pair["ranks"][rank]["anchor"]
+            if anchor["logical_step"] != step or not _same_json(anchor["tokens"], tokens[step]):
+                raise ValueError("双卡 GDN 逻辑步或 token 不一致")
+    return tokens
+
+
+def _gdn_ranks(source, tokens):
     ranks = []
     for rank, name in enumerate(GDN_FILES):
         meta = _read(source / name)
-        header = dict(schema_version=1, rank=rank, valid_tokens=tokens, replay_descriptor="unknown")
-        records = meta.pop("records", None) if isinstance(meta, dict) else None
-        if (not isinstance(records, list) or not records
-                or json.dumps(meta, sort_keys=True) != json.dumps(header, sort_keys=True)):
-            raise ValueError(f"GDN 元数据缺失、版本或调度步不符: {name}")
-        for record in records:
-            _check_gdn_record(record, tokens)
-        ranks.append(records)
-    if ranks[0] != ranks[1]:
+        if not isinstance(meta, dict) or not _same_json(meta.pop("rank", None), rank):
+            raise ValueError(f"GDN 元数据 rank 不符: {name}")
+        if not _same_json(meta.pop("valid_tokens", None), tokens):
+            raise ValueError(f"GDN 元数据调度步不符: {name}")
+        ranks.append(meta)
+    meta = ranks[0]
+    if not _same_json(meta, ranks[1]):
         raise ValueError("双卡 GDN 元数据冲突")
-    return ranks[0]
+    return meta
+
+
+def load_gdn_meta(source: Path, files: dict[str, str], pairs: list[dict]) -> list[dict]:
+    """校验 TP2 摘要、调度和图身份。返回 v1 布局或 v2 逐步记录，冲突抛出 ValueError。"""
+    if not all(name in files for name in GDN_FILES):
+        raise ValueError("缺少双卡 GDN 元数据，请用 --gdn-meta 重新采集")
+    validate_files(source, {name: files[name] for name in GDN_FILES})
+    tokens = _gdn_tokens(pairs)
+    meta = _gdn_ranks(source, tokens)
+    version = meta.get("schema_version")
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("GDN 元数据版本无效")
+    if version == 2:
+        names = ("plan.json", "profile.graph.json")
+        if not all(name in files for name in names):
+            raise ValueError("GDN 缺少计划或实测图配置")
+        validate_files(source, {name: files[name] for name in names})
+        return _graph_records(meta, tokens, *(_read(source / name) for name in names))
+    records = meta.pop("records", None)
+    if (not isinstance(records, list) or not records
+            or meta != dict(schema_version=1, replay_descriptor="unknown")):
+        raise ValueError("GDN v1 元数据缺失或版本不符")
+    for record in records:
+        _check_gdn_record(record, tokens)
+    return records
 
 
 def _check_alignment(source, files, anchors, plan, original):

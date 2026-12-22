@@ -83,7 +83,7 @@ python lab.py agent "$RUN_ID" assess --case "$CASE_JSON" --baseline "$R0_DIR"
 
 ```bash
 python lab.py profile gdn-d4 --phase decode --batch 32 --input-len 1024 --output-len 128 \
-  --decode-steps 32 --devices 0,1 --gdn-meta --reuse-profile auto --preview
+  --decode-steps 32 --devices 0,1 --gdn-meta --csv --reuse-profile auto --preview
 
 ROOT=runs/.operator-lab/gdn-v1
 python -m tools.operator_lab build --op gdn_decode_preprocess --profile runs/gdn-d4 \
@@ -101,13 +101,44 @@ python -m tools.operator_lab compare "$ROOT" runs/.operator-lab/gdn-v2
 
 `compare` 对实际测到 V 的行以小数输出 `ab_median`、`ba_median`、`pos_fraction`、`p10_gain`、`p90_gain` 和 `margin`（`gain − noise_floor`）。只测 F 的留出回退行这六项均为 `null`。例如 #136 D2/V1 的 `gain=+1.63%` 低于 `δ=9.87%`，`ab=+2.56%`、`ba=-1.06%` 方向相反，正向比例 5/8，`margin≈-0.0824`。证据不足以判胜，停止沿此方案推进。
 
-- **元数据**只在 Decode 采集进程内观察。结束时写入 `raw/gdn-meta-{0,1}.json`（版本 1），由 `inputs.json` 绑定。每卡记录三路输入的形状、类型和元素步长、执行行数、分支、图模式及 `uniform`。有效 token 按逻辑步取自调度锚点。优先取同一步的实测布局。FULL 图回放不经过 Python 时，只匹配当前采集内行数相符且布局唯一的捕获记录，`layout_source=capture`，逐步图描述符仍为 `unknown`。两卡不齐、冲突、摘要变化或布局有歧义时拒绝使用。布局实测不会自动闭合覆盖范围。
+- **元数据**只在 Decode 诊断采集时观察。固定的 FULL 图包装器写入 `raw/gdn-meta-{0,1}.json`（版本 2），由 `inputs.json` 绑定。正式计时关闭 `--gdn-meta`。旧引擎没有该包装器时保留版本 1。旧档仅用同一步的布局，或同次采集内同行数且唯一的捕获布局。旧 FULL 图键保持未知，禁止从行数生成。
 - **补丁**只新增 `vllm_ascend/ops/triton/gdn_decode_preprocess_trial.py`，在其中定义 `trial_gdn_decode_preprocess(packed, a, b, a_log, dt_bias, key_heads)`，返回 `(query, key, value, g, beta)`。在隔离开发副本用 `git add -N` 标记新文件后导出 `git diff --binary HEAD > v1.patch`。只执行可信补丁。构建不导入代码，执行时在临时检出中应用补丁。`--candidate` 保留给合成子图。
 - **计时**以未融合的 R 做数值对照，固定提交的融合版 F 做基线和 A/A 双臂，补丁入口 V 做候选。F 和 V 分别对拍 R，检查有限值、形状、类型、输入保护和图回放。失败立即停止，诊断留在 `attempts/`。关闭试验时沿用原 R/F 对比。
 - **计时外检查**仅在实际执行 V 时增加。逐卡用相同头数、头维和类型对拍 1、33、128 行，129 行只查越界拒绝。原 case 按观测到的有效 token 数、满行和一个 Padding 边界去重检查下游状态。逐卡 `rank-*.log` 中 `recurrent=skipped` 表示下游算子不可用，`recurrent=passed` 表示检查通过。合成边界不参与统计或覆盖判定。#136 原 V1 补丁只接受 8、32 行，无法通过新增边界检查，历史批次仍可只读复算。
 - **复算**支持仅有 discovery 的目录，无需先写入选择结果。留出按已有 `fit → run --stage heldout --execute → fit → audit` 流程复核。冻结基线时仅测 F，留出行显示 `fallback` 和 `v_us=null`。只读 `compare` 按阶段和 case 分组，按配对降幅排序，输出 JSON，含补丁摘要、双卡命中、每次调用的微秒数、降幅和噪声地板（小数）、状态与原因。F、设备、环境、负载、图模式及计时参数须一致。主测 `repeats=20` 标注热缓存，`repeats=1` 单独比较。缺证、篡改或错配时向 stderr 报错并返回非零。结果保留 `acceptance_passed: null`。
 
 构建时逐步核对两卡的执行链。能识别的未融合七算子链和融合预处理链还须与所选元数据的 `branch` 一致。冲突时停止构建。
+
+#### 重算 FULL 图覆盖
+
+以下命令针对 Qwen3.5-35B-A3B、910B2、BF16、TP2、EP 关闭、无推测的单 token Decode。逐项预览，确认设备、预算、来源和新编号后，按需去掉 `--preview` 串行采集。使用复用时，构建要指向原始目录。
+
+```bash
+for n in 3 4 8; do
+  python lab.py profile "gdn-graph-$n" --phase decode --batch "$n" --input-len 1024 \
+    --output-len 128 --decode-steps 32 --devices 0,1 --gdn-meta --csv --reuse-profile auto --preview
+done
+ROOT=runs/.operator-lab/gdn-graph
+python -m tools.operator_lab build --op gdn_decode_preprocess --out "$ROOT" \
+  --profile runs/gdn-graph-3 --profile runs/gdn-graph-4 --profile runs/gdn-graph-8
+python - "$ROOT" <<'PYTHON'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for line in (root / 'workloads.jsonl').read_text().splitlines():
+    case = json.loads(line)
+    for occ in case['occurrences']:
+        print(occ['profile'], occ['logical_step'], occ['scheduled_tokens'], case['op_rows'],
+              occ.get('expected_descriptor'), occ.get('descriptor'), occ.get('graph_instance'),
+              occ.get('layout_source'), occ['rank_counts'], case['route_key_id'])
+for key, env in json.loads((root / 'plan.json').read_text())['route_envelopes'].items():
+    print(key, env['envelope_closed'], [k for k, v in env['class_coverage'].items() if v == 'missing'])
+PYTHON
+```
+
+- `step_worker.py` 仅在开启诊断时记录主模型的实际分发选择和 FULL 包装器缓存边界。`captures` 含从 1 开始的图实例序号、完整 descriptor、捕获调用数、分支和三路形状、类型、元素步长。`events` 逐逻辑步记录有效 token、选择和实际重放。图实例序号仅在同一次采集、同一 rank 内可比较。跨进程相同的图键只说明调度路径相同。
+- 固定采集窗口内请求集合不变。如需验证同一实例可服务不同有效行，另以 `--batch 4 --input-len 5120` 观察长提示分块后的自然收尾。对照两卡原件的 `tail` 和 `events`，核对行数变化、descriptor 和实例序号。只记录每次缩小批量的第一个纯 Decode 步。收尾无对齐 CSV，不能计入覆盖、调用权重或性能。
+- `dispatch_map` 在采集结束时用实际序列并行 padding 和调度器查询 1–128 个有效 token 的预期选择，只查 CPU 映射，不执行模型。`profile_reuse.py` 复核双卡摘要、逻辑步、实测图档位和实例关联。适配器逐步核对两卡算子行数、布局、分支及调用数。缺少重放来源时保持未知，冲突则停止。
+- 默认档位下，3、4 预期映射到 4，8 映射到另一键。图键按运行模式与完整 descriptor 的规范 JSON 计算摘要。有效行和 padding 类分开成为 case，同图内共享 `route_key`。`class_coverage` 区分已测、调度映射证明不可达及缺证。只测 8 时仍缺 5–7。补采项见 `build_report.json`。输入覆盖闭合后，仍须同图各类有共同赢家、留出复核并通过导出审计。推导布局、未知图键均不能用于实验策略。所有结果限进程内诊断，不授予部署或服务验收资格。
 
 `compare` 在发现集和留出集的每行列出采集名 `profiles`、布局来源 `layout_sources` 和缺失字段 `missing_required_fields`。
 其中 `step` 表示逐步实测，`capture` 表示取自匹配的建图记录，`derived` 表示显式推导，`unknown` 表示未采到步长且回放使用默认连续布局。

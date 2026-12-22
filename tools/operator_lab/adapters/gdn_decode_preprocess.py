@@ -8,7 +8,14 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from ..contracts import BASELINE_VARIANT_ID, make_case_id, make_route_key, make_variant_id
+from hub_records import canonical_sha256
+
+from ..contracts import (
+    BASELINE_VARIANT_ID,
+    make_case_id,
+    make_route_key,
+    make_variant_id,
+)
 from ..sources import LoadedProfile
 from .base import ExtractionResult
 
@@ -136,8 +143,21 @@ def _pair_step_summary(windows: list[dict[str, Any]]) -> dict[str, list[_WindowS
 
 
 def _matching_record(profile, step, rows):
-    """Prefer this step's calls. FULL replay can only use an unambiguous capture layout."""
+    if profile.gdn_meta is None:
+        return None
     direct = [r for r in profile.gdn_meta if r["logical_step"] == step]
+    if direct and "event" in direct[0]:
+        # v2 is already joined by wrapper instance and descriptor, never by row count.
+        if direct[0]["event"] == "unknown" or "op_rows" not in direct[0]:
+            return None
+        if direct[0]["op_rows"] != rows:
+            raise ValueError("GDN 图与窗口执行行数不符")
+        return direct[0]
+    return _legacy_record(profile, direct, step, rows)
+
+
+def _legacy_record(profile, direct, step, rows):
+    # Legacy capture-only layouts support replay diagnostics but supply no graph key.
     records = direct or [r for r in profile.gdn_meta if r["logical_step"] is None
                          and r["runtime_mode"] == "FULL" and r["uniform"] is True]
     matches = [r for r in records if r["op_rows"] == rows]
@@ -148,11 +168,11 @@ def _matching_record(profile, step, rows):
 
 def _layout(profile, step, static, width, derive):
     rows, heads = static["op_rows"], static["value_heads"]
-    if profile.gdn_meta is None:
+    record = _matching_record(profile, step, rows)
+    if record is None:
         strides = {k: [n, 1] if derive else None
                    for k, n in (("packed_stride", width), ("a_stride", heads), ("b_stride", heads))}
         return strides, {}, "derived" if derive else "unknown"
-    record = _matching_record(profile, step, rows)
     strides = {}
     for key, size in (("mixed_qkv_non_spec", width), ("a", heads), ("b", heads)):
         data = record[key]
@@ -160,36 +180,52 @@ def _layout(profile, step, static, width, derive):
             raise ValueError(f"GDN {key} shape/dtype 与算子窗口不符")
         name = "packed" if key == "mixed_qkv_non_spec" else key
         strides[f"{name}_stride"] = data["stride"]
-    info = {"branch": record["branch"], "layout_source": "step" if record["logical_step"] else "capture",
-            "observed_mode": record["runtime_mode"], "uniform": record["uniform"]}
+    replay = record.get("event") == "replay"
+    source = "capture" if replay or record["logical_step"] is None else "step"
+    info = dict(branch=record["branch"], layout_source=source,
+                observed_mode=record["runtime_mode"], uniform=record["uniform"])
+    for key in ("event", "descriptor", "expected_descriptor", "graph_instance", "dispatch_tokens",
+                "reachable_tokens", "calls"):
+        if key in record:
+            info[key] = record[key]
     return strides, info, "observed"
 
 
 def _graph_fields(profile, info, derive):
-    # FULL needs a replay graph key. Keep its capture metadata on the occurrence only.
-    mode = info.get("observed_mode") if info.get("layout_source") == "step" else None
-    runtime = mode if mode in ("NONE", "PIECEWISE") else "UNKNOWN"
-    graph = dict(configured_graph_mode=profile.graph.get("cudagraph_mode") or "UNKNOWN", runtime_mode=runtime)
+    replay = info.get("event") == "replay"
+    mode = info.get("observed_mode") if info.get("layout_source") == "step" or replay else None
+    runtime = mode if replay or mode in ("NONE", "PIECEWISE") else "UNKNOWN"
+    key = canonical_sha256({"mode": runtime, "descriptor": info["descriptor"]}) if replay else None
+    graph = dict(configured_graph_mode=profile.graph.get("cudagraph_mode") or "UNKNOWN",
+                 runtime_mode=runtime, graph_key=key)
     origins = dict(runtime_mode="observed" if runtime != "UNKNOWN" else "unknown",
-                   graph_key="derived" if derive else "unknown")
+                   graph_key="observed" if replay else "derived" if derive else "unknown")
     missing = [] if derive else [key for key, origin in origins.items() if origin == "unknown"]
     return graph, origins, missing
 
 
-def _decode_case(profile, step, sig, context_id, allow_derived_layout):
+def _native_guard(profile, static, strides):
+    ctx = profile.context_sig
+    keys = static["key_heads"]
+    return (
+        0 < static["op_rows"] <= MAX_FUSED_DECODE_TOKENS
+        and static["dtype"] == "bfloat16" and static["head_dim"] == 128
+        and keys > 0 and keys & (keys - 1) == 0 and static["value_heads"] == 2 * keys
+        and ctx["tp"] == 2 and ctx["pcp"] == 1 and ctx["model_type"] == "qwen3_5_moe_text"
+        and all(stride is None or stride[-1] == 1 for stride in strides.values())
+    )
+
+
+def _decode_case(profile, step, sig, context_id, allow_derived_layout, tokens):
     rows, width, kh, vh, dim, raw_dtype, chain_kind = sig
     dtype = "bfloat16" if raw_dtype == "DT_BF16" else raw_dtype.lower()
     static = dict(op_rows=rows, key_heads=kh, value_heads=vh, head_dim=dim, dtype=dtype)
     strides, info, origin = _layout(profile, step, static, width, allow_derived_layout)
-    if info and chain_kind in _CHAIN_BRANCH and info["branch"] != _CHAIN_BRANCH[chain_kind]:
-        raise ValueError(
-            f"GDN 元数据分支 {info['branch']} 与执行链 {chain_kind} 不符: {profile.name}/{step}/{rows}"
-        )
+    if info and info["branch"] != _CHAIN_BRANCH.get(chain_kind, info["branch"]):
+        raise ValueError(f"GDN 元数据分支 {info['branch']} 与执行链 {chain_kind} 不符: {profile.name}/{step}/{rows}")
     graph, origins, missing = _graph_fields(profile, info, allow_derived_layout)
     rk, route = make_route_key(
-        runtime_mode=graph["runtime_mode"],
-        graph_key=f"gdn-preprocess-oprows-{rows}" if allow_derived_layout else None,
-        static_features=static,
+        runtime_mode=graph["runtime_mode"], graph_key=graph["graph_key"], static_features=static,
     )
     inputs = dict(packed_shape=[rows, width], a_shape=[rows, vh], b_shape=[rows, vh],
                   key_heads=kh, value_heads=vh, head_dim=dim, dtype=dtype)
@@ -197,22 +233,75 @@ def _decode_case(profile, step, sig, context_id, allow_derived_layout):
     cid = make_case_id(
         context_id=context_id, operator_id="gdn_decode_preprocess",
         callsite="ops/gdn.py:_forward_core.decode_preprocess", phase="decode", inputs=inputs,
-        logical_tokens=None, op_rows=rows, graph_desc=graph,
+        logical_tokens=tokens if graph["graph_key"] else None, op_rows=rows, graph_desc=graph,
         extra={"layout_origin": origin} if info else None,
     )
     if origin == "unknown":
         missing = [*strides, *missing]
+    if graph["graph_key"] and chain_kind not in _CHAIN_BRANCH:
+        missing.append("branch")
     origins.update(dict.fromkeys((*static, "logical_tokens", "packed_width"), "observed"))
     origins.update(dict.fromkeys(strides, origin))
+    observed = graph["graph_key"] and not missing
     return {
         "case_id": cid, "context_id": context_id, "operator_id": "gdn_decode_preprocess",
         "route_key_id": rk, "route_key": route, "phase": "decode", "packed_width": width,
         **static, **strides, **graph, "observed_logical_tokens": [],
-        "in_native_guard": 0 < rows <= MAX_FUSED_DECODE_TOKENS and dtype == "bfloat16" and dim == 128 and vh == 2 * kh,
+        "padding_class": "full" if tokens == rows else "padding",
+        "in_native_guard": _native_guard(profile, static, strides),
         "role": "production", "required_for_dispatch": True, "weight": 0.0,
-        "source_kind": "derived" if allow_derived_layout else "unknown",
+        "source_kind": "derived" if allow_derived_layout else "observed" if observed else "unknown",
         "missing_required_fields": missing, "field_origins": origins, "occurrences": [],
     }, info
+
+
+def _route_envelope(group):
+    rows = group[0]["op_rows"]
+    occurrences = [occ for case in group for occ in case["occurrences"]]
+    reference = occurrences[0]
+    reachable = reference.get("reachable_tokens")
+    if any(occ.get("reachable_tokens") != reachable for occ in occurrences):
+        raise ValueError("同一 GDN 图键的有效行调度映射冲突")
+    coverage = _row_coverage(group, rows, reachable)
+    observed = all(c["source_kind"] == "observed" for c in group)
+    native = all(c["in_native_guard"] for c in group)
+    coverage["runtime_layout_observed"] = "tested" if observed else "missing"
+    coverage["native_guard"] = "tested" if native else "missing"
+    return dict(envelope_closed=all(v in ("tested", "proven_unreachable") for v in coverage.values()),
+                required_cases=[case["case_id"] for case in group], class_coverage=coverage)
+
+
+def _row_coverage(group, rows, reachable):
+    coverage = {}
+    tested = {case["logical_tokens"] for case in group if case["source_kind"] == "observed"}
+    if reachable:
+        for n in range(1, rows + 1):
+            label = f"valid_{n}_{'full' if n == rows else 'padding'}"
+            coverage[label] = ("proven_unreachable" if n not in reachable
+                               else "tested" if n in tested else "missing")
+    else:
+        coverage["dispatch_map"] = "missing"
+    return coverage
+
+
+def _route_reports(workloads):
+    groups = {}
+    missing = []
+    for case in workloads:
+        groups.setdefault(case["route_key_id"], []).append(case)
+        if case["missing_required_fields"]:
+            missing.append({
+                "case_id": case["case_id"], "op_rows": case["op_rows"],
+                "missing_fields": case["missing_required_fields"],
+                "note": "使用 --gdn-meta 重新采集双卡布局、图选择与重放边界",
+            })
+    envelopes = {key: _route_envelope(group) for key, group in groups.items()}
+    for key, env in envelopes.items():
+        absent = [k for k, v in env["class_coverage"].items() if v == "missing" and k.startswith("valid_")]
+        if absent:
+            missing.append(dict(route_key_id=key, missing_classes=absent,
+                                note="按有效 token 数使用 --gdn-meta 补采同一图键的双卡窗口"))
+    return envelopes, missing
 
 
 def _profile_windows(prof, chain_counts):
@@ -249,12 +338,12 @@ class GdnDecodePreprocessAdapter:
     ) -> ExtractionResult:
         """Group matching TP2 windows by operator inputs, retaining logical padding boundaries."""
         by_case = {}
-        route_envelopes = {}
-        missing_report = []
         chain_counts = Counter()
         for prof in profiles:
             for step, tokens, sig, calls in _profile_windows(prof, chain_counts):
-                case, info = _decode_case(prof, step, sig, context_id, allow_derived_layout)
+                case, info = _decode_case(prof, step, sig, context_id, allow_derived_layout, tokens)
+                if info.get("calls", calls) != calls:
+                    raise ValueError(f"GDN 捕获次数与双卡窗口调用数冲突: {prof.name}/{step}")
                 entry = by_case.setdefault(case["case_id"], case)
                 entry.setdefault("logical_tokens", tokens)
                 entry["weight"] += float(calls)
@@ -267,22 +356,11 @@ class GdnDecodePreprocessAdapter:
                 })
 
         workloads = [by_case[k] for k in sorted(by_case)]
-        for case in workloads:
-            env = route_envelopes.setdefault(case["route_key_id"], {
-                "envelope_closed": False, "required_cases": [],
-                "class_coverage": {"min_valid_row_padding": "missing", "full_row": "missing",
-                                   "runtime_layout_observed": "missing"},
-            })
-            env["required_cases"].append(case["case_id"])
-            if case["missing_required_fields"]:
-                missing_report.append({
-                    "case_id": case["case_id"], "op_rows": case["op_rows"],
-                    "missing_fields": case["missing_required_fields"],
-                    "note": "CSV 无法直接恢复动态 stride 与运行时图键；探索性独立回放可使用 --allow-derived-layout",
-                })
+        route_envelopes, missing_report = _route_reports(workloads)
+        observed = all(c["source_kind"] == "observed" for c in workloads)
         return ExtractionResult(
             workloads=workloads, route_envelopes=route_envelopes, missing_fields_report=missing_report,
-            source_kind="derived" if allow_derived_layout else "unknown",
+            source_kind="derived" if allow_derived_layout else "observed" if observed else "unknown",
             diagnostics={"profiles": len(profiles), "total_business_calls": chain_counts.total(),
                          "chain_counts": dict(chain_counts)},
         )
