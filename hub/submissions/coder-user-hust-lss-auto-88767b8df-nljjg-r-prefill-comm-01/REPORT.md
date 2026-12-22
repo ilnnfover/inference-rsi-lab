@@ -13,7 +13,7 @@
 | Baseline / Host | `432430529560` / `f18cf803c5f6` |
 | Dev Verdict | `review_signal` |
 | Independent Verifications | 1 条独立复验（共 1 条） |
-| Code Reviews | 0 条代码审查 |
+| Code Reviews | 1 条代码审查 |
 
 ## 0. 分阶段贡献者（真实模型身份）
 
@@ -70,7 +70,9 @@
 
 ### 4.3 代码审查记录（Code Reviews）
 
-- 暂无独立代码审查记录，可通过 `python lab.py review add` 提交。
+| Review ID | 审查者身份 | 独立 | 结论 | 风险 | 守卫 | 摘要 |
+|---|---|---|---|---|---|---|
+| `mmar-150-local` | `openai/gpt-6@codex` | `True` | `comment` | `medium` | `warn` | #150 按新方案完成两组独立复验和双卡归因，TTFT 降 2.103%，超过 1% 噪声但未达到任务 5% 目标。保留 verified_faster 实测结论，暂不晋升。 |
 
 ## 5. 可迁移经验与局限（Takeaways & Limitations）
 
@@ -89,6 +91,6 @@ python lab.py report verify coder-user-hust-lss-auto-88767b8df-nljjg-r-prefill-c
 - `workload_sha256`: `88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343`
 - `submission_binding_sha256`: `aed7742ef18b71c3834eaf067e483e3ac5466d6ed56565afd3857f92dabee266`
 - `report_binding_sha256`: `aa4024fed970dddabc929a537351101696949e5ddcad691a0a7572e87170ddde`
-- `live_binding_sha256`: `c570eb1625e6f42e2328e3b41ad59e8336c32133d4203c60435a946e665ca07d`
+- `live_binding_sha256`: `bf26c862c662a1e805ab0e890457a20d96bdb1b7246875d6f1be23381ea15749`
 
 > **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "review_id": "mmar-150-local",
+  "submission_id": "coder-user-hust-lss-auto-88767b8df-nljjg-r-prefill-comm-01",
+  "task_id": "task-opp-prefill-comm-overlap",
+  "patch_sha256": "bb7e3cee2af589189224c6a1336c61555bc2f542db38b7afba61e865da431d5a",
+  "reviewer": {
+    "node_id": "srv-a",
+    "agent_id": "codex-d4-verifier",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "independent": true,
+  "reviewed_at": "2026-12-22T11:46:53.006244+00:00",
+  "verdict": "comment",
+  "summary": "#150 按新方案完成两组独立复验和双卡归因，TTFT 降 2.103%，超过 1% 噪声但未达到任务 5% 目标。保留 verified_faster 实测结论，暂不晋升。",
+  "findings": [
+    "按 5f66511 的 2 组×7 轮，R0、ABBA、ABBA、R1 共 10 次。910B2 物理 5/6，Qwen3.5-35B-A3B TP2 BF16，FULL_AND_PIECEWISE，32×1024→1。补丁 bb7e3cee2af5，vLLM-Ascend 432430529560，vLLM f18cf803c5f6。新编号 v-mm-prefill-srv-a-150-b2，清单 97dab9f0335a 的 69 项已复算。先前五组计划仅 R0 完成、首个关闭臂中断，无 B1、无投票。未拼样本或追加组。",
+    "四对 TTFT 分别降 2.639%、1.983%、2.199%、2.006%，跨对中位 2.103%。两组降 2.311%、2.103%，单侧 p=0.25 仅作诊断。输入及输出吞吐均增 2.166%，各指标噪声带 1.000%。关闭相对干净参考 TTFT 增 0.218% 在噪声内。896 对输入及输出 token 全部一致。87 同补丁五组摘要降 2.074%，无逐臂与双卡原件，未引入独立票。历史 Quick 复算 Prefill 降 2.490%，Decode TPOT 增 0.130%，仅作预筛。",
+    "两卡计时外对照均匹配 R0 的 32 条请求。每卡 4 步×40 个注意力输出投影，BF16 ND [8192,2048]。关时 160 个 MatMul 加 AllReduce、融合 0，开时融合 160、回退 0。每卡独立归约 324→164，余下 160 次 MoE 和 4 次嵌入归约均不计目标，MC2 辅助核不重复计数。目标窗口无新增拷贝，逐步转换计数一致。两卡目标累计耗时 337.722→299.097 ms 和 335.688→295.481 ms，仅作归因。",
+    "原补丁未按行数或阶段保护。两波到达每卡 520/520，含混批有效 34 填至 40 行、Decode 1/2/3 行实际 1/2/4 行，关闭原路径，开启全融合。rank 1 在 4128 行的注意力与 Sigmoid 间少一次 TensorMove，在投影外。另用 long_prefill_token_threshold=4096 使单条 4128 拆为 4096 与 KV=4096 的 32 行尾块，各卡尾块 40/40 仍融合。两份诊断输出一致。87 原件 mmar1218 同补丁 Decode TPOT 增 0.276%，在 2.944% 噪声内。不能从微基准确定引擎阈值，不可直接用于混合服务。",
+    "本机正式 118.53 卡分钟，L4 两次 23.08，混批两次 22.63，尾块两次 22.86，共 187.10 卡分钟。另计旧计划中断约 16.92 卡分钟，未重跑开发、Quick 或 Decode。离线证据校验 66299f0780c4 通过。通用晋升提示只反映实验信号，任务仍差 2.897 个百分点。新方案应绑定新补丁，验证 5% 目标、尾块、混批与 Decode 回退，不能转录本次收益。"
+  ],
+  "correctness_risk": "medium",
+  "guard_check": "warn",
+  "review_binding_sha256": "ed9961339ebfe92100fc3545edd8af4071a8818b54e9c8c3af2f7c8347cd2be9"
+}
