@@ -99,7 +99,7 @@ def _single_proof(lab, run, plan, part, hub_root):
 
 def _single_reuse(lab, part, wl, devices, hub_root):
     registered = catalog.promotions()[part["id"]]["verifications"]
-    for v in reversed(hub.list_verifications(part["id"], hub_root)):
+    for v in reversed(hub.list_verifications(part["id"], hub_root=hub_root)):
         if (not v["independent"] or v["verify_id"] not in registered or v["devices"] != devices
                 or v["workload_sha256"] != hub.workload_sha256(wl)
                 or v["verifier"]["node_id"] != lab.NODE_CFG["node_id"]):
