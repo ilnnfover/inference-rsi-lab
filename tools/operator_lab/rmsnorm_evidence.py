@@ -183,9 +183,8 @@ def verify_inputs(
         canonical_sha256(plan) != canonical_sha256(expected)
         or canonical_sha256(workloads) != canonical_sha256(extracted.workloads)
         or plan["replay_scripts"][REFERENCE.name] != digest(REFERENCE)
-        or plan["code_digests"]["workers/rmsnorm_worker.py"] != digest(
-            Path(__file__).parent / "workers/rmsnorm_worker.py"
-        )
+        or plan["code_digests"]["workers/rmsnorm_worker.py"]
+        != digest(Path(__file__).parent / "workers/rmsnorm_worker.py")
     ):
         raise ValueError("RMSNorm 计划、候选、逐步工作负载或图声明与原件不符")
     _check_receipt(root, plan, workloads, extracted)

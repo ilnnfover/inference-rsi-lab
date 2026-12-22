@@ -117,8 +117,13 @@ def _publish_fit(root, plan, manifests):
     evidence = batch_evidence_paths(manifests)
     evidence.update(
         {
-            "plan.json", "workloads.jsonl", "selection.json", "policy.json",
-            "policy.sha256", "next_probes.json", "dispatch.md",
+            "plan.json",
+            "workloads.jsonl",
+            "selection.json",
+            "policy.json",
+            "policy.sha256",
+            "next_probes.json",
+            "dispatch.md",
         }
     )
     if "rmsnorm" in plan:

@@ -160,7 +160,11 @@ def make_variant_id(
 
 
 def subgraph_variants(
-    adapter_id: str, context: dict, *, candidate_sha256: str | None, patch_sha256: str | None = None,
+    adapter_id: str,
+    context: dict,
+    *,
+    candidate_sha256: str | None,
+    patch_sha256: str | None = None,
 ) -> list[dict]:
     """Reproduce the legacy Python subgraph ABI and candidate code binding."""
     variants: list[dict[str, Any]] = [{"variant_id": BASELINE_VARIANT_ID, "name": "baseline"}]

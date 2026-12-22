@@ -430,7 +430,10 @@ def build_experiment(
         source_kind = ext.source_kind
         diagnostics = ext.diagnostics
         patch_bytes, candidate_patch_meta, variants = _patch_variants(
-            primary, context, patch_path, candidate_sha=candidate_sha,
+            primary,
+            context,
+            patch_path,
+            candidate_sha=candidate_sha,
         )
         operator_id_field = primary.adapter_id
 

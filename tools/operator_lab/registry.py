@@ -269,7 +269,10 @@ def resolve(request: dict[str, Any]) -> Resolution:
 def _resolve_capabilities(spec, phase, backend, required_caps):
     if spec.adapter_id == "rmsnorm" and "paired_eager" in required_caps:
         spec = replace(
-            spec, adapter_version="2.0", backend="tp2_independent", phases=("decode",),
+            spec,
+            adapter_version="2.0",
+            backend="tp2_independent",
+            phases=("decode",),
             capabilities=(*spec.capabilities, "paired_eager"),
         )
     reasons: list[str] = []

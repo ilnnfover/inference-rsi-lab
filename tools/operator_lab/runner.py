@@ -153,7 +153,9 @@ def _check_checkout(engine: Path, plan: dict[str, Any], patch_sha: str | None) -
     context = plan["context"]
     if plan["operator_id"] == "rmsnorm":
         check_runtime(
-            plan, engine=engine, worker=_resolve_worker_path("rmsnorm"),
+            plan,
+            engine=engine,
+            worker=_resolve_worker_path("rmsnorm"),
             model=Path(lab.engine_config()["model"]),
         )
     if lab.git(lab.HOST, "rev-parse", "HEAD").decode().strip() != context.get("host_commit"):

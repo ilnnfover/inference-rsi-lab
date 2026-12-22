@@ -201,7 +201,10 @@ class SubgraphAdapter:
     ) -> list[dict[str, Any]]:
         """Freeze legacy variant IDs using the same rules as the read-only auditor."""
         return subgraph_variants(
-            self.adapter_id, context, candidate_sha256=candidate_sha256, patch_sha256=patch_sha256,
+            self.adapter_id,
+            context,
+            candidate_sha256=candidate_sha256,
+            patch_sha256=patch_sha256,
         )
 
     def worker_path(self) -> Path:
@@ -220,8 +223,12 @@ class PairedRmsNormAdapter(SubgraphAdapter):
         self.allowed_phases = ("decode",)
 
     def extract_workloads(
-        self, profiles: list[LoadedProfile], *, context_id: str,
-        allow_derived_layout: bool = False, step: int | str = "all",
+        self,
+        profiles: list[LoadedProfile],
+        *,
+        context_id: str,
+        allow_derived_layout: bool = False,
+        step: int | str = "all",
     ) -> ExtractionResult:
         """Require all captured Decode steps, refusing configured graph substitutions."""
         if step != "all" or allow_derived_layout:
@@ -299,5 +306,9 @@ def run_subgraphs(
 
 
 __all__ = [
-    "SUBGRAPH_ADAPTER_IDS", "SUBGRAPH_SPECS", "PairedRmsNormAdapter", "SubgraphAdapter", "run_subgraphs",
+    "SUBGRAPH_ADAPTER_IDS",
+    "SUBGRAPH_SPECS",
+    "PairedRmsNormAdapter",
+    "SubgraphAdapter",
+    "run_subgraphs",
 ]
