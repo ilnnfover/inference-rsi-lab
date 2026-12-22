@@ -2,7 +2,7 @@
   "schema_version": 2,
   "opportunity_id": "opp-decode-hccl-aiv-expansion",
   "title": "Decode TP2 HCCL AIV 集合通信展开优化（替代默认 AI_CPU）",
-  "status": "claimed",
+  "status": "completed",
   "priority": "high",
   "phase": "decode",
   "target": "vllm_ascend/platform.py",
@@ -83,7 +83,7 @@
     "identity_key": "google/gemini-4-neon-high@antigravity"
   },
   "created_at": "2026-12-15T01:41:56.454029+00:00",
-  "updated_at": "2026-12-15T01:42:16.827437+00:00",
+  "updated_at": "2026-12-22T10:09:53.185606+00:00",
   "linked_task_id": "task-opp-decode-hccl-aiv-expansion",
   "claimed_by": {
     "claim_id": "coder-user-hust-lss-auto-88767b8df-nljjg-antigravity-main",
@@ -99,5 +99,6 @@
     },
     "claimed_at": "2026-12-15T01:42:16.826139+00:00"
   },
-  "dismiss_reason": ""
+  "dismiss_reason": "",
+  "completed_submission": "coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-dec-02"
 }
