@@ -39,6 +39,26 @@
 迁移时用[模块边界测试](tests/test_module_boundaries.py)核对顶层模块的直接双向依赖。
 每消除一组循环，同步删除测试中的对应登记。
 
+## GDN 双卡提取与回放校验
+
+[采集读取](tools/operator_lab/sources.py) 校验采集原件并提供 `LoadedProfile` 和
+`ExtractionResult`。适配器仍从 [adapters/base.py](tools/operator_lab/adapters/base.py)
+导出相同的结果类型。以下两个模块均只读本地文件，失败时抛出异常，启动器不会因此创建批次目录。
+
+- [gdn_workloads.py](tools/operator_lab/gdn_workloads.py) 供
+  [GDN 适配器](tools/operator_lab/adapters/gdn_decode_preprocess.py) 和回放校验共用。
+  输入为对齐后的两卡采集、上下文标识及布局选项。按逻辑步配对 CSV 窗口，记录有效 token 数、
+  物理行数、调用次数和中间算子耗时（微秒），返回负载、图键覆盖范围和缺证清单。
+  身份冲突时停止提取，无法证明的类保持缺证。见[图键测试](tests/test_operator_lab_gdn_graph.py)。
+- [replay_inputs.py](tools/operator_lab/replay_inputs.py) 供构建服务计算计划和负载的联合摘要。
+  批次预览、执行及导出审计传入实验目录，返回已读计划和负载。涉及实测 GDN 时重读原件，
+  从同一提取入口复算证据和覆盖范围。摘要或复算结果冲突时拒绝继续，保留原目录。
+  见[批次测试](tests/test_operator_lab_batches.py)和[模块边界测试](tests/test_module_boundaries.py)。
+
+本轮 #139 诊断采用 `7778bd75` 的 [step_worker.py](step_worker.py)。为保留采集代码摘要，
+该文件仅豁免本次增量的 11 行 Ruff 排版差异。下次变更诊断代码并重新采集时，
+由 GDN 采集维护者同步处理，届时豁免结束。
+
 ## 状态边界
 
 调用方通过 `hub` 访问协作数据。默认根目录为 `hub/`，显式传入的 `hub_root` 优先。使用 `lab.py local` 时，`lab.local_parent` 在一次调用内切换引擎、节点配置、登记表和 Hub，并在退出时恢复。新模块不要在导入时保存当前 Hub 路径。

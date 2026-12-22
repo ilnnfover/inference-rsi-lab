@@ -117,8 +117,16 @@ def _check_gdn_record(record, tokens):
     step, rows = record.get("logical_step"), record.get("op_rows")
     if type(rows) is not int or rows < 1 or (step is not None and step not in tokens):
         raise ValueError("GDN op_rows 或逻辑步无效")
-    if record.keys() != {"logical_step", "uniform", "branch", "runtime_mode", "op_rows",
-                         "mixed_qkv_non_spec", "a", "b"}:
+    if record.keys() != {
+        "logical_step",
+        "uniform",
+        "branch",
+        "runtime_mode",
+        "op_rows",
+        "mixed_qkv_non_spec",
+        "a",
+        "b",
+    }:
         raise ValueError("GDN 布局字段与版本不符")
     if record.get("runtime_mode") not in ("FULL", "NONE", "PIECEWISE"):
         raise ValueError("GDN 图模式无效")
@@ -137,8 +145,9 @@ def _descriptor(data):
     rows, loras = data.get("num_tokens"), data.get("num_active_loras")
     if type(rows) is not int or rows < 1 or type(loras) is not int or loras < 0:
         raise ValueError("GDN 图描述符行数或 LoRA 数量无效")
-    expected = dict(num_tokens=rows, num_reqs=rows, uniform=True, has_lora=loras > 0,
-                    num_active_loras=loras)
+    expected = dict(
+        num_tokens=rows, num_reqs=rows, uniform=True, has_lora=loras > 0, num_active_loras=loras
+    )
     if not _same_json(data, expected):
         raise ValueError("GDN 图描述符与单 token FULL Decode 不符")
     return rows
@@ -152,20 +161,32 @@ _QWEN35_A3B_CONFIG_SHA256 = "5e4d7f74fec2f360eb9cfbfcd6ec0c4c76e684d3a11caaed259
 def _check_gdn_plan(plan, graph):
     engine = plan["engine"]
     model_config = plan["environment"].get("model_files", {}).get("config.json")
-    if (model_config != _QWEN35_A3B_CONFIG_SHA256 or engine.get("dtype") != "bfloat16"
-            or engine.get("model_type", "qwen3_5_moe_text") != "qwen3_5_moe_text"):
+    if (
+        model_config != _QWEN35_A3B_CONFIG_SHA256
+        or engine.get("dtype") != "bfloat16"
+        or engine.get("model_type", "qwen3_5_moe_text") != "qwen3_5_moe_text"
+    ):
         raise ValueError("GDN 模型配置摘要或 dtype 与 Qwen3.5-35B-A3B BF16 不符")
-    parallel = [engine.get("tensor_parallel_size"), engine.get("enable_expert_parallel"),
-                engine.get("data_parallel_size", 1), engine.get("prefill_context_parallel_size", 1)]
+    parallel = [
+        engine.get("tensor_parallel_size"),
+        engine.get("enable_expert_parallel"),
+        engine.get("data_parallel_size", 1),
+        engine.get("prefill_context_parallel_size", 1),
+    ]
     if not _same_json(parallel, [2, False, 1, 1]):
         raise ValueError("GDN 映射仅适用于 TP2、EP 关闭、DP1、PCP1")
     config = engine.get("compilation_config") or {}
     max_size = "max_cudagraph_capture_size"
-    if (config.get("cudagraph_mode") != graph["cudagraph_mode"]
-            or not _same_json(config.get(max_size, graph[max_size]), graph[max_size])
-            or engine.get("enforce_eager", False) is not False):
+    if (
+        config.get("cudagraph_mode") != graph["cudagraph_mode"]
+        or not _same_json(config.get(max_size, graph[max_size]), graph[max_size])
+        or engine.get("enforce_eager", False) is not False
+    ):
         raise ValueError("GDN 启动图模式与实际图配置冲突")
-    if engine.get("speculative_config") is not None or type(engine.get("enable_lora", False)) is not bool:
+    if (
+        engine.get("speculative_config") is not None
+        or type(engine.get("enable_lora", False)) is not bool
+    ):
         raise ValueError("GDN 单 token 映射与推测配置或 LoRA 类型不符")
     limit = engine.get("max_num_seqs")
     if type(limit) is not int or limit < 128:
@@ -173,7 +194,11 @@ def _check_gdn_plan(plan, graph):
 
 
 def _check_decode_anchors(plan, graph, pairs):
-    if plan.get("phase") != "decode" or plan.get("gdn_meta") is not True or type(plan["batch"]) is not int:
+    if (
+        plan.get("phase") != "decode"
+        or plan.get("gdn_meta") is not True
+        or type(plan["batch"]) is not int
+    ):
         raise ValueError("GDN 需要开启诊断的固定 Decode 计划")
     expected = ["decode", graph["cudagraph_mode"], plan["batch"], plan["batch"], 0]
     for pair in pairs:
@@ -192,9 +217,15 @@ def _dispatch_table(meta, plan, graph):
     _check_gdn_plan(plan, graph)
     check_resolved(engine, graph)
     sizes = graph["cudagraph_capture_sizes"]
-    if sizes != sorted(set(sizes)) or sizes[0] < 1 or sizes[-1] != graph["max_cudagraph_capture_size"]:
+    if (
+        sizes != sorted(set(sizes))
+        or sizes[0] < 1
+        or sizes[-1] != graph["max_cudagraph_capture_size"]
+    ):
         raise ValueError("GDN 采集图档位冲突")
-    padding = [_check_dispatch_entry(valid, entry, engine, sizes) for valid, entry in enumerate(table, 1)]
+    padding = [
+        _check_dispatch_entry(valid, entry, engine, sizes) for valid, entry in enumerate(table, 1)
+    ]
     if padding not in (list(range(1, 129)), [n + n % 2 for n in range(1, 129)]):
         raise ValueError("GDN 序列并行 padding 规则不一致")
     if len({row["descriptor"]["num_active_loras"] for row in table}) != 1:
@@ -224,8 +255,13 @@ def _check_capture_layout(layout, tokens, rows, calls):
         pitch, inner = layout[key]["stride"]
         if inner != 1 or pitch < layout[key]["shape"][1]:
             raise ValueError(f"GDN 捕获布局 {key} 行步长不足或末维不连续")
-    if (layout["logical_step"] is not None or layout["runtime_mode"] != "FULL"
-            or layout["uniform"] is not True or layout["op_rows"] != rows or not calls):
+    if (
+        layout["logical_step"] is not None
+        or layout["runtime_mode"] != "FULL"
+        or layout["uniform"] is not True
+        or layout["op_rows"] != rows
+        or not calls
+    ):
         raise ValueError("GDN 捕获布局与图描述符不符")
 
 
@@ -257,7 +293,8 @@ def _check_selection(event, table, desc, valid):
         raise ValueError("GDN 重放模式与 FULL 图不符")
     selected = event.get("selected")
     if selected is not None and (
-        not isinstance(selected, dict) or selected.get("runtime_mode") != "FULL"
+        not isinstance(selected, dict)
+        or selected.get("runtime_mode") != "FULL"
         or not _same_json(selected.get("descriptor"), desc)
     ):
         raise ValueError("GDN 实际图与分发选择冲突")
@@ -279,16 +316,31 @@ def _replay_record(event, captures, table):
     if selected is None or capture["layout"] is None:
         return dict(logical_step=step, event="unknown")
     reachable = [n for n, row in enumerate(table, 1) if row["descriptor"] == desc]
-    return dict(capture["layout"], logical_step=step, event="replay", descriptor=desc,
-                graph_instance=instance, calls=capture["calls"], dispatch_tokens=selected["dispatch_tokens"],
-                expected_descriptor=expected["descriptor"] if expected else None, reachable_tokens=reachable)
+    return dict(
+        capture["layout"],
+        logical_step=step,
+        event="replay",
+        descriptor=desc,
+        graph_instance=instance,
+        calls=capture["calls"],
+        dispatch_tokens=selected["dispatch_tokens"],
+        expected_descriptor=expected["descriptor"] if expected else None,
+        reachable_tokens=reachable,
+    )
 
 
 def _step_record(event, captures, table):
     kind = event.get("event")
     if kind == "replay":
-        allowed = {"event", "logical_step", "valid_tokens", "graph_instance",
-                   "runtime_mode", "descriptor", "selected"}
+        allowed = {
+            "event",
+            "logical_step",
+            "valid_tokens",
+            "graph_instance",
+            "runtime_mode",
+            "descriptor",
+            "selected",
+        }
         if not event.keys() <= allowed:
             raise ValueError("GDN 重放混入直接执行记录或非法字段")
         return _replay_record(event, captures, table)
@@ -319,7 +371,13 @@ def _graph_records(meta, tokens, plan, graph):
         if not isinstance(event, dict):
             raise ValueError("GDN 调度事件无效")
         step, valid = event.get("logical_step"), event.get("valid_tokens")
-        if not isinstance(step, str) or not step or step in seen or type(valid) is not int or valid <= 0:
+        if (
+            not isinstance(step, str)
+            or not step
+            or step in seen
+            or type(valid) is not int
+            or valid <= 0
+        ):
             raise ValueError("GDN 调度步重复或无效")
         if i < len(events):
             if tokens.get(step) != valid:
@@ -434,8 +492,11 @@ def load_gdn_meta(source: Path, files: dict[str, str], pairs: list[dict]) -> lis
     if version == 2:
         return _load_graph_records(source, files, pairs, tokens, meta)
     records = meta.pop("records", None)
-    if (not isinstance(records, list) or not records
-            or meta != dict(schema_version=1, replay_descriptor="unknown")):
+    if (
+        not isinstance(records, list)
+        or not records
+        or meta != dict(schema_version=1, replay_descriptor="unknown")
+    ):
         raise ValueError("GDN v1 元数据缺失或版本不符")
     for record in records:
         _check_gdn_record(record, tokens)

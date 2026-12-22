@@ -2,20 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..sources import LoadedProfile
+from ..sources import ExtractionResult, LoadedProfile
 
-
-@dataclass(frozen=True)
-class ExtractionResult:
-    workloads: list[dict[str, Any]]
-    route_envelopes: dict[str, dict[str, Any]]
-    missing_fields_report: list[dict[str, Any]]
-    source_kind: str  # "observed" | "derived" | "unknown"
-    diagnostics: dict[str, Any]
+__all__ = ["ExtractionResult", "OperatorAdapter"]
 
 
 class OperatorAdapter(Protocol):

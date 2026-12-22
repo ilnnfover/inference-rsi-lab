@@ -6,6 +6,7 @@ from hub_records import canonical_sha256
 
 from .artifacts import check_version_header, load_json, load_jsonl
 from .contracts import make_context_id
+from .gdn_workloads import extract_workloads
 from .sources import LoadedProfile, load_profiles
 
 
@@ -53,9 +54,6 @@ def _reload_sources(profiles: list[dict]) -> list[LoadedProfile]:
 
 
 def _check_gdn_build(root: Path, plan: dict, workloads: list[dict]) -> None:
-    # Delay adapter loading: legacy subgraph adapters also import the runner.
-    from .adapters import get_adapter
-
     _check_receipt(root, plan, workloads)
     loaded = _reload_sources(plan["profiles"])
     signature = loaded[0].context_sig
@@ -64,7 +62,7 @@ def _check_gdn_build(root: Path, plan: dict, workloads: list[dict]) -> None:
         signature
     ):
         raise ValueError("GDN 实验上下文与采集来源不一致")
-    extracted = get_adapter("gdn_decode_preprocess").extract_workloads(
+    extracted = extract_workloads(
         loaded, context_id=context_id, allow_derived_layout=plan["allow_derived_layout"]
     )
     expected = dict(

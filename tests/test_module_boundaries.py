@@ -48,6 +48,15 @@ class ModuleBoundaries(unittest.TestCase):
         for name in imports(ROOT / "lab_cli.py"):
             self.assertFalse((name + ".").startswith(("lab.", "rsi_lab.lab.")), name)
 
+    def test_replay_validation_does_not_import_the_adapter_registry_or_cli(self):
+        # Both pull in replay execution and would lead back to the auditor.
+        for module in ("replay_inputs", "sources", "gdn_workloads"):
+            path = ROOT / "tools" / "operator_lab" / f"{module}.py"
+            with self.subTest(module=module):
+                for name in imports(path):
+                    self.assertNotIn("adapters", name.split("."))
+                    self.assertNotIn(name, {"lab", "runner", "service"})
+
     def test_direct_cycles(self):
         """Only direct, mutual imports between root modules, including inside functions."""
         dependencies = {

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import alignment
-import lab
 import profile_reuse
 from evidence import digest, validate_files
 from hub_records import canonical_sha256
@@ -28,6 +28,15 @@ class LoadedProfile:
     pairs: list[dict[str, Any]]
     context_sig: dict[str, Any]
     gdn_meta: list[dict[str, Any]] | None = None
+
+
+@dataclass(frozen=True)
+class ExtractionResult:
+    workloads: list[dict[str, Any]]
+    route_envelopes: dict[str, dict[str, Any]]
+    missing_fields_report: list[dict[str, Any]]
+    source_kind: str  # "observed" | "derived" | "unknown"
+    diagnostics: dict[str, Any]
 
 
 def _rank_paths(manifest):
@@ -65,7 +74,7 @@ def profile_inputs(profile: Path) -> tuple[dict, dict, dict, dict, dict, list]:
     """
     profile = Path(profile)
     manifest_sha = digest(profile / "inputs.json")
-    manifest = lab.read(profile / "inputs.json")
+    manifest = json.loads((profile / "inputs.json").read_text())
     paths = _rank_paths(manifest)
     files = {k: manifest[k] for k in ("plan.json", "alignment.json", *paths.values())}
     if "profile.graph.json" in manifest:
@@ -73,10 +82,10 @@ def profile_inputs(profile: Path) -> tuple[dict, dict, dict, dict, dict, list]:
     files.update(_gdn_sources(manifest))
     files["inputs.json"] = manifest_sha
     validate_files(profile, files)
-    plan = lab.read(profile / "plan.json")
-    aligned = lab.read(profile / "alignment.json")
+    plan = json.loads((profile / "plan.json").read_text())
+    aligned = json.loads((profile / "alignment.json").read_text())
     graph = (
-        lab.read(profile / "profile.graph.json")
+        json.loads((profile / "profile.graph.json").read_text())
         if "profile.graph.json" in files
         else plan["engine"]["compilation_config"]
     )
