@@ -365,7 +365,9 @@ def _check_probe_safety(root, plan, workloads, selection, policy, stages):
         rows, _, sha, batches = _collect_stage_evals(current, cases, child, "discovery")
         frozen = select_discovery(current, cases, rows, discovery_digest=sha)
         if (
-            len(batches) != 1 or frozen.get("numerical_failures") or unverified_cases(rows)
+            len(batches) != 1
+            or frozen.get("numerical_failures")
+            or unverified_cases(rows)
             or frozen != load_json(child / "selection.json")
         ):
             raise ValueError("补测未完成、选择冲突或存在数值反例，禁止导出")

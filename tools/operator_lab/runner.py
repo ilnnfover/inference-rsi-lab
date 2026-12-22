@@ -290,7 +290,10 @@ def _check_launch(root, plan, workloads, probe):
         return
     if not nested or "probe" not in plan:
         raise ValueError("probe 仅能执行已冻结的补测子计划")
-    if canonical_sha256(plan) != probe.plan_sha256 or canonical_sha256(workloads) != probe.workloads_sha256:
+    if (
+        canonical_sha256(plan) != probe.plan_sha256
+        or canonical_sha256(workloads) != probe.workloads_sha256
+    ):
         raise ValueError("补测启动前计划或输入已变化")
     if not probe.environment or probe.remaining_s < 1:
         raise ValueError("补测缺少环境绑定或预算不足")
@@ -425,11 +428,28 @@ def run_batch(
     manifest = None
     try:
         with patch_cm as source_engine:
-            cost.update(_bind_environment(plan, source_engine, worker, cpu_only=cpu_only, probe=probe))
+            cost.update(
+                _bind_environment(plan, source_engine, worker, cpu_only=cpu_only, probe=probe)
+            )
             env = _launch_env(plan, source_engine, env_override)
-            owner = dict(node.identity(lab.NODE_CFG), scope="experiment", stage=f"operator-lab-{stage}", run=batch_id)
-            lock = node.acquire_devices(ids, owner, lab.NODE_CFG["locks_dir"]) if acquire_lock else nullcontext()
-            launch = partial(launch_dual_rank, attempt_dir, env=env, worker=worker, use_env_wrapper=use_env_wrapper)
+            owner = dict(
+                node.identity(lab.NODE_CFG),
+                scope="experiment",
+                stage=f"operator-lab-{stage}",
+                run=batch_id,
+            )
+            lock = (
+                node.acquire_devices(ids, owner, lab.NODE_CFG["locks_dir"])
+                if acquire_lock
+                else nullcontext()
+            )
+            launch = partial(
+                launch_dual_rank,
+                attempt_dir,
+                env=env,
+                worker=worker,
+                use_env_wrapper=use_env_wrapper,
+            )
             with lock:
                 _time_locked(launch, cost, timeout_s=timeout_s, probe=probe)
 
@@ -455,7 +475,9 @@ def run_batch(
     except (Exception, KeyboardInterrupt) as exc:
         _save_failure(attempt_dir, cost, manifest, exc, probe=probe)
         if cost.get("budget_overrun_s"):
-            raise RuntimeError(f"补测超出预算 {cost['budget_overrun_s']:.6f} 秒，已记账: {exc}") from exc
+            raise RuntimeError(
+                f"补测超出预算 {cost['budget_overrun_s']:.6f} 秒，已记账: {exc}"
+            ) from exc
         raise
     return {
         "status": "completed",

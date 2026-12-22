@@ -272,7 +272,14 @@ def read_probe_evidence(
         if row["status"] == "incorrect"
     }
     cost = _discovery_cost(root, plan, disc, held)
-    return ProbeEvidence(selection, discovery, requests, sorted(incorrect), unverified_cases(discovery, heldout), cost)
+    return ProbeEvidence(
+        selection,
+        discovery,
+        requests,
+        sorted(incorrect),
+        unverified_cases(discovery, heldout),
+        cost,
+    )
 
 
 def _probe_requests(workloads, selection, discovery):

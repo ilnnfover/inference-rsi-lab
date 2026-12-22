@@ -17,7 +17,9 @@ def _replay_commands(sub):
     p_run.add_argument("root", type=Path)
     p_run.add_argument("--devices", help="默认沿用 build 时冻结的设备")
     p_run.add_argument("--stage", choices=("discovery", "heldout"), default="discovery")
-    p_run.add_argument("--candidate", type=Path, help="执行合成子图时显式指定与构建摘要匹配的可信本地候选")
+    p_run.add_argument(
+        "--candidate", type=Path, help="执行合成子图时显式指定与构建摘要匹配的可信本地候选"
+    )
     p_run.add_argument("--execute", action="store_true", help="获取设备锁并实际执行双卡 worker")
     p_run.add_argument("--timeout", type=float, default=240.0)
 
@@ -25,9 +27,13 @@ def _replay_commands(sub):
     p_probe.add_argument("root", type=Path, help="已有 GDN discovery 的实验根目录")
     p_probe.add_argument("--max-rounds", type=int, default=1, help="补测轮数上限，默认 1")
     p_probe.add_argument("--max-points", type=int, default=1, help="新增测点总数上限，默认 1")
-    p_probe.add_argument("--max-card-minutes", type=float, default=8.0, help="双卡总预算，默认 8 卡分钟")
+    p_probe.add_argument(
+        "--max-card-minutes", type=float, default=8.0, help="双卡总预算，默认 8 卡分钟"
+    )
     p_probe.add_argument("--execute", action="store_true", help="显式执行，默认预览且不写入")
-    p_probe.add_argument("--retry-failed", action="store_true", help="允许重试已记账且无数值反例的失败批次")
+    p_probe.add_argument(
+        "--retry-failed", action="store_true", help="允许重试已记账且无数值反例的失败批次"
+    )
 
 
 def _build(args):
