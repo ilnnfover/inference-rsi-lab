@@ -55,9 +55,8 @@
   从同一提取入口复算证据和覆盖范围。摘要或复算结果冲突时拒绝继续，保留原目录。
   见[批次测试](tests/test_operator_lab_batches.py)和[模块边界测试](tests/test_module_boundaries.py)。
 
-本轮 #139 诊断采用 `7778bd75` 的 [step_worker.py](step_worker.py)。为保留采集代码摘要，
-该文件仅豁免本次增量的 11 行 Ruff 排版差异。下次变更诊断代码并重新采集时，
-由 GDN 采集维护者同步处理，届时豁免结束。
+图元数据绑定 [step_worker.py](step_worker.py) 的文件摘要。修改采集脚本后必须重新核验
+已有原件的适用性。仅凭行为相似不能复用旧的执行身份。
 
 ## 状态边界
 
