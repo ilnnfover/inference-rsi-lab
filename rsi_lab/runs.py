@@ -47,3 +47,43 @@ def review_parent(run: Path, plan: dict) -> str | None:
     else:
         raise ValueError("无法确认实验所属父工作区，只能保留本地草稿")
     return node.sanitize_id(parent, "父工作区") if parent is not None else None
+
+
+def relocated(plan: dict, source: str | Path) -> dict:
+    """Relocate only the rebuilt combination workspace. Reject independent trials."""
+    if "combination" not in plan:
+        raise ValueError("独立复验须使用原工作区")
+    return dict(plan, environment=dict(plan["environment"], source=str(source)))
+
+
+def profile_plan(plan: dict, rec: dict, arm: str, settings: dict) -> dict:
+    """Return a single untimed profile plan bound to its measurement and arm."""
+    return dict(
+        plan,
+        baseline=settings,
+        profile_rounds=1,
+        sweep="l4-" + rec["run_id"],
+        capture_for=rec["run_id"],
+        activation_arm=arm,
+        purpose="only post-measurement per-rank attribution, never an ABBA sample",
+        original_manifest_sha256=rec["manifest_sha256"],
+        original_result_sha256=rec["result_sha256"],
+    )
+
+
+def check_round(ref: dict, trial: dict, plan: dict) -> None:
+    """Raise ValueError if the captured prompt, batch or ordered output differs from R0."""
+    if not (
+        trial["prompt_sha256"] == ref["prompt_sha256"]
+        and trial["round"] == ref["round"] == 0
+        and trial["batch"]
+        == ref["batch"]
+        == plan["batch"]
+        == len(trial["requests"])
+        == len(ref["requests"])
+        and all(
+            x["tokens"] == y["tokens"] and len(x["tokens"]) == plan["output_len"]
+            for x, y in zip(trial["requests"], ref["requests"], strict=True)
+        )
+    ):
+        raise ValueError("归因采集与 R0 首轮输入、请求数或输出不一致")

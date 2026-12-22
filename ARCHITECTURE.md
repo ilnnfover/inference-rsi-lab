@@ -11,7 +11,9 @@
 | 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[delivery.py](delivery.py) 和 [split_batch.py](split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
 
 [D4 Decode 归因](tools/gdn_decode_l4.py)由复验者在 [双臂采集](tools/l4_capture.py) 完成后运行。
-它读取独立复验、逻辑步和逐卡 kernel_details.csv，以微秒统计卷积至递归间的预处理核与窗口。
+[逐卡解析器](rsi_lab/gdn_decode_l4.py)供 [evidence.py](evidence.py) 统一调用。生成、准入和导出均只读核对
+原测量和双臂采集，按逻辑步从逐卡 kernel_details.csv 重算卷积至递归间的预处理核与窗口耗时（微秒）。
+[采集计划与输出对照](rsi_lab/runs.py)由采集和复算共用。
 默认只读，`--write` 校验通过后在原复验目录依次新建两份逐卡 JSON 和 `l4.json`。
 失败时保留采集和已有文件，缺少完整证据不得归因。见[离线回归](tests/test_gdn_decode_l4.py)。
 

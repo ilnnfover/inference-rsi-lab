@@ -10,8 +10,12 @@ import evidence
 import hub
 import lab
 import node
+from evidence import check_graph as check_graph
 from evidence import digest, save
 from lab import read
+from rsi_lab.runs import check_round as check_round
+from rsi_lab.runs import profile_plan as profile_plan
+from rsi_lab.runs import relocated as relocated
 
 
 def bound_result(run):
@@ -87,12 +91,6 @@ def _bound_combination(run, plan):
     return plan, binding, result
 
 
-def relocated(plan, source):
-    if "combination" not in plan:
-        raise ValueError("独立复验须使用原工作区")
-    return dict(plan, environment=dict(plan["environment"], source=str(source)))
-
-
 @contextmanager
 def capture_workspace(plan):
     if "combination" not in plan:
@@ -122,40 +120,6 @@ def check_source(run, plan, rec, engine):
     if plan["baseline"] != arms["reference"] or read(run / "arms.json") != arms:
         raise ValueError("开关与复验不一致")
     return arms
-
-
-def profile_plan(plan, rec, arm, settings):
-    return dict(
-        plan,
-        baseline=settings,
-        profile_rounds=1,
-        sweep="l4-" + rec["run_id"],
-        capture_for=rec["run_id"],
-        activation_arm=arm,
-        purpose="only post-measurement per-rank attribution, never an ABBA sample",
-        original_manifest_sha256=rec["manifest_sha256"],
-        original_result_sha256=rec["result_sha256"],
-    )
-
-
-def check_round(ref, trial, plan):
-    if not (
-        trial["prompt_sha256"] == ref["prompt_sha256"]
-        and trial["round"] == ref["round"] == 0
-        and trial["batch"] == ref["batch"] == plan["batch"] == len(trial["requests"]) == len(ref["requests"])
-        and all(
-            x["tokens"] == y["tokens"] and len(x["tokens"]) == plan["output_len"]
-            for x, y in zip(trial["requests"], ref["requests"], strict=True)
-        )
-    ):
-        raise ValueError("归因采集与 R0 首轮输入、请求数或输出不一致")
-
-
-def check_graph(run, path):
-    reference = run / "R0.graph.json"
-    if (not evidence.matching_graphs(reference, path / "profile.graph.json")
-            or read(run / "manifest.json").get(reference.name) != digest(reference)):
-        raise ValueError(f"{path.name} 归因采集缺少图配置或与正式 R0 的图配置不一致")
 
 
 def capture(run):

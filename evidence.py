@@ -10,7 +10,9 @@ import subprocess
 from pathlib import Path
 
 from alignment import align, percentile
-from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS as SCREEN_BLOCKS, digest
+from rsi_lab import gdn_decode_l4
+from rsi_lab.runs import MIN_CONFIRM_BLOCKS, check_round, digest, profile_plan, relocated
+from rsi_lab.runs import SCREEN_BLOCKS as SCREEN_BLOCKS
 
 
 def evidence_files(root):
@@ -542,10 +544,19 @@ def evaluate(run, plan):
 
 
 GDN_DECODE = "qwen35_gdn_decode_preprocess"
+DECODE_FLAGS = (GDN_DECODE, "VLLM_HUST_GDN_DECODE_PREPROCESS")
 
 
-def gdn_rank_context(run: Path, manifest_sha256: str, flag: str) -> tuple[list[dict], dict]:
-    """Derive both rank identities and the ordered output digest from the formal run."""
+def check_graph(run: Path, path: Path) -> None:
+    """Reject a capture whose graph differs from the manifest-bound R0 graph."""
+    reference = run / "R0.graph.json"
+    if not matching_graphs(reference, path / "profile.graph.json") or json.loads(
+        (run / "manifest.json").read_bytes()
+    ).get(reference.name) != digest(reference):
+        raise ValueError(f"{path.name} 归因采集缺少图配置或与正式 R0 的图配置不一致")
+
+
+def _gdn_rank_context(run, manifest_sha256, flag):
     # Keep the workload identity identical to the one used by the L4 producer.
     from hub_records import workload_sha256
 
@@ -558,12 +569,6 @@ def gdn_rank_context(run: Path, manifest_sha256: str, flag: str) -> tuple[list[d
     tokens = [r["tokens"] for r in ref["requests"]]
     if ref["round"] != 0 or len(tokens) != plan["batch"]:
         raise ValueError("GDN 归因需要正式 R0 首轮完整请求")
-    if flag == GDN_DECODE and (
-        not is_d4_decode(plan)
-        or manifest["candidate.patch"] != hashlib.sha256(b"").hexdigest()
-        or any(len(row) != plan["output_len"] for row in tokens)
-    ):
-        raise ValueError("D4 归因需要空补丁和完整 R0 输出")
     reference = {"l4_round": 0, "requests_per_arm": len(tokens), "prompt_sha256": ref["prompt_sha256"],
                  "ordered_token_lists_sha256": hashlib.sha256(json.dumps(tokens).encode()).hexdigest()}
     env = plan["environment"]
@@ -573,6 +578,8 @@ def gdn_rank_context(run: Path, manifest_sha256: str, flag: str) -> tuple[list[d
         raise ValueError("GDN 逐卡设备映射无效")
     if plan.get("combination"):
         (submission,) = [part["id"] for part in plan["combination"] if part["flag"] == flag]
+    elif flag in DECODE_FLAGS:
+        submission = plan.get("verification_of")
     else:
         submission = plan["verification_of"]
     identity = {"run_id": run.name, "submission_id": submission, "flag": flag,
@@ -582,13 +589,56 @@ def gdn_rank_context(run: Path, manifest_sha256: str, flag: str) -> tuple[list[d
     return [dict(identity, rank=i, physical_device=device) for i, device in enumerate(devices)], reference
 
 
-def is_d4_decode(plan: dict) -> bool:
-    """Limit the fixed-layout Decode parser to independent D4 switch confirmations."""
-    return bool(
-        plan.get("verification_of") and plan.get("phase") == "decode"
-        and (plan["batch"], plan["input_len"], plan["output_len"], plan["decode_steps"])
-        == (32, 1024, 128, 32)
-    )
+def _decode_capture(run, plan, identity, arm, settings, reference):
+    path = run.parent / ".l4" / run.name / arm
+    if path.resolve() != run.parent.resolve() / ".l4" / run.name / arm:
+        raise ValueError("GDN 采集路径不接受符号链接")
+    files = json.loads((path / "inputs.json").read_bytes())
+    sha = digest(path / "inputs.json")
+    if evidence_files(path) != {**files, "inputs.json": sha}:
+        raise ValueError("GDN 采集文件与原始清单不一致")
+    q = json.loads((path / "plan.json").read_bytes())
+    if (
+        q != profile_plan(plan, identity, arm, settings)
+        or json.loads((path / "profile.settings.json").read_bytes()) != settings
+    ):
+        raise ValueError("采集与正式复验的开关或绑定不一致")
+    check_launch(path, "profile", q)
+    check_graph(run, path)
+    check_round(reference, json.loads((path / "profile-rounds.jsonl").read_bytes()), q)
+    return sha
+
+
+def decode_originals(run: Path, manifest_sha256: str, flag: str) -> tuple[list[dict], dict]:
+    """Recompute both Decode rank receipts and R0 output identity. Never update a saved vote."""
+    identities, reference = _gdn_rank_context(run, manifest_sha256, flag)
+    manifest = json.loads((run / "manifest.json").read_bytes())
+    plan = json.loads((run / "plan.json").read_bytes())
+    arms = json.loads((run / "arms.json").read_bytes())
+    validate_files(run, {name: manifest[name] for name in ("arms.json", "change.json")})
+    gdn_decode_l4.check_settings(plan, flag, arms, json.loads((run / "change.json").read_bytes()))
+    if (
+        manifest["candidate.patch"] != hashlib.sha256(b"").hexdigest()
+        or plan.get("submission_patch_sha256", manifest["candidate.patch"])
+        != manifest["candidate.patch"]
+        or plan["order"] != schedule(plan["blocks"], plan.get("protocol", "legacy"))
+    ):
+        raise ValueError("GDN Decode 复用需要空补丁和原测量顺序")
+    check_measurement_arms(run, plan, arms, manifest)
+    with (run / "R0.jsonl").open() as source:
+        first = json.loads(source.readline())
+    root = run.parent / ".l4" / run.name
+    if plan.get("combination"):
+        source = json.loads((root / "B0/plan.json").read_bytes())["environment"]["source"]
+        plan = relocated(plan, source)
+    inputs = {
+        arm: _decode_capture(run, plan, identities[0], arm, arms[arm], first)
+        for arm in gdn_decode_l4.ARMS
+    }
+    if inputs != json.loads((root / "captured.json").read_bytes()):
+        raise ValueError("GDN 双臂采集摘要不匹配")
+    observed = gdn_decode_l4.observed_ranks(root, plan, inputs)
+    return [dict(i, **o) for i, o in zip(identities, observed, strict=True)], reference
 
 
 def _gdn_step_layout(block, arm):
@@ -613,31 +663,12 @@ def _gdn_step_layout(block, arm):
     return layout
 
 
-def _check_d4_windows(doc, layout, row):
-    if layout != [30] * 32 or row["shape"] != [32, 4096]:
-        raise ValueError("D4 需要每步 30 层、连续 32 步的完整窗口")
-    duration = 0.0
-    for arm in ("B0", "B1"):
-        for i, step in enumerate(doc[arm]["steps"], 1):
-            if type(step["step"]) is not int or step["step"] != i:
-                raise ValueError("D4 步号不连续")
-            paths = [w["path"] for w in step["windows"]]
-            if len(paths) != step["expected_layers"] or set(paths) - {"original", "fused"}:
-                raise ValueError("D4 有缺失或未知窗口")
-            if paths.count("fused") != step["hits"] or (arm == "B0" and step["hits"]):
-                raise ValueError("D4 逐层路径与命中计数冲突")
-            duration += sum(
-                positive(w["kernel_us"]) for w in step["windows"] if w["path"] == "fused"
-            )
-    if not math.isclose(duration, row["duration_us"]):
-        raise ValueError("D4 目标耗时与融合窗口不符")
-
-
 def _check_gdn_rank(path, identity, reference, row, numerical_passed):
     doc = json.loads(path.read_bytes())
-    if any(type(data[k]) is not type(v) or data[k] != v
-           for data, expected in ((doc, identity), (doc["numerical"], reference)) for k, v in expected.items()):
-        raise ValueError("GDN 逐卡原件身份不匹配")
+    for data, expected in ((doc, identity), (doc["numerical"], reference)):
+        observed = {k: data[k] for k in expected}
+        if json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise ValueError("GDN 逐卡原件身份或采集窗口不匹配")
     summary = {k: row[k] for k in ("shape", "expected", "B0", "B1", "fallback", "duration_us")}
     if json.dumps(doc["summary"], sort_keys=True) != json.dumps(summary, sort_keys=True):
         raise ValueError("GDN 逐卡摘要与原件不一致")
@@ -649,8 +680,6 @@ def _check_gdn_rank(path, identity, reference, row, numerical_passed):
     layout = _gdn_step_layout(doc["B0"], "B0")
     if layout != _gdn_step_layout(doc["B1"], "B1"):
         raise ValueError("GDN 两臂的步数或逐步预期层数不一致")
-    if identity["flag"] == GDN_DECODE:
-        _check_d4_windows(doc, layout, row)
     numerical = doc["numerical"]
     counts = [numerical[k] for k in ("formal_mismatches", "B0_vs_R0", "B1_vs_R0", "B1_vs_B0")]
     if numerical_passed and (numerical["change_numerical_passed"] is not True
@@ -677,22 +706,27 @@ def rank_hit(row: dict) -> bool:
 
 
 def _attribution_context(flag, manifest_sha256, run_dir, evidence_dir):
-    if evidence_dir is None or flag not in ("qwen35_gdn_prefill_fused", GDN_DECODE):
+    if evidence_dir is None or flag not in ("qwen35_gdn_prefill_fused", *DECODE_FLAGS):
         return None
     run = Path(run_dir or evidence_dir)
     try:
-        if flag == GDN_DECODE:
-            validate_files(run, {"manifest.json": manifest_sha256})
-            manifest = json.loads((run / "manifest.json").read_bytes())
-            validate_files(run, {"plan.json": manifest["plan.json"]})
-            if not is_d4_decode(json.loads((run / "plan.json").read_bytes())):
-                return None
-        return gdn_rank_context(run, manifest_sha256, flag)
+        if flag in DECODE_FLAGS:
+            return decode_originals(run, manifest_sha256, flag)
+        return _gdn_rank_context(run, manifest_sha256, flag)
     except (KeyError, TypeError, OSError) as exc:
-        raise ValueError("缺少 GDN 正式测量清单或设备身份") from exc
+        raise ValueError("缺少 GDN 正式测量清单、逐卡采集或设备身份") from exc
 
 
-def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None, saved_verdict=None, run_dir=None):
+def assess_attribution(
+    result: dict,
+    record: dict,
+    manifest_sha256: str,
+    flag: str,
+    *,
+    evidence_dir: Path | None = None,
+    saved_verdict: str | None = None,
+    run_dir: Path | None = None,
+) -> tuple[str, bool]:
     """Recompute L4. Intake, advancement and export have originals; historical stats may not."""
     if result["mode"] != "live" or result["mismatches"]:
         raise ValueError("未得到有效实机测量")
@@ -740,4 +774,6 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
             verdict = saved_verdict
     if record["numerical_passed"] is not True:
         verdict = "correctness_failed"
+    if evidence_dir is None and flag in DECODE_FLAGS and verdict != saved_verdict:
+        raise ValueError("GDN Decode 缺少原件，只能复核已保存的判定")
     return verdict, hit

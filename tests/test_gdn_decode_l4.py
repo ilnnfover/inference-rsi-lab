@@ -5,42 +5,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import catalog
 import evidence
+import lab
+import split_batch
+from tests.gdn_decode_fixture import configure, profiles, window
 from tools import gdn_decode_l4 as decode
-
-
-def window(fused=False, step="1"):
-    kinds = (
-        ["_gdn_decode_preprocess"]
-        if fused
-        else ["Slice"] * 3
-        + ["ConcatD", "fused_gdn_gating_kernel", "l2norm_fwd_kernel2", "l2norm_fwd_kernel2"]
-    )
-    rows = [
-        {
-            "Type": kind,
-            "Device_id": "0",
-            "Stream ID": "31",
-            "Model ID": "103",
-            "Step Id": step,
-            "Start Time(us)": str(i * 3 + 1),
-            "Task ID": str(i),
-            "Duration(us)": "2.5",
-            "Input Shapes": "N/A",
-            "Output Shapes": "N/A",
-            "Input Data Types": "N/A",
-        }
-        for i, kind in enumerate(["CausalConv1d", *kinds, "RecurrentGatedDeltaRule"])
-    ]
-    rows[0].update({"Output Shapes": '"32,4096"', "Output Data Types": "DT_BF16"})
-    rows[-1].update(
-        {
-            "Input Shapes": '"32,8,128;32,8,128;32,16,128;32,16;1151,16,128,128;33;32;32,16"',
-            "Input Data Types": "DT_BF16;DT_BF16;DT_BF16;DT_BF16;FLOAT;INT32;INT32;FLOAT",
-        }
-    )
-    return rows
 
 
 class DecodeWindows(unittest.TestCase):
@@ -73,6 +45,8 @@ class DecodeWindows(unittest.TestCase):
             decode.parse_step(window(True), "B1", 2)
         with self.assertRaises(ValueError):
             decode.parse_step(window(True)[:-1], "B1", 1)
+        with self.assertRaises(ValueError):
+            decode.parse_step(window(True) * 2, "B1", 2)
         for extra in ("TransData", "_gdn_decode_preprocess", "Cast", "Slice"):
             rows = window(True)
             rows.insert(1, {**rows[1], "Type": extra, "Start Time(us)": "3.6"})
@@ -93,6 +67,10 @@ class DecodeOriginals(unittest.TestCase):
             "block_gains": [0.1, 0.1],
         }
         plan = {
+            "mode": "live",
+            "protocol": "switch",
+            "baseline": catalog.switches(),
+            "order": evidence.schedule(2, "switch"),
             "verification_of": "test-d4",
             "phase": "decode",
             "primary": "tpot_s",
@@ -111,62 +89,38 @@ class DecodeOriginals(unittest.TestCase):
         }
         reference = {
             "round": 0,
+            "batch": 32,
             "requests": [{"tokens": [i] * 128} for i in range(32)],
             "prompt_sha256": "f" * 64,
         }
-        (self.run / "R0.jsonl").write_text(json.dumps(reference) + "\n")
+        self.prepare(plan, reference)
+
+    def prepare(self, plan, reference):
+        self.flag = "qwen35_gdn_decode_preprocess"
+        arms = {
+            "reference": plan["baseline"],
+            "B0": catalog.switches(self.flag),
+            "B1": catalog.switches(self.flag, True),
+        }
+        configure(self.run, plan, arms)
+        for label in plan["order"]:
+            (self.run / f"{label}.jsonl").write_text(json.dumps(reference) + "\n")
         (self.run / "candidate.patch").write_bytes(b"")
+        evidence.save(self.run / "arms.json", arms)
+        evidence.save(self.run / "change.json", {"flag": self.flag, "numerical_passed": True})
         evidence.save(self.run / "plan.json", plan)
         evidence.save(self.run / "result.json", self.result)
         evidence.save(self.run / "manifest.json", evidence.evidence_files(self.run))
         self.sha = evidence.digest(self.run / "manifest.json")
-        self.flag = "qwen35_gdn_decode_preprocess"
-        self.record = {
-            "flag": self.flag,
-            "manifest_sha256": self.sha,
-            "numerical_passed": True,
-            "ranks": {},
-        }
         self.make_receipts()
 
-    def make_receipts(self):
-        identities, ref = evidence.gdn_rank_context(self.run, self.sha, self.flag)
-        for rank, identity in enumerate(identities):
-            doc = dict(identity)
-            doc["numerical"] = dict(
-                ref,
-                formal_mismatches=0,
-                change_numerical_passed=True,
-                B0_vs_R0=0,
-                B1_vs_B0=0,
-                B1_vs_R0=0,
-            )
-            for arm in ("B0", "B1"):
-                events = [
-                    {
-                        "step": i,
-                        "expected_layers": 30,
-                        "windows": [
-                            {"path": "fused" if arm == "B1" else "original", "kernel_us": 1.0}
-                            for _ in range(30)
-                        ],
-                        "hits": 30 if arm == "B1" else 0,
-                        "fallback": 0,
-                    }
-                    for i in range(1, 33)
-                ]
-                doc[arm] = {
-                    "steps": events,
-                    "totals": {"expected": 960, "hits": 960 if arm == "B1" else 0, "fallback": 0},
-                }
-            doc["summary"] = {
-                "shape": [32, 4096],
-                "expected": 960,
-                "B0": 0,
-                "B1": 960,
-                "fallback": 0,
-                "duration_us": 960,
-            }
+    def make_receipts(self, *, fallback=False):
+        profiles(self.run, fallback=fallback)
+        rec = {"flag": self.flag, "manifest_sha256": self.sha}
+        bound = (lab.read(self.run / "plan.json"), rec, self.result)
+        with patch.object(decode.l4_capture, "bound_result", return_value=bound):
+            self.record, docs = decode.build(self.run)
+        for rank, doc in docs.items():
             self.write(rank, doc)
 
     def write(self, rank, doc):
@@ -183,6 +137,10 @@ class DecodeOriginals(unittest.TestCase):
 
     def test_validate_both_originals(self):
         self.assertEqual(self.check(), ("verified_faster", True))
+        for row in self.record["ranks"].values():
+            counts = tuple(row[k] for k in ("expected", "B0", "B1", "fallback"))
+            self.assertEqual(counts, (960, 0, 960, 0))
+            self.assertEqual(row["duration_us"], 960.0)
         backup = copy.deepcopy(self.record)
         del self.record["ranks"]["1"]
         with self.assertRaises(ValueError):
@@ -211,14 +169,71 @@ class DecodeOriginals(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.check()
 
+    def test_rehashed_source_conflict_stops_intake_and_export(self):
+        original = lab.read(self.run / "l4-rank1.json")
+        for key in ("capture", "csv", "kv", "stream", "flag", "patch", "physical_device"):
+            doc = copy.deepcopy(original)
+            step = doc["B1"]["steps"][0]
+            if key == "capture":
+                doc["capture_inputs_sha256"] = {"B0": "a" * 64, "B1": "b" * 64}
+            elif key == "csv":
+                doc["B1"]["kernel_details_sha256"] = "b" * 64
+            elif key == "kv":
+                step["kv_before"] = [1] * 32
+            elif key == "stream":
+                step["windows"][0]["stream"] = "bad"
+            elif key == "patch":
+                doc["patch_sha256"] = "0" * 64
+            else:
+                doc[key] = "other"
+            self.write(1, doc)
+            saved = {"verdict": "verified_faster", "evidence": self.record}
+            (self.run / "attribution.json").write_text(json.dumps(saved))
+            with self.subTest(key=key, stage="intake"), self.assertRaises(ValueError):
+                lab._attribution_verdict(
+                    self.run, self.run / "l4.json", self.result, self.record, self.flag
+                )
+            with self.subTest(key=key, stage="export"), self.assertRaises(ValueError):
+                split_batch.attribution(self.run, self.result, self.flag, None)
+
+    def test_rehashed_csv_with_extra_transform_stops_reconstruction(self):
+        root = self.run.parent / ".l4" / self.run.name
+        path = root / "B1"
+        csv = next(path.glob("raw/*_tp1_*/*/kernel_details.csv"))
+        data = csv.read_bytes()
+        csv.write_bytes(data.replace(b"_gdn_decode_preprocess", b"Cast", 1))
+        inputs = lab.read(path / "inputs.json")
+        inputs[csv.relative_to(path).as_posix()] = evidence.digest(csv)
+        (path / "inputs.json").write_text(json.dumps(inputs))
+        captured = lab.read(root / "captured.json")
+        captured["B1"] = evidence.digest(path / "inputs.json")
+        (root / "captured.json").write_text(json.dumps(captured))
+        with self.assertRaisesRegex(ValueError, "未知预处理路径"):
+            self.check()
+
+    def test_history_without_originals_cannot_create_a_new_verdict(self):
+        root = self.run.parent / ".l4" / self.run.name
+        root.rename(root.with_name("not-available"))
+        with self.assertRaises(ValueError):
+            self.check()
+        self.assertEqual(
+            evidence.assess_attribution(
+                self.result, self.record, self.sha, self.flag, saved_verdict="needs_retest"
+            ),
+            ("needs_retest", True),
+        )
+        for saved in (None, "not_activated"):
+            with self.subTest(saved=saved), self.assertRaises(ValueError):
+                evidence.assess_attribution(
+                    self.result, self.record, self.sha, self.flag, saved_verdict=saved
+                )
+
     def test_valid_fallback_never_counts_as_full_activation(self):
-        doc = json.loads((self.run / "l4-rank0.json").read_bytes())
-        step = doc["B1"]["steps"][0]
-        step["windows"][0]["path"] = "original"
-        step.update(hits=29, fallback=1)
-        doc["B1"]["totals"].update(hits=959, fallback=1)
-        doc["summary"].update(B1=959, fallback=1, duration_us=959)
-        self.write(0, doc)
+        root = self.run.parent / ".l4" / self.run.name
+        root.rename(root.with_name("control"))
+        self.make_receipts(fallback=True)
+        row = self.record["ranks"]["0"]
+        self.assertEqual((row["B1"], row["fallback"], row["duration_us"]), (959, 1, 959))
         self.assertEqual(self.check(), ("not_activated", False))
 
     def test_cannot_shrink_both_denominators(self):

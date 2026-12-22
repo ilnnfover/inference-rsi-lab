@@ -11,13 +11,14 @@ import catalog
 import lab
 import split_batch as sb
 import split_checks
-from evidence import candidate, digest, save, schedule
+from evidence import candidate, decode_originals, digest, save, schedule
+from tests.gdn_decode_fixture import configure, profiles
 
 FLAG = "qwen35_gdn_decode_preprocess"
 OP = "gdn_decode_preprocess"
 
 
-def measurement(run, *, mismatch=False, faster=False):
+def measurement(run, *, mismatch=False, faster=False, with_capture=False):
     run.mkdir()
     plan = {
         "mode": "live",
@@ -36,6 +37,13 @@ def measurement(run, *, mismatch=False, faster=False):
         "baseline": catalog.switches(),
         "order": schedule(2),
     }
+    arms = {
+        "reference": plan["baseline"],
+        "B0": catalog.switches(FLAG),
+        "B1": catalog.switches(FLAG, True),
+    }
+    if with_capture:
+        configure(run, plan, arms)
     save(run / "plan.json", plan)
     save(
         run / "change.json",
@@ -43,10 +51,7 @@ def measurement(run, *, mismatch=False, faster=False):
     )
     save(run / "review.json", {"flag": FLAG})
     (run / "candidate.patch").write_bytes(b"")
-    save(
-        run / "arms.json",
-        {"reference": plan["baseline"], "B0": catalog.switches(FLAG), "B1": catalog.switches(FLAG, True)},
-    )
+    save(run / "arms.json", arms)
     for arm in plan["order"]:
         failed = mismatch and candidate(arm)
         with (run / f"{arm}.jsonl").open("w") as stream:
@@ -350,22 +355,56 @@ class SplitBatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "单个开关"):
             self.archive("export")
 
-    def test_attribution_rechecked(self):
+    def test_decode_summary_only_cannot_attest_or_export(self):
         measurement(self.run, faster=True)
+        receipt = {"rank": 0, "flag": FLAG, "B0": "unfused", "B1": "fused"}
         ranks = {}
         for rank in ("0", "1"):
-            path = self.run / f"private-{rank}"
-            path.write_text(rank)
+            path = self.run / f"rank{rank}.json"
+            save(path, receipt)
             ranks[rank] = {
                 "file": path.name,
                 "sha256": digest(path),
-                "shape": [1],
-                "expected": 1,
+                "shape": [1, 4096],
+                "expected": 30,
                 "B0": 0,
-                "B1": 1,
+                "B1": 30,
                 "fallback": 0,
-                "duration_us": 1,
+                "duration_us": 3,
             }
+        proof = {
+            "flag": FLAG,
+            "numerical_passed": True,
+            "manifest_sha256": digest(self.run / "manifest.json"),
+            "ranks": ranks,
+        }
+        save(self.run / "l4.json", proof)
+        with self.assertRaises(ValueError):
+            lab.attest(self.run, self.run / "l4.json")
+        self.assertFalse((self.run / "attribution.json").exists())
+        save(self.run / "attribution.json", {"verdict": "verified_faster", "evidence": proof})
+        with self.assertRaises(ValueError):
+            sb.research_record(self.run, lab.validate_result)
+
+    def test_attribution_rechecked(self):
+        measurement(self.run, faster=True, with_capture=True)
+        profiles(self.run)
+        sha = digest(self.run / "manifest.json")
+        originals, reference = decode_originals(self.run, sha, FLAG)
+        numerical = dict(
+            reference,
+            formal_mismatches=0,
+            change_numerical_passed=True,
+            B0_vs_R0=0,
+            B1_vs_R0=0,
+            B1_vs_B0=0,
+        )
+        ranks = {}
+        for rank, original in enumerate(originals):
+            path = self.run / f"private-{rank}"
+            save(path, dict(original, numerical=numerical))
+            self.assertEqual(original["summary"]["expected"], 30)
+            ranks[str(rank)] = dict(original["summary"], file=path.name, sha256=digest(path))
         proof = {
             "flag": FLAG,
             "numerical_passed": True,
