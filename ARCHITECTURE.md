@@ -10,6 +10,11 @@
 | 调整看板或统计 | [hub_views.py](hub_views.py) 生成任务看板和后续建议，[hub_capabilities.py](hub_capabilities.py) 按身份汇总贡献 | [查询隔离](tests/test_hub_views.py)、[能力统计](tests/test_capabilities_and_discovery.py) |
 | 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[delivery.py](delivery.py) 和 [split_batch.py](split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
 
+[D4 Decode 归因](tools/gdn_decode_l4.py)由复验者在 [双臂采集](tools/l4_capture.py) 完成后运行。
+它读取独立复验、逻辑步和逐卡 kernel_details.csv，以微秒统计卷积至递归间的预处理核与窗口。
+默认只读，`--write` 校验通过后在原复验目录依次新建两份逐卡 JSON 和 `l4.json`。
+失败时保留采集和已有文件，缺少完整证据不得归因。见[离线回归](tests/test_gdn_decode_l4.py)。
+
 ## 入口与实现子包
 
 三个入口的实现按职责放入 `rsi_lab/`，原路径保留为兼容门面，继续支持已有的命令行调用和公开导入。

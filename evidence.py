@@ -541,7 +541,11 @@ def evaluate(run, plan):
     }
 
 
-def _gdn_rank_context(run, manifest_sha256, flag):
+GDN_DECODE = "qwen35_gdn_decode_preprocess"
+
+
+def gdn_rank_context(run: Path, manifest_sha256: str, flag: str) -> tuple[list[dict], dict]:
+    """Derive both rank identities and the ordered output digest from the formal run."""
     # Keep the workload identity identical to the one used by the L4 producer.
     from hub_records import workload_sha256
 
@@ -554,6 +558,12 @@ def _gdn_rank_context(run, manifest_sha256, flag):
     tokens = [r["tokens"] for r in ref["requests"]]
     if ref["round"] != 0 or len(tokens) != plan["batch"]:
         raise ValueError("GDN 归因需要正式 R0 首轮完整请求")
+    if flag == GDN_DECODE and (
+        not is_d4_decode(plan)
+        or manifest["candidate.patch"] != hashlib.sha256(b"").hexdigest()
+        or any(len(row) != plan["output_len"] for row in tokens)
+    ):
+        raise ValueError("D4 归因需要空补丁和完整 R0 输出")
     reference = {"l4_round": 0, "requests_per_arm": len(tokens), "prompt_sha256": ref["prompt_sha256"],
                  "ordered_token_lists_sha256": hashlib.sha256(json.dumps(tokens).encode()).hexdigest()}
     env = plan["environment"]
@@ -570,6 +580,15 @@ def _gdn_rank_context(run, manifest_sha256, flag):
                 "patch_sha256": manifest["candidate.patch"], "workload_sha256": workload_sha256(plan),
                 "model_config_sha256": env["model_files"]["config.json"]}
     return [dict(identity, rank=i, physical_device=device) for i, device in enumerate(devices)], reference
+
+
+def is_d4_decode(plan: dict) -> bool:
+    """Limit the fixed-layout Decode parser to independent D4 switch confirmations."""
+    return bool(
+        plan.get("verification_of") and plan.get("phase") == "decode"
+        and (plan["batch"], plan["input_len"], plan["output_len"], plan["decode_steps"])
+        == (32, 1024, 128, 32)
+    )
 
 
 def _gdn_step_layout(block, arm):
@@ -594,6 +613,26 @@ def _gdn_step_layout(block, arm):
     return layout
 
 
+def _check_d4_windows(doc, layout, row):
+    if layout != [30] * 32 or row["shape"] != [32, 4096]:
+        raise ValueError("D4 需要每步 30 层、连续 32 步的完整窗口")
+    duration = 0.0
+    for arm in ("B0", "B1"):
+        for i, step in enumerate(doc[arm]["steps"], 1):
+            if type(step["step"]) is not int or step["step"] != i:
+                raise ValueError("D4 步号不连续")
+            paths = [w["path"] for w in step["windows"]]
+            if len(paths) != step["expected_layers"] or set(paths) - {"original", "fused"}:
+                raise ValueError("D4 有缺失或未知窗口")
+            if paths.count("fused") != step["hits"] or (arm == "B0" and step["hits"]):
+                raise ValueError("D4 逐层路径与命中计数冲突")
+            duration += sum(
+                positive(w["kernel_us"]) for w in step["windows"] if w["path"] == "fused"
+            )
+    if not math.isclose(duration, row["duration_us"]):
+        raise ValueError("D4 目标耗时与融合窗口不符")
+
+
 def _check_gdn_rank(path, identity, reference, row, numerical_passed):
     doc = json.loads(path.read_bytes())
     if any(type(data[k]) is not type(v) or data[k] != v
@@ -610,6 +649,8 @@ def _check_gdn_rank(path, identity, reference, row, numerical_passed):
     layout = _gdn_step_layout(doc["B0"], "B0")
     if layout != _gdn_step_layout(doc["B1"], "B1"):
         raise ValueError("GDN 两臂的步数或逐步预期层数不一致")
+    if identity["flag"] == GDN_DECODE:
+        _check_d4_windows(doc, layout, row)
     numerical = doc["numerical"]
     counts = [numerical[k] for k in ("formal_mismatches", "B0_vs_R0", "B1_vs_R0", "B1_vs_B0")]
     if numerical_passed and (numerical["change_numerical_passed"] is not True
@@ -635,6 +676,22 @@ def rank_hit(row: dict) -> bool:
     return row["B0"] == 0 and row["B1"] == row["expected"] and row["fallback"] == 0
 
 
+def _attribution_context(flag, manifest_sha256, run_dir, evidence_dir):
+    if evidence_dir is None or flag not in ("qwen35_gdn_prefill_fused", GDN_DECODE):
+        return None
+    run = Path(run_dir or evidence_dir)
+    try:
+        if flag == GDN_DECODE:
+            validate_files(run, {"manifest.json": manifest_sha256})
+            manifest = json.loads((run / "manifest.json").read_bytes())
+            validate_files(run, {"plan.json": manifest["plan.json"]})
+            if not is_d4_decode(json.loads((run / "plan.json").read_bytes())):
+                return None
+        return gdn_rank_context(run, manifest_sha256, flag)
+    except (KeyError, TypeError, OSError) as exc:
+        raise ValueError("缺少 GDN 正式测量清单或设备身份") from exc
+
+
 def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None, saved_verdict=None, run_dir=None):
     """Recompute L4. Intake, advancement and export have originals; historical stats may not."""
     if result["mode"] != "live" or result["mismatches"]:
@@ -645,13 +702,8 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
         raise ValueError("需要两卡证据")
     hit = True
     files = set()
-    gdn = evidence_dir is not None and flag == "qwen35_gdn_prefill_fused"
+    context = _attribution_context(flag, manifest_sha256, run_dir, evidence_dir)
     gdn_layout = None
-    if gdn:
-        try:
-            identities, reference = _gdn_rank_context(Path(run_dir or evidence_dir), manifest_sha256, flag)
-        except (KeyError, TypeError, OSError) as exc:
-            raise ValueError("缺少 GDN 正式测量清单或设备身份") from exc
     for rank, r in record["ranks"].items():
         if not isinstance(r.get("file"), str) or not r["file"]:
             raise ValueError("无效逐卡文件名")
@@ -671,7 +723,8 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
             raise ValueError("两卡必须使用独立的逐卡文件")
         files.add(identity)
         hit &= rank_hit(r)
-        if gdn:
+        if context is not None:
+            identities, reference = context
             try:
                 layout = _check_gdn_rank(path, identities[int(rank)], reference, r, record["numerical_passed"])
                 if gdn_layout is not None and layout != gdn_layout:

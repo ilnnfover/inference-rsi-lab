@@ -381,6 +381,23 @@ GDN 示例限 CANN 9.1.0、Qwen3.5-35B-A3B、TP2 BF16、无前缀缓存、32 个
 
 默认只预览。核对后用 `--write` 在原复验目录生成 `l4.json` 和两份逐卡文件，核对每步来源、形状、预期与实际命中、回退和数值差异，再执行 `lab.py attest` 并同步验证记录与报告。发现未激活或数值失败时按实际证据记录，不能用旧归因替代。此流程不判定服务验收。
 
+**D4 Decode 预处理。** 仅用于 Qwen3.5-35B-A3B、BF16 TP2、32 × 1024 → 128、
+32 个连续非推测步的 `qwen35_gdn_decode_preprocess` 空补丁独立复验。先按上文在原环境完成
+`python -m tools.l4_capture "$run"`。两臂采集已完成时跳过该步骤。用同一复验编号预览。
+
+```bash
+python -m tools.gdn_decode_l4 "$run"
+# 核对两卡摘要后写入，再用原流程登记
+python -m tools.gdn_decode_l4 "$run" --write
+python lab.py attest "$run" --evidence "runs/$run/l4.json"
+```
+
+每卡每步按模型配置检查 30 个同流的卷积到递归窗口。B0 逐层匹配三次 Slice、ConcatD、
+门控和两次归一化。B1 只将独立的 `_gdn_decode_preprocess` 计为命中，原七核计为回退。
+缺卡、错步、额外转换或未知路径会阻止生成证明。预期每卡 960 次，任一回退均不满足全命中。
+`kernel_us` 为窗口内核之和，`window_us` 含间隙，归因的 `duration_us` 仅计融合核。
+两臂均逐请求核对 R0 首轮的完整输出。命中结论不覆盖其他批量或服务。
+
 一组初筛得到 `review_signal` 后，先[提交并另起复验](collaboration.md#从初筛到独立复验)。以下以复验编号 `verify-gdn-b` 为例。另做带插桩的双卡归因，保留原始命中记录、形状、调用次数、耗时和回退。按 [证据格式](../AGENTS.md#4-逐卡归因格式l4) 准备文件，再执行以下命令。
 
 ```bash
