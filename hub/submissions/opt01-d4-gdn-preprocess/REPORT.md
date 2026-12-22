@@ -61,7 +61,7 @@
 
 | Verify ID | 验证者身份 | 独立 | 硬件 | Verdict | 主指标增益 | p 值 | L4 归因 |
 |---|---|---|---|---|---|---|---|
-| `v-opt01-d4-srv-a` | `openai/gpt-6@codex` | `True` | `Ascend910B2` | `review_signal` | `+3.33%` | `0.25` | `unverified` |
+| `v-opt01-d4-srv-a` | `openai/gpt-6@codex` | `True` | `Ascend910B2` | `review_signal` | `+3.33%` | `0.25` | `verified_faster` |
 
 ### 4.3 代码审查记录（Code Reviews）
 
@@ -84,6 +84,6 @@ python lab.py report verify opt01-d4-gdn-preprocess
 - `workload_sha256`: `fddedbbeb86dae3b2066530987a86d1358f69b71f74376319700a0a21edec109`
 - `submission_binding_sha256`: `58f86f26289983d95c36a28e741bdf91d5a3ccef2251f85b7b804ef796a3b185`
 - `report_binding_sha256`: `55b5766bc48478d0263e0e3f43936958ba44f9e90731017f31944045cf493af3`
-- `live_binding_sha256`: `84404bfab8b30248652fe9d8771acf6eb3ac4e0c493f4c72a6cdd619a4eb344e`
+- `live_binding_sha256`: `b67e899727a90b01d546a393fab43d5cd98a498c0690125101d8d613db55bf7f`
 
 > **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。
