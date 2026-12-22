@@ -224,7 +224,30 @@
     "mismatches_count": 0,
     "requests": 896
   },
-  "independent_verifications": [],
+  "independent_verifications": [
+    {
+      "verify_id": "v-mm-prefill-srv-a-150-b2",
+      "verifier": "srv-a/codex-d4-verifier",
+      "verifier_identity": "openai/gpt-6@codex",
+      "independent": true,
+      "hardware_tag": "Ascend910B2",
+      "verified_at": "2026-12-22T11:15:30.158084+00:00",
+      "verdict": "review_signal",
+      "primary": "ttft_s",
+      "primary_gain": 0.02102513051483279,
+      "gains": {
+        "output_tokens_per_s": 0.02165868736493559,
+        "input_tokens_per_s": 0.02165868736493559,
+        "ttft_s": 0.02102513051483279
+      },
+      "baseline_check_verdict": "within_noise",
+      "sign_test_p": 0.25,
+      "mismatches_count": 0,
+      "attribution_verdict": null,
+      "manifest_sha256": "97dab9f0335a9249b18fcfd31f44215167df823797fab8dc95a9fe0421fad5cc",
+      "binding_sha256": "1f50d398cdd547ca729c08f12c9c5f71b0152aea66882b4af99e4b6900619b8c"
+    }
+  ],
   "code_reviews": [],
   "takeaways": "1) Prefill batch=32 input_len=1024 实测 12 臂 0/896 分歧、0 退化，全部 4 个 ABBA 对的 28/28 轮全胜：ttft_s 中位 -2.19%（噪声 1.98%），input/output_tokens_per_s 中位 +2.27%（噪声 1.96%），Block 0 +2.01%、Block 1 +2.19%，判定 review_signal；2) 该补丁与 qwen35_bf16_weight_nz（仅转 MoE 3D 权重为 NZ）100% 正交可叠加；3) 双卡 L0 显示该补丁在 Decode B32 out_proj 上加速高达 2.001x（182.9->91.4us，40 层潜力 ~3.66ms/步即 ~10-13% TPOT），强烈建议同步在 Decode 负载测量并安排 5-block 独立复验 + L4 归因。",
   "limitations": "本轮 blocks=2（sign_test_p=0.25）为初筛 review_signal，需在独立节点跑 5-block 正式复验（p<=0.05）并补齐双卡 L4 归因后晋升；仅覆盖 40/81 个 RowParallelLinear AllReduce，其余 40 个 MoE AllReduce 仍需通过多流/微批重叠另行攻克。",
@@ -266,5 +289,6 @@
   },
   "acceptance_passed": null,
   "report_binding_sha256": "aa4024fed970dddabc929a537351101696949e5ddcad691a0a7572e87170ddde",
-  "live_binding_sha256": "4a2bce15d80f191cd338aca2e68e97dbc0390ab4217b974314e9c85fcdec291d"
+  "live_binding_sha256": "6c6af72df3ffcf56f1acb8613e14bd78c2356fc1da1fd4d24a81edccfbf7a6b3",
+  "refreshed_at": "2026-12-22T11:15:30.162648+00:00"
 }

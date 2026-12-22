@@ -1,0 +1,101 @@
+{
+  "schema_version": 4,
+  "verify_id": "v-mm-prefill-srv-a-150-b2",
+  "submission_id": "coder-user-hust-lss-auto-88767b8df-nljjg-r-prefill-comm-01",
+  "task_id": "task-opp-prefill-comm-overlap",
+  "patch_sha256": "bb7e3cee2af589189224c6a1336c61555bc2f542db38b7afba61e865da431d5a",
+  "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "flag": "qwen35_mm_allreduce_fused",
+  "verifier": {
+    "node_id": "srv-a",
+    "agent_id": "codex-d4-verifier",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "independent": true,
+  "verified_at": "2026-12-22T11:15:30.158084+00:00",
+  "run_id": "v-mm-prefill-srv-a-150-b2",
+  "devices": "0,1",
+  "hardware_tag": "Ascend910B2",
+  "runtime_versions": {
+    "vllm": "0.28.1.post1.dev143+gf18cf803c.empty",
+    "vllm-ascend": "0.25.1rc2.dev125+hust.20260903.4.g74f0c0a27",
+    "torch": "2.13.0+cpu",
+    "torch-npu": "2.13.0rc1",
+    "triton-ascend": "3.2.2"
+  },
+  "environment_sha256": "206244f2e0ae572b6b869319d951ea4cbae42661231622e2324c9397c6e66c89",
+  "workload": {
+    "phase": "prefill",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 1,
+    "decode_steps": null,
+    "primary": "ttft_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343",
+  "verdict": "review_signal",
+  "primary": "ttft_s",
+  "gains": {
+    "output_tokens_per_s": 0.02165868736493559,
+    "input_tokens_per_s": 0.02165868736493559,
+    "ttft_s": 0.02102513051483279
+  },
+  "median": {
+    "output_tokens_per_s": 1.0216586873649356,
+    "input_tokens_per_s": 1.0216586873649356,
+    "ttft_s": 0.9789748694851672
+  },
+  "noise": {
+    "output_tokens_per_s": 0.01,
+    "input_tokens_per_s": 0.01,
+    "ttft_s": 0.01
+  },
+  "block_gains": [
+    0.023107900250184443,
+    0.021025130514832846
+  ],
+  "baseline_check_verdict": "within_noise",
+  "sign_test_p": 0.25,
+  "mismatches_count": 0,
+  "requests": 896,
+  "manifest_sha256": "97dab9f0335a9249b18fcfd31f44215167df823797fab8dc95a9fe0421fad5cc",
+  "result_sha256": "f2d20975d920de4ff4e8b45d5b028ff323c4430a8aaadadef956a5fc82aac0ce",
+  "evidence_digests": {
+    "files": {
+      "plan.json": "9cd5d41af909e15b25fb0033f62e7888cf885b9a8281c1f442038588573ab16e",
+      "arms.json": "c41178d5763cb21c67c603c967d2a9f0427b090aa06bbc7007b8785644d08f5b",
+      "diagnosis.json": "b1cfa94e3a91887bbbccc8f0e9179ec00bd87f70df2ce06f990398930e99fd9b",
+      "change.json": "b8911e14cfcefc0bb5cec923655ba845a31c5045dd7a75c54d00baa55f5836d6",
+      "review.json": "89345bd97be5b688d4cda87b440c10f0f253495e146e575e1f1a7100a319f2bb",
+      "candidate.patch": "bb7e3cee2af589189224c6a1336c61555bc2f542db38b7afba61e865da431d5a",
+      "result.json": "f2d20975d920de4ff4e8b45d5b028ff323c4430a8aaadadef956a5fc82aac0ce",
+      "manifest.json": "97dab9f0335a9249b18fcfd31f44215167df823797fab8dc95a9fe0421fad5cc"
+    },
+    "arm_jsonl": {
+      "00-0-B0.jsonl": "76c7d26b412c6ad82561878f08bf7fcb4c901edbace72ea0ea15f0996161f56e",
+      "00-0-B1.jsonl": "e48c2e00be27c90faa7bb66819a871a987b68a4e0328a7141c1f35f2cb45b9b4",
+      "00-1-B0.jsonl": "182981bbe5bd7d18acbbdf04662a2196c234ea57aafe8882131e68ff1647b37d",
+      "00-1-B1.jsonl": "24b4049b677d9fddde43adbf05b45d935b75ff762231ea8f6bbd4433ea269193",
+      "01-0-B0.jsonl": "4ef6a61a031237e73e94b317747b1ec89a6a327b462cb8cb6f9609968f9ac474",
+      "01-0-B1.jsonl": "b3eda8793ae153ebcb39b756ce2a5526a24c61da76ae664882545bba6f87cd23",
+      "01-1-B0.jsonl": "895728d9046e94a9239280d355edbaeb51035208838f7cf4e649f86e46339b52",
+      "01-1-B1.jsonl": "118dae65bc28cd80c77dfe804ce9374cc151aba9a621220ebdf7282015bbd13e",
+      "R0.jsonl": "c50f181179e63a8f1fe664f41ff9f50441b9ff7b694cfe261f03e046797d99ee",
+      "R1.jsonl": "194a455f90d573d4776360cd36502db09e19d2c7dba6644548087f4ddbb38785"
+    }
+  },
+  "attribution_verdict": null,
+  "attribution_sha256": null,
+  "attribution_binding_sha256": null,
+  "acceptance_passed": null,
+  "binding_sha256": "1f50d398cdd547ca729c08f12c9c5f71b0152aea66882b4af99e4b6900619b8c"
+}
