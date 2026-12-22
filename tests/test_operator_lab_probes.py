@@ -455,3 +455,51 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(held["stop_reason"], "manual_review")
         self.assertEqual(held["card_minutes"], report["card_minutes"])
         self.assertEqual(held["rounds"], report["rounds"])
+
+    def assert_probe_rejected_without_writes(self):
+        before = self.snapshot()
+        with patch.object(runner, "launch_dual_rank") as launch:
+            for args in ((), ("--execute",), ("--execute", "--retry-failed")):
+                self.cli(*args, expected=1)
+            launch.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_discovery_parent_sources_and_receipt_checked_on_every_resume(self):
+        self.observed_parent(fit=False)
+        self.assertFalse((self.root / "selection.json").exists())
+        metadata = self.folder / "p3" / "raw" / "gdn-meta-1.json"
+        receipt = self.root / "build_report.json"
+        self.assertEqual(self.cli()["status"], "preview")
+        for resumed in (False, True):
+            if resumed:
+                self.assertEqual(self.cli("--execute")["measured_points"], 1)
+            for path in (metadata, receipt):
+                data = path.read_bytes()
+                with self.subTest(resumed=resumed, missing=path.name):
+                    path.unlink()
+                    self.assert_probe_rejected_without_writes()
+                path.write_bytes(data)
+            original = receipt.read_bytes()
+            with self.subTest(resumed=resumed, corrupt=receipt.name):
+                artifacts.save_json(
+                    receipt, dict(artifacts.load_json(receipt), gdn_inputs_sha256="a" * 64)
+                )
+                self.assert_probe_rejected_without_writes()
+            receipt.write_bytes(original)
+        self.assertEqual(self.cli("--execute")["measured_points"], 1)
+
+    def test_rebound_discovery_batch_cannot_replace_gdn_build_receipt(self):
+        from evidence import digest
+
+        self.observed_parent(fit=False)
+        workloads = self.root / "workloads.jsonl"
+        cases = artifacts.load_jsonl(workloads)
+        cases[0]["weight"] = 10000
+        artifacts.save_jsonl(workloads, cases)
+        batch = next(self.root.glob("batches/*/batch_plan.json"))
+        artifacts.save_json(batch, dict(artifacts.load_json(batch), workloads=cases))
+        manifest = batch.parent / "manifest.json"
+        record = artifacts.load_json(manifest)
+        record["files"][batch.name] = digest(batch)
+        artifacts.save_json(manifest, record)
+        self.assert_probe_rejected_without_writes()

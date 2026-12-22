@@ -17,7 +17,6 @@ from hub_records import canonical_sha256
 from . import service
 from .analysis import ProbeEvidence, read_probe_evidence
 from .artifacts import (
-    check_version_header,
     code_digests,
     load_json,
     load_jsonl,
@@ -32,6 +31,7 @@ from .contracts import (
 from .dispatch.audit import probe_parent_sha256
 from .probe_planner import Point, next_cases
 from .probe_records import ProbeLaunch, card_minutes, numerical_diagnostic, probe_rounds
+from .replay_inputs import load_batch_inputs
 
 
 @dataclass(frozen=True)
@@ -137,8 +137,7 @@ def _record(progress: _Progress, plan: dict, workloads: list, evidence: ProbeEvi
 
 
 def _source(root, progress):
-    plan = load_json(root / "plan.json")
-    check_version_header(plan)
+    plan, workloads = load_batch_inputs(root)
     if (
         plan["operator_id"] != "gdn_decode_preprocess"
         or plan.get("backend") != "tp2_independent"
@@ -153,7 +152,6 @@ def _source(root, progress):
         patch = root / "candidate.patch"
         if patch.is_symlink() or digest(patch) != plan["candidate_patch"]["sha256"]:
             raise ValueError("原实验补丁摘要不一致")
-    workloads = load_jsonl(root / "workloads.jsonl")
     evidence = read_probe_evidence(root, plan, workloads)
     progress.recapture, progress.manual = _requests(workloads, evidence)
     _record(progress, plan, workloads, evidence)
