@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "note_id": "handoff-149-mix33-quality",
+  "kind": "handoff",
+  "phase": "both",
+  "target": "Qwen3.5-35B-A3B TP2 mix33",
+  "task_id": "",
+  "run_id": "",
+  "title": "mix33 同侧复现、两次跨侧均有 5 条分歧，MMLU-Pro 143→150，暂停性能验收",
+  "body": "#149 → #146。组合数值未过，维持默认关闭。4K 和 16K 均不建议上线，acceptance_passed=null。本机于 2026-12-22 进行质量诊断，未修改宿主、共享基线或服务默认配置。\n\n历史与复用。opt05 的原节点身份未能核实，未连接。旧笔记记载 C8 4K 两对平均整请求时延降 21.29% 和 19.16%（中位 20.23%，两对均过 10%），16K 降 10.24% 和 9.72%（中位 9.98%），TTFT 增 6.74%。原 2301 条正式 SSE、逐请求队列与首词时间未取回，未独立复算历史窗口、尾分位数或补位因果。保留历史记录，未重跑四次服务。未将 44 档或 16464 批上限试验混入。\n\n本机复建。vLLM-Ascend 432430529560 配 vLLM f18cf803c5f6。Qwen3.5-35B-A3B，910B2 双卡，TP2 BF16，seed=42，最大上下文 32768，最大序列 16，批上限 8192，显存比 0.95，启用分块预填充，无 EP、前缀缓存或推测，enable_npugraph_ex=false。两侧均为 FULL_AND_PIECEWISE，纯解码整图 1,2,4,8,16。A 混合图同这 5 档，清除 AIV、关闭预处理和预打包。B 混合图另加 32,44,48,64,92,96,128,131,168,192,240,256,282,288,512,1024,2048,3072,4096,4115,4116,4117,4118,4120,4122,4224,4242,4352。启动完整服务前设置 HCCL_OP_EXPANSION_MODE=AIV、VLLM_HUST_D4_CONV_PACK=1 和 additional_config.qwen35_gdn_decode_preprocess=true。两次 A 均捕获 5+5，B 均为 33+5。逐卡核对继承的环境变量，B 每卡打包 30 层，A 为 0。这些记录不代替图内通信和每个路径命中或回退的逐卡证明。回滚先停整组，恢复原环境与 A 的图和开关，再重启全部 TP 进程并复查贪心输出。\n\n固定贪心对照。采用本机固定的 8 条 serving_loop 标准输入和 8 条 ShareGPT 输入，分别最多 128 和 64 token，温度 0，seed=42，保留 EOS。共四次起服 A1、B1、A2、B2。A1/A2 与 B1/B2 均 16/16 复现。两轮 A/B 均 11/16，返回输入 ID、结束原因全同。5 条分歧和首次不同 token 位置逐项相同，见 deadend-149-mix33-greedy。本批与历史校验集不作同一性假设。首次分歧即停性能验收，之后只核查正确性。未按单项归因。\n\nMMLU-Pro。A1 和 B2 分别使用同一份 mmlu-fixed200.json，校验 5 个来源文件与评分器，逐题输入 ID 摘要 200/200 相同，同时到达，温度 0、请求种子 0、8192 上限、保留 EOS，未重试。按原评分器及独立解析交叉复算，两侧请求失败均 0。A 正确 143/200，B 正确 150/200，增加 3.5 个百分点。196 题文本不同，51 题提取答案不同，22 题错转对、15 题对转错。答案越界 5→3 计错，长度终止 26→20，均保留在分母，其中分别答对 9、5 题。仅说明这一批的总分，不能据此放行逐 token 不一致的组合。四次本机服务合计 119.33 卡分钟，含初测 63.67 和追加诊断 55.66。两次 A 的 EngineDeadError 在请求排空后的关停阶段，四次进程退出码均为 0。\n\n未继续组合性能主测、动态压力、跨阶段验收和 MOD 送测。正式五数据集、参考算力、吞吐时延、长输入稳定性和单位成本均未验收。若重开，按这 5 条输入先分离图档与三项开关，再核对逐卡路径和数值，确认一致后补其余服务检查。\n\nMMLU-Pro 脱敏索引，按冻结题序从 1 计。\n错转对 2,10,19,25,39,47,62,64,84,92,93,94,103,108,118,124,129,138,145,148,151,162。\n对转错 3,30,44,70,76,88,89,105,109,111,125,127,177,178,194。\n提取答案改变 2,3,10,19,25,30,39,42,44,47,62,64,67,68,70,72,76,83,84,85,88,89,92,93,94,98,102,103,104,105,108,109,110,111,112,115,118,124,125,127,129,138,139,145,148,151,158,162,177,178,194。\nA 答案越界 87,92,93,94,107。\nB 答案越界 87,107,109。\nA 长度终止 9,23,35,42,47,50,67,68,69,71,72,74,78,83,94,110,112,115,116,125,127,139,147,154,160,170。\nB 长度终止 30,35,42,50,67,68,71,72,78,83,99,102,112,115,125,127,140,143,161,170。",
+  "tags": [
+    "issue-146",
+    "issue-149",
+    "mix33",
+    "quality"
+  ],
+  "evidence_refs": [
+    "hub/notes/insight-opt05-mix33-tp2-c8.json",
+    "hub/notes/deadend-149-mix33-greedy.json",
+    "hub/notes/handoff-142-d4-gdn-decode.json",
+    "hub/notes/handoff-151-aiv-decode.json",
+    "plan.json_sha256=2f42c3a7d3ed7e27b945d294e1385a31060476d237d202734effa0a3a53b3686",
+    "diagnostic-plan.json_sha256=4cd7e17f98ef536e5915d42f4a4905e60bc59075d58a3272eb13433170d76c8d",
+    "guard-result.json_sha256=71601cd93cce701226ad6753bcd1445a49da960a2c76b658c5defdb5d3fe3245",
+    "diagnostic-result.json_sha256=493a66d0a8f8cca98f92b83685d461b3d057c6a59bba5a5950b74b7568aef7a4",
+    "diagnostic-cases.json_sha256=075009aaac4a66f87967edebf47dee04ad0f37d06eb1938894580bb90b8cc04a",
+    "per-case.csv_sha256=99add5be247307208599590a969209f5c3d9c60ec39bbde4dddcbbf80f5149c0",
+    "evidence-index.json_sha256=dfc7f50a2f7c095fc556c3589de516705c1234dc16471bfbc9bb11ba45000baa",
+    "A_mmlu_sse_gzip_sha256=2851afbd392a19dde66fac1954557c8a26d195e5dd1360630c6ce187e5d19bd2",
+    "B_mmlu_sse_gzip_sha256=6cac89f4b4a78b13cfc1808001bda650e69db769348333f197f9788751ca4c5f",
+    "mmlu-fixed200.json_sha256=8124492d6c59f53817116e27b32cd86c7b06c5ce59a45d1d77df56c080772c87",
+    "weight_manifest_sha256=4d40dd3e3f393955a4c5a88705f20bd894262ab237ec962098456a46e0f6ff74",
+    "tokenizer.json_sha256=5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+    "chat_template.jinja_sha256=a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+    "config.json_sha256=5e4d7f74fec2f360eb9cfbfcd6ec0c4c76e684d3a11caaed259d9fd9bfbc7944"
+  ],
+  "author": {
+    "node_id": "srv-a",
+    "agent_id": "codex-d4-verifier",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "created_at": "2026-12-22T13:29:58.760337+00:00"
+}
