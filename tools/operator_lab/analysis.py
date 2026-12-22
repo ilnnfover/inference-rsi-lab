@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from evidence import digest
 
-from .artifacts import check_version_header, load_json, load_jsonl, policy_sha256, save_json, write_manifest
+from .artifacts import (
+    check_version_header,
+    load_json,
+    load_jsonl,
+    policy_sha256,
+    save_json,
+    write_manifest,
+)
 from .contracts import STATS_VERSION, gdn_trial_variants, require_finite_payload
 from .dispatch.audit import (
     _collect_stage_evals,
@@ -16,7 +24,7 @@ from .dispatch.audit import (
     verify_experiment_provenance,
     verify_heldout_bindings,
 )
-from .dispatch.selector import select_discovery, verify_heldout
+from .dispatch.selector import discovery_probes, select_discovery, verify_heldout
 from .report import render_dispatch_markdown
 
 
@@ -221,3 +229,91 @@ def compare_trials(roots: list[Path]) -> dict[str, Any]:
                 f_sha256=conditions["environment"]["f_sha256"], rounds=conditions["thresholds"]["min_rounds"],
                 devices=conditions["devices"], repeats=repeats, cache_hot_warning=repeats > 1,
                 use_graph=conditions["use_graph"], **rows)
+
+
+@dataclass(frozen=True)
+class ProbeEvidence:
+    """已核验的发现集、留出反例与批次成本。保留同一轮的原始评估，不混用两个阶段。"""
+
+    selection: dict[str, Any]
+    discovery: dict[tuple[str, str], dict[str, Any]]
+    requests: list[dict[str, Any]]
+    incorrect: list[str]
+    cost: dict[str, Any]
+
+
+def read_probe_evidence(
+    root: Path, plan: dict[str, Any], workloads: list[dict[str, Any]]
+) -> ProbeEvidence:
+    """只读复算唯一发现批次及可选留出。来源、选择或摘要冲突抛出 ValueError。"""
+    discovery, _, disc_sha, disc = _collect_stage_evals(plan, workloads, root, "discovery")
+    if len(disc) != 1:
+        raise ValueError("补测需要唯一的 discovery 发现批次")
+    selection = select_discovery(plan, workloads, discovery, discovery_digest=disc_sha)
+    sel = root / "selection.json"
+    if sel.exists() and load_json(sel) != selection:
+        raise ValueError("selection.json 与发现集不符")
+    heldout, fallback, held_sha, held = _collect_stage_evals(plan, workloads, root, "heldout")
+    if verify_experiment_provenance(plan, workloads, disc + held):
+        raise ValueError("补测来源不一致")
+    if any((root / name).exists() for name in ("manifest.json", "policy.json", "policy.sha256")):
+        audit_experiment(root)
+    requests = _probe_requests(workloads, selection, discovery)
+    if held:
+        requests += _heldout_requests(
+            root, plan, workloads, selection, held, (heldout, fallback, held_sha)
+        )
+    incorrect = {
+        cid
+        for stage in (discovery, heldout)
+        for (cid, _), row in stage.items()
+        if row["status"] == "incorrect"
+    }
+    cost = _discovery_cost(root, plan, disc, held)
+    return ProbeEvidence(selection, discovery, requests, sorted(incorrect), cost)
+
+
+def _probe_requests(workloads, selection, discovery):
+    refs = {
+        cid: ev["metrics"]["median_ref_us"] for (cid, _), ev in discovery.items() if ev["metrics"]
+    }
+    return discovery_probes(workloads, selection, refs)
+
+
+def _heldout_requests(root, plan, workloads, selection, held, results):
+    sel = root / "selection.json"
+    if len(held) != 1 or not sel.is_file():
+        raise ValueError("留出批次不唯一或缺少冻结选择")
+    verify_heldout_bindings(
+        root,
+        plan,
+        held,
+        selection_sha=digest(sel),
+        expected_discovery_digest=selection["discovery_digest"],
+    )
+    heldout, fallback, held_sha = results
+    _, gaps = verify_heldout(
+        plan,
+        workloads,
+        selection,
+        heldout,
+        heldout_digest=held_sha,
+        planned_fallback_evals=fallback,
+    )
+    return gaps
+
+
+def _discovery_cost(root, plan, disc, held):
+    if plan["variants"][0].get("role") == "F":
+        _trial_runtime(root, disc + held)
+    batch = disc[0]["batch"]["batch_id"]
+    if "cost.json" not in disc[0]["files"]:
+        raise ValueError("缺少批次成本绑定")
+    cost = load_json(root / "batches" / batch / "cost.json")
+    if (
+        cost["batch_id"] != batch
+        or cost["status"] != "completed"
+        or cost["rank_exit_codes"] != {"0": 0, "1": 0}
+    ):
+        raise ValueError("发现集双卡回放未完成")
+    return cost

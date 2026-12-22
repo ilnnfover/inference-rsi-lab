@@ -9,7 +9,13 @@ from typing import Any
 from evidence import digest
 from hub_records import canonical_sha256
 
-from ..artifacts import check_version_header, load_json, policy_sha256, verify_manifest
+from ..artifacts import (
+    check_version_header,
+    load_json,
+    load_jsonl,
+    policy_sha256,
+    verify_manifest,
+)
 from ..batches import verify_batch_inputs
 from ..contracts import BASELINE_VARIANT_ID, require_finite_payload
 from ..replay_inputs import load_batch_inputs
@@ -291,8 +297,8 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
         if route["selected_variant"] not in known_variants:
             raise ValueError(f"策略键 {rk} 引用了未知实现 {route['selected_variant']!r}")
 
-    if require_experiment_eligible and policy.get("global_blocked"):
-        raise ValueError("存在未解决的数值或状态错误，禁止导出实验策略")
+    if require_experiment_eligible:
+        _check_probe_safety(root, plan, workloads, selection, policy)
 
     # Read-only verification of exports/policy_table.py by deterministic regeneration (NEVER exec_module!).
     export_checked = False
@@ -333,3 +339,35 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
         "export_checked": export_checked,
         "provenance_conflict": prov_conflict,
     }
+
+
+def probe_parent_sha256(plan: dict, workloads: list[dict], selection: dict) -> str:
+    """摘要绑定完整父计划、输入和仅由发现集复算出的冻结选择。"""
+    return canonical_sha256({"plan": plan, "workloads": workloads, "selection": selection})
+
+
+def _check_probe_safety(root, plan, workloads, selection, policy):
+    if policy.get("global_blocked"):
+        raise ValueError("存在未解决的数值或状态错误，禁止导出实验策略")
+    parent = probe_parent_sha256(plan, workloads, selection)
+    for index, child in enumerate(sorted((root / "probes").glob("round-*")), start=1):
+        if child.is_symlink() or child.name != f"round-{index:04d}":
+            raise ValueError("补测轮次不连续或包含符号链接")
+        current = load_json(child / "plan.json")
+        cases = load_jsonl(child / "workloads.jsonl")
+        if current["probe"]["parent_sha256"] != parent or any(
+            child.glob("attempts/*/rank-*.numerical")
+        ):
+            raise ValueError("补测父摘要冲突或存在数值反例，禁止导出")
+        rows, _, sha, batches = _collect_stage_evals(current, cases, child, "discovery")
+        frozen = select_discovery(current, cases, rows, discovery_digest=sha)
+        if (
+            len(batches) != 1
+            or frozen.get("numerical_failures")
+            or frozen != load_json(child / "selection.json")
+        ):
+            raise ValueError("补测未完成、选择冲突或存在数值反例，禁止导出")
+        heldout, _, _, _ = _collect_stage_evals(current, cases, child, "heldout")
+        if any(row["status"] == "incorrect" for row in heldout.values()):
+            raise ValueError("补测留出存在数值反例，禁止导出")
+        parent = probe_parent_sha256(current, cases, frozen)

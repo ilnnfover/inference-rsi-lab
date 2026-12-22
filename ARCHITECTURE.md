@@ -74,3 +74,7 @@ python -m unittest discover -s tests -v
 ```
 
 新增测试优先复用 [HubFixture](tests/hub_fixture.py)。需要模型文件、模拟候选或双卡归因样例时，复用 [MultiAgentFixture](tests/multiagent_fixture.py)。新建实验记录和模拟远端仓库时使用测试临时目录。离线测试通过后，实机结论仍需按[验证流程](docs/verification.md)单独取得。
+
+## Operator Lab 有界补测
+
+[`probe`](docs/operator_lab/probes.md) 通过 `analysis.read_probe_evidence` 只读复算双卡发现集和可选留出，由 `tools/operator_lab/probe_planner.py` 根据 GDN 物理行数、生产调用次数与单次基线微秒数生成独立探索点。`tools/operator_lab/probes.py` 校验轮数、点数和卡分钟，默认只预览。显式执行通过 `service.run_experiment` 和 `runner` 在 `probes/round-NNNN` 发布子批次和独立选择，失败保留 `attempts`，恢复按原件复算成本。父实验导出复查补测反例。覆盖见 [CLI 离线测试](tests/test_operator_lab_probes.py)。

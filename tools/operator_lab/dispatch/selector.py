@@ -5,7 +5,13 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from ..contracts import BASELINE_VARIANT_ID, SCHEMA_VERSION, SCOPE, make_context_id, make_route_key
+from ..contracts import (
+    BASELINE_VARIANT_ID,
+    SCHEMA_VERSION,
+    SCOPE,
+    make_context_id,
+    make_route_key,
+)
 
 
 def evaluate_envelope(
@@ -563,3 +569,13 @@ def verify_heldout(
     }
     probes = _build_next_probes(workloads, policy_routes, case_selection)
     return policy, probes
+
+
+def discovery_probes(
+    workloads: list[dict[str, Any]],
+    selection: dict[str, Any],
+    baseline_us: dict[str, float],
+) -> list[dict[str, Any]]:
+    """按已复算的发现集选择和逐次基线微秒数生成缺口，无需留出批次。"""
+    refs = {cid: {"ref_us": value} for cid, value in baseline_us.items()}
+    return _build_next_probes(workloads, selection["decisions"], refs)

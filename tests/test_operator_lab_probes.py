@@ -1,0 +1,316 @@
+"""CPU integration tests for bounded GDN probes via the public Operator Lab CLI."""
+
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from tests.test_operator_lab_s2 import _FAKE_WORKER_SRC, _make_profile
+from tools.operator_lab import artifacts, runner, service
+from tools.operator_lab.__main__ import main
+
+
+class ProbeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.root = self.folder / "exp"
+        self.worker = self.folder / "worker.py"
+        self.outcomes({4: 24, 8: 12})
+
+    def outcomes(self, times):
+        self.worker.write_text(
+            _FAKE_WORKER_SRC.replace(
+                '("candidate", 12.0)', f'("candidate", {times!r}[wl["op_rows"]])'
+            )
+        )
+
+    def cpu_batch(self, root, **options):
+        return runner.run_batch(
+            root,
+            worker_override=self.worker,
+            env_override={},
+            acquire_lock=False,
+            use_env_wrapper=False,
+            **options,
+        )
+
+    def build(self, rows=(4, 8), *, derive=True):
+        profiles = [_make_profile(self.folder, f"p{n}", batch=n, op_rows=n) for n in rows]
+        service.build_experiment(
+            op="gdn_decode_preprocess",
+            profiles=[*profiles, profiles[0]],
+            out_root=self.root,
+            allow_derived_layout=derive,
+        )
+        self.cpu_batch(self.root, execute=True, devices="0,1")
+
+    def snapshot(self):
+        return {
+            p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()
+        }
+
+    def cli(self, *args, expected=0):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(service, "run_batch", side_effect=self.cpu_batch),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = main(["probe", str(self.root), *args])
+        self.assertEqual(code, expected, err.getvalue())
+        return json.loads((err if code else out).getvalue())
+
+    def test_discovery_only_cli_midpoint_deterministic_without_writes(self):
+        self.build()
+        frozen = self.snapshot()
+        cmd = [sys.executable, "-m", "tools.operator_lab", "probe", str(self.root)]
+        preview = subprocess.run(cmd, text=True, capture_output=True, timeout=15)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        result = json.loads(preview.stdout)
+        self.assertEqual(result, self.cli())
+        self.assertEqual(result["status"], "preview")
+        self.assertEqual(result["next_cases"][0]["op_rows"], 6)
+        self.assertEqual(result["next_cases"][0]["reason"], "reversal")
+        self.assertEqual(result["next_cases"][0]["value_score"], 40)
+        self.assertTrue(any("graph_key" in x["missing_fields"] for x in result["recapture"]))
+        self.assertEqual(result["estimated_rank_starts"], 2)
+        self.assertEqual(result["model_starts"], 0)
+        self.assertGreater(result["estimated_card_minutes"], 0)
+        self.assertFalse(result["export_allowed"])
+        self.assertEqual(self.snapshot(), frozen)
+
+    def test_updating_boundary_and_resuming_never_rewrites_or_recharges(self):
+        self.build()
+        service.fit_experiment(self.root)
+        self.cpu_batch(self.root, devices="0,1", stage="heldout", execute=True)
+        service.fit_experiment(self.root)
+        parent = self.snapshot()
+        self.outcomes({6: 12, 5: 24})
+        args = ("--execute", "--max-rounds", "2", "--max-points", "2")
+        result = self.cli(*args)
+        self.assertEqual(result["stop_reason"], "max_rounds")
+        self.assertEqual([r["results"][0]["op_rows"] for r in result["rounds"]], [6, 5])
+        self.assertEqual(result["card_minutes"], sum(r["card_minutes"] for r in result["rounds"]))
+        child = self.root / "probes" / "round-0001"
+        case = artifacts.load_jsonl(child / "workloads.jsonl")[0]
+        self.assertEqual(case["weight"], 0)
+        self.assertFalse(case["required_for_dispatch"])
+        self.assertIsNone(case["route_key"]["graph_key"])
+        self.assertFalse(case["observed_logical_tokens"])
+        selection = artifacts.load_json(child / "selection.json")
+        self.assertEqual(selection["decisions"][case["route_key_id"]]["frozen_winner"], "baseline")
+        self.assertNotEqual(selection, artifacts.load_json(self.root / "selection.json"))
+        self.assertFalse((child / "policy.json").exists())
+        before = self.snapshot()
+        self.assertTrue(parent.items() <= before.items())
+        with patch.object(runner, "launch_dual_rank") as launch:
+            self.assertEqual(self.cli(*args), result)
+            self.assertIn("预算", self.cli("--execute", expected=1)["error"])
+            launch.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_slow_midpoint_drives_second_probe_to_seven_then_stops_at_point_budget(self):
+        self.build()
+        self.outcomes({6: 24, 7: 12})
+        result = self.cli("--execute", "--max-rounds", "4", "--max-points", "2")
+        self.assertEqual(result["stop_reason"], "max_points")
+        self.assertEqual([r["results"][0]["op_rows"] for r in result["rounds"]], [6, 7])
+
+    def test_nonmonotonic_two_reversals_one_batch(self):
+        self.outcomes({4: 24, 8: 12, 12: 24, 6: 19, 10: 19})
+        self.build((4, 8, 12))
+        preview = self.cli("--max-points", "4")
+        self.assertEqual([c["op_rows"] for c in preview["next_cases"]], [6, 10])
+        self.assertEqual(preview["estimated_rank_starts"], 2)
+        result = self.cli("--max-points", "4", "--execute")
+        self.assertEqual(result["measured_points"], 2)
+        self.assertEqual(len(result["rounds"]), 1)
+
+    def test_unknown_stride_needs_capture_no_worker(self):
+        self.build(derive=False)
+        before = self.snapshot()
+        with patch.object(runner, "launch_dual_rank") as launch:
+            result = self.cli("--execute")
+            launch.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(result["stop_reason"], "no_new_points")
+        self.assertTrue(any("a_stride" in job["missing_fields"] for job in result["recapture"]))
+
+    def test_budget_before_launch_including_invalid_limits(self):
+        self.build()
+        before = self.snapshot()
+        with patch.object(runner, "launch_dual_rank") as launch:
+            result = self.cli("--execute", "--max-card-minutes", "0.0001")
+            self.assertEqual(result["stop_reason"], "max_card_minutes")
+            for limit, value in (
+                ("--max-rounds", "0"),
+                ("--max-points", "-1"),
+                ("--max-card-minutes", "nan"),
+                ("--max-card-minutes", "inf"),
+            ):
+                with self.subTest(limit=limit, value=value):
+                    self.cli("--execute", limit, value, expected=1)
+            launch.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_no_gaps_never_walks_outside_stable_region(self):
+        self.outcomes({4: 12, 5: 12})
+        self.build((4, 5))
+        self.assertEqual(self.cli()["stop_reason"], "no_new_points")
+
+    def test_single_observation_proposes_only_in_guard_neighbor(self):
+        self.outcomes({128: 24})
+        self.build((128,))
+        result = self.cli("--max-points", "10")
+        self.assertEqual([p["op_rows"] for p in result["next_cases"]], [127])
+        self.assertEqual(result["next_cases"][0]["reason"], "boundary_neighbor")
+
+    def test_interrupt_between_publication_and_fit_recovers_without_rank_launch(self):
+        self.build()
+        self.outcomes({6: 24})
+        with patch.object(service, "fit_experiment", side_effect=RuntimeError("interrupt")):
+            self.assertIn("interrupt", self.cli("--execute", expected=1)["error"])
+        child = self.root / "probes" / "round-0001"
+        self.assertFalse((child / "selection.json").exists())
+        with patch.object(runner, "launch_dual_rank") as launch:
+            preview = self.cli()
+            self.assertFalse((child / "selection.json").exists())
+            result = self.cli("--execute")
+            launch.assert_not_called()
+        self.assertEqual(preview["card_minutes"], result["card_minutes"])
+        self.assertTrue((child / "selection.json").exists())
+
+    def test_charge_failed_attempt_once_require_explicit_retry(self):
+        self.build()
+        self.worker.write_text("raise SystemExit(1)")
+        self.assertIn("rank", self.cli("--execute", expected=1)["error"])
+        result = self.cli("--execute")
+        self.assertEqual(result["stop_reason"], "failed_attempt")
+        self.assertGreater(result["card_minutes"], 0)
+        self.assertEqual(len(result["failed_attempts"]), 1)
+        self.outcomes({6: 24})
+        recovered = self.cli("--retry-failed", "--execute")
+        self.assertEqual(recovered["measured_points"], 1)
+        self.assertEqual(recovered["failed_attempts"], result["failed_attempts"])
+        self.assertEqual(
+            recovered["card_minutes"],
+            result["card_minutes"] + recovered["rounds"][0]["card_minutes"],
+        )
+        self.assertEqual(self.cli("--execute"), recovered)
+
+    def test_missing_cost_never_retries(self):
+        self.build()
+        self.worker.write_text("raise SystemExit(1)")
+        self.cli("--execute", expected=1)
+        child = self.root / "probes" / "round-0001"
+        next(child.glob("attempts/*/cost.json")).unlink()
+        with patch.object(runner, "launch_dual_rank") as launch:
+            error = self.cli("--execute", "--retry-failed", expected=1)
+            self.assertIn("成本未知", error["error"])
+            launch.assert_not_called()
+
+    def test_numerical_diagnostic_never_retried(self):
+        self.build()
+        self.worker.write_text(
+            "from pathlib import Path\nimport sys\n"
+            "(Path(sys.argv[1]) / ('rank-' + sys.argv[2] + '.numerical')).write_text('recurrent')\n"
+            "raise SystemExit(1)"
+        )
+        self.cli("--execute", expected=1)
+        with patch.object(runner, "launch_dual_rank") as launch:
+            error = self.cli("--execute", "--retry-failed")
+            self.assertEqual(error["stop_reason"], "manual_review")
+            launch.assert_not_called()
+
+    def test_raw_numerical_counterexample_blocks_later_rounds(self):
+        self.build()
+        self.worker.write_text(
+            _FAKE_WORKER_SRC.replace('"numerical_status": "ok"', '"numerical_status": "failed"')
+        )
+        result = self.cli("--execute", "--max-points", "3", "--max-rounds", "3")
+        self.assertEqual(result["stop_reason"], "manual_review")
+        self.assertEqual(result["measured_points"], 1)
+        self.assertEqual(result["manual_review"][0]["reason"], "numerical_or_state_failure")
+        self.assertFalse(result["export_allowed"])
+
+    def test_child_tamper_rejected_before_launch(self):
+        self.build()
+        self.outcomes({6: 12})
+        self.cli("--execute")
+        path = self.root / "probes" / "round-0001" / "plan.json"
+        changed = artifacts.load_json(path)
+        changed["probe"]["parent_sha256"] = "other"
+        artifacts.save_json(path, changed)
+        with patch.object(runner, "launch_dual_rank") as launch:
+            self.assertIn("父摘要", self.cli("--execute", expected=1)["error"])
+            launch.assert_not_called()
+
+    def test_real_parent_export_denied_after_bad_boundary_without_overwriting_policy(self):
+        from tools.operator_lab.contracts import make_route_key
+
+        # Simulate a closed, observed production key and an otherwise eligible parent.
+        profile = _make_profile(self.folder, "p", batch=8, op_rows=8)
+        service.build_experiment(
+            op="gdn_decode_preprocess",
+            profiles=[profile],
+            out_root=self.root,
+            allow_derived_layout=True,
+        )
+        plan = artifacts.load_json(self.root / "plan.json")
+        case = artifacts.load_jsonl(self.root / "workloads.jsonl")[0]
+        rk, route = make_route_key(runtime_mode="FULL", graph_key="fixture-observed")
+        case.update(route_key_id=rk, route_key=route, source_kind="observed", runtime_mode="FULL")
+        case["field_origins"] = dict.fromkeys(case["field_origins"], "observed")
+        closed = {"envelope_closed": True, "required_cases": [case["case_id"]]}
+        plan.update(source_kind="observed", route_envelopes={rk: closed})
+        artifacts.save_json(self.root / "plan.json", plan)
+        artifacts.save_jsonl(self.root / "workloads.jsonl", [case])
+        for stage in ("discovery", "heldout"):
+            self.cpu_batch(self.root, devices="0,1", stage=stage, execute=True)
+            service.fit_experiment(self.root)
+        self.assertEqual(
+            service.audit_experiment(self.root, require_experiment_eligible=True)["status"], "ok"
+        )
+        before = (self.root / "policy.json").read_bytes()
+        self.worker.write_text(
+            _FAKE_WORKER_SRC.replace('"numerical_status": "ok"', '"numerical_status": "failed"')
+        )
+        self.assertEqual(self.cli("--execute")["stop_reason"], "manual_review")
+        with self.assertRaisesRegex(ValueError, "补测"):
+            service.render_policy(self.root, mode="experiment")
+        self.assertEqual((self.root / "policy.json").read_bytes(), before)
+        self.assertFalse((self.root / "exports").exists())
+
+    def test_near_noise_precedes_a_stable_coverage_gap(self):
+        self.outcomes({4: 20, 8: 24, 12: 24})
+        self.build((4, 8, 12))
+        result = self.cli("--max-points", "3")
+        self.assertEqual(
+            [(c["op_rows"], c["reason"]) for c in result["next_cases"]],
+            [(6, "near_noise"), (10, "coverage_hole")],
+        )
+
+    def test_no_cross_layout_interpolation(self):
+        from tools.operator_lab.probe_planner import Point, next_cases
+
+        self.build()
+        cases = sorted(
+            artifacts.load_jsonl(self.root / "workloads.jsonl"), key=lambda c: c["op_rows"]
+        )
+        first = Point(cases[0], {"status": "regression", "metrics": {"median_gain": -0.1}}, 20)
+        for change in (
+            {"a_stride": [32, 1]},
+            {"configured_graph_mode": "NONE"},
+            {"padding_class": "padded"},
+        ):
+            second = Point(
+                dict(cases[1], **change), {"status": "win", "metrics": {"median_gain": 0.1}}, 20
+            )
+            self.assertNotIn(6, [c["op_rows"] for c in next_cases([first, second])])
