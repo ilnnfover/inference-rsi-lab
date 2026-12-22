@@ -32,8 +32,8 @@
 在 [rsi_lab/pipeline/](rsi_lab/pipeline/) 中，`operators.py` 负责算子回放与结果核验，
 `screening.py` 执行 Quick 预筛、登记批次并复算归档报告。
 `plan_batch` 调用 [coverage.py](rsi_lab/pipeline/coverage.py) 只读复核本机原始采集和算子归档，
-把固定场景映射到实际 case，按业务调用次数和双卡基线微秒数计权。自动发现时列出跳过原因，
-显式来源无效时在登记前报错。归档复算只读冻结的选点记录。见[选点回归](tests/test_dev_pipeline_coverage.py)。
+把固定场景映射到实际 case，按业务调用次数和双卡基线微秒数计权。自动发现时列出不兼容原因，
+同身份归档损坏或显式来源无效时在登记前报错。归档复算只读冻结的选点记录。见[选点回归](tests/test_dev_pipeline_coverage.py)。
 
 门面调用对应子包，子包不反向导入门面。跨子包调用按
 `pipeline → lab → hub` 单向依赖。底层需要上层选定的路径或参数时，

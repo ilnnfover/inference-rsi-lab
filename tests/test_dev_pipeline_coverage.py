@@ -11,9 +11,11 @@ import node
 import profile_reuse
 from evidence import digest, evidence_files
 from tests import test_dev_pipeline as dev
+from tests.test_operator_lab_gdn import _bind
+from tests.test_operator_lab_gdn_graph import _graph_profile
 from tests.test_operator_lab_s2 import _FAKE_WORKER_SRC, _make_profile, _write_csv
 from tools import pipeline, profile_matrix, quick_graphs
-from tools.operator_lab import artifacts, runner, service
+from tools.operator_lab import artifacts, replay_inputs, runner, service
 
 GRAPH = dict(
     cudagraph_mode="FULL_AND_PIECEWISE",
@@ -100,7 +102,35 @@ class PipelineCoverage(unittest.TestCase):
             code={"step_worker.py": "step", "worker.py": "worker", "alignment.py": "align"},
         )
 
-    def _build(self):
+    def _trial_environment(self):
+        runtime = self.plan["environment"]["runtime"]
+        return dict(
+            **runtime["node"],
+            devices=["5", "6"],
+            versions=runtime["versions"],
+            extensions=runtime["extensions"],
+            runtime=self.plan["profile_runtime"],
+            f_sha256="a" * 64,
+        )
+
+    def _run(self, *, stage="discovery", environment=None):
+        with patch.object(
+            runner,
+            "_bind_environment",
+            return_value={"trial_environment": environment or self._trial_environment()},
+        ):
+            runner.run_batch(
+                self.archive,
+                stage=stage,
+                execute=True,
+                worker_override=self.root / "fake.py",
+                env_override={},
+                acquire_lock=False,
+                use_env_wrapper=False,
+            )
+        service.fit_experiment(self.archive)
+
+    def _build(self, *, environment=None):
         # D2 has 8 requests but 16 measured rows. D3 is a measured counterexample.
         profiles = []
         for key, rows in (("D1", 1), ("D2", 16), ("D3", 24), ("D4", 32), ("D5", 128), ("D6", 200)):
@@ -122,15 +152,7 @@ class PipelineCoverage(unittest.TestCase):
                 for arm, val in (("baseline", ref), ("candidate", ref * gain)):""",
             )
         )
-        runner.run_batch(
-            self.archive,
-            execute=True,
-            worker_override=worker,
-            env_override={},
-            acquire_lock=False,
-            use_env_wrapper=False,
-        )
-        service.fit_experiment(self.archive)
+        self._run(environment=environment)
         return {
             w["op_rows"]: w["case_id"]
             for w in artifacts.load_jsonl(self.archive / "workloads.jsonl")
@@ -219,6 +241,12 @@ class PipelineCoverage(unittest.TestCase):
         report = self._cli("report", "--trial", result["trial"])
         self.assertEqual(report["selection_sha256"], result["selection_sha256"])
         batch = lab.read(trial / "pipeline.json")
+        stripped = dict(batch)
+        for key in ("selection_sha256", "selection_scripts"):
+            del stripped[key]
+        artifacts.save_json(trial / "pipeline.json", stripped)
+        with self.assertRaisesRegex(ValueError, "选点"):
+            pipeline.recompute(trial)
         batch["candidates"][0]["covered_cases"].pop()
         artifacts.save_json(trial / "pipeline.json", batch)
         with self.assertRaisesRegex(ValueError, "选点"):
@@ -239,7 +267,8 @@ class PipelineCoverage(unittest.TestCase):
             path.write_bytes(b"{}\n")
             with self.subTest(path=path.name), self.assertRaises(ValueError):
                 self._cli("screen", *args)
-            self.assertEqual(self._preview()["selection_source"], "keyword_fallback")
+            with self.subTest(automatic=path.name), self.assertRaisesRegex(ValueError, "算子证据"):
+                self._cli("plan")
             path.write_bytes(data)
         self.assertFalse(self.dev.calls)
         self.assertFalse((self.root / ".pipeline").exists())
@@ -299,21 +328,18 @@ class PipelineCoverage(unittest.TestCase):
 
     def test_completed_heldout_policy_requires_audited_evidence_and_keeps_unknown_graph(self):
         self._build()
-        runner.run_batch(
-            self.archive,
-            stage="heldout",
-            execute=True,
-            worker_override=self.root / "fake.py",
-            env_override={},
-            acquire_lock=False,
-            use_env_wrapper=False,
-        )
-        service.fit_experiment(self.archive)
+        self._run(stage="heldout")
         summary = self._preview("--evidence-root", self.archive)["evidence_summary"]
         self.assertTrue(summary["sources"][0]["policy_sha256"])
         self.assertTrue(summary["gaps"])
         for entries in summary["scenarios"].values():
             self.assertNotIn("shared_graph_conflict", entries[0]["priority_tags"])
+        selection = self.archive / "selection.json"
+        content = selection.read_bytes()
+        selection.unlink()
+        with self.assertRaisesRegex(ValueError, "算子证据"):
+            self._cli("plan")
+        selection.write_bytes(content)
         (self.archive / "policy.json").write_text("{}")
         with self.assertRaisesRegex(ValueError, "算子证据"):
             self._cli("plan", "--evidence-root", self.archive)
@@ -330,3 +356,66 @@ class PipelineCoverage(unittest.TestCase):
         self.assertIn(ids[200], preview["uncovered_cases"])
         with self.assertRaisesRegex(ValueError, "超出"):
             self._cli("plan", "--cases", "D6")
+
+    def test_automatic_other_environment_skipped_while_named_source_rejected(self):
+        self._build()
+        source = self.run / "plan.json"
+        artifacts.save_json(source, dict(self.plan, devices="1,0"))
+        manifest = lab.read(self.run / "inputs.json")
+        artifacts.save_json(self.run / "inputs.json", {**manifest, "plan.json": digest(source)})
+        fallback = self._preview()
+        self.assertEqual(fallback["selection_source"], "keyword_fallback")
+        self.assertTrue(fallback["skipped_evidence"])
+        with self.assertRaisesRegex(ValueError, "算子证据"):
+            self._cli("plan", "--evidence-root", self.archive)
+
+    def test_explicit_cpu_worker_is_not_a_device_observation(self):
+        self._build(environment={"backend": "cpu_test_worker"})
+        with self.assertRaisesRegex(ValueError, "算子证据"):
+            self._cli("plan", "--evidence-root", self.archive)
+
+    def test_probe_child_cannot_be_used_as_a_parent(self):
+        self._build()
+        child = self.archive / "probes" / "round-0001"
+        child.mkdir(parents=True)
+        artifacts.save_json(child / "plan.json", {"probe": {"parent_sha256": "bad"}})
+        with self.assertRaisesRegex(ValueError, "算子证据"):
+            self._cli("plan", "--evidence-root", self.archive)
+
+    def test_graph_v2_observed_parent_receipt_and_off_grid_gap(self):
+        # A valid but non-matrix measured shape remains a visible gap in keyword fallback.
+        path = _graph_profile(self.root, "v2", 3)
+        plan = lab.read(path / "plan.json")
+        runtime = self.plan["environment"]["runtime"] | plan["environment"]["runtime"]
+        environment = self.plan["environment"] | plan["environment"] | {"runtime": runtime}
+        engine = self.plan["engine"] | plan["engine"]
+        plan.update(
+            environment=environment,
+            engine=engine,
+            node=self.plan["node"],
+            profile_runtime=self.plan["profile_runtime"],
+        )
+        _bind(path, "plan.json", plan)
+        self.plan.update(environment=environment, engine=engine, baseline=plan["baseline"])
+        _bind(self.run, "plan.json", self.plan)
+        preview = self.root / "preview"
+        for filename in ("diagnosis.json", "change.json"):
+            shutil.copyfile(self.run / filename, path / filename)
+        candidate = (plan, {}, b"", {"inputs.json": digest(path / "inputs.json")})
+        with (
+            patch.object(lab, "checked_candidate", return_value=candidate),
+            patch.object(lab, "_print_json"),
+        ):
+            lab._main(["pipeline", "replay", path.name, "--out", str(preview)])
+        bound, _ = replay_inputs.load_batch_inputs(preview)
+        self.assertEqual(bound["pipeline_binding"]["run"], path.name)
+        service.build_experiment(op="gdn_decode_preprocess", profiles=[path], out_root=self.archive)
+        self.assertEqual(lab.read(self.archive / "plan.json")["source_kind"], "observed")
+        (self.root / "fake.py").write_text(_FAKE_WORKER_SRC)
+        self._run()
+        result = self._preview("--evidence-root", self.archive)
+        self.assertEqual(result["selection_source"], "keyword_fallback")
+        self.assertEqual(len(result["uncovered_cases"]), 1)
+        (self.archive / "build_report.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "算子证据"):
+            self._cli("plan")

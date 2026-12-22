@@ -136,8 +136,10 @@ def _select_candidate(candidate, cases, limit, overlap):
     ):
         raise ValueError("开发预筛并行检查需要默认图配置与快速启动")
     info = matrix.candidate(run, plan)
+    adapter_id = info["replay_adapter"]["adapter_id"]
+    adapter = op_service.get_adapter(adapter_id) if adapter_id else None
     evidence = coverage.collect(
-        run, plan, info["replay_adapter"]["adapter_id"], roots=candidate.evidence_roots
+        run, plan, adapter, planner=matrix.op_planner, roots=candidate.evidence_roots
     )
     entry = matrix.select(run, plan, cases, limit, evidence_map=evidence.mapping, info=info)
     if evidence.mapping:

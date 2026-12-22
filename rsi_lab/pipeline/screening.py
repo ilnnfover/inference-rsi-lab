@@ -166,7 +166,7 @@ def publishing_handoff(pipeline, name, quick):
 
 def screen(pipeline: ModuleType, batch: dict) -> Path:
     """Validate the frozen plan before registering and measuring one new Quick trial."""
-    coverage.check_selection(batch)
+    coverage.check_selection(batch, planner=pipeline.matrix.op_planner)
     root = lab.RUNS / ".pipeline"
     root.mkdir(parents=True, exist_ok=True)
     entries = batch["candidates"]
@@ -341,11 +341,11 @@ def recompute(pipeline: ModuleType, folder: Path) -> dict:
         results.append(pipeline.recommend(entry, rows, workloads, dest))
     if all_rows != summary["workloads"]:
         raise ValueError("Quick 结果复算不一致")
-    return _report_summary(folder, batch, results, billing, options, compact)
+    selection = coverage.check_selection(batch, planner=pipeline.matrix.op_planner)
+    return _report_summary(folder, batch, results, billing, options, compact, selection)
 
 
-def _report_summary(folder, batch, results, billing, options, compact):
-    selection = coverage.check_selection(batch)
+def _report_summary(folder, batch, results, billing, options, compact, selection):
     if selection:
         keys = (
             "selection_source",

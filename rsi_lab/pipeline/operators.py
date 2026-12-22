@@ -10,13 +10,13 @@ import hub
 import lab
 import node
 from tools import operator_replay as replay
-from tools.operator_lab import (
-    artifacts as op_artifacts,
-    compat as op_compat,
-    registry as op_registry,
-    service as op_service,
-)
-from tools.operator_lab.dispatch import audit as op_audit, selector as op_selector
+from tools.operator_lab import artifacts as op_artifacts
+from tools.operator_lab import compat as op_compat
+from tools.operator_lab import registry as op_registry
+from tools.operator_lab import replay_inputs
+from tools.operator_lab import service as op_service
+from tools.operator_lab.dispatch import audit as op_audit
+from tools.operator_lab.dispatch import selector as op_selector
 
 _INTEGRITY_ERROR_MARKERS = (
     "已变化", "符号链接", "摘要", "篡改", "冲突", "不符", "不一致", "数值", "补丁",
@@ -92,6 +92,16 @@ def _check_replay_binding(pipeline, folder, plan, patch_sha256, *, expected=None
             raise ValueError("回放实现与当前候选补丁不一致")
 
 
+def _save_bound_plan(root, plan, workloads):
+    """写入新建归档的候选绑定，沿用构建时已复核的 GDN 原件。"""
+    if replay_inputs.requires_gdn_binding(plan, workloads):
+        path = root / "build_report.json"
+        report = op_artifacts.load_json(path)
+        report["gdn_inputs_sha256"] = replay_inputs.gdn_build_digest(plan, workloads)
+        op_artifacts.save_json(path, report)
+    op_artifacts.save_json(root / "plan.json", plan)
+
+
 def run_replay(pipeline, trial, entry, skip):
     if skip or not entry["replay_supported"]:
         return {"status": "skipped", "reason": "explicit" if skip else "unsupported"}
@@ -134,15 +144,14 @@ def run_replay(pipeline, trial, entry, skip):
         if not pipeline._is_missing_coverage_error(exc):
             raise
         return {"status": "skipped", "reason": str(exc)}
-    plan_path = folder / "plan.json"
-    plan = op_artifacts.load_json(plan_path)
+    plan, workloads = replay_inputs.load_batch_inputs(folder)
     if trial.plan["patch_sha256"] != entry["binding"]["patch_sha256"]:
         raise ValueError("候选补丁与预筛绑定不一致")
     plan["pipeline_binding"] = pipeline._replay_binding(run.name, adapter_id, entry["binding"])
     pipeline._check_replay_binding(
         folder, plan, trial.plan["patch_sha256"], profile_sha=entry["binding"].get("inputs.json"),
     )
-    op_artifacts.save_json(plan_path, plan)
+    _save_bound_plan(folder, plan, workloads)
     pipeline.validate_candidate(entry, trial)
     op_service.run_experiment(
         folder, devices=source["devices"], stage="discovery", execute=True, engine_override=trial.engine,
@@ -333,10 +342,10 @@ def _replay_in_workspace(pipeline, args, run):
             op_service.build_experiment(
                 op=res.adapter_id, profiles=[run], out_root=stage_root, patch_path=tmp_patch, **options,
             )
-            plan = op_artifacts.load_json(stage_root / "plan.json")
+            plan, workloads = replay_inputs.load_batch_inputs(stage_root)
             plan["pipeline_binding"] = expected_binding
             pipeline._check_replay_binding(stage_root, plan, patch_sha)
-            op_artifacts.save_json(stage_root / "plan.json", plan)
+            _save_bound_plan(stage_root, plan, workloads)
             if root.exists():
                 raise ValueError(f"目标输出目录已存在，拒绝覆盖: {root}")
             os.replace(stage_root, root)
