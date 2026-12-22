@@ -167,6 +167,17 @@ class LocalBaseline(MultiAgentFixture):
         save(out, payload)
         return out
 
+    def test_baseline_import_does_not_load_cli_hub_or_workspace(self):
+        probe = """
+import sys
+import rsi_lab.lab.baseline
+for module in ("lab", "hub", "rsi_lab.lab.workspace"):
+    if module in sys.modules:
+        print(module)
+"""
+        loaded = subprocess.check_output([sys.executable, "-B", "-c", probe], cwd=lab.ROOT)
+        self.assertEqual(loaded, b"")
+
     def test_preview_reuses_single_proof_without_writes_locks_or_launch(self):
         self.candidate()
         before = lab.evidence_files(self.root)

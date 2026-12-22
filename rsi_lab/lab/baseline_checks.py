@@ -5,13 +5,11 @@ from pathlib import Path
 from types import ModuleType
 
 import catalog
-import hub
 import node
 import profile_reuse
 from evidence import activation_receipts, check_measurement_arms
 from tools.quick_graphs import check_resolved
 
-from . import workspace
 from .baseline_guard import check_selector
 
 INVALID = (
@@ -112,11 +110,11 @@ def _boundaries(doc, graph, rows, key, plan):
     return boundaries
 
 
-def _guard(sub, sha):
+def _guard(lab, sub, sha):
     bindings = []
     author = (sub.get("contributors") or {}).get("code_implementation") or sub["author"]
-    for review in hub.list_reviews(sub["submission_id"]):
-        hub.validate_review_record(review, sub)
+    for review in lab.hub.list_reviews(sub["submission_id"]):
+        lab.hub.validate_review_record(review, sub)
         if (
             review["verdict"] == "request_changes"
             or review["guard_check"] != "pass"
@@ -148,21 +146,21 @@ def _activation(lab, run, plan, records, files):
         left, right = [_scope(doc, graph, plan) for doc in docs]
         if left != right or docs[0]["summary"]["shape"] != docs[1]["summary"]["shape"]:
             raise ValueError("两卡实测范围不一致")
-        sub, _ = hub.load_submission(docs[0]["submission_id"])
-        scopes[flag] = dict(left, reviews=_guard(sub, lab.digest(file)))
+        sub, _ = lab.hub.load_submission(docs[0]["submission_id"])
+        scopes[flag] = dict(left, reviews=_guard(lab, sub, lab.digest(file)))
         if not files:
             scopes[flag]["selector_sha256"] = check_selector(lab, sub, plan, left["op_rows"])
     return scopes
 
 
 def _compatibility(lab, run, plan, row):
-    current = workspace.current_execution(lab, plan)
+    current = lab.current_execution(plan)
     current.update(devices=row["devices"], baseline=catalog.switches())
     row["differences"] = profile_reuse.execution_differences(plan, current)
     row["same_execution"] = profile_reuse.same_execution(plan, current)
     if not row["same_execution"]:
         row["blockers"].append("复验环境变化 " + ", ".join(row["differences"]))
-    row["execution_sha256"] = hub.canonical_sha256(current)
+    row["execution_sha256"] = lab.hub.canonical_sha256(current)
     manifest = lab.read(run / "manifest.json")
     missing = [
         f"{label}.graph.json"
@@ -194,7 +192,7 @@ def _originals(lab, row, ids, files):
         raise ValueError("请查同轮授权归档，缺少原件 " + ", ".join(missing))
     plan = lab.read(run / "plan.json")
     row.update(
-        workload=hub.canonical_workload(plan), manifest_sha256=lab.digest(run / "manifest.json")
+        workload=lab.hub.canonical_workload(plan), manifest_sha256=lab.digest(run / "manifest.json")
     )
     if plan.get("mode") != "live" or plan.get("devices") != row["devices"]:
         raise ValueError("原件不是指定卡组的正式实测")
@@ -204,9 +202,9 @@ def _originals(lab, row, ids, files):
         _compatibility(lab, run, plan, row)
     except INVALID as exc:
         row["blockers"].append(f"运行环境或逐臂证据未核验 {exc}")
-    records = workspace.checked_originals(lab, run, ids, files)
+    records = lab.checked_originals(run, ids, files)
     row["scope"] = _activation(lab, run, plan, records, files)
-    row["attribution_sha256"] = hub.canonical_sha256(records)
+    row["attribution_sha256"] = lab.hub.canonical_sha256(records)
 
 
 def _history(record):
@@ -247,7 +245,7 @@ def _cost(lab, row):
 def _candidate(lab, sid, devices, requested):
     row = {"id": sid, "devices": devices, "blockers": [], "reusable": False}
     try:
-        sub, _ = hub.load_submission(sid)
+        sub, _ = lab.hub.load_submission(sid)
         item = catalog.promotions().get(sid, {})
         row.update(
             flag=sub["flag"],
@@ -258,10 +256,10 @@ def _candidate(lab, sid, devices, requested):
             promoted=bool(item),
             patch_only=item.get("patch_only"),
             binding_sha256=sub.get("binding_sha256"),
-            history=[_history(v) for v in hub.list_verifications(sid)],
+            history=[_history(v) for v in lab.hub.list_verifications(sid)],
         )
-        _, task, passing, _ = hub.promotion_evidence(sid, hub.HUB, runs_dir=lab.RUNS)
-        hub.check_baseline(task)
+        _, task, passing, _ = lab.hub.promotion_evidence(sid, lab.hub.HUB, runs_dir=lab.RUNS)
+        lab.hub.check_baseline(task)
         if sub["change"]["numerical_passed"] is not True:
             raise ValueError("数值结果未通过")
         eligible = [v for v in passing if v["independent"] is True and v["devices"] == devices]
@@ -280,7 +278,7 @@ def _candidate(lab, sid, devices, requested):
 
 def _combine(lab, request, report):
     ids = request["ids"]
-    _, _, workload = lab._combination(ids, hub.HUB, local_only=False)
+    _, _, workload = lab._combination(ids, lab.hub.HUB, local_only=False)
     if not request["run"] or len(request["evidence"]) != len(ids):
         report["additional_evidence"] = {
             "reason": "同一父版本和场景的组合计时及逐开关双卡归因，须另行审批",
@@ -341,7 +339,7 @@ def proposals(lab: ModuleType, request: dict) -> dict:
                 workload=source["workload"],
                 manifest_sha256=source["manifest_sha256"],
                 attribution_sha256=source["attribution_sha256"],
-                switches_sha256=hub.canonical_sha256(after),
+                switches_sha256=lab.hub.canonical_sha256(after),
             )
     except INVALID as exc:
         blockers.append(str(exc))

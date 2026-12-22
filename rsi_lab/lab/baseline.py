@@ -14,7 +14,6 @@ from pathlib import Path
 from types import ModuleType
 
 import catalog
-import hub
 import node
 
 from . import baseline_capture
@@ -27,9 +26,9 @@ def _pointer(lab):
 
 
 def _locations(lab):
-    roots = [lab.RUNS, lab.ENGINE, lab.HOST, hub.HUB, catalog.REGISTRY]
+    roots = [lab.RUNS, lab.ENGINE, lab.HOST, lab.hub.HUB, catalog.REGISTRY]
     roots.extend(Path(lab.NODE_CFG[k]) for k in ("runs_dir", "workspaces_dir", "locks_dir"))
-    return hub.canonical_sha256([str(root.resolve()) for root in roots])
+    return lab.hub.canonical_sha256([str(root.resolve()) for root in roots])
 
 
 def _version(lab):
@@ -43,7 +42,7 @@ def _version(lab):
         development=pin["development"],
         host=pin["host"],
         enabled=pin["enabled"],
-        switches_sha256=hub.canonical_sha256(catalog.switches()),
+        switches_sha256=lab.hub.canonical_sha256(catalog.switches()),
     )
     if version["workspace"]:
         path = lab.ENGINE.parent / "baseline-source.json"
@@ -64,7 +63,7 @@ def _state(lab):
     if not path.exists():
         return {"revision": 0, "versions": [_version(lab)], "layers": []}
     state = lab.read(path)
-    if state.pop("sha256") != hub.canonical_sha256(state):
+    if state.pop("sha256") != lab.hub.canonical_sha256(state):
         raise ValueError("本机版本指针损坏")
     if state["locations_sha256"] != _locations(lab):
         raise ValueError("审批绑定的工作区、锁或证据目录已变化")
@@ -87,7 +86,7 @@ def _verify(lab, version):
         raise ValueError("当前版本与审批的源码或开关不符")
 
 
-def _proof(report):
+def _proof(lab, report):
     keys = (
         "id",
         "run",
@@ -98,7 +97,7 @@ def _proof(report):
         "scope",
     )
     originals = [{key: row[key] for key in keys} for row in report["candidates"]]
-    return hub.canonical_sha256(
+    return lab.hub.canonical_sha256(
         [
             originals,
             report["reuse_run"],
@@ -128,7 +127,7 @@ def _check_lineage(lab, state, depth=None):
             checked = proposals(lab, layer["request"])
             if checked["blockers"]:
                 raise ValueError("继承依据失效 " + "，".join(checked["blockers"]))
-            if _proof(checked) != layer["proof_sha256"]:
+            if _proof(lab, checked) != layer["proof_sha256"]:
                 raise ValueError("继承的独立票或实测原件已变化，请回滚")
 
 
@@ -195,7 +194,7 @@ def _plan(lab, state, request):
             report.update(proposals(lab, request), rollback=current)
             _profile_budget(lab, request, report)
     if not report["blockers"]:
-        report["approval_sha256"] = hub.canonical_sha256(report)
+        report["approval_sha256"] = lab.hub.canonical_sha256(report)
         if action == "plan":
             _check_destination(lab, report)
             baseline_capture.check_destination(lab, report)
@@ -265,19 +264,19 @@ def _registration(lab, report):
         return
     # Never register in the caller's shared or private Hub. Only the enabled
     # workspace overlay and the original provenance survive this transaction.
-    original = catalog.REGISTRY, hub.HUB
+    original = catalog.REGISTRY, lab.hub.HUB
     with tempfile.TemporaryDirectory() as tmp:
         try:
             for source in original:
                 if any(p.is_symlink() for p in source.rglob("*")):
                     raise ValueError("晋升来源含符号链接")
             catalog.REGISTRY = shutil.copytree(catalog.REGISTRY, Path(tmp) / "registry")
-            hub.HUB = shutil.copytree(hub.HUB, Path(tmp) / "hub")
+            lab.hub.HUB = shutil.copytree(lab.hub.HUB, Path(tmp) / "hub")
             for sid in pending:
-                hub.promote_submission(sid, runs_dir=lab.RUNS)
+                lab.hub.promote_submission(sid, runs_dir=lab.RUNS)
             yield
         finally:
-            catalog.REGISTRY, hub.HUB = original
+            catalog.REGISTRY, lab.hub.HUB = original
 
 
 def _materialize(lab, report):
@@ -321,7 +320,7 @@ def _verify_new(lab, report):
         }
         if any(recipe[k] != v for k, v in fields.items()):
             raise ValueError("目标工作区与审批的父版本、开关或原件不符")
-        if hub.canonical_sha256(source["evidence"]) != fields["attribution_sha256"]:
+        if lab.hub.canonical_sha256(source["evidence"]) != fields["attribution_sha256"]:
             raise ValueError("目标工作区归因已变化")
         if [part["id"] for part in recipe["parts"]] != request["ids"]:
             raise ValueError("目标工作区与审批候选不一致")
@@ -361,7 +360,7 @@ def _publish(lab, state, report):
     else:
         _materialize(lab, report)
         version = _verify_new(lab, report)
-        layer = dict(request=request, proof_sha256=_proof(report))
+        layer = dict(request=request, proof_sha256=_proof(lab, report))
         committed.update(versions=[*state["versions"], version], layers=[*state["layers"], layer])
         if request.get("profile"):
             _approved(lab, state, report)
@@ -381,7 +380,7 @@ def _publish(lab, state, report):
 def _save_state(lab, state):
     if _pointer(lab).with_suffix(".json.tmp").is_symlink():
         raise ValueError("临时版本指针不能是符号链接")
-    hub._write_atomic(_pointer(lab), dict(state, sha256=hub.canonical_sha256(state)))
+    lab.hub._write_atomic(_pointer(lab), dict(state, sha256=lab.hub.canonical_sha256(state)))
 
 
 def _execute(lab, request, approved):

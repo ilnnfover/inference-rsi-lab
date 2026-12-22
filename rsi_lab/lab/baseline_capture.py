@@ -4,11 +4,8 @@ from collections.abc import Callable
 from types import ModuleType
 
 import catalog
-import hub
 import node
 import profile_reuse
-
-from .workspace import check_private_directory
 
 
 def _reservation(lab, report):
@@ -26,7 +23,7 @@ def check_destination(lab: ModuleType, report: dict) -> None:
         return
     run = lab.RUNS / name
     path = _reservation(lab, report)
-    check_private_directory(run)
+    lab.check_private_directory(run)
     if path.exists():
         saved = lab.read(path)
         if saved["approval_sha256"] == report["approval_sha256"] and saved["run"] == name:
@@ -54,7 +51,7 @@ def _prepare(lab, run, report):
     args.profile_rounds = 1
     args.sweep = run.name
     plan = lab._profile_plan(args)
-    if hub.canonical_workload(plan) != report["workload"] or plan["phase"] != "decode":
+    if lab.hub.canonical_workload(plan) != report["workload"] or plan["phase"] != "decode":
         raise ValueError("后续采集配置与批准的 Decode 负载不一致")
     return args, plan
 
@@ -62,7 +59,7 @@ def _prepare(lab, run, report):
 def _start(lab, run, report, path, clock):
     args, plan = _prepare(lab, run, report)
     mark = dict(approval_sha256=report["approval_sha256"], run=run.name)
-    hub._write_atomic(path, mark)
+    lab.hub._write_atomic(path, mark)
     lab._create_run(run)
     budget = dict(seconds=report["request"]["max_card_minutes"] * 30, elapsed=0)
     lab.NODE_CFG["profile_budget"] = budget
@@ -76,7 +73,7 @@ def _start(lab, run, report, path, clock):
         lab.save(run / "capture-cost.json", cost)
     # Persist the exact raw inputs before any alignment or analysis writes.
     mark["originals"] = lab.evidence_files(run)
-    hub._write_atomic(path, mark)
+    lab.hub._write_atomic(path, mark)
 
 
 def _matches(lab, run, report):
@@ -85,7 +82,7 @@ def _matches(lab, run, report):
         plan["environment"] != lab.snapshot(plan)
         or plan["devices"] != report["request"]["devices"]
         or plan["baseline"] != catalog.switches()
-        or hub.canonical_workload(plan) != report["workload"]
+        or lab.hub.canonical_workload(plan) != report["workload"]
         or plan["engine"] != lab.engine_config()
         or plan["profile_runtime"] != profile_reuse.runtime_settings(lab.NODE_CFG)
     ):
@@ -106,7 +103,7 @@ def _complete(lab, run, path):
             lab.complete_profile(run, True)
         except Exception as exc:
             # The mutable failure record must remain outside the immutable capture inputs.
-            hub._write_atomic(path, dict(mark, alignment_failure=str(exc)))
+            lab.hub._write_atomic(path, dict(mark, alignment_failure=str(exc)))
             raise
 
 
@@ -121,7 +118,7 @@ def capture(lab: ModuleType, report: dict, clock: Callable[[], float]) -> tuple[
     path = _reservation(lab, report)
     run = lab.RUNS / report["request"]["profile"]
     with node.workspace_guard(lab.ENGINE, lab.NODE_CFG):
-        check_private_directory(run)
+        lab.check_private_directory(run)
         fresh = not path.exists()
         if fresh:
             _start(lab, run, report, path, clock)
@@ -133,8 +130,8 @@ def capture(lab: ModuleType, report: dict, clock: Callable[[], float]) -> tuple[
 def follow_up(lab: ModuleType, state: dict) -> dict:
     """Continue diagnosis and discovery on the verified private source, without starts."""
     run = lab.RUNS / state["request"]["profile"]
-    check_private_directory(run)
-    check_private_directory(hub.HUB)
+    lab.check_private_directory(run)
+    lab.check_private_directory(lab.hub.HUB)
     with lab.record_failure(run, "profile"):
         plan = _matches(lab, run, state)
         source = _source(lab, run, plan)
@@ -143,8 +140,8 @@ def follow_up(lab: ModuleType, state: dict) -> dict:
         if not any(lab.read(run / "diagnosis.json").values()):
             lab.analyst.diagnose(run, lab.ENGINE)
         if not (run / "opportunities.json").exists():
-            check_private_directory(run)
-            check_private_directory(hub.HUB)
+            lab.check_private_directory(run)
+            lab.check_private_directory(lab.hub.HUB)
             lab.analyst.discover(run, lab.ENGINE)
         found = lab.read(run / "opportunities.json")
         if found["run_id"] != run.name:

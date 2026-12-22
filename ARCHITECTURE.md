@@ -64,6 +64,7 @@ python -m unittest discover -s tests -v
 [`baseline.py`](rsi_lab/lab/baseline.py) 计算审批摘要、复核继承证据并管理唯一的工作区指针。
 获批后可调用 [`baseline_capture.py`](rsi_lab/lab/baseline_capture.py) 在新工作区预约一次启动、
 记录占卡成本并返回已校验采集摘要。采集失败保留旧指针、预约和现场，不重复启动。
+这些模块通过 `lab.py` 传入的运行上下文使用当前 Hub 和工作区检查，保留私有父版本切换与恢复时的隔离。
 输入为提交、目标工作区和可选的后续采集预算（启动次数与双卡卡分钟），输出为本机 JSON。
 仅匹配批准后才在隔离环境登记、建版和切换。切换前失败保留原指针，
 诊断中断可从已校验采集继续。见[本机 CLI 回归](tests/test_local_baseline.py)。
