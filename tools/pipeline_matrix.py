@@ -1,5 +1,8 @@
 """Device-free selection of fixed Quick workloads for a development candidate."""
 
+import math
+from pathlib import Path
+
 import hub
 import lab
 from tools import profile_matrix
@@ -40,7 +43,93 @@ def controls(wl, target, method, flag):
     return ["D3", "D4", "D2"], "固定初始 KV，比较相邻批量"
 
 
-def select(run, plan, cases=None, limit=3, evidence_map=None):
+def candidate(run: Path, plan: dict) -> dict:
+    """Resolve one diagnosis and switch for both archive lookup and replay."""
+    diag = lab.read(run / "diagnosis.json")
+    change = lab.read(run / "change.json")
+    target = diag["target"].removeprefix("vllm_ascend/")
+    flag = change.get("flag") or ""
+    resolution = resolve_operator({
+        "target": target, "method": diag["method"], "flag": flag,
+        "phase": plan["phase"], "required_capabilities": ["pipeline_replay"],
+    })
+    return dict(flag=flag, target=target, method=diag["method"], replay_supported=resolution.status == "resolved",
+                replay_adapter=resolution.as_dict())
+
+
+def _choose(original, engine, info, cases, evidence_map, context):
+    if cases:
+        if len(set(cases)) != len(cases):
+            raise ValueError("场景编号重复")
+        return dict(order=cases, reason="显式指定", selection_source="explicit")
+    return op_planner.plan_controls(
+        original, info["target"], info["method"], info["flag"],
+        evidence_map=evidence_map if evidence_map and evidence_map["scenarios"] else None,
+        expected_context_id=context, engine=engine, fallback_controls_fn=controls,
+    )
+
+
+def _workloads(original, engine, planned, limit):
+    selected = [dict(original, case="source", reason="保留原实验形状、轮数和主指标")]
+    skipped = dict(planned.get("skipped", {}))
+    explicit = planned["selection_source"] == "explicit"
+    for case in planned["order"]:
+        if not explicit and len(selected) >= limit:
+            skipped[case] = "达到含原实验的场景上限"
+            continue
+        if case not in profile_matrix.FIXED:
+            raise ValueError("Quick 只支持固定 P、D 场景，M1/M2 另做动态诊断")
+        try:
+            row, = profile_matrix.scenarios("quick", [case], engine)
+        except ValueError as exc:
+            if explicit:
+                raise
+            skipped[case] = str(exc)
+            continue
+        if row["phase"] != original["phase"]:
+            raise ValueError("不能为单阶段候选加入其他阶段的负载")
+        wl = hub.canonical_workload(dict(original, **row))
+        if shape(wl) == shape(original):
+            skipped[case] = "已由原实验覆盖"
+            continue
+        selected.append(dict(wl, case=case, reason=planned["reason"]))
+    return selected, skipped
+
+
+def _explain_rows(source, selected, scenarios):
+    seen = set()
+    for row in selected:
+        sid = source if row["case"] == "source" else row["case"]
+        entries = scenarios.get(sid, [])
+        new = {c["case_id"]: c for c in entries if c["case_id"] not in seen}
+        seen.update(new)
+        row.update(covered_cases=sorted({c["case_id"] for c in entries}), new_cases=sorted(new),
+                   priority_tags=sorted({t for c in new.values() for t in c.get("priority_tags", [])}),
+                   new_baseline_us=math.fsum(c["baseline_weight_us"] for c in new.values()))
+    return seen
+
+
+def _coverage(original, selected, skipped, evidence_map, context):
+    chosen = [row["case"] for row in selected[1:]]
+    covered, uncovered = op_planner.coverage_for_selected(
+        original, chosen, evidence_map, expected_context_id=context
+    )
+    scenarios = evidence_map["scenarios"]
+    source = op_planner.fixed_scenario(original)
+    seen = _explain_rows(source, selected, scenarios)
+    for sid, rows in scenarios.items():
+        if sid == source:
+            skipped[sid] = "已由原实验覆盖"
+        elif sid not in chosen and sid not in skipped:
+            skipped[sid] = "无新增覆盖" if all(c["case_id"] in seen for c in rows) else "未指定"
+    return dict(covered_cases=covered, uncovered_cases=uncovered,
+                covered_baseline_us=math.fsum(row["new_baseline_us"] for row in selected),
+                evidence_summary=dict(evidence_map, mapped_scenarios=sorted(scenarios)))
+
+
+def select(run: Path, plan: dict, cases: list[str] | None = None, limit: int = 3,
+           evidence_map: dict | None = None, *, info: dict | None = None) -> dict:
+    """Select fixed controls read-only. Refuse incompatible inputs even for explicit cases."""
     if limit < 1:
         raise ValueError("自动选择至少保留原实验")
     if plan.get("mode") != "live" or plan.get("verification_of") or plan.get("combination"):
@@ -51,80 +140,17 @@ def select(run, plan, cases=None, limit=3, evidence_map=None):
             or original["input_len"] + original["output_len"] > engine["max_model_len"]
             or original["phase"] == "decode" and original["batch"] > engine["max_num_batched_tokens"]):
         raise ValueError("原始负载超出引擎容量")
-    diag = lab.read(run / "diagnosis.json")
-    change = lab.read(run / "change.json")
-    target = diag["target"].removeprefix("vllm_ascend/")
-    flag = change.get("flag") or ""
-    skipped = {}
-    if cases:
-        if len(set(cases)) != len(cases):
-            raise ValueError("场景编号重复")
-        order, reason = list(cases), "显式指定"
-        selection_source = "explicit"
-        covered_cases, uncovered_cases, evidence_summary = [], [], None
-    else:
-        context_id = op_planner.context_id_for_plan(plan) if evidence_map is not None else None
-        planned = op_planner.plan_controls(
-            original,
-            target,
-            diag["method"],
-            flag,
-            evidence_map=evidence_map,
-            expected_context_id=context_id,
-            engine=engine,
-            fallback_controls_fn=controls,
-        )
-        order = planned["order"]
-        reason = planned["reason"]
-        selection_source = planned["selection_source"]
-        covered_cases = planned["covered_cases"]
-        uncovered_cases = planned["uncovered_cases"]
-        evidence_summary = planned["evidence_summary"]
-        skipped.update(planned.get("skipped", {}))
-    selected = [dict(original, case="source", reason="保留原实验形状、轮数和主指标")]
-    for case in order:
-        if not cases and len(selected) >= limit:
-            break
-        if case not in profile_matrix.FIXED:
-            raise ValueError("Quick 只支持固定 P、D 场景，M1/M2 另做动态诊断")
-        try:
-            row, = profile_matrix.scenarios("quick", [case], engine)
-        except ValueError as exc:
-            if cases:
-                raise
-            skipped[case] = str(exc)
-            continue
-        if row["phase"] != original["phase"]:
-            raise ValueError("不能为单阶段候选加入其他阶段的负载")
-        wl = hub.canonical_workload(dict(original, **row))
-        if shape(wl) == shape(original):
-            skipped[case] = "已由原实验覆盖"
-            continue
-        selected.append(dict(wl, case=case, reason=reason))
-    if selection_source == "evidence" and evidence_map is not None:
-        chosen_ids = [row["case"] for row in selected if row["case"] != "source"]
-        covered_cases, uncovered_cases = op_planner.coverage_for_selected(
-            original, chosen_ids, evidence_map, expected_context_id=context_id
-        )
-    resolution = resolve_operator(
-        {
-            "target": target,
-            "method": diag["method"],
-            "flag": flag,
-            "phase": original["phase"],
-            "required_capabilities": ["pipeline_replay"],
-        }
-    )
+    info = info or candidate(run, plan)
+    context = op_planner.context_id_for_plan(plan) if evidence_map is not None else None
+    planned = _choose(original, engine, info, cases, evidence_map, context)
+    selected, skipped = _workloads(original, engine, planned, limit)
+    explanation = dict(covered_cases=[], uncovered_cases=[], evidence_summary=None)
+    if evidence_map is not None:
+        explanation = _coverage(original, selected, skipped, evidence_map, context)
     return {
         "run": run.name, "workspace": plan.get("workspace"), "devices": plan["devices"],
-        "flag": flag, "target": target, "method": diag["method"], "workloads": selected,
-        "skipped": skipped,
-        "selection_source": selection_source,
-        "covered_cases": covered_cases,
-        "uncovered_cases": uncovered_cases,
-        "evidence_summary": evidence_summary,
-        "replay_supported": resolution.status == "resolved",
-        "replay_adapter": resolution.as_dict(),
+        **info, "workloads": selected, "skipped": skipped, **explanation,
+        "selection_source": planned["selection_source"], "selection_reason": planned["reason"],
         "optional_development_order": lab.schedule(original["blocks"]), "handoff_starts": 0,
         "follow_up": ["M1", "M2"], "acceptance_passed": None,
     }

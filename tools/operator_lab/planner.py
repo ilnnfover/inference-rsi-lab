@@ -33,6 +33,15 @@ def _scenario_workload(original: dict[str, Any], scenario_id: str) -> dict[str, 
     return hub.canonical_workload(dict(original, **row))
 
 
+def fixed_scenario(workload: dict[str, Any]) -> str | None:
+    """Match the complete fixed capture shape. Operator row counts are independent."""
+    for sid in profile_matrix.FIXED:
+        if sid.startswith("D") == (workload["phase"] == "decode"):
+            if _shape(_scenario_workload(workload, sid)) == _shape(workload):
+                return sid
+    return None
+
+
 def context_id_for_plan(plan: dict[str, Any]) -> str:
     """Resolve the same context used by Operator Lab builds for ordinary live runs."""
     if plan.get("context_id") is not None:
@@ -153,9 +162,9 @@ def plan_controls(
     all_known_cases = set(validated["extra_uncovered"])
 
     for sid in sorted(scenarios):
-        wl = _scenario_workload(original, sid)
-        if wl["phase"] != phase:
+        if sid.startswith("D") != (phase == "decode"):
             continue
+        wl = _scenario_workload(original, sid)
         same_phase_scenarios[sid] = scenarios[sid]
         all_known_cases.update(c["case_id"] for c in scenarios[sid])
         if engine is not None:
@@ -249,9 +258,9 @@ def coverage_for_selected(
     covered: set[str] = set()
     chosen = set(selected_cases)
     for sid, cases in scenarios.items():
-        wl = _scenario_workload(original, sid)
-        if wl["phase"] != phase:
+        if sid.startswith("D") != (phase == "decode"):
             continue
+        wl = _scenario_workload(original, sid)
         cids = {c["case_id"] for c in cases}
         all_cases |= cids
         if sid in chosen or _shape(wl) == orig_shape:
@@ -264,6 +273,7 @@ __all__ = [
     "compute_evidence_digest",
     "context_id_for_plan",
     "coverage_for_selected",
+    "fixed_scenario",
     "plan_controls",
     "validate_evidence_map",
 ]

@@ -11,6 +11,7 @@ import sys as _sys
 import tempfile as tempfile
 import time as time
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import MethodType as _MethodType
 
@@ -23,11 +24,21 @@ import experience as experience
 import hub
 import lab
 import node
-from evidence import digest, evidence_files, formal_protocol, matching_graphs, validate_files
-from evidence import positive as positive, save as save
+from evidence import (
+    digest,
+    evidence_files,
+    formal_protocol,
+    matching_graphs,
+    validate_files,
+)
+from evidence import positive as positive
+from evidence import save as save
+from rsi_lab.pipeline import coverage
 from rsi_lab.pipeline import operators as _operators
 from rsi_lab.pipeline import screening as _screening
-from tools import pipeline_matrix as matrix, quick_graphs, quick_submissions as quick, quick_value
+from tools import pipeline_matrix as matrix
+from tools import quick_graphs, quick_value
+from tools import quick_submissions as quick
 from tools import startup as startup
 
 # Keep the original module attributes available to callers and test doubles.
@@ -83,24 +94,65 @@ def workspace(name, *, preview=False):
         lab.ENGINE, catalog.REGISTRY = previous
 
 
-def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=False,
-               overlap_model_info=False, compact_graphs=False, min_e2e_gain=None):
-    if not names or len(names) != len(set(names)):
+@dataclass(frozen=True)
+class Candidate:
+    """A run may pin different Operator Lab archives from other candidates in its shared batch."""
+
+    name: str
+    evidence_roots: tuple[Path, ...] = ()
+
+
+def _candidates(names, roots):
+    chosen = {name: [] for name in names}
+    for root in roots or ():
+        name, separator, path = root.partition("=")
+        if not separator:
+            for values in chosen.values():
+                values.append(Path(root))
+        elif name in chosen and path:
+            chosen[name].append(Path(path))
+        else:
+            raise ValueError("--evidence-root 应为目录或本批次的实验编号=目录")
+    return [Candidate(name, tuple(chosen[name])) for name in names]
+
+
+def _distinct_candidates(names):
+    candidates = [Candidate(n) if isinstance(n, str) else n for n in names]
+    if not names or len(names) != len({c.name for c in candidates}):
         raise ValueError("需要不重复的实验编号")
+    return candidates
+
+
+def _select_candidate(candidate, cases, limit, overlap):
+    run = lab.RUNS / node.sanitize_id(candidate.name, "run")
+    plan = lab.read(run / "plan.json")
+    if run.is_symlink() or lab.progress._review_parent(run, plan) != lab.NODE_CFG.get("local_parent"):
+        raise ValueError("请在原采集的父工作区运行")
+    if overlap and (plan["engine"].get("worker_cls")
+                    or "cudagraph_capture_sizes" in plan["engine"].get("compilation_config", {})):
+        raise ValueError("开发预筛并行检查需要默认图配置与快速启动")
+    info = matrix.candidate(run, plan)
+    evidence = coverage.collect(run, plan, info["replay_adapter"]["adapter_id"], roots=candidate.evidence_roots)
+    entry = matrix.select(run, plan, cases, limit, evidence_map=evidence.mapping, info=info)
+    if evidence.mapping:
+        entry["evidence_summary"]["sources"] = evidence.sources
+    entry["skipped_evidence"] = evidence.skipped
+    entry["plan_sha256"] = digest(run / "plan.json")
+    return entry, plan
+
+
+def plan_batch(names: list[str | Candidate], *, cases: list[str] | None = None, limit: int = 3,
+               fast_start: bool = False, skip_replay: bool = False, overlap_model_info: bool = False,
+               compact_graphs: bool = False, min_e2e_gain: float | None = None) -> dict:
+    """Freeze a read-only Quick selection. Invalid named archives fail before trial registration."""
+    candidates = _distinct_candidates(names)
     if overlap_model_info and not fast_start:
         raise ValueError("--overlap-model-info 需要 --fast-start")
     if compact_graphs and not fast_start:
         raise ValueError("--compact-graphs 需要 --fast-start")
     entries = []
-    for name in names:
-        run = lab.RUNS / node.sanitize_id(name, "run")
-        plan = lab.read(run / "plan.json")
-        if run.is_symlink() or lab.progress._review_parent(run, plan) != lab.NODE_CFG.get("local_parent"):
-            raise ValueError("请在原采集的父工作区运行")
-        if overlap_model_info and (plan["engine"].get("worker_cls")
-                                   or "cudagraph_capture_sizes" in plan["engine"].get("compilation_config", {})):
-            raise ValueError("开发预筛并行检查需要默认图配置与快速启动")
-        entry = matrix.select(run, plan, cases, limit)
+    for candidate in candidates:
+        entry, plan = _select_candidate(candidate, cases, limit, overlap_model_info)
         if min_e2e_gain is not None:
             entry["min_e2e_gain"] = hub.quick_e2e_floor(min_e2e_gain)
         lab._parse_tp2_devices(plan["devices"])
@@ -112,7 +164,7 @@ def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=Fals
             entries[0]["environment_sha256"] != identity or entries[0]["workloads"][0]["phase"] != plan["phase"]
         ):
             raise ValueError("共享预筛要求相同阶段、环境、基线、设备与引擎配置")
-        entry.update(environment_sha256=identity, plan_sha256=digest(run / "plan.json"))
+        entry.update(environment_sha256=identity)
         entries.append(entry)
     workloads = matrix.combine(entries)
     shared = len(entries) > 1
@@ -128,6 +180,13 @@ def plan_batch(names, *, cases=None, limit=3, fast_start=False, skip_replay=Fals
         # measured shapes, including controls selected for other candidates.
         engine = quick_graphs.compact_engine(dict(plan["engine"], language_model_only=True), workloads)
         batch["compact_graphs"] = engine["compilation_config"]["cudagraph_capture_sizes"]
+    batch["selection_scripts"] = {
+        name: digest(lab.ROOT / name) for name in (
+            "tools/pipeline.py", "tools/pipeline_matrix.py", "tools/profile_matrix.py",
+            "tools/operator_lab/planner.py", "rsi_lab/pipeline/coverage.py", "tools/quick_graphs.py",
+        )
+    }
+    batch["selection_sha256"] = coverage.selection_digest(batch)
     return batch
 
 
@@ -304,7 +363,7 @@ def confirmation_plan(sid, batches, devices, *, run_name=None, audit=False):
     }
 
 
-def build_parser():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lab.py pipeline", description="研发候选分级验证")
     stages = parser.add_subparsers(dest="stage", required=True)
     for stage in ("plan", "screen"):
@@ -314,6 +373,10 @@ def build_parser():
         choice = cmd.add_mutually_exclusive_group()
         choice.add_argument("--limit", type=int, default=3, help="每个候选的自动场景上限，含原实验")
         choice.add_argument("--cases", nargs="+", help="在原实验外指定固定场景")
+        cmd.add_argument("--evidence-root", action="append", metavar="[RUN=]DIR",
+                         help="只读指定 Operator Lab 归档，可重复。默认自动发现兼容的已分析批次")
+        if stage == "screen":
+            cmd.add_argument("--expect-selection-sha256", help="校验 plan 输出的选点摘要，漂移时在登记前停止")
         cmd.add_argument("--skip-replay", action="store_true")
         cmd.add_argument("--compact-graphs", action="store_true", help="按整批固定负载精简图捕获，需 --fast-start")
         cmd.add_argument("--fast-start", action="store_true", help="仅为本次 Quick 启用快速启动")
@@ -357,7 +420,7 @@ def build_parser():
     return parser
 
 
-def main(argv):
+def main(argv: list[str]) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.stage == "confirm":
@@ -379,9 +442,12 @@ def main(argv):
         mode = "test-only" if args.test_only else "experiment"
         return lab._print_json(op_service.render_policy(args.root, mode=mode))
     if args.stage in ("plan", "screen"):
-        batch = plan_batch(args.runs, cases=args.cases, limit=args.limit, min_e2e_gain=args.min_e2e_gain,
+        batch = plan_batch(_candidates(args.runs, args.evidence_root), cases=args.cases,
+                           limit=args.limit, min_e2e_gain=args.min_e2e_gain,
                            fast_start=args.fast_start, skip_replay=args.skip_replay,
                            overlap_model_info=args.overlap_model_info, compact_graphs=args.compact_graphs)
+        if args.stage == "screen" and args.expect_selection_sha256 not in (None, batch["selection_sha256"]):
+            raise ValueError("选点摘要已变化，请重新预览并核对证据和场景")
         # Keep cost projections out of the frozen Quick protocol and historical replay.
         output = (dict(batch, budget=preview_budget(batch)) if args.stage == "plan"
                   else lab.read(screen(batch) / "report.json"))

@@ -4,6 +4,53 @@
 
 从[研发补丁到独立复验](verification.md#从研发补丁到独立复验)了解预筛和提交顺序。这里的 `$submission_id` 是待复验的提交编号。按需选择[单步算子回放](#单步算子回放)、[多负载预筛](#同一补丁的多负载预筛)或[成本分析](#核算-quick-的成本和漏检风险)。
 
+## 按算子证据选择固定场景
+
+`pipeline plan` 只读预览，不启动模型或申请设备锁。默认从本机运行目录下的
+`.operator-lab/*` 和 `.pipeline/trial-*/candidate-*/replay` 查找已用
+[Operator Lab](operator_lab/README.md) 的 `fit` 冻结发现集的实验。
+`pipeline screen` 在登记前用相同参数重新规划。可以把预览的 `selection_sha256` 传给它，
+在来源、场景顺序、图选项或规划代码变化时停止。
+
+```bash
+# 默认自动查找
+python lab.py pipeline plan d01 --limit 3
+# 锁定已核验的来源，先预览，再用这次预览的摘要执行
+root=runs/.operator-lab/gdn01-explore
+python lab.py pipeline plan d01 --evidence-root "$root" --limit 3
+python lab.py pipeline screen d01 --evidence-root "$root" --limit 3 \
+    --expect-selection-sha256 "${selection_sha256:?填入上一步的 selection_sha256}"
+```
+
+`--evidence-root` 可以重复。目录适用于全部候选，`--evidence-root d01="$root"` 只指定 d01，
+其他候选继续自动查找。指定来源须可复算，损坏、身份冲突或原件缺失会报错，显式选场景也一样。
+自动查找时在 `skipped_evidence` 列出无效归档。不同算子基线、推导布局设置或回放图模式不能混合计权。
+没有可用映射时使用 `selection_source=keyword_fallback`。用 `--cases D3 D7` 可固定对照及顺序，
+这时标为 `explicit`。自动模式的 `--limit` 包含原实验，不能与 `--cases` 同时用。
+
+- 根据原始负载的阶段、批量、输入输出长度和 Decode 步数匹配 P1–P3、D1–D7。
+  复核采集清单、执行环境、提交、基线、设备映射和实测图档位，再从双卡原件重新提取 occurrence，
+  对照批次清单和发现集复算路由。已有留出策略也要通过审计。M1/M2 仅用于动态诊断。
+- 自动选点标为 `evidence`。先比较能新增覆盖的反例、实测共图冲突与守卫边界数量，
+  再比较新增覆盖的基线微秒数。真实行数取自算子窗口，推导布局和未知图键不能证明共图。
+  同一 case 只算一次，按去重原件的业务调用次数乘发现集逐轮较慢卡的每次调用耗时中位数，
+  多次可比发现取各次中位数的中位数。无可比计时的 case 保留空的 `median_ref_us`，不增加时间权重。
+- 查看 `candidates` 各项的 `workloads[].new_cases`、`priority_tags`、`new_baseline_us` 和
+  `selection_reason`。候选的 `covered_cases`、`uncovered_cases`、`skipped` 对应本次所选场景。
+  `evidence_summary` 给出来源摘要、场景映射和路由缺口。`budget` 单列引擎启动费用。
+  本轮预筛新产生的发现集只参与后续计划。历史 `pipeline report` 从 trial 内的冻结记录复算。
+
+[离线 D4 回归样例](../tests/test_dev_pipeline_coverage.py)固定原实验和两个对照，共用 R0、B1 两次启动。
+在同一份双卡夹具上按原关键词顺序和新规则核算覆盖量。
+
+| 选点方式 | 原场景与对照 | 覆盖的实际行数 | 覆盖基线时间 |
+| --- | --- | --- | ---: |
+| 原关键词顺序 | D4、D1、D2 | 32、1、16 | 1,120 μs |
+| 归档证据 | D4、D5、D3 | 32、128、24 | 2,400 μs |
+
+D2 的 8 个请求对应 16 个实测行。新顺序补到 128 行守卫上界与 24 行退化点，移出 1 行和 16 行。
+表中时间是夹具中覆盖的算子基线量。预筛、整机提速和同预算 RSI-L3 效果需分别实测。
+
 ## 在认领前检查复验状态和启动预算
 
 `pipeline confirm` 在申请租约、创建复验目录或占卡前检查当前提交、验证者身份及 Hub 记录。

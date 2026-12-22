@@ -8,13 +8,16 @@ import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import ModuleType
 
 import catalog
 import experience
 import hub
 import lab
 import node
-from tools import quick_graphs, quick_submissions as quick, quick_value, startup
+from rsi_lab.pipeline import coverage
+from tools import quick_graphs, quick_value, startup
+from tools import quick_submissions as quick
 
 
 def prepare_local(pipeline, dest, entry, batch, sweep):
@@ -161,7 +164,9 @@ def publishing_handoff(pipeline, name, quick):
         yield
 
 
-def screen(pipeline, batch):
+def screen(pipeline: ModuleType, batch: dict) -> Path:
+    """Validate the frozen plan before registering and measuring one new Quick trial."""
+    coverage.check_selection(batch)
     root = lab.RUNS / ".pipeline"
     root.mkdir(parents=True, exist_ok=True)
     entries = batch["candidates"]
@@ -254,7 +259,7 @@ def recommend(pipeline, entry, rows, workloads, folder):
                 acceptance_passed=None, **extra)
 
 
-def recompute(pipeline, folder):
+def recompute(pipeline: ModuleType, folder: Path) -> dict:
     """Read only the archived trial. No development checkout or devices are needed."""
     batch = lab.read(folder / "pipeline.json")
     summary = lab.read(folder / "quick.json")
@@ -336,10 +341,21 @@ def recompute(pipeline, folder):
         results.append(pipeline.recommend(entry, rows, workloads, dest))
     if all_rows != summary["workloads"]:
         raise ValueError("Quick 结果复算不一致")
-    replay_minutes = sum(e["replay"].get("card_minutes", 0) for e in entries)
+    return _report_summary(folder, batch, results, billing, options, compact)
+
+
+def _report_summary(folder, batch, results, billing, options, compact):
+    selection = coverage.check_selection(batch)
+    if selection:
+        keys = ("selection_source", "selection_reason", "covered_cases", "uncovered_cases",
+                "covered_baseline_us", "evidence_summary", "skipped", "skipped_evidence")
+        for entry, result in zip(batch["candidates"], results, strict=True):
+            result.update({k: entry[k] for k in keys if k in entry})
+    replay_minutes = sum(e["replay"].get("card_minutes", 0) for e in batch["candidates"])
     return dict(trial=folder.name, scope=batch["scope"], acceptance_passed=None, fast_start=batch["fast_start"],
-                workloads=workloads, candidates=results, quick=billing, replay_card_minutes=replay_minutes,
-                total_card_minutes=billing["card_minutes"] + replay_minutes, **options, **compact)
+                workloads=batch["workloads"], candidates=results, quick=billing, replay_card_minutes=replay_minutes,
+                total_card_minutes=billing["card_minutes"] + replay_minutes, **options, **compact,
+                **selection)
 
 
 def load_trial(pipeline, name, trial=None):
