@@ -130,9 +130,14 @@ python -m tools.operator_lab run "$OUT" --candidate "$C"
 再以该结果和 gamma 调用独立的 `npu_rms_norm`，同时返回这份残差和。
 参考为旧 worker 的 `npu_add_rms_norm`，epsilon 为 1e-6。对 BF16 y、FP32 rstd、
 BF16 残差和依次使用旧绝对与相对容差 0.016、1e-5、0.016。
-检查形状、类型、步幅、有限性、别名与输入不变性。
+检查形状、类型、步幅、有限性、别名与输入不变性，连续调用时保留前次输出以发现覆盖或复用。
+预览、执行、拟合和审计都从原始 CSV 和对齐文件重建完整逐步用例、路由覆盖和版本身份。
+`build_report.json` 中的 `rmsnorm_inputs_sha256` 同时绑定计划与工作负载。缺少该回执的多步试点需另建目录。
 每臂在计时外对拍并记录三项 `max_abs_error` 和 `max_scaled_error`，
 后者为各元素绝对误差除以 `atol + rtol * abs(reference)` 后取最大值，超过 1 即失败。
+复算时用每个参考输出的 `reference_max_abs` 核对两种误差的上下界。逐卡记录
+`rmsnorm_runtime` 中的进程设备序号、可见设备和 PyTorch、torch_npu 版本，
+并复核成本文件中的批次、阶段、零模型启动和双卡退出状态。离线夹具的审计通过只验证数据契约。
 
 保留 `examples/operator_lab/rmsnorm_fp32.py` 作为不合格反例。
 在 `rms143-discovery-01` 中，双卡首例预热的 rstd 绝对误差为 0.000169575，

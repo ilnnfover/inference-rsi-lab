@@ -10,7 +10,7 @@ from hub_records import canonical_sha256
 
 from .artifacts import load_json
 from .contracts import BASELINE_VARIANT_ID, is_positive_int, sample_key
-from .rmsnorm_evidence import verify_inputs, verify_samples
+from .rmsnorm_evidence import requires_rmsnorm_binding, verify_samples
 
 
 def batch_inputs(plan: dict[str, Any], workloads: list[dict[str, Any]], stage: str) -> dict[str, Any]:
@@ -103,6 +103,9 @@ def verify_batch_inputs(
         if field not in batch or batch[field] != value:
             raise ValueError(f"批次计划与冻结计划或工作负载不一致: {folder.name}/{field}")
     _verify_coverage(batch, samples)
-    if plan["operator_id"] == "rmsnorm":
-        verify_inputs(folder.parent.parent, plan, workloads)
+    if (
+        requires_rmsnorm_binding(plan, workloads)
+        or "candidate.py" in manifest["files"]
+        or any("rmsnorm_runtime" in row for row in samples)
+    ):
         verify_samples(folder, manifest["files"], batch, samples)

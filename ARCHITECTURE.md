@@ -13,7 +13,8 @@
 ## Operator Lab 的 RMSNorm 多步诊断
 
 `tools.operator_lab build --op rmsnorm --step all` 由 [适配器](tools/operator_lab/adapters/subgraphs.py)
-读取已校验的 TP2 Decode 逻辑步、行数与布局，生成逐步工作负载。
+调用[只读提取器](tools/operator_lab/rmsnorm_workloads.py)核对 TP2 Decode 逻辑步、行数与布局，生成逐步工作负载。
+预览、执行、拟合和审计用同一提取器从原件重建完整工作负载。
 [证据校验](tools/operator_lab/rmsnorm_evidence.py)供构建、执行和离线复算使用，检查来源、候选、三输出误差和双卡成本。
 显式执行时由已有 runner 启动 [worker](tools/operator_lab/workers/rmsnorm_worker.py)，
 按微秒在尝试目录写逐卡样本。失败不发布批次。详见[适配器迁移](docs/operator_lab/migration.md)

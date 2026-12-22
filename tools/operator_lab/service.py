@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+from hub_records import canonical_sha256
 from tools import subgraph_replay
 
 from .adapters import SUBGRAPH_ADAPTER_IDS, get_adapter
@@ -281,6 +282,8 @@ def _bind_build_sources(plan, workloads, loaded, is_synthetic):
     if is_synthetic or bind_gdn:
         for source, profile in zip(plan["profiles"], loaded, strict=True):
             source["path"] = str(profile.path)
+    if "rmsnorm" in plan:
+        return {"rmsnorm_inputs_sha256": canonical_sha256({"plan": plan, "workloads": workloads})}
     return {"gdn_inputs_sha256": gdn_build_digest(plan, workloads)} if bind_gdn else {}
 
 
@@ -482,8 +485,6 @@ def build_experiment(
     receipt = _bind_build_sources(plan, workloads, loaded, is_synthetic or step == "all")
     save_json(root / "plan.json", plan)
     save_jsonl(root / "workloads.jsonl", workloads)
-    if is_synthetic or step == "all":
-        write_manifest(root, ["plan.json", "workloads.jsonl"], kind="operator_lab_subgraphs")
     save_json(
         root / "build_report.json",
         {
@@ -499,6 +500,11 @@ def build_experiment(
             **receipt,
         },
     )
+    if is_synthetic or step == "all":
+        files = ["plan.json", "workloads.jsonl"]
+        if step == "all":
+            files.append("build_report.json")
+        write_manifest(root, files, kind="operator_lab_subgraphs")
     return {
         "status": "built",
         "root": str(root),

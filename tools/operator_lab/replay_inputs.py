@@ -7,6 +7,7 @@ from hub_records import canonical_sha256
 from .artifacts import check_version_header, load_json, load_jsonl
 from .contracts import make_context_id
 from .gdn_workloads import extract_workloads
+from .rmsnorm_evidence import requires_rmsnorm_binding, verify_inputs
 from .sources import LoadedProfile, load_profiles
 
 
@@ -36,19 +37,19 @@ def _check_receipt(root: Path, plan: dict, workloads: list[dict]) -> None:
         raise ValueError("GDN 构建后计划或工作负载发生变化，请在新目录重新构建")
 
 
-def _reload_sources(profiles: list[dict]) -> list[LoadedProfile]:
+def _reload_sources(profiles: list[dict], *, name: str = "GDN") -> list[LoadedProfile]:
     if not profiles or any(not item.get("path") for item in profiles):
-        raise ValueError("GDN 构建缺少采集来源路径")
+        raise ValueError(f"{name} 构建缺少采集来源路径")
     loaded, duplicates = load_profiles([Path(item["path"]) for item in profiles])
     if duplicates or len(loaded) != len(profiles):
-        raise ValueError("GDN 采集来源重复或缺失")
+        raise ValueError(f"{name} 采集来源重复或缺失")
     for item, profile in zip(profiles, loaded, strict=True):
         if (
             profile.name != item["name"]
             or profile.inputs_sha256 != item["inputs_sha256"]
             or profile.files != item["sources"]
         ):
-            raise ValueError(f"GDN 采集原件与构建回执不符: {profile.name}")
+            raise ValueError(f"{name} 采集原件与构建回执不符: {profile.name}")
 
     return loaded
 
@@ -72,11 +73,19 @@ def _check_gdn_build(root: Path, plan: dict, workloads: list[dict]) -> None:
         raise ValueError("GDN 工作负载或覆盖范围与采集原件不符")
 
 
+def load_workloads(root: Path, plan: dict) -> list[dict]:
+    """Load the frozen cases, rechecking any paired RMSNorm evidence before fitting."""
+    workloads = load_jsonl(root / "workloads.jsonl")
+    if requires_rmsnorm_binding(plan, workloads):
+        verify_inputs(root, plan, workloads, _reload_sources(plan["profiles"], name="RMSNorm"))
+    return workloads
+
+
 def load_batch_inputs(root: Path) -> tuple[dict, list[dict]]:
-    """执行及审计前只读复核已观察到的 GDN 采集原件与构建回执。"""
+    """执行及审计前只读复核 GDN 或 RMSNorm 采集原件与构建回执。"""
     plan = load_json(root / "plan.json")
     check_version_header(plan)
-    workloads = load_jsonl(root / "workloads.jsonl")
+    workloads = load_workloads(root, plan)
     if requires_gdn_binding(plan, workloads):
         _check_gdn_build(root, plan, workloads)
     return plan, workloads

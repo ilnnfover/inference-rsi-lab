@@ -14,6 +14,7 @@ SCHEMA_VERSION = 1
 STATS_VERSION = 1
 BASELINE_VARIANT_ID = "baseline"
 EPS = 1e-12
+EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 GDN_TRIAL_FILE = "vllm_ascend/ops/triton/gdn_decode_preprocess_trial.py"
 
 CASE_STATUSES = (
@@ -156,6 +157,30 @@ def make_variant_id(
         }
     )
     return f"var-{name}-{canonical_sha256(payload)[:12]}"
+
+
+def subgraph_variants(
+    adapter_id: str, context: dict, *, candidate_sha256: str | None, patch_sha256: str | None = None,
+) -> list[dict]:
+    """Reproduce the legacy Python subgraph ABI and candidate code binding."""
+    variants: list[dict[str, Any]] = [{"variant_id": BASELINE_VARIANT_ID, "name": "baseline"}]
+    if candidate_sha256:
+        vid = make_variant_id(
+            name=f"{adapter_id}_candidate",
+            code_sha256=candidate_sha256,
+            build_id=context.get("engine_commit", "synthetic"),
+            abi="legacy_subgraph_run_case_inputs",
+            effective_switches={},
+            patch_sha256=patch_sha256 or EMPTY_SHA256,
+        )
+        variants.append(
+            {
+                "variant_id": vid,
+                "name": f"{adapter_id}_candidate",
+                "candidate_sha256": candidate_sha256,
+            }
+        )
+    return variants
 
 
 @dataclass(frozen=True)

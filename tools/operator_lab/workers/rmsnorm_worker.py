@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
+from weakref import WeakKeyDictionary
 
 # Same atol and rtol as subgraph_replay_worker.validate, in legacy output order.
 TOLERANCES = (0.016, 1e-5, 0.016)
@@ -69,6 +70,24 @@ def _check_outputs(torch, outputs, inputs):
             raise ValueError(f"RMSNorm 输出 {i} 含非有限值")
 
 
+# A downstream layer may still hold all three outputs when this callable runs again.
+# Each rank owns its cache. Release retained tensors as soon as the callable goes away.
+_PREVIOUS: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def _check_retained(torch, fn, outputs):
+    pointers = {_storage(out) for out in outputs}
+    for tensor, version, snapshot in _PREVIOUS.get(fn, ()):
+        if (
+            _storage(tensor) in pointers
+            or tensor._version != version
+            or _layout(tensor) != _layout(snapshot)
+            or not torch.equal(tensor, snapshot)
+        ):
+            raise ValueError("RMSNorm 修改或复用了前次调用输出")
+    _PREVIOUS[fn] = tuple((out, out._version, out.clone()) for out in outputs)
+
+
 def checked_call(
     torch: Any,
     fn: Callable,
@@ -90,6 +109,7 @@ def checked_call(
         raise ValueError("RMSNorm 候选修改了 case")
     _check_inputs(torch, inputs, original, data)
     _check_outputs(torch, outputs, inputs)
+    _check_retained(torch, fn, outputs)
     if expected is None:
         return outputs, {}
     absolute, ratios = [], []
@@ -101,6 +121,7 @@ def checked_call(
         "elapsed_us": elapsed,
         "max_abs_error": absolute,
         "max_scaled_error": ratios,
+        "reference_max_abs": [ref.float().abs().max().item() for ref in expected],
         "numerical_status": "ok" if max(ratios) <= 1 else "failed",
     }
 
@@ -166,6 +187,14 @@ def main(folder: Path, rank: int) -> None:
     if batch["adapter_id"] != "rmsnorm" or batch["use_graph"] or batch["repeats"] != 1:
         raise ValueError("仅允许 RMSNorm eager 单次调用")
     torch.npu.set_device(rank)
+    runtime = {
+        "device": torch.npu.current_device(),
+        "visible_devices": os.environ["ASCEND_RT_VISIBLE_DEVICES"],
+        "torch": str(torch.__version__),
+        "torch_npu": str(torch_npu.__version__),
+    }
+    if runtime["device"] != rank or runtime["visible_devices"] != batch["devices"]:
+        raise ValueError("RMSNorm 执行设备与批次计划不匹配")
     baseline, trial = batch["variants"]
     legacy = _load(REFERENCE, baseline["reference_sha256"], torch=torch, torch_npu=torch_npu)
     candidate = None
@@ -183,6 +212,7 @@ def main(folder: Path, rank: int) -> None:
                 torch, batch, wl, rank=rank, index=index, legacy=legacy, candidate=candidate
             )
             for row in rows:
+                row["rmsnorm_runtime"] = runtime
                 stream.write(json.dumps(row, allow_nan=False) + "\n")
 
 

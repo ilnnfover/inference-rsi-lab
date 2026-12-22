@@ -8,9 +8,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from evidence import digest, validate_files
+from hub_records import canonical_sha256
 
 from .artifacts import load_json, verify_manifest
-from .contracts import is_finite_number, is_positive_finite, is_positive_int
+from .contracts import (
+    STATS_VERSION,
+    is_finite_number,
+    is_positive_finite,
+    is_positive_int,
+    make_context_id,
+    subgraph_variants,
+)
+from .rmsnorm_workloads import CALLSITE, extract_rmsnorm
+from .sources import LoadedProfile
 from .workers.rmsnorm_worker import REFERENCE, TOLERANCES
 
 
@@ -21,24 +31,9 @@ class RmsNormWorker:
     candidate: bytes
 
 
-def field_origins(sig: dict) -> dict[str, str]:
-    """Record which input properties were present on both ranks and which are synthetic."""
-    return {
-        "op_rows": "observed",
-        "logical_tokens": "observed",
-        "layout": "observed",
-        "stride": "observed" if sig["Input Strides"] else "unknown",
-        "output_stride": "observed" if sig["Output Strides"] else "unknown",
-        "runtime_mode": "unknown",
-        "graph_key": "unknown",
-        "activations": "synthetic",
-        "gamma": "synthetic",
-        "replay_stride": "derived",
-    }
-
-
 def bind_rmsnorm(plan: dict, identity: dict, *, steps: int) -> None:
     """Freeze eager-only RMSNorm metadata before writing a new experiment."""
+    _check_parameters(plan)
     thresholds = plan["thresholds"]
     rounds = thresholds["min_rounds"]
     if (
@@ -85,62 +80,115 @@ def trusted_worker(
     return RmsNormWorker(data)
 
 
-def _verify_plan(root, plan):
-    files = verify_manifest(root)["files"]
-    if not {"plan.json", "workloads.jsonl"} <= files.keys():
-        raise ValueError("RMSNorm 根清单缺少计划或工作负载")
-    if (
-        plan["backend"] != "tp2_independent"
-        or plan["adapter_version"] != "2.0"
-        or plan["source_kind"] != "derived"
-        or plan["rmsnorm"]["activations"] != "synthetic"
-        or plan["candidate_sha256"] != plan["variants"][1]["candidate_sha256"]
-        or plan["variants"][0]["reference_sha256"] != plan["replay_scripts"][REFERENCE.name]
-        or plan["variants"][0]["epsilon"] != 1e-6
-        or plan["use_graph"] is not False
-        or plan["variants"][0]["atol"] != list(TOLERANCES)
-        or plan["variants"][0]["rtol"] != list(TOLERANCES)
-    ):
-        raise ValueError("RMSNorm 版本、来源或候选绑定不符")
+def _rms_name(value):
+    return isinstance(value, str) and value.strip().casefold() == "rmsnorm"
 
 
-def _original_source(source, identity):
-    path = Path(source["path"])
-    files = source["sources"]
-    validate_files(path, files)
-    manifest = load_json(path / "inputs.json")
-    kernels = [name for name in manifest if name.endswith("/kernel_details.csv")]
-    if (
-        len(kernels) != 2
-        or files.get("inputs.json") != source["inputs_sha256"]
+def _rms_case(case):
+    legacy = case.get("legacy_case") or {}
+    return (
+        _rms_name(case.get("operator_id"))
+        or _rms_name(legacy.get("op"))
+        or legacy.get("kernel") == "AddRmsNormBias"
+        or case.get("callsite") == CALLSITE
+    )
+
+
+def requires_rmsnorm_binding(plan: dict, workloads: list[dict]) -> bool:
+    """Recognize conflicting identity clues even if an operator label has been replaced."""
+    return (
+        "rmsnorm" in plan
+        or _rms_name(plan.get("operator_id"))
+        or any(_rms_name(name) for name in plan.get("adapter_ids") or [])
         or any(
-            files.get(name) != manifest[name] for name in ("plan.json", "alignment.json", *kernels)
+            v.get("name") in ("npu_add_rms_norm", "rmsnorm_candidate")
+            for v in plan.get("variants") or []
+        )
+        or any(_rms_case(case) for case in workloads)
+    )
+
+
+def _check_receipt(root, plan, workloads, extracted):
+    files = verify_manifest(root)["files"]
+    if not {"plan.json", "workloads.jsonl", "build_report.json"} <= files.keys():
+        raise ValueError("RMSNorm 根清单缺少计划或工作负载")
+    path = root / "build_report.json"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("RMSNorm 缺少多步构建回执")
+    report = load_json(path)
+    expected = canonical_sha256({"plan": plan, "workloads": workloads})
+    diagnostics = dict(extracted.diagnostics, candidate_sha256=plan["candidate_sha256"])
+    if (
+        report.get("rmsnorm_inputs_sha256") != expected
+        or report.get("adapter_id") != "rmsnorm"
+        or report.get("adapter_ids") != ["rmsnorm"]
+        or report.get("replay_only") is not False
+        or report.get("source_kind") != "derived"
+        or report.get("diagnostics") != diagnostics
+    ):
+        raise ValueError("RMSNorm 构建回执与原采集或计划不一致")
+
+
+def _check_parameters(plan):
+    thresholds = plan["thresholds"]
+    if (
+        type(plan["seed"]) is not int
+        or type(thresholds["warmups"]) is not int
+        or thresholds["warmups"] < 0
+        or not is_positive_int(thresholds["repeats"])
+        or thresholds["repeats"] != 1
+        or not all(
+            is_finite_number(thresholds[k]) and thresholds[k] >= 0
+            for k in ("min_noise_floor", "min_abs_saved_us")
+        )
+        or not re.fullmatch("[0-9a-f]{64}", plan.get("candidate_sha256") or "")
+    ):
+        raise ValueError("RMSNorm 采样参数或候选摘要无效")
+
+
+def _rebuild_plan(plan, loaded):
+    context = loaded[0].context_sig
+    context_id = make_context_id({k: v for k, v in context.items() if k != "baseline"})
+    extracted = extract_rmsnorm(loaded, context_id=context_id)
+    expected = dict(
+        plan,
+        context=context,
+        context_id=context_id,
+        operator_id="rmsnorm",
+        adapter_ids=["rmsnorm"],
+        adapter_version="2.0",
+        backend="tp2_independent",
+        fixture_only=False,
+        replay_only=False,
+        stats_version=STATS_VERSION,
+        acceptance_passed=None,
+        alerts=[],
+        source_kind=extracted.source_kind,
+        route_envelopes=extracted.route_envelopes,
+        use_graph=False,
+        allow_derived_layout=False,
+        candidate_patch=None,
+        variants=subgraph_variants("rmsnorm", context, candidate_sha256=plan["candidate_sha256"]),
+    )
+    bind_rmsnorm(expected, extracted.diagnostics["identity"], steps=len(extracted.workloads))
+    return expected, extracted
+
+
+def verify_inputs(
+    root: Path, plan: dict, workloads: list[dict], loaded: list[LoadedProfile]
+) -> None:
+    """Rebuild every case and variant on CPU and check the original build receipt."""
+    expected, extracted = _rebuild_plan(plan, loaded)
+    if (
+        canonical_sha256(plan) != canonical_sha256(expected)
+        or canonical_sha256(workloads) != canonical_sha256(extracted.workloads)
+        or plan["replay_scripts"][REFERENCE.name] != digest(REFERENCE)
+        or plan["code_digests"]["workers/rmsnorm_worker.py"] != digest(
+            Path(__file__).parent / "workers/rmsnorm_worker.py"
         )
     ):
-        raise ValueError("RMSNorm 来源摘要不一致")
-    env = load_json(path / "plan.json")["environment"]
-    native = {k: v for k, v in env["runtime"]["extensions"].items() if k.endswith(".so")}
-    if (
-        identity["native"] != native
-        or identity["model_config_sha256"] != env["model_files"]["config.json"]
-    ):
-        raise ValueError("RMSNorm 权重配置或原生扩展与采集不符")
-    return source["inputs_sha256"]
-
-
-def verify_inputs(root: Path, plan: dict, workloads: list[dict]) -> None:
-    """Reject missing original sources, relabeled activations, or changed plan bytes."""
-    _verify_plan(root, plan)
-    sources = {_original_source(source, plan["rmsnorm"]) for source in plan["profiles"]}
-    for case in workloads:
-        (occurrence,) = case["occurrences"]
-        if (
-            occurrence["inputs_sha256"] not in sources
-            or case["field_origins"] != field_origins(case["layout"])
-            or case["source_kind"] != "derived"
-            or plan["route_envelopes"][case["route_key_id"]]["envelope_closed"] is not False
-        ):
-            raise ValueError("RMSNorm 工作负载缺少真实采集绑定或错误声明了实值与图来源")
+        raise ValueError("RMSNorm 计划、候选、逐步工作负载或图声明与原件不符")
+    _check_receipt(root, plan, workloads, extracted)
 
 
 def check_runtime(plan: dict, *, engine: Path, worker: Path, model: Path) -> None:
@@ -167,30 +215,73 @@ def _errors(row, field):
 
 def _check_completion(folder, files, batch):
     if (
-        files.get("candidate.py") != batch["variants"][1]["candidate_sha256"]
+        batch["adapter_id"] != "rmsnorm"
+        or batch["source_kind"] != "derived"
+        or files.get("candidate.py") != batch["variants"][1]["candidate_sha256"]
         or "cost.json" not in files
     ):
         raise ValueError("RMSNorm 批次缺少候选或成本绑定")
     cost = load_json(folder / "cost.json")
+    _check_cost(cost, batch)
+
+
+def _check_cost(cost, batch):
     if (
         cost["status"] != "completed"
+        or cost.get("batch_id") != batch["batch_id"]
+        or cost.get("stage") != batch["stage"]
+        or type(cost.get("model_starts")) is not int
+        or cost["model_starts"] != 0
         or cost["rank_exit_codes"] != {"0": 0, "1": 0}
+        or any(type(code) is not int for code in cost["rank_exit_codes"].values())
         or not is_positive_finite(cost["locked_s"])
+        or not is_positive_finite(cost["card_minutes"])
         or cost["card_minutes"] != cost["locked_s"] / 30
     ):
         raise ValueError("RMSNorm 双卡批次未完成")
 
 
+def _numerical_status(row):
+    absolute = _errors(row, "max_abs_error")
+    scaled = _errors(row, "max_scaled_error")
+    reference = _errors(row, "reference_max_abs")
+    for err, ratio, peak, tol in zip(absolute, scaled, reference, TOLERANCES, strict=True):
+        # The maxima may come from different elements. A roundoff allowance on the
+        # bounds does not affect the original pass criterion, max(scaled) <= 1.
+        lower = err / (tol + peak * tol)
+        upper = err / tol
+        if (err == 0) != (ratio == 0) or not lower * (1 - 1e-6) <= ratio <= upper * (1 + 1e-6):
+            raise ValueError("RMSNorm 绝对误差与归一化误差矛盾")
+    return "ok" if max(scaled) <= 1 else "failed"
+
+
+def _check_runtime_samples(batch, samples):
+    versions = set()
+    for row in samples:
+        runtime = row.get("rmsnorm_runtime") or {}
+        if (
+            type(runtime.get("device")) is not int
+            or runtime["device"] != row["rank"]
+            or runtime.get("visible_devices") != batch["devices"]
+            or not all(
+                isinstance(runtime.get(k), str) and runtime[k] for k in ("torch", "torch_npu")
+            )
+        ):
+            raise ValueError("RMSNorm 缺少匹配的逐卡运行环境")
+        versions.add((runtime["torch"], runtime["torch_npu"]))
+    if len(versions) != 1:
+        raise ValueError("RMSNorm 双卡运行版本不一致")
+
+
 def verify_samples(folder: Path, files: dict, batch: dict, samples: list[dict]) -> None:
     """Require candidate identity, successful dual-rank completion and per-arm error evidence."""
     _check_completion(folder, files, batch)
+    _check_runtime_samples(batch, samples)
     cases = {case["case_id"]: (i, case) for i, case in enumerate(batch["workloads"])}
     for row in samples:
         index, case = cases[row["case_id"]]
-        _errors(row, "max_abs_error")
-        passed = max(_errors(row, "max_scaled_error")) <= 1
         if (
-            row.get("numerical_status") != ("ok" if passed else "failed")
+            row.get("numerical_status") != _numerical_status(row)
             or row.get("hit") is not (row["arm"] == "candidate")
             or row.get("source_sha256") != case["occurrences"][0]["inputs_sha256"]
             or type(row["seed"]) is not int

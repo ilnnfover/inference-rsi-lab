@@ -33,7 +33,7 @@ from .dispatch.audit import _collect_stage_evals
 from .dispatch.selector import select_discovery
 from .registry import get_adapter
 from .replay_inputs import load_batch_inputs
-from .rmsnorm_evidence import RmsNormWorker, check_runtime, verify_inputs
+from .rmsnorm_evidence import RmsNormWorker, check_runtime
 from .stats import load_and_validate_batch_samples
 
 DEFAULT_LAUNCH_SCRIPT = """
@@ -228,8 +228,6 @@ def preview_batch(root: Path, *, devices: str, stage: str = "discovery") -> dict
     plan, workloads = load_batch_inputs(root)
     adapter_id = plan["operator_id"]
     spec = get_adapter(adapter_id)
-    if adapter_id == "rmsnorm":
-        verify_inputs(root, plan, workloads)
     inputs = batch_inputs(plan, workloads, stage)
     rounds, repeats = inputs["rounds"], inputs["repeats"]
     variants = [v for v in plan.get("variants") or [] if v["variant_id"] not in ("baseline", "__aa__")]
@@ -270,11 +268,13 @@ def _launch_env(plan, source_engine, env_override):
     return env
 
 
-def _batch_worker(root, plan, workloads, override):
+def _batch_worker(plan, override):
     if plan["operator_id"] == "rmsnorm":
-        verify_inputs(root, plan, workloads)
-        if not isinstance(override, RmsNormWorker):
-            raise ValueError("执行 RMSNorm 需要显式指定可信候选")
+        if (
+            not isinstance(override, RmsNormWorker)
+            or hashlib.sha256(override.candidate).hexdigest() != plan["candidate_sha256"]
+        ):
+            raise ValueError("执行 RMSNorm 需要显式指定与构建摘要一致的可信候选")
         return _resolve_worker_path("rmsnorm")
     return override or _resolve_worker_path(plan["operator_id"])
 
@@ -310,7 +310,7 @@ def run_batch(
         return preview_batch(root, devices=devices, stage=stage)
 
     plan, workloads = load_batch_inputs(root)
-    worker = _batch_worker(root, plan, workloads, worker_override)
+    worker = _batch_worker(plan, worker_override)
     if not worker.is_file():
         raise ValueError(f"worker 脚本不存在: {worker}")
 

@@ -13,6 +13,7 @@ from ..artifacts import check_version_header, load_json, policy_sha256, verify_m
 from ..batches import verify_batch_inputs
 from ..contracts import BASELINE_VARIANT_ID, require_finite_payload
 from ..replay_inputs import load_batch_inputs
+from ..rmsnorm_evidence import requires_rmsnorm_binding
 from ..stats import (
     evaluate_case_variant,
     evaluate_fallback_samples,
@@ -22,9 +23,9 @@ from .render import build_table_source
 from .selector import select_discovery, verify_heldout
 
 
-def _eligible_profile_errors(plan):
+def _eligible_profile_errors(plan, workloads):
     errors = []
-    if plan.get("operator_id") == "rmsnorm":
+    if requires_rmsnorm_binding(plan, workloads):
         errors.append("rmsnorm_synthetic_activations")
     profiles = plan.get("profiles") or []
     if not isinstance(profiles, list) or not profiles:
@@ -76,7 +77,7 @@ def verify_experiment_provenance(
             errors.append("fixture_only_plan")
         if plan_source != "observed":
             errors.append(f"plan_source_not_observed:{plan_source}")
-        errors.extend(_eligible_profile_errors(plan))
+        errors.extend(_eligible_profile_errors(plan, workloads))
         for wl in workloads:
             if wl.get("source_kind") != "observed":
                 errors.append(f"workload_not_observed:{wl.get('case_id')}")
@@ -234,6 +235,14 @@ def load_policy_table_module(path: Path) -> Any:
     return mod
 
 
+def _validate_export_mode(mode, plan, workloads):
+    if mode not in ("test-only", "experiment"):
+        raise ValueError(f"exports/binding.json 包含非法 mode: {mode!r}")
+    if mode == "experiment" and requires_rmsnorm_binding(plan, workloads):
+        raise ValueError("RMSNorm 合成激活禁止导出实验策略")
+    return mode == "test-only"
+
+
 def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -> dict[str, Any]:
     """Read-only full-chain audit without executing any Python file from the target dir."""
     root = root.resolve()
@@ -311,9 +320,7 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
             raise ValueError("exports/ 不接受符号链接")
         binding = load_json(binding_path)
         mode = binding.get("mode")
-        if mode not in ("test-only", "experiment"):
-            raise ValueError(f"exports/binding.json 包含非法 mode: {mode!r}")
-        test_only = bool(mode == "test-only")
+        test_only = _validate_export_mode(mode, plan, workloads)
         if binding.get("test_only") is not test_only:
             raise ValueError("exports/binding.json 的 mode 与 test_only 矛盾")
         if binding.get("policy_sha256") != computed_sha:

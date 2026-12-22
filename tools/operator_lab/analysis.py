@@ -7,7 +7,14 @@ from typing import Any
 
 from evidence import digest
 
-from .artifacts import check_version_header, load_json, load_jsonl, policy_sha256, save_json, write_manifest
+from .artifacts import (
+    check_version_header,
+    load_json,
+    load_jsonl,
+    policy_sha256,
+    save_json,
+    write_manifest,
+)
 from .contracts import STATS_VERSION, gdn_trial_variants, require_finite_payload
 from .dispatch.audit import (
     _collect_stage_evals,
@@ -17,6 +24,7 @@ from .dispatch.audit import (
     verify_heldout_bindings,
 )
 from .dispatch.selector import select_discovery, verify_heldout
+from .replay_inputs import load_workloads
 from .report import render_dispatch_markdown
 
 
@@ -33,7 +41,7 @@ def fit_experiment(root: Path) -> dict[str, Any]:
             "reason": "synthetic_subgraph_replay_only",
             "export_allowed": False,
         }
-    workloads = load_jsonl(root / "workloads.jsonl")
+    workloads = load_workloads(root, plan)
 
     disc_evals, _, disc_digest, disc_manifests = _collect_stage_evals(plan, workloads, root, "discovery")
     if not disc_digest:
@@ -95,11 +103,7 @@ def fit_experiment(root: Path) -> dict[str, Any]:
     md_path = root / "dispatch.md"
     md_path.write_text(render_dispatch_markdown(plan, workloads, policy, probes), encoding="utf-8", newline="\n")
 
-    evidence = batch_evidence_paths(disc_manifests + held_manifests)
-    evidence.update(
-        {"plan.json", "workloads.jsonl", "selection.json", "policy.json", "policy.sha256", "next_probes.json", "dispatch.md"}
-    )
-    write_manifest(root, sorted(evidence), kind="operator_lab_experiment")
+    _publish_fit(root, plan, disc_manifests + held_manifests)
     return {
         "status": "fitted",
         "policy_sha256": sha,
@@ -107,6 +111,19 @@ def fit_experiment(root: Path) -> dict[str, Any]:
         "aggregate": policy["aggregate"],
         "next_probes_count": len(probes),
     }
+
+
+def _publish_fit(root, plan, manifests):
+    evidence = batch_evidence_paths(manifests)
+    evidence.update(
+        {
+            "plan.json", "workloads.jsonl", "selection.json", "policy.json",
+            "policy.sha256", "next_probes.json", "dispatch.md",
+        }
+    )
+    if "rmsnorm" in plan:
+        evidence.add("build_report.json")
+    write_manifest(root, sorted(evidence), kind="operator_lab_experiment")
 
 
 def _trial_runtime(root, manifests):

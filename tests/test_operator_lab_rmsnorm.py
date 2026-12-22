@@ -6,6 +6,7 @@ import copy
 import csv
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import lab
 from evidence import digest
+from hub_records import canonical_sha256
 from tests.test_operator_lab_s4_s6 import _make_subgraph_profile, _write_csv
 from tools import subgraph_replay
 from tools.operator_lab import __main__ as cli
@@ -249,6 +251,7 @@ class RmsNormTrialTests(unittest.TestCase):
         self.enterContext(patch.object(runner, "launch_dual_rank", side_effect=launch))
         self.enterContext(patch.object(rmsnorm_worker, "time", clock))
         self.enterContext(patch.dict(sys.modules, torch=FakeTorch(), torch_npu=clock))
+        self.enterContext(patch.dict(os.environ, ASCEND_RT_VISIBLE_DEVICES="0,1"))
         self._build()
         return clock
 
@@ -294,6 +297,9 @@ class RmsNormTrialTests(unittest.TestCase):
         for change in (
             {"max_abs_error": None},
             {"max_scaled_error": [0, 1.5, 0]},
+            {"max_abs_error": [0, 0.001, 0], "max_scaled_error": [0, 0, 0]},
+            {"max_abs_error": [0, 0.001, 0], "max_scaled_error": [0, 0.8, 0]},
+            {"rmsnorm_runtime": {}},
             {"source_sha256": "x"},
             {"seed": 0},
             {"numerical_status": "unknown"},
@@ -317,6 +323,7 @@ class RmsNormTrialTests(unittest.TestCase):
             numerical_status="failed",
             max_abs_error=[0.0, 0.001, 0.0],
             max_scaled_error=[0.0, 50.0, 0.0],
+            reference_max_abs=[0.0, 1.0, 0.0],
         )
         artifacts.save_jsonl(folder / name, rows)
         manifest = lab.read(folder / "manifest.json")
@@ -345,6 +352,117 @@ class RmsNormTrialTests(unittest.TestCase):
         self.assertFalse((self.out / "batches").exists())
         (attempt,) = (self.out / "attempts").iterdir()
         self.assertEqual(lab.read(attempt / "cost.json")["status"], "failed")
+
+    def _replace_inputs(self, plan, workloads):
+        # Even a reissued receipt cannot replace the independent raw TP2 sources.
+        artifacts.save_json(self.out / "plan.json", plan)
+        artifacts.save_jsonl(self.out / "workloads.jsonl", workloads)
+        report = lab.read(self.out / "build_report.json")
+        report["rmsnorm_inputs_sha256"] = canonical_sha256({"plan": plan, "workloads": workloads})
+        artifacts.save_json(self.out / "build_report.json", report)
+        artifacts.write_manifest(self.out, ["plan.json", "workloads.jsonl", "build_report.json"])
+
+    def test_reconstruct_all_steps_variants_and_constraints_before_preview_or_launch(self):
+        self._mock_hardware()
+        plan = lab.read(self.out / "plan.json")
+        workloads = artifacts.load_jsonl(self.out / "workloads.jsonl")
+        for target in ("rows", "step", "rank", "dropped", "variant", "mode", "rounds", "context"):
+            changed = copy.deepcopy(plan)
+            cases = copy.deepcopy(workloads)
+            changes = {
+                "rows": lambda: cases[0]["legacy_case"].update(rows=8),
+                "step": lambda: cases[0]["occurrences"][0].update(logical_step="absent"),
+                "rank": lambda: cases[0]["occurrences"][0]["rank_steps"].update({"1": "999"}),
+                "dropped": lambda: cases.pop(),
+                "variant": lambda: changed["variants"][1].update(variant_id="var-incorrect"),
+                "mode": lambda: changed["rmsnorm"].update(mode="graph"),
+                "rounds": lambda: changed["thresholds"].update(min_rounds=3),
+                "context": lambda: changed["context"].update(dtype="float32"),
+            }
+            changes[target]()
+            self._replace_inputs(changed, cases)
+            for execute in (False, True):
+                with (
+                    self.subTest(target=target, execute=execute),
+                    self.assertRaisesRegex(ValueError, "RMSNorm"),
+                ):
+                    service.run_experiment(self.out, execute=execute, candidate_path=self.candidate)
+            self.assertFalse((self.out / "attempts").exists())
+
+    def test_relabeling_synthetic_evidence_cannot_export(self):
+        self._mock_hardware()
+        self._run("discovery")
+        service.fit_experiment(self.out)
+        self._run("heldout")
+        service.fit_experiment(self.out)
+        plan = lab.read(self.out / "plan.json")
+        cases = artifacts.load_jsonl(self.out / "workloads.jsonl")
+        for label in ("RMSNORM", "mm_allreduce"):
+            plan.update(operator_id=label, source_kind="observed")
+            for case in cases:
+                case.update(operator_id=label, source_kind="observed")
+                case["field_origins"] = dict.fromkeys(case["field_origins"], "observed")
+            self._replace_inputs(plan, cases)
+            for call in (service.fit_experiment, service.audit_experiment):
+                with (
+                    self.subTest(label=label, call=call),
+                    self.assertRaisesRegex(ValueError, "RMSNorm"),
+                ):
+                    call(self.out)
+            with self.assertRaisesRegex(ValueError, "RMSNorm"):
+                service.render_policy(self.out, mode="experiment")
+            self.assertFalse((self.out / "exports").exists())
+
+    def test_absolute_error_above_atol_can_pass_with_a_large_reference(self):
+        self._mock_hardware()
+        folder = self._run("discovery")
+        name = "samples/rank-1.jsonl"
+        rows = artifacts.load_jsonl(folder / name)
+        row = next(r for r in rows if r["arm"] == "candidate")
+        row.update(
+            max_abs_error=[0.02, 0, 0],
+            max_scaled_error=[0.625, 0, 0],
+            reference_max_abs=[1, 0, 0],
+        )
+        artifacts.save_jsonl(folder / name, rows)
+        manifest = lab.read(folder / "manifest.json")
+        manifest["files"][name] = digest(folder / name)
+        artifacts.save_json(folder / "manifest.json", manifest)
+        self.assertEqual(service.fit_experiment(self.out)["status"], "awaiting_heldout")
+
+    def test_cost_identity_requires_this_batch_stage_and_zero_model_starts(self):
+        self._mock_hardware()
+        folder = self._run("discovery")
+        cost = lab.read(folder / "cost.json")
+        for change in (
+            {"batch_id": "other"},
+            {"stage": "heldout"},
+            {"model_starts": 1},
+            {"rank_exit_codes": {"0": False, "1": 0}},
+        ):
+            artifacts.save_json(folder / "cost.json", cost | change)
+            manifest = lab.read(folder / "manifest.json")
+            manifest["files"]["cost.json"] = digest(folder / "cost.json")
+            artifacts.save_json(folder / "manifest.json", manifest)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "RMSNorm"):
+                service.fit_experiment(self.out)
+
+    def test_retained_residual_output_must_survive_next_call(self):
+        clock = self._mock_hardware()
+        original = clock.trial
+        result = None
+
+        def cached(inputs):
+            nonlocal result
+            if result is None:
+                result = original(inputs)
+            result[2]._version += 1
+            return result
+
+        clock.trial = cached
+        with self.assertRaisesRegex(ValueError, "前次调用输出"):
+            self._run("discovery")
+        self.assertFalse((self.out / "batches").exists())
 
     def test_rebound_synthetic_origin_cannot_be_promoted(self):
         self._mock_hardware()
@@ -400,9 +518,18 @@ class Tensor:
 
 
 class FakeTorch:
+    npu = SimpleNamespace(synchronize=lambda: None)
     bfloat16 = "bfloat16"
     float32 = "float32"
-    npu = SimpleNamespace(synchronize=lambda: None, set_device=lambda rank: None)
+    __version__ = "cpu-fixture"
+
+    def __init__(self):
+        self.npu = SimpleNamespace(
+            synchronize=lambda: None,
+            set_device=lambda rank: setattr(self, "rank", rank),
+            current_device=lambda: self.rank,
+        )
+
     no_grad = nullcontext
 
     @staticmethod
@@ -427,6 +554,8 @@ class FakeTorch:
 
 
 class Clock:
+    __version__ = "cpu-fixture"
+
     def __init__(self):
         self.time = 0
         self.trial_calls = 0
@@ -474,7 +603,7 @@ class RmsNormContractTests(unittest.TestCase):
         clock = Clock()
 
         def call(fn):
-            return rmsnorm_worker.checked_call(FakeTorch, fn, {"rows": 4}, data)
+            return rmsnorm_worker.checked_call(FakeTorch(), fn, {"rows": 4}, data)
 
         def mutate(case, inputs):
             inputs["residual"]._version += 1
