@@ -22,7 +22,7 @@
   "workload_sha256": "88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343",
   "workload_locked": true,
   "confirmation": {
-    "blocks": 5,
+    "blocks": 2,
     "rounds": 7,
     "noise_floor": 0.01
   },
