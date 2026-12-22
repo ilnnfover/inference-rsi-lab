@@ -25,7 +25,7 @@ python lab.py workspace create <ws_id>
 - **真实模型身份**：所有参与研发的 Agent 均应在 `node.local.json`（或命令参数 `--model-provider`/`--model-name`/`--agent-harness`）中声明真实模型身份，用于 `lab.py capabilities` 生成四维能力画像（机会发现、方案设计、代码实现、代码审查与验证）。
 
 - 同一台多卡服务器上并行运行的多个 Agent 必须使用各自的 `--workspace <ws_id>` 和不同的 `--devices <d0>,<d1>`（取 `npu-smi info -m` 的 Chip Logic ID）。
-- `lab.py` 对目标逻辑设备施加**实验级可重入 `fcntl.flock` 锁**（覆盖整轮 `profile` 多档 sweep、完整 `R0/AA0/AA1/R1 + ABBA` `verify` 与 `verify-submission`），轮次/arm 之间不释放，彻底消除同机中途抢卡；若遇占用，用 `python lab.py node slots` 选择空闲卡组。
+- `lab.py` 对目标逻辑设备施加**实验级可重入 `fcntl.flock` 锁**（覆盖整轮 `profile` 多档 sweep、完整的 `verify` 与 `verify-submission` 计划），轮次/arm 之间不释放，彻底消除同机中途抢卡；若遇占用，用 `python lab.py node slots` 选择空闲卡组。
 
 ## 1. 优化机会池与三种协作模式
 
@@ -67,7 +67,7 @@ python lab.py workspace create <ws_id>
    ```
    默认通过 Git 认领候选，先同步并保持工作树干净。租期默认六小时，可在启动时指定 `--lease-hours`。显式多机对照用 `--parallel`，离线调试用 `--local-only`，这两种模式都需手动同步结果。
 
-   框架自动校验 `patch_sha256`、`workload_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完完整 `R0/AA0/AA1/R1 + ABBA`，并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（绑定 `patch_sha256`、`environment_sha256`、`workload_sha256`、`evidence_digests`、`manifest_sha256`、`result_sha256` 与 `independent`）。
+   框架自动校验 `patch_sha256`、`workload_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完冻结的正式顺序（两组时补丁 10 次、空补丁开关 8 次），并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（绑定 `patch_sha256`、`environment_sha256`、`workload_sha256`、`evidence_digests`、`manifest_sha256`、`result_sha256` 与 `independent`）。
 3. 复验完成至少两组 ABBA 并得到 `review_signal` 后（`sign_test_p` 仅作诊断，不宣称统计显著），验证 Agent 另做逐卡 L4 归因并运行 `python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json`，系统将 `attribution_verdict`、`attribution_sha256` 与 `attribution_binding_sha256` 一并回写到对应 `hub/verifications/` 记录。
 
 ### Agent 研发报告、代码审查与四维能力画像
@@ -97,7 +97,7 @@ python lab.py workspace create <ws_id>
 
 > 推送前若远端已更新，先执行 `python lab.py sync --pull`（`git pull --rebase`）并检查 `claim_conflicts` 为空，再执行 `git push`。
 
-共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合创建，提交并推送 `hub/baselines/<version>.json`。请保留一个干净的只读基准工作区供 `verify-submission`、`combine` 与 `--from-workspace` 使用；每个具体开发任务先执行 `checkout-baseline <version> --workspace <ws-task>` 建出独立开发工作区后再认领和改代码。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
+共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合或已晋升单项的独立复验原件创建，提交并推送 `hub/baselines/<version>.json`。请保留一个干净的只读基准工作区供 `verify-submission`、`combine` 与 `--from-workspace` 使用；每个具体开发任务先执行 `checkout-baseline <version> --workspace <ws-task>` 建出独立开发工作区后再认领和改代码。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
 
 ## 3. 单轮研发纪律（所有模式共用）
 
@@ -109,7 +109,7 @@ python lab.py workspace create <ws_id>
   1. 阅读 `inventory.json`、`explore` 输出与调用链；填写 `change.json` 的 `flag`、`action`、`review`，在干净基线上执行 `python lab.py check <id>`。
   2. 扩展或新增必须定义默认关闭的 `qwen35_*` 布尔配置（`vllm_ascend/ascend_config.py`），关闭路径保留旧分支；新增文件用 `git add -N` 纳入 diff。
   3. 先完成命中、回退、边界与数值测试，全部通过才置 `numerical_passed: true`；失败时停止并保留现场，同时用 `lab.py note add --kind dead_end` 共享排坑结论。
-  4. Quick 只筛选候选。独立复验和可选开发验证严格遵循 `R0 / AA0 / AA1 / R1 + ABBA`，关闭 Profiler 与诊断插桩；严禁跨机器拼装 B0 与 B1。
+  4. Quick 只筛选候选。复用已有开关前先查 [宿主证据](docs/verification.md#先查宿主证据)，不重复计票。补丁独立复验用 R0、至少两组 ABBA、R1，空补丁以第一组首个 A 作为 R0。开发验证和多开关组合保留原四次校准。计时期间，关闭 Profiler 与诊断插桩；严禁跨机器拼装 B0 与 B1。
 
 ## 4. 逐卡归因格式（L4）
 

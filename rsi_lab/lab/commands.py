@@ -249,7 +249,9 @@ def _verify_submission(lab, args):
         )
         lease = nullcontext({})
         if not (args.local_only or args.parallel):
-            lab._preflight_verification(args.submission_id, **options)
+            decision = lab._preflight_verification(args.submission_id, **options)[-1]
+            if decision["recommendation"] == "reuse":
+                return lab._print_json(decision)
             lease = hub.verification_lease(
                 args.submission_id, node.identity(cfg, agent=args.agent), hours=args.lease_hours,
             )
@@ -259,7 +261,8 @@ def _verify_submission(lab, args):
                 args.submission_id, **options,
                 keep_workspace=args.keep_workspace, lease_id=result.get("lease_id"),
             )
-            result["verify_id"] = record["verify_id"]
+            if "verify_id" in record:
+                result["verify_id"] = record["verify_id"]
         lab._print_json(record)
     finally:
         lab.NODE_CFG = original
@@ -325,6 +328,20 @@ def _explore(lab, args):
 
 
 def _split_batch(lab, args):
+    if args.cmd == "evidence" and args.action == "lookup" and args.case:
+        engine = lab.engine_config()
+        wl, = lab._pipeline().matrix.workloads([args.case], engine)
+        wl = hub.confirmation(wl)
+        data = split_batch.lookup(*split_batch.checkout(lab.NODE_CFG), args.key, phase=wl["phase"])
+        if not args.key or len(data["operators"]) != 1:
+            raise ValueError("请指定与该场景匹配的单个宿主算子或开关")
+        op, = data["operators"]
+        flag = args.key if args.key in op["flags"] else op["flags"][0]
+        match = split_batch.reusable_history(lab.NODE_CFG, flag, wl, engine, data=data)
+        implementation = op["numerical_passed"] is True and op["activation_passed"] is True
+        action = "reuse" if match else "reuse_implementation" if implementation else "inspect"
+        return lab._print_json(dict(data, workload=wl, history_match=match, recommendation=action,
+                                    flag=flag, acceptance_passed=None))
     lab._print_json(split_batch.dispatch(
         args, lab.NODE_CFG, lab.RUNS, lab.validate_result, lab.ENGINE,
     ))
@@ -352,7 +369,7 @@ _COMMANDS = {
     "opp": _opportunity,
     "task": _task,
     "submit": _submit,
-    "combine": lambda lab, a: lab._print_json(lab.combine(a.ids, a.run, a.devices)),
+    "combine": lambda lab, a: lab._print_json(lab.combine(a.ids, a.run, a.devices, remeasure=a.remeasure)),
     "advance-baseline": _advance,
     "checkout-baseline": lambda lab, a: lab._print_json(
         lab.checkout_baseline(a.version, a.workspace)

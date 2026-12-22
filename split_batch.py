@@ -14,7 +14,7 @@ import delivery
 import hub
 import node
 import split_checks
-from evidence import assess_attribution, digest, save, schedule
+from evidence import assess_attribution, digest, positive_archive_metrics, rank_hit, save, schedule
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "registry/evidence.json").read_text())
@@ -52,6 +52,13 @@ def checkout(config, *, sync=False):
     return root, git(root, "rev-parse", "--verify", f"refs/remotes/origin/{BRANCH}")
 
 
+def _passed(evidence, key, guard=None):
+    if guard not in (None, "passed", True):
+        return False
+    block = evidence.get(key)
+    return block.get("passed") if isinstance(block, dict) else None
+
+
 def lookup(root, commit, key=None, *, phase=None, target=None, query=None):
     def read(path):
         return json.loads(git(root, "show", f"{commit}:{path}"))
@@ -79,13 +86,16 @@ def lookup(root, commit, key=None, *, phase=None, target=None, query=None):
         if evidence.get("operator_name", name) != name:
             raise ValueError(f"交付证据算子不匹配 {name}")
         env = evidence.get("environment", {})
+        guard = op.get("l3_numerical_guard")
         item = {
             "id": entry["id"],
             "operator": name,
             "flags": entry["flags"],
             "target": entry["target"],
             "serving_status": op["serving_status"],
-            "l3_numerical_guard": op.get("l3_numerical_guard"),
+            "l3_numerical_guard": guard,
+            "numerical_passed": _passed(evidence, "l3_numerical_guard", guard),
+            "activation_passed": _passed(evidence, "l4_attribution"),
             "environment": {
                 k: env.get(k) for k in ("device", "model", "dtype", "vllm_version", "vllm_ascend_version")
             },
@@ -103,6 +113,12 @@ def lookup(root, commit, key=None, *, phase=None, target=None, query=None):
         summary = {
             k: row.get(k)
             for k in (
+                "schema",
+                "environment",
+                "provenance",
+                "attribution",
+                "archive_uri",
+                "acceptance_passed",
                 "candidate",
                 "operator",
                 "scope",
@@ -132,6 +148,102 @@ def lookup(root, commit, key=None, *, phase=None, target=None, query=None):
         if not query or query.casefold() in json.dumps(summary, ensure_ascii=False).casefold() or registered:
             history.append(summary)
     return {"repository": REPO, "commit": commit, "operators": items, "history": history}
+
+
+def _positive_measurement(measurement, workload):
+    requests = 2 * workload["blocks"] * workload["rounds"] * workload["batch"]
+    return (
+        isinstance(measurement, dict)
+        and measurement.get("verdict") == "review_signal"
+        and "stopped_at" in measurement and measurement["stopped_at"] is None
+        and type(measurement.get("token_mismatches")) is int and measurement["token_mismatches"] == 0
+        and type(measurement.get("requests")) is int and measurement["requests"] == requests
+        and positive_archive_metrics(measurement.get("metrics"), workload)
+    )
+
+
+def _complete_attribution(proof, source, manifest):
+    if not isinstance(proof, dict) or proof.get("verdict") != "verified_faster" or proof.get("hit") is not True:
+        return False
+    ranks = proof.get("ranks")
+    if not isinstance(ranks, dict) or ranks.keys() != {"0", "1"}:
+        return False
+    try:
+        if not all(rank_hit(rank) for rank in ranks.values()):
+            return False
+    except ValueError:
+        return False
+    # A summary lacks the original rank files. Ambiguous pairs require fresh measurements.
+    left, right = ranks["0"], ranks["1"]
+    if left["sha256"] == right["sha256"] or left["shape"] != right["shape"]:
+        return False
+    digests = [manifest, proof.get("sha256"), left["sha256"], right["sha256"]]
+    digests.extend(source.get(k) for k in ("agent_sha256", "environment_sha256", "result_sha256"))
+    return all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in digests)
+
+
+def _positive_archive(row, workload, arms_sha):
+    """Only a bound, independent single-switch result can replace a planned confirmation."""
+    source = row.get("provenance")
+    if not isinstance(source, dict):
+        return False
+    manifest = row.get("manifest_sha256")
+    return (
+        row.get("schema") == "rsi-research/v2" and row.get("status") == "measured"
+        and row.get("scope") == "in_process_diagnostic" and row.get("acceptance_passed", False) is None
+        and row.get("verdict") == "verified_faster"
+        and source.get("verification") == "independent" and source.get("arms_sha256") == arms_sha
+        and source.get("patch_sha256") == hashlib.sha256(b"").hexdigest()
+        and row.get("workload_sha256") == hub.workload_sha256(workload)
+        and row.get("archive_uri") == "urn:sha256:" + str(manifest)
+        and _positive_measurement(row.get("measurement") or {}, workload)
+        and _complete_attribution(row.get("attribution") or {}, source, manifest)
+    )
+
+
+def reusable_history(config, flag, workload, engine, *, data=None):
+    """Read only origin/main. A missing measurement or a conflicting result never waives a run."""
+    if not config.get("evidence_dir"):
+        return None
+    pin = catalog.read("baseline")
+    owner = next((item for item in catalog.read("upstream") if flag in item["flags"]), None)
+    if not owner or owner["id"] in pin["enabled"] or owner["id"] not in CONFIG["operator_mapping"]:
+        return None
+    if data is None:
+        data = lookup(*checkout(config), flag, phase=workload["phase"])
+    if len(data["operators"]) != 1 or owner["phase"] not in (workload["phase"], "both"):
+        return None
+    op, = data["operators"]
+    if op["id"] != owner["id"] or flag not in op["flags"]:
+        return None
+    return _matching_history(config, flag, workload, engine, data, op, pin)
+
+
+def _history_environment(config, engine):
+    model = Path(engine["model"])
+    files = {name: digest(model / name) for name in ("config.json", "tokenizer.json", "chat_template.jinja")}
+    return dict(hardware=config["hardware_tag"], tp=engine["tensor_parallel_size"], dtype=engine["dtype"],
+                configured_graph=engine["compilation_config"]["cudagraph_mode"],
+                engine_sha256=hub.canonical_sha256(engine), model_files_sha256=hub.canonical_sha256(files))
+
+
+def _matching_history(config, flag, workload, engine, data, op, pin):
+    if op["numerical_passed"] is not True or op["activation_passed"] is not True:
+        return None
+    hosts = {"vllm": pin["host"], "vllm-ascend": pin["development"]}
+    rows = [r for r in data["history"] if r.get("operator") == op["operator"]
+            and r.get("host_commits") == hosts and r.get("workload") == workload]
+    if not rows:
+        return None
+    expected = _history_environment(config, engine)
+    arms = {"reference": catalog.switches(), "B0": catalog.switches(flag), "B1": catalog.switches(flag, True)}
+    arms_sha = hashlib.sha256((json.dumps(arms, ensure_ascii=False, indent=2) + "\n").encode()).hexdigest()
+    matching = [r for r in rows if r.get("environment") == expected]
+    if not matching or not all(_positive_archive(r, workload, arms_sha) for r in matching):
+        return None
+    return {"commit": data["commit"], "operator": op["operator"], "source": matching[0]["source"],
+            "manifest_sha256": matching[0]["manifest_sha256"], "scope": "historical_research",
+            "acceptance_passed": None}
 
 
 def attribution(run, result, flag, rank_dir):
@@ -192,7 +304,7 @@ def research_record(run, validate_result, rank_dir=None):
     if plan.get("mode") != "live" or plan.get("combination"):
         raise ValueError("仅归档实机单项实验")
     workload = hub.canonical_workload(plan)
-    order = schedule(workload["blocks"])
+    order = schedule(workload["blocks"], plan.get("protocol", "legacy"))
     manifest = read("manifest.json")
     required = {"plan.json", "result.json", "candidate.patch", "arms.json", "change.json", "review.json"}
     if not required.issubset(manifest) or plan.get("order") != order:
@@ -628,7 +740,9 @@ def add_parser(sub):
         dest="action", required=True
     )
     commands.add_parser("sync", help="同步本机证据仓库")
-    commands.add_parser("lookup", help="查询算子或历史记录").add_argument("key", nargs="?")
+    query = commands.add_parser("lookup", help="查询算子或历史记录")
+    query.add_argument("key", nargs="?")
+    query.add_argument("--case", help="按固定 P/D 场景检查是否可复用，仅用于研发")
     host = sub.add_parser("host", help="向 vllm-ascend-hust 交付已晋升补丁").add_subparsers(
         dest="action", required=True
     )

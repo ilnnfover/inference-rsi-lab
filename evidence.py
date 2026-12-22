@@ -67,8 +67,16 @@ def table(path):
         return list(csv.DictReader(f))
 
 
-def positive(x):
-    if type(x) not in (int, float) or not math.isfinite(x) or x <= 0:
+def _finite_number(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def positive(x: float) -> float:
+    """Return a positive finite timing/rate or reject the measurement with ValueError."""
+    if not _finite_number(x) or x <= 0:
         raise ValueError(f"无效测量值 {x!r}")
     return x
 
@@ -245,11 +253,40 @@ def confirmation_signal(result, blocks=None):
     )
 
 
-def schedule(blocks):
-    """Unpatched references bracket the candidate-OFF pair, before the ON/OFF blocks."""
-    return ["R0", "AA0", "AA1", "R1"] + [
-        f"{i:02d}-{arm}" for i in range(blocks) for arm in ("0-B0", "0-B1", "1-B1", "1-B0")
-    ]
+def schedule(blocks, protocol="legacy"):
+    """Keep old manifests, development runs and combination trials on their original order."""
+    arms = [f"{i:02d}-{arm}" for i in range(blocks) for arm in ("0-B0", "0-B1", "1-B1", "1-B0")]
+    if protocol == "legacy":
+        return ["R0", "AA0", "AA1", "R1", *arms]
+    if blocks < MIN_CONFIRM_BLOCKS:
+        raise ValueError("精简复验至少需要两组 ABBA")
+    if protocol == "patch":
+        return ["R0", *arms, "R1"]
+    if protocol == "switch":
+        # R0 is the first OFF observation, never a second copy of that sample.
+        return ["R0", *arms[1:]]
+    raise ValueError("未知复验协议")
+
+
+def formal_protocol(action):
+    return "switch" if action == "reuse" else "patch"
+
+
+def _off_label(protocol, block, pair):
+    if protocol == "switch" and block == pair == 0:
+        return "R0"
+    return f"{block:02d}-{pair}-B0"
+
+
+def _off_calibration(pair, plan):
+    # Pair the two distinct OFF launches within each block, pooling only OFF/OFF ratios.
+    protocol = plan["protocol"]
+    ratios = {}
+    for i in range(plan["blocks"]):
+        comparison = pair(_off_label(protocol, i, 0), _off_label(protocol, i, 1))
+        for key, values in comparison["ratios_b1_over_b0"].items():
+            ratios.setdefault(key, []).extend(values)
+    return {"ratios_b1_over_b0": ratios}
 
 
 def candidate(label):
@@ -258,6 +295,44 @@ def candidate(label):
 
 def gain(key, ratio):
     return (ratio - 1) if key.endswith("per_s") else (1 - ratio)
+
+
+# A ratio near one loses precision when converted to a gain by subtraction.
+_GAIN_TOLERANCE = 4 * math.ulp(1.0)
+
+
+def _above_noise(effect, noise):
+    return effect > noise and effect - noise > _GAIN_TOLERANCE
+
+
+def _consistent_metric(metric, floor):
+    ratio = metric.get("median_b1_over_b0")
+    reported = metric.get("gain")
+    noise = metric.get("noise")
+    if not all(_finite_number(v) for v in (ratio, reported, noise)):
+        return False
+    if ratio <= 0 or noise < floor:
+        return False
+    effect = gain(metric["name"], ratio)
+    return abs(effect - reported) <= _GAIN_TOLERANCE and not _above_noise(-effect, noise)
+
+
+def positive_archive_metrics(metrics: object, workload: dict) -> bool:
+    """Check all exported metric ratios against the live scoring rules, without granting a vote."""
+    expected = {"ttft_s", "output_tokens_per_s"}
+    expected.add("tpot_s" if workload["output_len"] > 1 else "input_tokens_per_s")
+    if not isinstance(metrics, list) or len(metrics) != len(expected):
+        return False
+    if not all(isinstance(m, dict) and isinstance(m.get("name"), str) for m in metrics):
+        return False
+    rows = {m["name"]: m for m in metrics}
+    if rows.keys() != expected or workload["primary"] not in rows:
+        return False
+    if not all(_consistent_metric(m, workload["noise_floor"]) for m in metrics):
+        return False
+    main = rows[workload["primary"]]
+    effect = gain(main["name"], main["median_b1_over_b0"])
+    return _above_noise(min(effect, main["gain"]), main["noise"])
 
 
 def noise_band(calibration, floor):
@@ -273,20 +348,36 @@ def baseline_check(run, plan):
     def pair(a, b):
         return compare(run / f"{a}.jsonl", run / f"{b}.jsonl", plan)
 
-    clean = pair("R0", "R1")
-    off = pair("AA0", "AA1")
-    ref_noise = noise_band(clean, plan["noise_floor"])
+    protocol = plan.get("protocol", "legacy")
+    off = pair("AA0", "AA1") if protocol == "legacy" else _off_calibration(pair, plan)
     off_noise = noise_band(off, plan["noise_floor"])
-    checks = [pair("R0", "AA0"), pair("R1", "AA1")]
+    if protocol == "switch":
+        return {"verdict": None, "reason": "empty_patch", "reference_noise": {}, "off_noise": off_noise,
+                "off_calibration": off["ratios_b1_over_b0"]}
+    clean = pair("R0", "R1")
+    ref_noise = noise_band(clean, plan["noise_floor"])
+    first, last = ("AA0", "AA1") if protocol == "legacy" else ("00-0-B0", f"{plan['blocks'] - 1:02d}-1-B0")
+    checks = [pair("R0", first), pair("R1", last)]
     effects = {k: [gain(k, p["median"][k]) for p in checks] for k in ref_noise}
-    changes = {k: stats.median(v) for k, v in effects.items()}
-    regressions = [k for k, v in effects.items() if all(x < -ref_noise[k] for x in v)]
+    return {
+        "reference_noise": ref_noise,
+        "off_noise": off_noise,
+        "reference_calibration": clean["ratios_b1_over_b0"],
+        "off_calibration": off["ratios_b1_over_b0"],
+        "off_vs_reference": effects,
+        "gains": {k: stats.median(v) for k, v in effects.items()},
+        **_patch_parity(effects, ref_noise),
+    }
+
+
+def _patch_parity(effects, ref_noise):
+    regressions = [k for k, v in effects.items() if all(_above_noise(-x, ref_noise[k]) for x in v)]
     # An improvement with the switch OFF also confounds attribution.
-    shifted = [k for k, v in effects.items() if all(x > ref_noise[k] for x in v)]
+    shifted = [k for k, v in effects.items() if all(_above_noise(x, ref_noise[k]) for x in v)]
     inconsistent = [
         k
         for k, v in effects.items()
-        if k not in regressions + shifted and any(abs(x) > ref_noise[k] for x in v)
+        if k not in regressions + shifted and any(_above_noise(abs(x), ref_noise[k]) for x in v)
     ]
     if regressions:
         verdict = "patch_regression"
@@ -298,16 +389,49 @@ def baseline_check(run, plan):
         verdict = "within_noise"
     return {
         "verdict": verdict,
-        "reference_noise": ref_noise,
-        "off_noise": off_noise,
-        "reference_calibration": clean["ratios_b1_over_b0"],
-        "off_calibration": off["ratios_b1_over_b0"],
-        "off_vs_reference": effects,
-        "gains": changes,
         "regressions": regressions,
         "shifted": shifted,
         "inconsistent": inconsistent,
     }
+
+
+def check_formal_inputs(run, plan, order):
+    change = json.loads((run / "change.json").read_bytes())
+    patch = run / "candidate.patch"
+    if (not plan.get("verification_of") or plan["order"] != order
+            or plan["protocol"] != formal_protocol(change["action"])
+            or (patch.stat().st_size == 0) != (plan["protocol"] == "switch")
+            or digest(patch) != plan["submission_patch_sha256"]):
+        raise ValueError("复验协议、补丁与测量顺序不匹配")
+    if plan["protocol"] == "switch":
+        arms = json.loads((run / "arms.json").read_bytes())
+        if arms["reference"] != arms["B0"] or arms["B0"] != plan["baseline"] or arms["B0"] == arms["B1"]:
+            raise ValueError("空补丁复验的原始基线与关闭配置必须一致，开启配置必须不同")
+
+
+def _check_sequence(run, plan, path):
+    protocol = plan.get("protocol", "legacy")
+    sequence = schedule(plan["blocks"], protocol)
+    if protocol != "legacy":
+        check_formal_inputs(run, plan, sequence)
+    parity = None
+    for label in sequence[1:]:
+        check = compare(path("R0"), path(label), plan)
+        if check["mismatches"]:
+            if candidate(label):
+                verdict = "reject_tokens"
+            elif label == "R1":
+                verdict = "unstable_reference"
+            elif label == "AA0" or (protocol == "patch" and label == "00-0-B0"):
+                verdict = "patch_tokens"
+            else:
+                verdict = "unstable_baseline"
+            return dict(check, stopped_at=label, verdict=verdict)
+        if label == "R1":
+            parity = baseline_check(run, plan)
+            if parity["verdict"] != "within_noise":
+                return dict(check, stopped_at=label, verdict=parity["verdict"], baseline_check=parity)
+    return parity if parity is not None else baseline_check(run, plan)
 
 
 def evaluate(run, plan):
@@ -318,28 +442,15 @@ def evaluate(run, plan):
 
     if plan["mode"] == "replay":
         return compare(path("B0"), path("B1"), plan)
-    sequence = schedule(plan["blocks"])
-    for label in sequence[1:]:
-        check = compare(path("R0"), path(label), plan)
-        if check["mismatches"]:
-            if candidate(label):
-                verdict = "reject_tokens"
-            elif label == "R1":
-                verdict = "unstable_reference"
-            elif label == "AA0":
-                verdict = "patch_tokens"
-            else:
-                verdict = "unstable_baseline"
-            return dict(check, stopped_at=label, verdict=verdict)
-        if label == "R1":
-            parity = baseline_check(run, plan)
-            if parity["verdict"] != "within_noise":
-                return dict(check, stopped_at=label, verdict=parity["verdict"], baseline_check=parity)
-    noise = {k: max(v, parity["reference_noise"][k]) for k, v in parity["off_noise"].items()}
+    protocol = plan.get("protocol", "legacy")
+    parity = _check_sequence(run, plan, path)
+    if "stopped_at" in parity:
+        return parity
+    noise = {k: max(v, parity["reference_noise"].get(k, 0)) for k, v in parity["off_noise"].items()}
     pairs = []
     for i in range(plan["blocks"]):
         for j in (0, 1):
-            left, right = f"{i:02d}-{j}-B0", f"{i:02d}-{j}-B1"
+            left, right = _off_label(protocol, i, j), f"{i:02d}-{j}-B1"
             pairs.append(dict(compare(path(left), path(right), plan), baseline=left, candidate=right))
     med = {k: stats.median(p["median"][k] for p in pairs) for k in noise}
     effects = {k: gain(k, v) for k, v in med.items()}
@@ -349,13 +460,13 @@ def evaluate(run, plan):
         stats.mean(gain(primary, p["median"][primary]) for p in pairs[i : i + 2])
         for i in range(0, len(pairs), 2)
     ]
-    wins = sum(b > noise[primary] for b in blocks)
+    wins = sum(_above_noise(b, noise[primary]) for b in blocks)
     n = len(blocks)
     sign_p = sum(math.comb(n, k) for k in range(wins, n + 1)) / 2**n
-    regressions = [k for k, v in effects.items() if v < -noise[k]]
+    regressions = [k for k, v in effects.items() if _above_noise(-v, noise[k])]
     if regressions:
         verdict = "regression"
-    elif abs(effects[primary]) <= noise[primary]:
+    elif not _above_noise(abs(effects[primary]), noise[primary]):
         verdict = "within_noise"
     elif not all(gain(primary, p["median"][primary]) > 0 for p in pairs):
         verdict = "needs_retest"
@@ -460,6 +571,23 @@ def _check_gdn_rank(path, identity, reference, row, numerical_passed):
     return layout
 
 
+def rank_hit(row: dict) -> bool:
+    """Validate shared rank fields and return full activation. Invalid evidence raises ValueError."""
+    if not isinstance(row, dict) or not row.get("sha256"):
+        raise ValueError("无效归因证据")
+    shape = row.get("shape")
+    if not isinstance(shape, list) or not shape or any(type(v) is not int or v < 1 for v in shape):
+        raise ValueError("无效归因形状")
+    for key in ("expected", "B0", "B1", "fallback"):
+        if type(row.get(key)) is not int or row[key] < 0:
+            raise ValueError("无效归因计数")
+    if row["expected"] == 0:
+        raise ValueError("无效归因预期次数")
+    if row["B1"]:
+        positive(row.get("duration_us"))
+    return row["B0"] == 0 and row["B1"] == row["expected"] and row["fallback"] == 0
+
+
 def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None, saved_verdict=None, run_dir=None):
     """Recompute L4. Intake, advancement and export have originals; historical stats may not."""
     if result["mode"] != "live" or result["mismatches"]:
@@ -495,17 +623,7 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
         if identity in files:
             raise ValueError("两卡必须使用独立的逐卡文件")
         files.add(identity)
-        if (
-            not isinstance(r["shape"], list)
-            or not r["shape"]
-            or any(type(v) is not int or v < 1 for v in r["shape"])
-            or any(type(r[k]) is not int or r[k] < 0 for k in ("expected", "B0", "B1", "fallback"))
-            or r["expected"] == 0
-            or not r["sha256"]
-        ):
-            raise ValueError("无效归因证据")
-        if r["B1"]:
-            positive(r["duration_us"])
+        hit &= rank_hit(r)
         if gdn:
             try:
                 layout = _check_gdn_rank(path, identities[int(rank)], reference, r, record["numerical_passed"])
@@ -514,7 +632,6 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
                 gdn_layout = layout
             except (KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise ValueError("GDN 逐卡原件缺少必需字段或格式无效") from exc
-        hit &= r["B0"] == 0 and r["B1"] == r["expected"] and r["fallback"] == 0
     verdict = result["verdict"] if hit else "not_activated"
     if verdict == "review_signal":
         verdict = "verified_faster" if confirmation_signal(result) else "needs_retest"
