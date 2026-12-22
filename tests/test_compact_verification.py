@@ -110,6 +110,10 @@ class CompactVerification(MultiAgentFixture):
         self.launch.assert_not_called()
         self.assertEqual(result["reuse_run"], "formal")
         self.assertFalse((self.runs / "redundant").exists())
+        explicit = lab.combine(["gdn"], "explicit", hub_root=self.hub_root)
+        self.launch.assert_not_called()
+        self.assertEqual(explicit, result)
+        self.assertFalse((self.runs / "explicit").exists())
 
     def test_explicit_remeasurement_uses_only_its_own_l4(self):
         from tools import l4_capture
