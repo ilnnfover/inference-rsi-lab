@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .contracts import normalize_target
@@ -125,7 +125,7 @@ ADAPTERS: tuple[AdapterSpec, ...] = (
         methods=("add-rms-norm", "rmsnorm"),
         flags=(),
         capabilities=("extract", "replay"),
-        notes="AddRmsNormBias residual multi-output replay.",
+        notes="AddRmsNormBias legacy replay or opt-in Decode paired_eager diagnostics.",
     ),
     AdapterSpec(
         adapter_id="rope",
@@ -263,7 +263,15 @@ def resolve(request: dict[str, Any]) -> Resolution:
     if not matches:
         return Resolution("unsupported", None, None, None, (), ("no_matching_adapter",))
 
-    spec = matches[0]
+    return _resolve_capabilities(matches[0], phase, backend, required_caps)
+
+
+def _resolve_capabilities(spec, phase, backend, required_caps):
+    if spec.adapter_id == "rmsnorm" and "paired_eager" in required_caps:
+        spec = replace(
+            spec, adapter_version="2.0", backend="tp2_independent", phases=("decode",),
+            capabilities=(*spec.capabilities, "paired_eager"),
+        )
     reasons: list[str] = []
     if phase and phase not in spec.phases:
         reasons.append("unsupported_phase")

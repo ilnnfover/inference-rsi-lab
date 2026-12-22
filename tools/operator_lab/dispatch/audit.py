@@ -22,6 +22,18 @@ from .render import build_table_source
 from .selector import select_discovery, verify_heldout
 
 
+def _eligible_profile_errors(plan):
+    errors = []
+    if plan.get("operator_id") == "rmsnorm":
+        errors.append("rmsnorm_synthetic_activations")
+    profiles = plan.get("profiles") or []
+    if not isinstance(profiles, list) or not profiles:
+        errors.append("missing_observed_profiles")
+    elif any(not isinstance(p, dict) or not p.get("inputs_sha256") for p in profiles):
+        errors.append("invalid_profile_provenance")
+    return errors
+
+
 def verify_experiment_provenance(
     plan: dict[str, Any],
     workloads: list[dict[str, Any]],
@@ -64,13 +76,7 @@ def verify_experiment_provenance(
             errors.append("fixture_only_plan")
         if plan_source != "observed":
             errors.append(f"plan_source_not_observed:{plan_source}")
-        profiles = plan.get("profiles") or []
-        if not isinstance(profiles, list) or not profiles:
-            errors.append("missing_observed_profiles")
-        else:
-            for p in profiles:
-                if not isinstance(p, dict) or not p.get("inputs_sha256"):
-                    errors.append("invalid_profile_provenance")
+        errors.extend(_eligible_profile_errors(plan))
         for wl in workloads:
             if wl.get("source_kind") != "observed":
                 errors.append(f"workload_not_observed:{wl.get('case_id')}")

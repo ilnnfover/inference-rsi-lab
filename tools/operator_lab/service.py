@@ -9,7 +9,7 @@ from typing import Any
 from tools import subgraph_replay
 
 from .adapters import SUBGRAPH_ADAPTER_IDS, get_adapter
-from .adapters.subgraphs import run_subgraphs
+from .adapters.subgraphs import PairedRmsNormAdapter, run_subgraphs
 from .analysis import compare_trials, fit_experiment
 from .artifacts import (
     check_version_header,
@@ -35,6 +35,7 @@ from .dispatch.render import render_policy
 from .registry import resolve as resolve_adapter
 from .replay_inputs import gdn_build_digest, requires_gdn_binding
 from .report import explain_case
+from .rmsnorm_evidence import bind_rmsnorm, trusted_worker
 from .runner import run_batch
 from .sources import load_profiles
 
@@ -251,7 +252,9 @@ def create_demo(out_root: Path) -> dict[str, Any]:
     }
 
 
-def _patch_variants(adapter, context, patch):
+def _patch_variants(adapter, context, patch, *, candidate_sha=None):
+    if candidate_sha is not None:
+        return None, None, adapter.default_variants(context, candidate_sha256=candidate_sha)
     trial = isinstance(patch, GdnTrial)
     if trial and adapter.adapter_id != "gdn_decode_preprocess":
         raise ValueError("--gdn-trial 仅用于 gdn_decode_preprocess")
@@ -281,6 +284,40 @@ def _bind_build_sources(plan, workloads, loaded, is_synthetic):
     return {"gdn_inputs_sha256": gdn_build_digest(plan, workloads)} if bind_gdn else {}
 
 
+def _resolve_adapters(op_list, resolved_phase, step):
+    adapters = []
+    paired = step == "all"
+    if paired and len(op_list) != 1:
+        raise ValueError("--step all 仅用于独立 RMSNorm 多步配对")
+    caps = ["extract", "replay", "paired_eager"] if paired else ["extract", "replay"]
+    for raw_op in op_list:
+        req_phase = resolved_phase if resolved_phase in ("prefill", "decode") else "both"
+        resolution = resolve_adapter(
+            {"operator_id": raw_op, "phase": req_phase, "required_capabilities": caps}
+        )
+        if resolution.status != "resolved" or resolution.adapter_id is None:
+            raise ValueError(f"无法解析算子 {raw_op!r}: {','.join(resolution.reason_codes)}")
+        adapter_id = resolution.adapter_id
+        adapters.append(PairedRmsNormAdapter() if paired else get_adapter(adapter_id))
+
+    if len({a.adapter_id for a in adapters}) != len(adapters):
+        raise ValueError("解析后的算子适配器存在重复项")
+
+    is_multi = len(adapters) > 1
+    if is_multi and any(a.adapter_id not in SUBGRAPH_ADAPTER_IDS for a in adapters):
+        raise ValueError("多算子联合 build 仅支持旧五类合成子图适配器")
+
+    return adapters
+
+
+def _check_candidate_mode(step, patch_path, candidate_path, is_synthetic):
+    if step == "all":
+        if patch_path is not None or candidate_path is None:
+            raise ValueError("RMSNorm 多步配对需要 --candidate，不接受 --patch")
+    elif not is_synthetic and candidate_path is not None:
+        raise ValueError("--candidate 仅支持合成子图")
+
+
 def build_experiment(
     *,
     op: str | list[str] | tuple[str, ...],
@@ -296,10 +333,10 @@ def build_experiment(
     use_graph: bool = True,
     seed: int = 42,
     patch_path: Path | GdnTrial | None = None,
-    step: int = 1,
+    step: int | str = 1,
     candidate_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Freeze a CPU-only plan from aligned TP2 profiles. GdnTrial opts into F/V timing."""
+    """Freeze aligned TP2 profiles without executing candidates. Step 'all' opts into RMSNorm."""
     from evidence import digest as file_digest
 
     op_list = [op] if isinstance(op, str) else list(op)
@@ -315,26 +352,10 @@ def build_experiment(
     profile_phases = {p.plan.get("phase") for p in loaded}
     resolved_phase = next(iter(profile_phases)) if len(profile_phases) == 1 else "both"
 
-    adapters = []
-    for raw_op in op_list:
-        req_phase = resolved_phase if resolved_phase in ("prefill", "decode") else "both"
-        resolution = resolve_adapter(
-            {"operator_id": raw_op, "phase": req_phase, "required_capabilities": ["extract", "replay"]}
-        )
-        if resolution.status != "resolved" or resolution.adapter_id is None:
-            raise ValueError(f"无法解析算子 {raw_op!r}: {','.join(resolution.reason_codes)}")
-        adapters.append(get_adapter(resolution.adapter_id))
-
-    if len({a.adapter_id for a in adapters}) != len(adapters):
-        raise ValueError("解析后的算子适配器存在重复项")
-
+    adapters = _resolve_adapters(op_list, resolved_phase, step)
     is_multi = len(adapters) > 1
-    if is_multi and any(a.adapter_id not in SUBGRAPH_ADAPTER_IDS for a in adapters):
-        raise ValueError("多算子联合 build 仅支持旧五类合成子图适配器")
-
-    is_synthetic = all(a.adapter_id in SUBGRAPH_ADAPTER_IDS for a in adapters)
-    if not is_synthetic and candidate_path is not None:
-        raise ValueError("--candidate 仅支持合成子图")
+    is_synthetic = all(a.backend == "tp2_synthetic" for a in adapters)
+    _check_candidate_mode(step, patch_path, candidate_path, is_synthetic)
     if is_synthetic and (patch_path is not None or repeats != 1 or rounds < 1 or warmups < 0):
         raise ValueError("合成子图不使用 --patch，要求 repeats=1、rounds>=1 且 warmups>=0")
     candidate_sha: str | None = None
@@ -405,14 +426,16 @@ def build_experiment(
         missing_fields_report = ext.missing_fields_report
         source_kind = ext.source_kind
         diagnostics = ext.diagnostics
-        patch_bytes, candidate_patch_meta, variants = _patch_variants(primary, context, patch_path)
+        patch_bytes, candidate_patch_meta, variants = _patch_variants(
+            primary, context, patch_path, candidate_sha=candidate_sha,
+        )
         operator_id_field = primary.adapter_id
 
     root = out_root.resolve()
     if (root / "plan.json").exists():
         raise ValueError(f"目标实验目录已存在冻结计划 plan.json，拒绝覆盖: {root}")
-    root.mkdir(parents=True, exist_ok=True)
     if patch_bytes is not None:
+        root.mkdir(parents=True, exist_ok=True)
         (root / "candidate.patch").write_bytes(patch_bytes)
 
     plan = {
@@ -453,10 +476,13 @@ def build_experiment(
         "alerts": [],
         "code_digests": code_digests(),
     }
-    receipt = _bind_build_sources(plan, workloads, loaded, is_synthetic)
+    if step == "all":
+        bind_rmsnorm(plan, diagnostics["identity"], steps=len(workloads))
+        diagnostics["candidate_sha256"] = candidate_sha
+    receipt = _bind_build_sources(plan, workloads, loaded, is_synthetic or step == "all")
     save_json(root / "plan.json", plan)
     save_jsonl(root / "workloads.jsonl", workloads)
-    if is_synthetic:
+    if is_synthetic or step == "all":
         write_manifest(root, ["plan.json", "workloads.jsonl"], kind="operator_lab_subgraphs")
     save_json(
         root / "build_report.json",
@@ -512,8 +538,11 @@ def run_experiment(
             root.resolve(), plan, devices=devices, execute=execute,
             timeout_s=timeout_s, candidate_path=candidate_path,
         )
-    if candidate_path is not None:
-        raise ValueError("--candidate 仅支持合成子图")
+    worker = None
+    if plan["operator_id"] == "rmsnorm":
+        worker = trusted_worker(plan, candidate_path, execute=execute)
+    elif candidate_path is not None:
+        raise ValueError("--candidate 仅支持合成子图或 RMSNorm 配对")
     return run_batch(
         root,
         devices=devices,
@@ -521,6 +550,7 @@ def run_experiment(
         execute=execute,
         timeout_s=timeout_s,
         engine_override=engine_override,
+        worker_override=worker,
     )
 
 

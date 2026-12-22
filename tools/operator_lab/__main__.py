@@ -11,6 +11,10 @@ from . import service
 from .contracts import GdnTrial
 
 
+def _step(value: str) -> int | str:
+    return "all" if value == "all" else int(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Define CPU planning, read-only comparison and opt-in dual-rank execution."""
     parser = argparse.ArgumentParser(
@@ -25,7 +29,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_build = sub.add_parser("build", help="从已校验采集提取并冻结实验计划（只读，不占卡）")
     p_build.add_argument("--op", nargs="+", required=True, help="算子适配器 ID（如 gdn_decode_preprocess / mm_allreduce / gdn rmsnorm）")
     p_build.add_argument("--profile", dest="profiles", action="append", type=Path, required=True)
-    p_build.add_argument("--step", type=int, default=1, help="从 1 起的对齐步序号（旧子图适配器使用）")
+    p_build.add_argument(
+        "--step", type=_step, default=1,
+        help="旧子图对齐步序号（从 1 起）。all 仅用于 RMSNorm Decode 配对，需 --candidate 和 --no-graph",
+    )
     p_build.add_argument("--candidate", type=Path, help="可信本地 Python 文件（仅记录摘要，build 绝不导入或执行）")
     p_build.add_argument("--devices", default="0,1")
     p_build.add_argument("--out", type=Path, required=True)
@@ -43,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("root", type=Path)
     p_run.add_argument("--devices", help="默认沿用 build 时冻结的设备")
     p_run.add_argument("--stage", choices=("discovery", "heldout"), default="discovery")
-    p_run.add_argument("--candidate", type=Path, help="执行合成子图时显式指定与构建摘要匹配的可信本地候选")
+    p_run.add_argument("--candidate", type=Path, help="执行旧子图或 RMSNorm 多步配对时显式指定与构建摘要匹配的可信本地候选")
     p_run.add_argument("--execute", action="store_true", help="获取设备锁并实际执行双卡 worker")
     p_run.add_argument("--timeout", type=float, default=240.0)
 

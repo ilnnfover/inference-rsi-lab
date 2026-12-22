@@ -73,7 +73,7 @@
 | A3-gdn_chunk | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`gdn`, prefill) | `adapters/subgraphs.py` (`SubgraphAdapter("gdn_chunk")`) | `tools/operator_lab/adapters/__init__.py`, `tests/test_operator_replay.py`, `docs/quick-screening.md` | `scope=synthetic_subgraph` | 仅委托提取与回放；强制 `replay_only=true`、`backend=tp2_synthetic`、禁止 `--experiment` 与 `fit` | `SUBGRAPH_SPECS["gdn_chunk"]` 绑定 `prefill` 与 `ChunkGatedDeltaRule` | 仍委托旧 `subgraph_replay.py` 执行器 | **已接入薄适配器（S4，`replay_only`）** | 无（旧脚本保留） | 回退 `tools/operator_lab/adapters/subgraphs.py` 变更 |
 | A3-gdn_recurrent | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`gdn`, decode) | `adapters/subgraphs.py` (`SubgraphAdapter("gdn_recurrent")`) | 同上 | `scope=synthetic_subgraph` | 同上；与 `gdn_decode_preprocess` 严格分离 | `SUBGRAPH_SPECS["gdn_recurrent"]` 绑定 `decode` 与 `RecurrentGatedDeltaRule` | 仍委托旧 `subgraph_replay.py` 执行器 | **已接入薄适配器（S4，`replay_only`）** | 无（旧脚本保留） | 同上 |
 | A3-moe_router | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`moe_router`) | `adapters/subgraphs.py` (`SubgraphAdapter("moe_router")`) | 同上 | `scope=synthetic_subgraph` | 同上；支持 `prefill`/`decode` | `SUBGRAPH_SPECS["moe_router"]` 绑定 `MoeGatingTopK` | 仍委托旧 `subgraph_replay.py` 执行器 | **已接入薄适配器（S4，`replay_only`）** | 无（旧脚本保留） | 同上 |
-| A3-rmsnorm | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`rmsnorm`) | `adapters/subgraphs.py` (`SubgraphAdapter("rmsnorm")`) | 同上 | `scope=synthetic_subgraph` | 同上；支持 `prefill`/`decode` | `SUBGRAPH_SPECS["rmsnorm"]` 绑定 `AddRmsNormBias` | 仍委托旧 `subgraph_replay.py` 执行器 | **已接入薄适配器（S4，`replay_only`）** | 无（旧脚本保留） | 同上 |
+| A3-rmsnorm | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`rmsnorm`) | `adapters/subgraphs.py` (`SubgraphAdapter("rmsnorm")`) | 同上 | `scope=synthetic_subgraph` | 同上；支持 `prefill`/`decode` | `SUBGRAPH_SPECS["rmsnorm"]` 绑定 `AddRmsNormBias` | 旧单步和联合回放保持原样 | **单步 `replay_only`，Decode 可显式选多步配对（见 5.2）** | 无（旧脚本保留） | 同上 |
 | A3-rope | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`rope`) | `adapters/subgraphs.py` (`SubgraphAdapter("rope")`) | 同上 | `scope=synthetic_subgraph` | 同上；支持 `prefill`/`decode` | `SUBGRAPH_SPECS["rope"]` 绑定 `split_qkv_rmsnorm_mrope_kernel` | 仍委托旧 `subgraph_replay.py` 执行器 | **已接入薄适配器（S4，`replay_only`）** | 无（旧脚本保留） | 同上 |
 | A3-attention | `tools/subgraph_replay.py`, `subgraph_replay_worker.py` (`attention`) | `adapters/subgraphs.py` (`SubgraphAdapter("attention")`) | 同上 | `scope=synthetic_subgraph` | 同上；支持 `prefill`/`decode` | `SUBGRAPH_SPECS["attention"]` 绑定 `FusedInferAttentionScore` | 仍委托旧 `subgraph_replay.py` 执行器 | **已接入薄适配器（S4，`replay_only`）** | 无（旧脚本保留） | 同上 |
 | A4 | `operator_replay.summarize`, `subgraph_replay.summarize` | 新口径：`tools/operator_lab/stats.py`；旧口径：`tools/operator_lab/compat/legacy.py` | `tools/operator_replay.py:88`, `tools/subgraph_replay.py:136`, `tests/test_operator_replay.py` | `synthetic_subgraph` 先中位后最大；新格式逐轮慢卡+A/A 噪声 | T13 手算：`[10,30,10]` vs `[30,10,10]` 旧=10，新=30 | `tests/test_operator_lab_compat.py` | 既有归档不重算不覆盖 | **已迁移并兼容（S1）** | 无 | `git revert c8d290c c319f71` |
@@ -87,6 +87,67 @@
 | C3 | `tools/quick_batches.py` | 无（延后） | `tools/quick_requests.py:30`, `tests/test_quick_batches.py`, `tests/test_multiagent_batches.py` | 批次元数据 | 不降级为单条 screen | 基线 494 测试通过 | 依赖 C2 | **保留（延后至独立课题）** | 禁止删除 | 无改动 |
 | C4 | `tools/region_screen.py`, `tools/region_report.py` | 无（延后） | `hub.py:2231,2233`, `tools/quick_submissions.py:154`, `tests/test_region_screen.py` | K+2 首尾基线与反例追踪 | 保留人工解除边界 | 基线 494 测试通过 | 依赖 C2 | **保留（延后至独立课题）** | 禁止删除 | 无改动 |
 | C5 | `tools/quick_value.py`, `quick_history.py`, `quick_graphs.py` | 无（延后） | `worker.py:95`, `hub_records.py:392-397`, `profile_reuse.py:12`, `report.py:360-361`, `tools/pipeline.py` 等 | 历史口径与图档压缩 | 独立于 Shape Dispatch | 基线 494 测试通过 | `compact_graphs` SHA 强绑定 | **保留（延后至独立课题）** | 禁止删除 | 无改动 |
+
+### 5.1 旧子图适配器的输入和剩余缺口
+
+旧入口从双卡对齐采集选一步，按下表重建合成张量并依参考输出对拍。除明确选择的 RMSNorm 多步诊断外，均保留 `replay_only`。
+表中顺序按补齐输入、状态和下游消费证据所需的工作量排列。每项单独验证后再登记能力。
+
+| 顺序与适配器 | 输入与布局 | 状态、正确性与下游 | 仍缺的图或实值证据 |
+| --- | --- | --- | --- |
+| 试点 `rmsnorm` | `AddRmsNormBias`，BF16 的 x、残差各为 [N,2048]，gamma 为 [2048]，无 bias | 输出 y 供后续投影，残差和传给下一层，另验 FP32 rstd。禁止输入写入及存储别名 | 仅 Decode eager 多步对拍。需补激活、gamma、缺失的 stride、本调用图键和填充行为 |
+| 1 `moe_router` | `MoeGatingTopK`，FP32 logits [N,256] | 无跨步状态，校对 top-8 权重与 INT32 专家编号，供路由重排消费 | 需真实分数、并列值和图填充验证。局部路由不代表稀疏 GMM |
+| 2 `rope` | 从 FIA 的 [N,8,256] 推导 query 局部 64 维，合成 cos、sin | 无跨步状态，检查 query 旋转输出。下游还需 key、位置与 KV 写入验证 | 需真实位置、分段、stride、图键。不能外推至完整 MRoPE |
+| 3 `gdn_chunk` | Prefill 的 ChunkGatedDeltaRule，Q/K 为 8 头，V 为 16 头，维数 128 | 按分块长度传入 BF16 初始状态，比较输出和最终状态，后续 Decode 消费 | 需真实分块、状态槽、跨块连续性。仅未填充序列 |
+| 4 `gdn_recurrent` | Decode 的 RecurrentGatedDeltaRule，Q/K/V 同上，FP32 门值与状态池 | 每次复位合成槽，检查输出与原地状态，下一步继续读槽 | 需真实索引、未写槽与跨步复用，图填充未验证。与 GDN 预处理分开 |
+| 5 `attention` | FIA，TND，8 个 Q 头、1 个 KV 头，维数 256，支持直接 KV 或 128 行分页 | 合成遮罩和紧凑页表，仅比较注意力输出，后接输出投影 | 需真实缓存页、上下文长度、页复用和未写槽验证。仅未填充序列 |
+
+### 5.2 RMSNorm 多步配对和回退
+
+`build --op rmsnorm --step all --no-graph --candidate FILE` 选择适配器 2.0 的 `paired_eager`。
+限定为当前配置的 Qwen3.5-35B-A3B、BF16、TP2、静态 Decode、无推测且有效行等于算子行数。
+复用 `ops/layernorm.py:AddRmsNormBias` 的旧 ABI `run(case, inputs)`。
+两个 rank 的每个逻辑步都要有 80 次相同签名调用，按实际步号保留来源，每步一个 case。
+CSV 中实际记录的形状、ND 格式和类型标为 `observed`。缺失的输入或输出 stride 标为 `unknown`，
+回放假设连续布局，x 和残差的 stride 为 [2048,1]，gamma 为 [1]。
+激活与 gamma 标为 `synthetic`，整体 `source_kind=derived`。
+配置的图模式和别的算子的图键都不能证明本调用的运行图，`runtime_mode=UNKNOWN`，图键为空。
+
+在仓库根目录设置 `D4`、`TAIL` 指向同上下文的两份采集，`OUT` 指向新实验目录。
+以下预览只做文件校验和计划构建。省略 `--step all` 时沿用旧单步行为。
+
+```bash
+C=examples/operator_lab/rmsnorm_fp32.py
+python -m tools.subgraph_replay "$D4" --op rmsnorm --step 1 --candidate "$C"
+python -m tools.operator_lab build --op rmsnorm --step all --no-graph \
+  --profile "$D4" --profile "$TAIL" --out "$OUT" --candidate "$C" \
+  --devices 0,1 --rounds 8 --warmups 3 --repeats 1
+python -m tools.operator_lab run "$OUT" --candidate "$C"
+```
+
+只有下列两条 `run --execute` 占用双卡。显式指定可信文件，按构建 SHA 校验，
+仅发现阶段在隔离的 rank 进程加载候选。示例将残差相加和 RMS 计算分解为 FP32 运算。
+参考为旧 worker 的 `npu_add_rms_norm`，epsilon 为 1e-6。对 BF16 y、FP32 rstd、
+BF16 残差和依次使用旧绝对与相对容差 0.016、1e-5、0.016。
+检查形状、类型、步幅、有限性、别名与输入不变性。
+每臂在计时外对拍并记录三项 `max_abs_error` 和 `max_scaled_error`，
+后者为各元素绝对误差除以 `atol + rtol * abs(reference)` 后取最大值，超过 1 即失败。
+
+```bash
+python -m tools.operator_lab run "$OUT" --candidate "$C" --execute
+python -m tools.operator_lab fit "$OUT"
+python -m tools.operator_lab run "$OUT" --stage heldout --candidate "$C" --execute
+python -m tools.operator_lab fit "$OUT"
+python -m tools.operator_lab audit "$OUT"
+python -m tools.operator_lab explain "$OUT" --case "$CASE_ID"  # 从 workloads.jsonl 取 case_id
+```
+
+发现阶段每对共用种子和原始输入，A/A 与候选对照均按 AB/BA 均衡，要求偶数轮、每臂一次调用。
+沿用 `stats.py` 逐轮取慢卡再取中位数。留出阶段种子加 10000，单阶段 case 数乘轮数不超过 10000。
+因缺真实激活和图证据，发现阶段冻结基线，留出只测基线与回退。解释时查看
+`selection.json` 的逐例候选结果和 `policy.json` 的回退原因。此时留出收益仅反映回退开销和噪声。
+`cost.json` 记录占锁秒数与卡分钟，异常尝试保留在 `attempts/`。复算保留采集原件和冻结目录。
+禁止 `render --experiment`，不提供整机或服务验收结论。旧归档仍按每卡中位数取最大值。
 
 ## 6. S0 冻结的脱敏兼容样例
 

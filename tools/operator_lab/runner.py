@@ -33,6 +33,7 @@ from .dispatch.audit import _collect_stage_evals
 from .dispatch.selector import select_discovery
 from .registry import get_adapter
 from .replay_inputs import load_batch_inputs
+from .rmsnorm_evidence import RmsNormWorker, check_runtime, verify_inputs
 from .stats import load_and_validate_batch_samples
 
 DEFAULT_LAUNCH_SCRIPT = """
@@ -113,6 +114,7 @@ def _resolve_worker_path(adapter_id: str) -> Path:
     mapping = {
         "gdn_decode_preprocess": root / "gdn_preprocess_worker.py",
         "mm_allreduce": root / "mmar_lab_worker.py",
+        "rmsnorm": root / "rmsnorm_worker.py",
     }
     if adapter_id not in mapping:
         raise ValueError(f"适配器 {adapter_id!r} 尚未提供 S2 执行 worker")
@@ -147,7 +149,13 @@ def _validate_frozen_selection_for_heldout(root: Path, plan: dict[str, Any], wor
     return selection, digest(sel_path)
 
 
-def _check_checkout(engine: Path, context: dict[str, Any], patch_sha: str | None) -> None:
+def _check_checkout(engine: Path, plan: dict[str, Any], patch_sha: str | None) -> None:
+    context = plan["context"]
+    if plan["operator_id"] == "rmsnorm":
+        check_runtime(
+            plan, engine=engine, worker=_resolve_worker_path("rmsnorm"),
+            model=Path(lab.engine_config()["model"]),
+        )
     if lab.git(lab.HOST, "rev-parse", "HEAD").decode().strip() != context.get("host_commit"):
         raise ValueError("宿主 vLLM 提交与计划不符")
     if lab.git(lab.HOST, "status", "--porcelain").strip():
@@ -209,9 +217,9 @@ def _prepare_patched_checkout(root: Path, plan: dict[str, Any], *, engine_overri
             lab._apply_patch(engine, patch_file, patch_sha)
         else:
             engine = lab.ENGINE
-        _check_checkout(engine, ctx, patch_sha)
+        _check_checkout(engine, plan, patch_sha)
         yield engine
-        _check_checkout(engine, ctx, patch_sha)
+        _check_checkout(engine, plan, patch_sha)
 
 
 def preview_batch(root: Path, *, devices: str, stage: str = "discovery") -> dict[str, Any]:
@@ -220,6 +228,8 @@ def preview_batch(root: Path, *, devices: str, stage: str = "discovery") -> dict
     plan, workloads = load_batch_inputs(root)
     adapter_id = plan["operator_id"]
     spec = get_adapter(adapter_id)
+    if adapter_id == "rmsnorm":
+        verify_inputs(root, plan, workloads)
     inputs = batch_inputs(plan, workloads, stage)
     rounds, repeats = inputs["rounds"], inputs["repeats"]
     variants = [v for v in plan.get("variants") or [] if v["variant_id"] not in ("baseline", "__aa__")]
@@ -227,8 +237,8 @@ def preview_batch(root: Path, *, devices: str, stage: str = "discovery") -> dict
         "status": "preview",
         "will_execute": False,
         "adapter_id": adapter_id,
-        "adapter_version": spec.adapter_version,
-        "backend": spec.backend,
+        "adapter_version": plan.get("adapter_version", spec.adapter_version),
+        "backend": plan.get("backend", spec.backend),
         "context_id": plan["context_id"],
         "source_kind": plan.get("source_kind"),
         "devices": devices,
@@ -260,6 +270,23 @@ def _launch_env(plan, source_engine, env_override):
     return env
 
 
+def _batch_worker(root, plan, workloads, override):
+    if plan["operator_id"] == "rmsnorm":
+        verify_inputs(root, plan, workloads)
+        if not isinstance(override, RmsNormWorker):
+            raise ValueError("执行 RMSNorm 需要显式指定可信候选")
+        return _resolve_worker_path("rmsnorm")
+    return override or _resolve_worker_path(plan["operator_id"])
+
+
+def _stage_candidate(attempt_dir, override):
+    if isinstance(override, RmsNormWorker):
+        with (attempt_dir / "candidate.py").open("xb") as stream:
+            stream.write(override.candidate)
+        return ["candidate.py"]
+    return []
+
+
 def run_batch(
     root: Path,
     *,
@@ -267,7 +294,7 @@ def run_batch(
     stage: str = "discovery",
     execute: bool = False,
     timeout_s: float = 240.0,
-    worker_override: Path | None = None,
+    worker_override: Path | RmsNormWorker | None = None,
     env_override: dict[str, str] | None = None,
     acquire_lock: bool = True,
     use_env_wrapper: bool = True,
@@ -283,8 +310,7 @@ def run_batch(
         return preview_batch(root, devices=devices, stage=stage)
 
     plan, workloads = load_batch_inputs(root)
-    adapter_id = plan["operator_id"]
-    worker = worker_override or _resolve_worker_path(adapter_id)
+    worker = _batch_worker(root, plan, workloads, worker_override)
     if not worker.is_file():
         raise ValueError(f"worker 脚本不存在: {worker}")
 
@@ -318,8 +344,9 @@ def run_batch(
     }
     (attempt_dir / "samples").mkdir(parents=True, exist_ok=False)
     save_json(attempt_dir / "batch_plan.json", batch_plan)
+    staged = _stage_candidate(attempt_dir, worker_override)
 
-    if engine_override is None and worker_override is not None and env_override is not None:
+    if engine_override is None and isinstance(worker_override, Path) and env_override is not None:
         patch_cm = nullcontext(lab.ENGINE)  # CPU-only test worker without an engine.
     else:
         patch_cm = _prepare_patched_checkout(root, plan, engine_override=engine_override)
@@ -351,7 +378,7 @@ def run_batch(
 
         save_json(attempt_dir / "cost.json", dict(cost, status="completed"))
         relpaths = ["batch_plan.json", "cost.json", "samples/rank-0.jsonl", "samples/rank-1.jsonl"]
-        manifest = write_manifest(attempt_dir, relpaths, kind="operator_lab_batch")
+        manifest = write_manifest(attempt_dir, relpaths + staged, kind="operator_lab_batch")
         manifest["batch"] = {
             key: batch_plan[key]
             for key in ("batch_id", "stage", "fixture_only", "selection_sha256", "discovery_digest")

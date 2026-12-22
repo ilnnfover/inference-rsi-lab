@@ -10,6 +10,15 @@
 | 调整看板或统计 | [hub_views.py](hub_views.py) 生成任务看板和后续建议，[hub_capabilities.py](hub_capabilities.py) 按身份汇总贡献 | [查询隔离](tests/test_hub_views.py)、[能力统计](tests/test_capabilities_and_discovery.py) |
 | 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[delivery.py](delivery.py) 和 [split_batch.py](split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
 
+## Operator Lab 的 RMSNorm 多步诊断
+
+`tools.operator_lab build --op rmsnorm --step all` 由 [适配器](tools/operator_lab/adapters/subgraphs.py)
+读取已校验的 TP2 Decode 逻辑步、行数与布局，生成逐步工作负载。
+[证据校验](tools/operator_lab/rmsnorm_evidence.py)供构建、执行和离线复算使用，检查来源、候选、三输出误差和双卡成本。
+显式执行时由已有 runner 启动 [worker](tools/operator_lab/workers/rmsnorm_worker.py)，
+按微秒在尝试目录写逐卡样本。失败不发布批次。详见[适配器迁移](docs/operator_lab/migration.md)
+和[回归用例](tests/test_operator_lab_rmsnorm.py)。
+
 ## 入口与实现子包
 
 三个入口的实现按职责放入 `rsi_lab/`，原路径保留为兼容门面，继续支持已有的命令行调用和公开导入。
