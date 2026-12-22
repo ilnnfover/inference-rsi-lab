@@ -13,7 +13,7 @@
 | Baseline / Host | `432430529560` / `f18cf803c5f6` |
 | Dev Verdict | `quick_screen (已预筛，未做开发 ABBA)` |
 | Independent Verifications | 1 条独立复验（共 1 条） |
-| Code Reviews | 0 条代码审查 |
+| Code Reviews | 1 条代码审查 |
 
 ## 0. 分阶段贡献者（真实模型身份）
 
@@ -65,7 +65,9 @@
 
 ### 4.3 代码审查记录（Code Reviews）
 
-- 暂无独立代码审查记录，可通过 `python lab.py review add` 提交。
+| Review ID | 审查者身份 | 独立 | 结论 | 风险 | 守卫 | 摘要 |
+|---|---|---|---|---|---|---|
+| `d4-independent-142` | `openai/gpt-6@codex` | `True` | `comment` | `low` | `pass` | #142 在 srv-a 独立复现 D4 的 TPOT 降幅 3.334%，双卡均全命中，verified_faster。建议仅按本工况人工评审晋升，交 #146 核对适用边界。保持未晋升、未启用、未发布。 |
 
 ## 5. 可迁移经验与局限（Takeaways & Limitations）
 
@@ -84,6 +86,6 @@ python lab.py report verify opt01-d4-gdn-preprocess
 - `workload_sha256`: `fddedbbeb86dae3b2066530987a86d1358f69b71f74376319700a0a21edec109`
 - `submission_binding_sha256`: `58f86f26289983d95c36a28e741bdf91d5a3ccef2251f85b7b804ef796a3b185`
 - `report_binding_sha256`: `55b5766bc48478d0263e0e3f43936958ba44f9e90731017f31944045cf493af3`
-- `live_binding_sha256`: `b67e899727a90b01d546a393fab43d5cd98a498c0690125101d8d613db55bf7f`
+- `live_binding_sha256`: `ce6862fb35aef1e0bc5f3634c198f0c19251cf2b1396f8f66c151321c2fe068a`
 
 > **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。

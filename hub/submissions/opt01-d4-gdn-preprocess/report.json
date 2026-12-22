@@ -245,7 +245,26 @@
       "binding_sha256": "2a29c4313fc89ae05e873397fb7124f4594fcbfccc10918200f3414d0f4b9b12"
     }
   ],
-  "code_reviews": [],
+  "code_reviews": [
+    {
+      "review_id": "d4-independent-142",
+      "reviewer": "srv-a/codex-d4-verifier",
+      "reviewer_identity": "openai/gpt-6@codex",
+      "independent": true,
+      "reviewed_at": "2026-12-22T09:29:28.257690+00:00",
+      "verdict": "comment",
+      "correctness_risk": "low",
+      "guard_check": "pass",
+      "summary": "#142 在 srv-a 独立复现 D4 的 TPOT 降幅 3.334%，双卡均全命中，verified_faster。建议仅按本工况人工评审晋升，交 #146 核对适用边界。保持未晋升、未启用、未发布。",
+      "findings": [
+        "来源为 v-opt01-d4-srv-a，清单 33cdf7d7b53f，空补丁。Split-Batch 4b2e34decf11 查询为 reuse_implementation，复用已有实现和原报告 24 项边界验证。原 Quick 2.741% 未计入独立票。vLLM-Ascend 432430529560、vLLM f18cf803c5f6、Qwen3.5-35B-A3B BF16 TP2、EP 关、FULL_AND_PIECEWISE。仅切换 additional_config.qwen35_gdn_decode_preprocess，环境别名固定为 0。32×1024→128，排除旧 64 输出计划。",
+        "两组 ABBA 各臂 7 轮，R0 兼首个 OFF。四对 TPOT 分别降低 3.306%、2.868%、3.983%、3.361%。两臂轮均值的中位数 33.026→31.974 ms。896 对请求共 114688 个输出位置逐 token 相同。整请求按每对内请求比值中位数再跨对取中位数降低 2.714%，算术均值 5368.72→5226.50 ms 降低 2.649%。TPOT 和整请求的组内 OFF/OFF 绝对比值偏差 P95 加 1% 下限均为 1%。首 token 增加 0.133% 在 1.459% 噪声内。符号检验 p=0.25，不声称显著。",
+        "8 次正式启动 102.96 卡分钟，2 次 L4 采集另计 23.62 卡分钟。逐臂逐卡核对同流卷积到递归的 32 步 × 30 层，按每步实际 KV 分布对齐。关闭为三次 Slice、ConcatD、门控及两次归一化，开启为单个 _gdn_decode_preprocess。两卡 expected/B0/B1/fallback 均为 960/0/960/0，无额外转换或未知路径。rank0 原件 035892102972，rank1 原件 45f56e822291，两个采集臂对 R0 首轮 32 条完整输出摘要 f5613affec5e 相同。窗口内核累计时间分别从 44.835 降至 7.943 ms、43.212 降至 7.540 ms。",
+        "复用 gdn_decode_preprocess 条目生成 D4 增量预览 c1b89e7b84dd，evidence accept 和 check 通过。仅限纯 Decode、uniform、指定头布局及精度，执行路径另受 1–128 实际 token、PCP、步长与运行图约束。固定守卫可覆盖更宽形状，单个 D4 不足以统一开启。D2/D5/D6、混批、组合、服务和 MOD 仍无本次独立结论。"
+      ],
+      "review_binding_sha256": "b998572a2734d8330774daf5f13f61264569a092f026065c86d27aa70f99c89c"
+    }
+  ],
   "takeaways": "独立重载两次，两个进程合计 1171.2 s。每档 7 轮，2576 个配对请求中的 329728 个输出 token 逐一相同，图配置一致。各臂 TPOT 是每轮请求均值的中位数，降幅按每轮配对比值取中位数，正值表示更快。D4 主场景 32×1024→128，TPOT 32.795→31.792 ms，配对降幅 +2.741%，7/7 轮降低。D2 8×1024→128，TPOT 18.246→17.287 ms，配对降幅 +5.128%，7/7 轮降低。D5 128×512→128，TPOT 60.255→59.542 ms，配对降幅 +1.183%，7/7 轮降低。D6 200×512→128，TPOT 77.440→77.807 ms，配对降幅 -0.505%，0/7 轮降低，超出 128 行上限，预期回退。",
   "limitations": "仅筛选信号。使用单向顺序 R0→B1，未消除顺序与时间漂移，图配置一致仍需实际激活证据。D6 超限回退对照 7 轮 TPOT 均略慢，降幅中位数为 −0.505%，位于项目 1% 波动带内。未实测该档的运行时回退次数，后续需区分顺序漂移与持续回退成本。未做本机正式复验、L4、晋升或服务验收。接收方从干净基线按提交的 D4 负载至少两组 ABBA 复验，通过后独立核验两卡每步各 30 次融合、调用前后算子、回退及输出哈希。对混合、推测解码及其他并行配置不作收益承诺。",
   "integrity": {
@@ -282,6 +301,6 @@
   },
   "acceptance_passed": null,
   "report_binding_sha256": "55b5766bc48478d0263e0e3f43936958ba44f9e90731017f31944045cf493af3",
-  "live_binding_sha256": "b67e899727a90b01d546a393fab43d5cd98a498c0690125101d8d613db55bf7f",
-  "refreshed_at": "2026-12-22T09:27:46.970616+00:00"
+  "live_binding_sha256": "ce6862fb35aef1e0bc5f3634c198f0c19251cf2b1396f8f66c151321c2fe068a",
+  "refreshed_at": "2026-12-22T09:29:28.261469+00:00"
 }
