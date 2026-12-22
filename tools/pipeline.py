@@ -23,7 +23,7 @@ import experience as experience
 import hub
 import lab
 import node
-from evidence import digest, evidence_files, matching_graphs, validate_files
+from evidence import digest, evidence_files, formal_protocol, matching_graphs, validate_files
 from evidence import positive as positive, save as save
 from rsi_lab.pipeline import operators as _operators
 from rsi_lab.pipeline import screening as _screening
@@ -145,7 +145,8 @@ def preview_budget(batch):
             hub.assert_workload_matches(task, plan, context="预算")
             settings = task.get("confirmation")
         workload = hub.confirmation(plan, settings)
-        formal[entry["run"]] = len(lab.schedule(workload["blocks"]))
+        action = lab.read(run / "change.json")["action"]
+        formal[entry["run"]] = len(lab.schedule(workload["blocks"], formal_protocol(action)))
         development += len(entry["optional_development_order"])
     count = sum(formal.values())
     return {

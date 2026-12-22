@@ -102,7 +102,8 @@ def probe(run, *, reverse=False, trace_arm=None):
         raise ValueError("需要 token 一致的完整实机对照")
     patch = (run / "candidate.patch").read_bytes()
     arms = lab.read(run / "arms.json")
-    if not all((run / f"{label}.jsonl").is_file() for label in lab.schedule(plan["blocks"])):
+    order = lab.schedule(plan["blocks"], plan.get("protocol", "legacy"))
+    if not all((run / f"{label}.jsonl").is_file() for label in order):
         raise ValueError("原实验未完成全部对照")
     runtime = Path(lab.NODE_CFG["runtime_env"])
     versions = stack(runtime)

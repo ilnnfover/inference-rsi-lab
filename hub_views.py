@@ -1,6 +1,6 @@
 """Build the task board, verification queue and recommended actions."""
 
-from evidence import schedule
+from evidence import formal_protocol, schedule
 from hub_records import (
     OPP_PRIORITIES, _parse_ts, _preferred_opportunities, confirmation, is_claim_expired, workload_sha256,
 )
@@ -36,7 +36,8 @@ def _verification_decision(sub, task, assessment, latest, leased, alerts, verifi
             stage = "verifying"
     eligible = stage in ("verify", "retest") or (
         independent and stage in ("attest_self", "promote_self", "self_verified"))
-    return {"stage": stage, "independent": independent, "eligible": eligible and not assessment["failures"],
+    return {"stage": stage, "protocol": formal_protocol(sub.get("action")), "independent": independent,
+            "eligible": eligible and not assessment["failures"],
             "failures": assessment["failures"], "token_alerts": alerts,
             "screening": assessment["screening"],
             "latest_independent": assessment.get("latest_independent")}
@@ -63,7 +64,7 @@ def confirmation_budget(status, workload, observations=(), *, audit=False):
         elif stage == "verify" and screen and screen["verdict"] in ("within_noise", "needs_retest"):
             reason = "development_" + screen["verdict"]
         action = "defer" if reason else "confirm"
-    starts = len(schedule(workload["blocks"]))
+    starts = len(schedule(workload["blocks"], status.get("protocol", "legacy")))
     admitted = action == "confirm" or (audit and action == "defer")
     return {
         "recommendation": action, "defer_reason": reason, "blocked_by": blockers,

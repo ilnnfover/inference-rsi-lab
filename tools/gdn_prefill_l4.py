@@ -68,7 +68,7 @@ def original(run):
     assert rec["requests"] == result["requests"] == 896 and not result["mismatches"] and p["blocks"] == 2
     assert read(run / "change.json")["numerical_passed"] is True
     assert rec["flag"] == read(run / "change.json")["flag"] == F
-    assert p["phase"] == "prefill" and p["order"] == evidence.schedule(2)
+    assert p["phase"] == "prefill" and p["order"] == evidence.schedule(2, p.get("protocol", "legacy"))
     assert (p["batch"], p["input_len"], p["output_len"], p["rounds"], p["blocks"]) == (32, 1024, 1, 7, 2)
     eng, env = p["engine"], p["environment"]
     assert eng["dtype"] == "bfloat16" and eng["tensor_parallel_size"] == 2

@@ -173,7 +173,7 @@ class MultiAgentSystem(MultiAgentFixture):
                     agent="verifier-b",
                     hub_root=self.hub_root,
                 )
-            self.assertEqual(len(observed_locks), len(schedule(5)))
+            self.assertEqual(len(observed_locks), len(schedule(5, "patch")))
             self.assertTrue(all(devs == {"0", "1"} and scope == "experiment" for _, devs, scope in observed_locks))
             self.assertEqual(node.inspect_locks(self.locks), {})
             self.assertTrue(ver["independent"])

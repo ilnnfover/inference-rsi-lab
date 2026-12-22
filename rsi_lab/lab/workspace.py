@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import catalog
+from evidence import candidate, matching_graphs
 import hub
 import node
 import profile_reuse
@@ -68,13 +69,85 @@ def _apply_combination(lab, engine, parts, patches):
     return lab.git(engine, "diff", "--binary", "HEAD")
 
 
-def combine(lab, ids, run_name, devices=None, *, hub_root=None):
+def _check_arms(lab, run, plan, arms, manifest):
+    graphs = []
+    for label in plan["order"]:
+        required = [f"{label}.{suffix}" for suffix in ("command.json", "settings.json", "graph.json", "jsonl")]
+        if not set(required).issubset(manifest):
+            raise ValueError(f"复验缺少逐臂原件 {label}")
+        command = lab.read(run / required[0])
+        clean = label in ("R0", "R1")
+        key = "reference" if clean else "B1" if candidate(label) else "B0"
+        if (command["devices"] != plan["devices"] or command["exit_code"] != 0
+                or command["source_kind"] != ("clean" if clean else "candidate")
+                or command["commit"] != plan["environment"]["commit"]
+                or lab.read(run / required[1]) != arms[key]):
+            raise ValueError(f"复验启动记录或开关不一致 {label}")
+        graphs.append(run / required[2])
+    if (not matching_graphs(*graphs)
+            or lab.read(graphs[0])["cudagraph_mode"] != plan["engine"]["compilation_config"]["cudagraph_mode"]):
+        raise ValueError("复验逐臂实测图不一致")
+
+
+def _single_proof(lab, run, plan, part, hub_root):
+    sid = part["id"]
+    _, _, passing, _ = hub.promotion_evidence(sid, hub_root, runs_dir=lab.RUNS)
+    registered = catalog.promotions()[sid]["verifications"]
+    matches = [v for v in passing if v["verify_id"] == v["run_id"] == run.name and v["independent"]]
+    if len(matches) != 1 or run.name not in registered or run.is_symlink():
+        raise ValueError("只允许复用已晋升的独立复验原件")
+    rec, = matches
+    manifest = lab.read(run / "manifest.json")
+    path = run / "attribution.json"
+    expected = dict(
+        flag=part["flag"], environment_sha256=hub.canonical_sha256(plan["environment"]),
+        attribution_sha256=lab.digest(path), manifest_sha256=lab.digest(run / "manifest.json"),
+        evidence_digests=hub.collect_evidence_digests(run, manifest), workload_sha256=hub.workload_sha256(plan),
+        verifier=plan["node"], devices=plan["devices"], patch_sha256=part["patch_sha256"],
+    )
+    if (path.is_symlink() or any(rec[k] != v for k, v in expected.items())
+            or part["patch_sha256"] != manifest["candidate.patch"]
+            or lab.read(run / "change.json")["numerical_passed"] is not True):
+        raise ValueError("复验或归因与晋升记录不一致")
+    current = dict(plan, environment=lab.snapshot(plan), engine=lab.engine_config(),
+                   profile_runtime=profile_reuse.runtime_settings(lab.NODE_CFG), node=node.identity(lab.NODE_CFG))
+    if not profile_reuse.same_execution(plan, current):
+        raise ValueError("复验环境、设备或模型已变化")
+    _check_arms(lab, run, plan, lab.read(run / "arms.json"), manifest)
+    return lab.read(path)["evidence"]
+
+
+def _single_reuse(lab, part, wl, devices, hub_root):
+    registered = catalog.promotions()[part["id"]]["verifications"]
+    for v in reversed(hub.list_verifications(part["id"], hub_root)):
+        if (not v["independent"] or v["verify_id"] not in registered or v["devices"] != devices
+                or v["workload_sha256"] != hub.workload_sha256(wl)
+                or v["verifier"]["node_id"] != lab.NODE_CFG["node_id"]):
+            continue
+        run = lab.RUNS / node.sanitize_id(v["run_id"], "run")
+        if not (run / "attribution.json").is_file():
+            continue
+        try:
+            _baseline_inputs(lab, run, [], hub_root, local_only=True)
+        except (OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
+            raise ValueError(f"不能复用 {run.name}，请检查原件或显式 --remeasure 重测：{exc}") from exc
+        return {"reuse_run": run.name, "engine_starts": 0, "manifest_sha256": v["manifest_sha256"],
+                "next": "advance-baseline", "acceptance_passed": None}
+    return None
+
+
+def combine(lab, ids, run_name, devices=None, *, hub_root=None, remeasure=False):
     parts, patches, wl = lab._combination(ids, hub_root, local_only=True)
     run = lab.RUNS / node.sanitize_id(run_name, "run")
+    devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
+    if len(parts) == 1 and not remeasure:
+        reuse = _single_reuse(lab, parts[0], wl, devices, hub_root)
+        if reuse:
+            return reuse
     lab._create_run(run)
     flags = [p["flag"] for p in parts]
     plan = dict(wl, mode="live", combination=parts, engine=lab.engine_config(), node=node.identity(lab.NODE_CFG),
-                devices=devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"),
+                devices=devices,
                 baseline=catalog.switches(), order=lab.schedule(wl["blocks"]))
     with tempfile.TemporaryDirectory() as root:
         engine = node.prepare_workspace("combo", catalog.read("baseline"),
@@ -95,19 +168,17 @@ def combine(lab, ids, run_name, devices=None, *, hub_root=None):
         return lab._measure_candidate(run, plan, engine, patch)
 
 
-def advance_baseline(lab, run, workspace, evidence, *, confirm=False, share=None, hub_root=None):
-    if not confirm:
-        raise ValueError("需人工确认 --confirm")
+def _baseline_inputs(lab, run, evidence, hub_root, *, local_only):
     result = lab.validate_result(run)
     plan = lab.read(run / "plan.json")
-    parts, _, wl = lab._combination(
-        [p["id"] for p in plan.get("combination", [])], hub_root, local_only=share is None
-    )
+    sid = plan.get("verification_of")
+    ids = [sid] if sid else [p["id"] for p in plan.get("combination", [])]
+    parts, _, wl = lab._combination(ids, hub_root, local_only=local_only)
     flags = [p["flag"] for p in parts]
     arms = lab.read(run / "arms.json")
-    if (plan["combination"] != parts or hub.workload_sha256(plan) != hub.workload_sha256(wl)
-            or plan["baseline"] != catalog.switches() or plan["order"] != lab.schedule(plan["blocks"])
-            or plan["environment"]["registry"] != catalog.fingerprint()
+    if (hub.workload_sha256(plan) != hub.workload_sha256(wl)
+            or plan["baseline"] != catalog.switches()
+            or plan["order"] != lab.schedule(plan["blocks"], plan.get("protocol", "legacy"))
             or arms != {
                 "reference": catalog.switches(),
                 "B0": catalog.switches(flags),
@@ -115,15 +186,40 @@ def advance_baseline(lab, run, workspace, evidence, *, confirm=False, share=None
             }
             or not lab.confirmation_signal(result, plan["blocks"])):
         raise ValueError("组合未通过验证或基线已变化")
+    saved = None
+    if sid:
+        saved = _single_proof(lab, run, plan, parts[0], hub_root)
+        if not evidence:
+            evidence = [run / "attribution.json"]
+    elif plan["combination"] != parts or plan["environment"]["registry"] != catalog.fingerprint():
+        raise ValueError("组合未通过验证或基线已变化")
+    records = _baseline_attributions(lab, run, result, flags, evidence, saved)
+    return parts, arms, records
+
+
+def _baseline_attributions(lab, run, result, flags, evidence, saved):
     records = {}
     for file in evidence:
         record = lab.read(file)
+        if saved is not None:
+            if file == run / "attribution.json":
+                record = record["evidence"]
+            if record != saved or len(evidence) != 1:
+                raise ValueError("需要独立复验原始归因")
         flag = record["flag"]
         if flag not in flags or lab._attribution_verdict(run, file, result, record, flag) != "verified_faster":
             raise ValueError(f"组合归因未通过 {flag}")
         records[flag] = record
     if set(records) != set(flags):
         raise ValueError("需要每个开关的组合双卡归因")
+    return records
+
+
+def advance_baseline(lab, run, workspace, evidence, *, confirm=False, share=None, hub_root=None):
+    if not confirm:
+        raise ValueError("需人工确认 --confirm")
+    parts, arms, records = _baseline_inputs(lab, run, evidence, hub_root, local_only=share is None)
+    plan = lab.read(run / "plan.json")
     recipe = {
         "version": share,
         "parent": catalog.read("baseline").get("version"),

@@ -67,6 +67,14 @@ def _capture_key(plan):
     }
 
 
+def same_execution(original, current):
+    """Promotion changes the local registry. Compare effective switches and measured runtime instead."""
+    before, after = _capture_key(original), _capture_key(current)
+    for key in (before, after):
+        del key["registry"]
+    return before == after
+
+
 def _check_rounds(source, plan):
     rows = (source / "profile-rounds.jsonl").read_text().splitlines()
     if len(rows) != plan["profile_rounds"]:

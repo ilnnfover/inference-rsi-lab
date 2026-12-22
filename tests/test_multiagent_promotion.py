@@ -123,7 +123,7 @@ class Promotion(MultiAgentFixture):
         self.assertEqual(task["confirmation"]["blocks"], 2)
         self.assertEqual(verification["sign_test_p"], 0.25)
         self.assertEqual(len(verification["block_gains"]), 2)
-        self.assertEqual(len(lab.read(self.runs / "confirm/plan.json")["order"]), 12)
+        self.assertEqual(len(lab.read(self.runs / "confirm/plan.json")["order"]), 10)
         self.assertIsNone(verification["acceptance_passed"])
         self.assertNotEqual(sub["workload_sha256"], verification["workload_sha256"])
         self.assertEqual(hub.scenario(sub["workload"]), hub.scenario(verification["workload"]))
@@ -250,7 +250,7 @@ class Promotion(MultiAgentFixture):
                 parts, _, wl = lab._combination([sid], self.hub_root)
                 self.assertEqual(parts[0]["owner"], item["id"])
                 self.assertEqual(wl["phase"], catalog.promotions()[sid]["phase"])
-            lab.combine(["gdn"], "dual")
+            lab.combine(["gdn"], "dual", remeasure=True)
             run = self.runs / "dual"
             new = lab.advance_baseline(run, "dual-stage", self._proofs(run, [flag]), confirm=True)
             self.assertEqual(new["enabled"], ["prefill"])
@@ -323,7 +323,7 @@ class Promotion(MultiAgentFixture):
             self.assertEqual(plan["planned_starts"], 0)
             self.assertEqual(plan["recommendation"], "defer" if i == 0 else "blocked")
             self.assertEqual(pipeline.confirmation_plan("gdn", None, "0,1", audit=True)["planned_starts"],
-                             12 if i == 0 else 0)
+                             10 if i == 0 else 0)
         self.assertEqual(hub.board()["tasks"][0]["stage"], "paused")
         self.assertFalse(hub.board()["mode_c_verification_queue"])
         action, = hub.explore()["suggested_next_actions"]
@@ -396,7 +396,7 @@ class Promotion(MultiAgentFixture):
         board = hub.board()
         self.assertFalse(board["mode_c_verification_queue"])
         self.assertEqual((board["summary"]["pending_formal_starts"], board["summary"]["deferred_formal_starts"]),
-                         (0, 24))
+                         (0, 22))
         row, = board["submission_actions"]
         self.assertEqual((row["stage"], row["defer_reason"], row["planned_starts"]),
                          ("verify", "development_within_noise", 0))
@@ -412,7 +412,7 @@ class Promotion(MultiAgentFixture):
             for mode in ("--claim", "--local-only", "--parallel"):
                 with self.assertRaisesRegex(ValueError, "暂缓"):
                     lab._main(["verify-submission", "nz", "--run", "skip", mode])
-            for extra, starts in (([], 0), (["--audit"], 24)):
+            for extra, starts in (([], 0), (["--audit"], 22)):
                 lab._main(["pipeline", "confirm", "nz", "--preview", *extra])
                 self.assertEqual(output.call_args.args[0]["planned_starts"], starts)
             for mocked in (lease, ws, devices):
@@ -467,7 +467,7 @@ class Promotion(MultiAgentFixture):
             self.assertEqual((plan["independent"], plan["planned_starts"]), (False, 0))
             with patch.dict(self.node_cfg, agent_id="independent"):
                 plan = pipeline.confirmation_plan("gdn", None, "0,1")
-                self.assertEqual((plan["independent"], plan["planned_starts"]), (True, 12))
+                self.assertEqual((plan["independent"], plan["planned_starts"]), (True, 10))
             self.assertEqual(hub.compare_task("gdn")["leaderboard"][0]["stage"], "attest_self")
             self.assertFalse(own["independent"])
             public = split_batch.research_record(self.runs / "own", lab.validate_result)
@@ -485,7 +485,7 @@ class Promotion(MultiAgentFixture):
             self.assertEqual(hub.board()["mode_c_verification_queue"][0]["stage"], "self_verified")
             with patch.dict(self.node_cfg, agent_id="independent"):
                 upgrade = pipeline.confirmation_plan("gdn", None, "0,1")
-                self.assertEqual((upgrade["stage"], upgrade["planned_starts"]), ("self_verified", 12))
+                self.assertEqual((upgrade["stage"], upgrade["planned_starts"]), ("self_verified", 10))
             self.assertIsNone(registered["performance_verified"])
             row, = hub.compare_task("gdn")["leaderboard"]
             self.assertEqual((row["stage"], row["gain_samples"]), ("self_verified", 0))
@@ -517,7 +517,7 @@ class Promotion(MultiAgentFixture):
             hub.promote_submission("gdn")
             self.assertEqual(catalog.read("local"), [promoted])
             lab._combination(["gdn"], self.hub_root)
-            lab.combine(["gdn"], "confirmed")
+            lab.combine(["gdn"], "confirmed", remeasure=True)
             run = self.runs / "confirmed"
             proof = self._proofs(run, [sub["flag"]])
             shared = lab.advance_baseline(run, "shared", proof, confirm=True, share="v1")

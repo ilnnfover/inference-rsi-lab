@@ -13,6 +13,7 @@ import hub
 import node
 import profile_reuse
 import report as report_mod
+from evidence import check_formal_inputs
 
 
 def _apply_patch(lab, engine_dir, patch_path, expected_sha):
@@ -37,6 +38,8 @@ def _apply_patch(lab, engine_dir, patch_path, expected_sha):
 
 
 def _measure_candidate(lab, run, plan, ws_engine, patch):
+    if "protocol" in plan:
+        check_formal_inputs(run, plan, lab.schedule(plan["blocks"], plan["protocol"]))
     frozen = {
         n: lab.digest(run / n)
         for n in ["plan.json", "diagnosis.json", "change.json", "review.json", "arms.json", "candidate.patch"]
@@ -127,8 +130,18 @@ def _verification_plan(
             submission_id, batches, devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"),
             hub_root=hub_root,
         )
+    decision = _confirmation_decision(lab, sub, wl, status, rows, audit)
+    return (sub, patch_path, task, pin, wl, verifier, verify_id, run), decision
+
+
+def _confirmation_decision(lab, sub, wl, status, rows, audit):
     budget = hub.confirmation_budget(status, wl, rows, audit=audit)
-    return (sub, patch_path, task, pin, wl, verifier, verify_id, run), dict(status, observations=rows, **budget)
+    if (status["stage"] == "verify" and budget["recommendation"] == "confirm" and not rows
+            and not audit and sub["action"] == "reuse" and sub["patch_sha256"] == hashlib.sha256(b"").hexdigest()):
+        history = lab.split_batch.reusable_history(lab.NODE_CFG, sub["flag"], wl, lab.engine_config())
+        if history:
+            budget.update(recommendation="reuse", planned_starts=0, quick_suggested=False, history=history)
+    return dict(status, observations=rows, **budget)
 
 
 def _preflight_verification(lab, submission_id, *, recheck_reason=None, **kwargs):
@@ -139,11 +152,13 @@ def _preflight_verification(lab, submission_id, *, recheck_reason=None, **kwargs
     manual = (recheck_reason and status["stage"] in ("paused", "inspect")
               and not status["failures"] and not status["token_alerts"]
               and not status["observations"] and not status["audit"])
-    if not status["eligible"] and not manual:
+    if manual:
+        return (*inputs, status)
+    if not status["eligible"]:
         raise ValueError(f"当前复验阶段为 {status['stage']}，本次不启动，请用 pipeline confirm --preview 查看原因")
-    if not manual and status["recommendation"] == "blocked":
+    if status["recommendation"] == "blocked":
         raise ValueError(f"预筛不可比或已有失败证据 {status['blocked_by']}，请用 pipeline confirm --preview 排查")
-    if not manual and not status["planned_starts"]:
+    if not status["planned_starts"] and status["recommendation"] != "reuse":
         raise ValueError(f"暂缓正式复验 ({status['defer_reason']})，可补充 --quick-batch 或显式抽检 --audit")
     return (*inputs, status)
 
@@ -180,6 +195,8 @@ def verify_submission(
         batches=batches,
         audit=audit,
     )
+    if decision["recommendation"] == "reuse":
+        return decision
     lab._create_run(run)
 
     with (
@@ -189,18 +206,10 @@ def verify_submission(
     ):
         ws_engine = ws.engine
         chosen_blocks = wl["blocks"]
-        chosen_rounds = wl["rounds"]
         chosen_devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
         plan = {
             "mode": "live",
-            "phase": wl["phase"],
-            "batch": wl["batch"],
-            "rounds": chosen_rounds,
-            "input_len": wl["input_len"],
-            "output_len": wl["output_len"],
-            "primary": wl["primary"],
-            "blocks": chosen_blocks,
-            "noise_floor": wl["noise_floor"],
+            **{key: value for key, value in wl.items() if value is not None},
             "profile_rounds": wl.get("profile_rounds", 1 if wl["phase"] == "decode" else 5),
             "engine": lab.engine_config(),
             "devices": chosen_devices,
@@ -210,14 +219,13 @@ def verify_submission(
             "workspace": ws_engine.parent.name,
             "submission_patch_sha256": sub["patch_sha256"],
             "baseline": catalog.switches(),
-            "order": lab.schedule(chosen_blocks),
+            "protocol": decision["protocol"],
+            "order": lab.schedule(chosen_blocks, decision["protocol"]),
         }
         if decision["eligible"]:
             plan["confirmation_decision"] = decision
         if recheck_reason:
             plan["recheck_reason"] = recheck_reason.strip()
-        if wl.get("decode_steps") is not None:
-            plan["decode_steps"] = wl["decode_steps"]
         hub.assert_workload_matches(task, plan, context="独立验证", formal=True)
         lab.save(run / "inventory.json", catalog.audit(ws_engine, lab.HOST))
         plan["profile_runtime"] = profile_reuse.runtime_settings(lab.NODE_CFG)

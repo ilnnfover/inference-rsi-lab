@@ -13,17 +13,7 @@ import hub
 import lab
 from tools import profile_matrix, quick_graphs
 from tools import quick_submissions as quick
-
-
-def workloads(cases, engine):
-    if engine["enable_prefix_caching"] or any(case not in profile_matrix.FIXED for case in cases):
-        raise ValueError("需要禁用前缀缓存，并使用固定的 P 或 D 场景")
-    result = []
-    for row in profile_matrix.scenarios("regions", cases, engine):
-        primary = "ttft_s" if row["phase"] == "prefill" else "tpot_s"
-        wl = hub.canonical_workload(dict(row, primary=primary, rounds=7, blocks=1, noise_floor=.01))
-        result.append(dict(wl, case=row["case"]))
-    return result
+from tools.pipeline_matrix import workloads
 
 
 def candidates(ids, switches):

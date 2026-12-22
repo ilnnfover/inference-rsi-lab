@@ -139,7 +139,7 @@ python lab.py task compare <任务编号>
 
 参考 [Split-Batch 算子评测规范](https://github.com/vLLM-HUST/vllm-ascend-split-batch-hust/blob/main/docs/operator-benchmark-standard.md) 进行同工况配对比较。两组是 Lab 为控制双卡成本采用的研发门槛。默认四对主指标增益都要为正，跨对中位收益必须超过波动带，其他指标不得超限退化。收益接近噪声或跨机器结论冲突时，先排查差异，再另起预先指定更多组的实验。已有归因结论不会自动升级。
 
-`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认用两次启动的 Quick 交接。若选择开发验证，默认一组 ABBA（8 次计时启动）。独立复验默认另起两组（12 次计时启动），开发与复验数据不能拼接。复验默认沿用初筛的轮数和噪声下限，组数取初筛组数和 2 的较大值。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。已有锁定任务沿用原定复验参数。
+`phase`、`batch`、`input_len`、`output_len`、`decode_steps` 和 `primary` 确定推理场景。每次实验的 `workload_sha256` 仍包含三个测量参数，便于校验原始记录。默认用两次启动的 Quick 交接。若选择开发验证，默认一组 ABBA（8 次计时启动）。独立复验默认另起两组（补丁 10 次，已有开关 8 次，[历史匹配](verification.md#先查宿主证据)时可跳过），开发与复验数据不能拼接。复验默认沿用初筛的轮数和噪声下限，组数取初筛组数和 2 的较大值。竞争任务可以在创建时一次指定两套参数，所有参赛方案按相同的正式参数复验。已有锁定任务沿用原定复验参数。
 
 ```bash
 python lab.py task create t-gdn --title "GDN" --mode competitive --phase decode --blocks 1 \
@@ -158,6 +158,22 @@ python lab.py verify-submission sub-gdn --run verify-gdn-b --devices 0,1
 
 ## 组合实测与可选研发基线
 
+### 直接复用单开关独立复验
+
+在原复验节点完成 `attest` 和 `task promote` 后，可将独立复验编号直接传给原命令。
+
+```bash
+python lab.py advance-baseline verify-gdn-b --workspace next01 --confirm
+```
+
+默认读取原 `attribution.json` 和原实验目录的双卡文件。逐卡文件在外部时，传入 `--evidence <原始归因文件>`，内容须与已登记的归因完全一致。
+同机同卡、完整协议匹配时，单开关 `combine` 也会返回 `reuse_run` 和 `engine_starts=0`。后续使用返回的编号，指定的组合目录不会创建。
+推进前重算原结果和归因，核对晋升、后续反例、源码、模型、环境、启动记录、实测图和开关。复用不改原件，不重复计分。
+证据异常先查原件。需要重新测量可显式执行 `combine --remeasure`，同时重新采集组合 L4。缺少本机匹配记录时走原组合流程。
+私有父版本隔离和 `--share` 规则不变。独立复验与多开关组合不能混用归因。
+
+### 自复验与多开关组合
+
 单 Agent 可以用同一身份执行正式复验，逐卡归因达标后用 `--allow-self` 晋升。登记的 `verification_level` 为 `self`，`task compare` 显示 `self_verified`，独立复验成绩只取独立证据。单个候选可以在自复验所在节点推进本机基线。
 
 ```bash
@@ -168,7 +184,7 @@ python lab.py combine sub-gdn --run single01 --devices 0,1
 python lab.py advance-baseline single01 --workspace next01 --confirm --evidence runs/single01/gdn.json
 ```
 
-请为 `own01` 和 `single01` 分别准备与当轮清单绑定的双卡归因证据。补充独立复验和归因后，重新执行 `python lab.py task promote sub-gdn` 即可原地升级为 `independent`，保留历史复验编号。失败记录会阻止升级和基线推进。发布共享版本需要独立证据，升级后按新清单重新实测。
+请为 `own01` 和 `single01` 分别准备与当轮清单绑定的双卡归因证据。补充独立复验和归因后，重新执行 `python lab.py task promote sub-gdn` 即可原地升级为 `independent`，保留历史复验编号。失败记录会阻止升级和基线推进。发布共享版本需要独立证据，升级后可按上文核对独立复验原件。
 
 多方案组合时选择两个或更多已晋升、仍为 `patch_only` 的提交。它们须来自相同引擎和宿主版本、同一推理场景，且各自在该场景下通过独立复验。组合重新冻结测量参数，取各候选有效复验及初筛设置中的较大值。按参数顺序在临时工作区应用补丁，冲突时停止。先对照无补丁源码和全部关闭的路径，再按 ABBA 比较全部关闭与全部开启。组合记录保存在本机实验目录，不写入单项成绩。
 

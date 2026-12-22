@@ -120,7 +120,7 @@ class Confirmation(MultiAgentFixture):
     def test_confirmation_keeps_latest_independent_per_protocol(self):
         sub = self._interrupted()
         self._verification(sub, "two", "within_noise", gain=.001)
-        self.assertEqual(lab._verification_plan("gdn", blocks=4)[1]["planned_starts"], 20)
+        self.assertEqual(lab._verification_plan("gdn", blocks=4)[1]["planned_starts"], 18)
         self._verification(sub, "four", "within_noise", gain=.002, blocks=4)
         for blocks, expected in ((2, "two"), (4, "four")):
             status = lab._verification_plan("gdn", blocks=blocks)[1]
@@ -128,7 +128,7 @@ class Confirmation(MultiAgentFixture):
             self.assertEqual((status["stage"], status["planned_starts"]), ("retest", 0))
         self.assertEqual(hub.board()["summary"]["retest_planned_starts"], 0)
         self.assertEqual(self._next_retry()["stage"], "defer")
-        self.assertEqual(lab._verification_plan("gdn", rounds=7)[1]["planned_starts"], 12)
+        self.assertEqual(lab._verification_plan("gdn", rounds=7)[1]["planned_starts"], 10)
         # A real failure remains a veto even when the run used another protocol.
         self._verification(sub, "failure", "regression", gain=-.1, blocks=4)
         self.assertEqual(lab._verification_plan("gdn", audit=True)[1]["recommendation"], "blocked")
@@ -140,7 +140,7 @@ class Confirmation(MultiAgentFixture):
         self._verification(sub, "neutral", "within_noise", gain=.001)
         with patch.dict(os.environ, HCCL_OP_EXPANSION_MODE="AIV"):
             root = self._confirmation_screen(tpot=.96)
-            self.assertEqual(pipeline.confirmation_plan("gdn", [root], "0,1")["planned_starts"], 12)
+            self.assertEqual(pipeline.confirmation_plan("gdn", [root], "0,1")["planned_starts"], 10)
             for change in (patch.dict(lab.NODE_CFG, vllm_plugins="other"),
                            patch.dict(os.environ, HCCL_OP_EXPANSION_MODE="CCU_SCHED")):
                 with change, self.assertRaisesRegex(ValueError, "运行环境"):
@@ -169,7 +169,7 @@ class Confirmation(MultiAgentFixture):
             self.assertNotEqual(sub["patch_sha256"], alt["patch_sha256"])
             self._verification(alt, "neutral", "within_noise", gain=.001)
             self.assertEqual(lab._preflight_verification("gdn", batches=[root],
-                                                         hub_root=self.hub_root)[-1]["planned_starts"], 12)
+                                                         hub_root=self.hub_root)[-1]["planned_starts"], 10)
         self.assertEqual(lab._verification_plan("gdn", hub_root=other)[1]["planned_starts"], 0)
         with self.assertRaisesRegex(ValueError, "补丁或负载不匹配"):
             lab._preflight_verification("gdn", hub_root=other, batches=[root])
@@ -182,20 +182,20 @@ class Confirmation(MultiAgentFixture):
                          ("retest", "independent_within_noise", 0))
         self.assertEqual(plan["latest_independent"]["verify_id"], "neutral")
         summary = hub.board()["summary"]
-        self.assertEqual((summary["retest_planned_starts"], summary["retest_deferred_starts"]), (0, 12))
+        self.assertEqual((summary["retest_planned_starts"], summary["retest_deferred_starts"]), (0, 10))
         retry = self._next_retry()
         self.assertEqual((retry["stage"], retry["needs_npu"]), ("defer", False))
         with self.assertRaisesRegex(ValueError, "暂缓"):
             lab.verify_submission("gdn", run_name="skip", recheck_reason="not an audit")
         self.assertFalse((self.runs / "skip").exists())
         # An unlocked, different protocol must not inherit a noise decision.
-        self.assertEqual(lab._verification_plan("gdn", blocks=4)[1]["planned_starts"], 20)
-        self.assertEqual(pipeline.confirmation_plan("gdn", None, "0,1", audit=True)["planned_starts"], 12)
+        self.assertEqual(lab._verification_plan("gdn", blocks=4)[1]["planned_starts"], 18)
+        self.assertEqual(pipeline.confirmation_plan("gdn", None, "0,1", audit=True)["planned_starts"], 10)
         strong = self._confirmation_screen(tpot=.96)
         with patch.object(lab, "execute", side_effect=self._simulate) as launch, patch.object(lab, "_print_json"):
             lab._main(["pipeline", "confirm", "gdn", "--local-only", "--devices", "0,1",
                        "--run", "strong", "--quick-batch", str(strong)])
-        self.assertEqual([call.args[1] for call in launch.call_args_list], schedule(2))
+        self.assertEqual([call.args[1] for call in launch.call_args_list], schedule(2, "patch"))
         decision = lab.read(self.runs / "strong/plan.json")["confirmation_decision"]
         self.assertEqual((decision["recommendation"], decision["audit"]), ("confirm", False))
         self.assertTrue(decision["observations"][0]["batch_id"])
@@ -213,7 +213,7 @@ class Confirmation(MultiAgentFixture):
         ):
             lab._main([*args, "--preview"])
             plan, = output.call_args.args
-            self.assertEqual((plan["recommendation"], plan["planned_starts"], plan["formal_starts"]), ("defer", 0, 12))
+            self.assertEqual((plan["recommendation"], plan["planned_starts"], plan["formal_starts"]), ("defer", 0, 10))
             self.assertIsNone(plan["acceptance_passed"])
             with self.assertRaisesRegex(ValueError, "暂缓"):
                 lab._main([*args, "--claim"])
@@ -226,7 +226,7 @@ class Confirmation(MultiAgentFixture):
               patch.object(pipeline, "confirmation_rows", wraps=pipeline.confirmation_rows) as replay):
             lab._main([*args, "--audit", "--local-only", "--keep-workspace"])
         replay.assert_called_once()
-        self.assertEqual([call.args[1] for call in launch.call_args_list], schedule(2))
+        self.assertEqual([call.args[1] for call in launch.call_args_list], schedule(2, "patch"))
         formal = lab.read(self.runs / "audit/plan.json")
         self.assertEqual(formal["engine"], lab.engine_config())
         self.assertNotIn("quick", formal)
@@ -241,7 +241,7 @@ class Confirmation(MultiAgentFixture):
         with patch.object(lab, "_print_json") as output:
             lab._main([*args, "--preview"])
         plan, = output.call_args.args
-        self.assertEqual((plan["stage"], plan["planned_starts"], plan["observations"]), ("verify", 12, []))
+        self.assertEqual((plan["stage"], plan["planned_starts"], plan["observations"]), ("verify", 10, []))
         lease = self.hub_root / "verification_claims/gdn__remote.json"
         hub._write_atomic(lease, {"submission_id": "gdn", "expires_at": "2099-01-01T00:00:00+00:00"})
         before = lab.evidence_files(self.hub_root)
@@ -255,7 +255,7 @@ class Confirmation(MultiAgentFixture):
         self.assertFalse((self.runs / "v1").exists())
         self.assertEqual(lab.evidence_files(self.hub_root), before)
         hub._write_atomic(lease, dict(lab.read(lease), expires_at="2000-01-01T00:00:00+00:00"))
-        self.assertEqual(pipeline.confirmation_plan("gdn", [root], "0,1")["planned_starts"], 12)
+        self.assertEqual(pipeline.confirmation_plan("gdn", [root], "0,1")["planned_starts"], 10)
 
     def test_confirmation_routes_positive_measurement_to_attribution_and_promotion(self):
         self._confirmation_candidate()
@@ -280,10 +280,10 @@ class Confirmation(MultiAgentFixture):
         path = self.hub_root / "tasks/gdn.json"
         self.assertEqual([s["submission_id"] for s in hub.board()["submission_actions"]], ["newer"])
         self.assertEqual(pipeline.confirmation_plan("gdn", None, "0,1")["blocked_by"], ["superseded"])
-        self.assertEqual(pipeline.confirmation_plan("newer", None, "0,1")["planned_starts"], 12)
+        self.assertEqual(pipeline.confirmation_plan("newer", None, "0,1")["planned_starts"], 10)
         hub._write_atomic(path, dict(task, mode="competitive"))
         self.assertEqual(len(hub.board()["submission_actions"]), 2)
-        self.assertEqual(pipeline.confirmation_plan("gdn", None, "0,1")["planned_starts"], 12)
+        self.assertEqual(pipeline.confirmation_plan("gdn", None, "0,1")["planned_starts"], 10)
         hub._write_atomic(path, dict(task, status="closed"))
         self.assertEqual(pipeline.confirmation_plan("newer", None, "0,1")["blocked_by"], ["closed"])
 
@@ -299,7 +299,7 @@ class Confirmation(MultiAgentFixture):
         before = lab.evidence_files(overlay), lab.evidence_files(self.hub_root)
         with patch.object(lab, "_print_json") as output:
             lab._main(["pipeline", "confirm", "gdn", "--workspace", "gdn", "--devices", "0,1", "--preview"])
-        self.assertEqual(output.call_args.args[0]["planned_starts"], 12)
+        self.assertEqual(output.call_args.args[0]["planned_starts"], 10)
         self.assertEqual(before, (lab.evidence_files(overlay), lab.evidence_files(self.hub_root)))
         self.assertEqual(catalog.REGISTRY, self.registry)
         with pipeline.workspace("gdn"):
@@ -310,7 +310,7 @@ class Confirmation(MultiAgentFixture):
         weak = self._confirmation_screen(tpot=1.2)
         strong = self._confirmation_screen(tpot=.98, shared=True)
         plan = pipeline.confirmation_plan("gdn", [weak, strong], "0,1")
-        self.assertEqual((plan["recommendation"], plan["planned_starts"]), ("confirm", 12))
+        self.assertEqual((plan["recommendation"], plan["planned_starts"]), ("confirm", 10))
         self.assertEqual(plan["observed_batch_starts"], 5)
         self.assertEqual(plan["observed_batch_card_minutes"], sum(r["batch_card_minutes"] for r in plan["observations"]))
         with patch.object(lab, "_dispatch_hub") as dispatch:
@@ -335,7 +335,7 @@ class Confirmation(MultiAgentFixture):
         decode = pipeline.confirmation_plan("gdn", [root], "0,1")
         self.assertEqual(prefill["observations"][0]["batch_id"], decode["observations"][0]["batch_id"])
         self.assertEqual(prefill["patch_sha256"], decode["patch_sha256"])
-        self.assertEqual((prefill["recommendation"], prefill["planned_starts"]), ("confirm", 24))
+        self.assertEqual((prefill["recommendation"], prefill["planned_starts"]), ("confirm", 22))
         self.assertEqual((decode["recommendation"], decode["planned_starts"]), ("defer", 0))
         (root / "R0.graph.json").unlink()
         blocked = pipeline.confirmation_plan("prefill", [root], "0,1", audit=True)

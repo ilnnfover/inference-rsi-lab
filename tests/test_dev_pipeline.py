@@ -156,10 +156,10 @@ class Pipeline(unittest.TestCase):
         with patch.object(lab, "_print_json") as output:
             lab._main(["pipeline", "plan", "one", "two"])
         budget = output.call_args.args[0]["budget"]
-        self.assertEqual(budget["formal_starts_by_run"], {"one": 12, "two": 24})
+        self.assertEqual(budget["formal_starts_by_run"], {"one": 10, "two": 22})
         self.assertEqual(budget["quick_starts"], 4)
-        self.assertEqual(budget["total_starts_if_all_advance"], 40)
-        self.assertEqual(budget["break_even_fraction_of_formal_starts"], 4 / 36)
+        self.assertEqual(budget["total_starts_if_all_advance"], 36)
+        self.assertEqual(budget["break_even_fraction_of_formal_starts"], 4 / 32)
         self.assertEqual((budget["handoff_starts"], budget["optional_development_starts"]), (0, 16))
         self.assertFalse(self.calls)
         self.assertFalse((self.root / ".pipeline").exists())
@@ -624,7 +624,7 @@ class Pipeline(unittest.TestCase):
               patch.object(lab.catalog, "audit", return_value=[]),
               patch.object(lab, "_apply_patch", side_effect=apply)):
             record = lab.verify_submission("one", run_name="confirmed", agent="other", devices="0,1")
-        self.assertEqual([a for a, *_ in self.calls], ["R0", pipeline.B1, *lab.schedule(2)])
+        self.assertEqual([a for a, *_ in self.calls], ["R0", pipeline.B1, *lab.schedule(2, "patch")])
         self.assertTrue(all("quick" not in p and "overlap_model_info" not in p and "language_model_only" not in p["engine"]
                             for _, _, p in self.calls[2:]))
         self.assertTrue(record["independent"])

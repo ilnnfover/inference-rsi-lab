@@ -7,6 +7,17 @@ from tools.operator_lab import planner as op_planner
 from tools.operator_lab.registry import resolve as resolve_operator
 
 
+def workloads(cases, engine):
+    if engine["enable_prefix_caching"] or any(case not in profile_matrix.FIXED for case in cases):
+        raise ValueError("需要禁用前缀缓存，并使用固定的 P 或 D 场景")
+    result = []
+    for row in profile_matrix.scenarios("regions", cases, engine):
+        primary = "ttft_s" if row["phase"] == "prefill" else "tpot_s"
+        wl = hub.canonical_workload(dict(row, primary=primary, rounds=7, blocks=1, noise_floor=.01))
+        result.append(dict(wl, case=row["case"]))
+    return result
+
+
 def shape(wl):
     return tuple(wl.get(k) for k in ("phase", "batch", "input_len", "output_len", "decode_steps"))
 

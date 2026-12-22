@@ -1,0 +1,281 @@
+"""Exercise the actual submit/plan/verify/attest/baseline chain with CPU timing fixtures."""
+
+from unittest.mock import patch
+
+import catalog
+import hub
+import lab
+import node
+from evidence import candidate, save
+from tests.hub_fixture import write_arm
+from tests.multiagent_fixture import GRAPH, MultiAgentFixture
+from tools import pipeline
+
+
+class CompactVerification(MultiAgentFixture):
+    def setUp(self):
+        super().setUp()
+        self._use_local_lab()
+        runtime = dict(node=node.identity(self.node_cfg), extensions={}, versions={}, pin=catalog.read("baseline"),
+                       logical_to_physical={"0": "0", "1": "1"})
+        self.enterContext(patch.object(lab, "doctor", return_value=runtime))
+        self.launch = self.enterContext(patch.object(lab, "execute", side_effect=self.measure))
+        self.factor = {}
+        self.run_dir = self.runs / "formal"
+
+    def measure(self, run, arm, plan, *, source=None, engine=None):
+        save(run / f"{arm}.graph.json", GRAPH)
+        arms = lab.read(run / "arms.json")
+        key = "reference" if source else "B1" if candidate(arm) else "B0"
+        save(run / f"{arm}.settings.json", arms[key])
+        save(run / f"{arm}.command.json", {
+            "source_kind": "clean" if source else "candidate", "devices": plan["devices"],
+            "commit": self.base_commit, "exit_code": 0,
+        })
+        write_arm(run / f"{arm}.jsonl", tpot=self.factor.get(arm, .9 if candidate(arm) else 1.))
+
+    def upstream(self, name="existing"):
+        flag = "VLLM_HUST_EXISTING"
+        row = dict(id="existing", flags=[flag], method="existing", target="ops/gdn.py", phase="decode")
+        hub._write_atomic(self.registry / "upstream.json", [row])
+        target = self.seed_engine / "vllm_ascend/ops/gdn.py"
+        if flag not in target.read_text():
+            target.write_text(f"# {flag}\n")
+            lab.git(self.seed_engine, "commit", "-qam", "existing switch")
+            self.base_commit = lab.git(self.seed_engine, "rev-parse", "HEAD").decode().strip()
+            pin = dict(catalog.read("baseline"), development=self.base_commit)
+            hub._write_atomic(self.registry / "baseline.json", pin)
+        hub.create_task(name, title=name, phase="decode", target=row["target"])
+        hub.claim_task(name, author=node.identity(self.node_cfg))
+        run = self.runs / name
+        run.mkdir(parents=True)
+        save(run / "plan.json", dict(
+            phase="decode", batch=1, input_len=32, output_len=2, decode_steps=1, rounds=3,
+            primary="tpot_s", blocks=1, noise_floor=.01, mode="live",
+            environment=dict(commit=self.base_commit, host_commit=self.host_commit),
+        ))
+        diag = dict(author="msAgent/Profiler", observation="slow", hypothesis="fuse", falsifier="noise",
+                    target="vllm_ascend/ops/gdn.py", method="existing")
+        change = dict(action="reuse", flag=flag, review="same code", change="switch", test="ok", numerical_passed=True)
+        save(run / "diagnosis.json", diag)
+        save(run / "change.json", change)
+        save(run / "review.json", catalog.review(self.seed_engine, diag, change, "decode"))
+        return lab.submit_run(name, task_id=name, submission_id=name, pre_verify=True)
+
+    def verify(self, sub):
+        return lab.verify_submission(sub["submission_id"], run_name="formal", agent="reviewer")
+
+    def test_patch_ten_starts_and_full_pairs(self):
+        sub = self._candidate("gdn", workload={"blocks": 1})
+        self.assertEqual(pipeline.confirmation_plan("gdn", None, "0,1")["planned_starts"], 10)
+        self.verify(sub)
+        order = [call.args[1] for call in self.launch.call_args_list]
+        self.assertEqual(order, ["R0", *lab.schedule(2)[4:], "R1"])
+        result = lab.validate_result(self.run_dir)
+        self.assertEqual((result["requests"], len(result["pairs"]), result["sign_test_p"]), (12, 4, .25))
+
+    def test_existing_eight_starts_and_full_pairs(self):
+        sub = self.upstream()
+        self.assertEqual(pipeline.confirmation_plan("existing", None, "0,1")["planned_starts"], 8)
+        self.verify(sub)
+        self.assertEqual([c.args[1] for c in self.launch.call_args_list], ["R0", *lab.schedule(2)[5:]])
+        result = lab.validate_result(self.run_dir)
+        self.assertEqual(result["pairs"][0]["baseline"], "R0")
+        self.assertEqual((result["verdict"], len(result["pairs"])), ("review_signal", 4))
+
+    def test_promoted_independent_run_builds_baseline_without_restarting(self):
+        sub = self._candidate("gdn", workload={"blocks": 1})
+        self.verify(sub)
+        proof, = self._proofs(self.run_dir, [sub["flag"]])
+        lab.attest(self.run_dir, proof)
+        hub.promote_submission("gdn")
+        self.launch.reset_mock()
+        before = lab.evidence_files(self.run_dir)
+        result = lab.advance_baseline(self.run_dir, "next", [proof], confirm=True)
+        self.assertEqual(result["enabled"], ["gdn"])
+        shared = lab.advance_baseline(self.run_dir, "v1", [], confirm=True, share="v1")
+        self.assertEqual(lab.checkout_baseline("v1", "rebuilt")["development"], shared["development"])
+        self.assertEqual(before, lab.evidence_files(self.run_dir))
+        self.launch.assert_not_called()
+
+    def test_single_combine_returns_existing_run_without_launch(self):
+        sub = self._candidate("gdn", workload={"blocks": 1})
+        self.verify(sub)
+        proof, = self._proofs(self.run_dir, [sub["flag"]])
+        lab.attest(self.run_dir, proof)
+        hub.promote_submission("gdn")
+        self.launch.reset_mock()
+        result = lab.combine(["gdn"], "redundant")
+        self.launch.assert_not_called()
+        self.assertEqual(result["reuse_run"], "formal")
+        self.assertFalse((self.runs / "redundant").exists())
+
+    def archive(self):
+        sb = lab.split_batch
+        sub = self.upstream()
+        self.verify(sub)
+        lab.attest(self.run_dir, self._proofs(self.run_dir, [sub["flag"]])[0])
+        self.enterContext(patch.object(sb, "UPSTREAM", catalog.read("upstream")))
+        self.enterContext(patch.dict(sb.CONFIG, operator_mapping={"existing": "existing"}))
+        row = sb.research_record(self.run_dir, lab.validate_result)
+        repo = self.root / "split"
+        repo.mkdir()
+        sb.git(repo, "init", "-q", "-b", "main")
+        sb.git(repo, "remote", "add", "origin", sb.URL)
+        path = "ops/existing/evidence.json"
+        save(repo / "DELIVERY_INDEX.json", dict(operators=[
+            dict(id="existing", gate_env=sub["flag"] + "=1", evidence=path, serving_status="pending_outer_loop")
+        ]))
+        (repo / path).parent.mkdir(parents=True)
+        save(repo / path, dict(operator_name="existing", l3_numerical_guard={"passed": True},
+                               l4_attribution={"passed": True}))
+        (repo / sb.HISTORY).mkdir(parents=True)
+        save(repo / sb.HISTORY / "source.json", row)
+        self.publish(repo)
+        self.upstream("repeat")
+        self.node_cfg["evidence_dir"] = str(repo)
+        self.launch.reset_mock()
+        return repo, row
+
+    @staticmethod
+    def publish(repo):
+        git = lab.split_batch.git
+        git(repo, "add", ".")
+        git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "archive")
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def test_matching_archive_skips_lease_and_preserves_source(self):
+        repo, row = self.archive()
+        before = lab.evidence_files(self.hub_root)
+        status = pipeline.confirmation_plan("repeat", None, "0,1")
+        self.assertEqual((status["recommendation"], status["planned_starts"]), ("reuse", 0))
+        self.assertEqual(status["history"]["manifest_sha256"], row["manifest_sha256"])
+        self.assertEqual(status["history"]["commit"], lab.split_batch.git(repo, "rev-parse", "HEAD"))
+        with patch.object(hub, "verification_lease") as lease, patch.object(lab, "_print_json") as out:
+            lab._main(["pipeline", "confirm", "repeat", "--claim"])
+            self.assertEqual(out.call_args.args[0]["recommendation"], "reuse")
+            lease.assert_not_called()
+        self.assertEqual(before, lab.evidence_files(self.hub_root))
+        self.assertFalse(hub.list_verifications("repeat"))
+        self.launch.assert_not_called()
+        self.assertEqual(pipeline.confirmation_plan("repeat", None, "0,1", audit=True)["planned_starts"], 8)
+
+    def test_conflicting_missing_or_incompatible_archives_never_waive_confirmation(self):
+        repo, row = self.archive()
+        source = repo / lab.split_batch.HISTORY / "source.json"
+        for delta in (
+            {"workload": dict(row["workload"], batch=2)},
+            {"host_commits": dict(row["host_commits"], vllm="b" * 40)},
+            {"environment": dict(row["environment"], hardware="other")},
+            {"provenance": dict(row["provenance"], verification="self")},
+            {"provenance": dict(row["provenance"], arms_sha256="e" * 64)},
+            {"attribution": dict(row["attribution"], ranks={"0": row["attribution"]["ranks"]["0"]})},
+            {"measurement": dict(row["measurement"], token_mismatches=1)},
+            {"measurement": dict(row["measurement"], metrics=[])},
+            {"measurement": dict(row["measurement"], stopped_at="R0")},
+            {"verdict": "within_noise"},
+        ):
+            with self.subTest(field=list(delta)):
+                hub._write_atomic(source, dict(row, **delta))
+                self.publish(repo)
+                self.assertEqual(pipeline.confirmation_plan("repeat", None, "0,1")["planned_starts"], 8)
+        save(source.with_name("positive.json"), row)
+        self.publish(repo)
+        self.assertEqual(pipeline.confirmation_plan("repeat", None, "0,1")["planned_starts"], 8)
+        self.launch.assert_not_called()
+
+    def test_failed_host_guard_blocks_reuse(self):
+        repo, _ = self.archive()
+        index = repo / "DELIVERY_INDEX.json"
+        data = lab.read(index)
+        data["operators"][0]["l3_numerical_guard"] = False
+        hub._write_atomic(index, data)
+        self.publish(repo)
+        self.assertEqual(pipeline.confirmation_plan("repeat", None, "0,1")["planned_starts"], 8)
+        with patch.object(lab, "_print_json") as output:
+            lab._main(["evidence", "lookup", "existing", "--case", "D4"])
+        self.assertEqual(output.call_args.args[0]["recommendation"], "inspect")
+
+    def test_switch_noise_uses_both_blocks_and_can_be_promoted(self):
+        sub = self.upstream()
+        self.verify(sub)
+        result = lab.validate_result(self.run_dir)
+        self.assertEqual(len(result["calibration"]["tpot_s"]), 6)
+        proof, = self._proofs(self.run_dir, [sub["flag"]])
+        lab.attest(self.run_dir, proof)
+        hub.promote_submission("existing")
+        self.launch.reset_mock()
+        result = lab.advance_baseline(self.run_dir, "switch", [], confirm=True)
+        self.assertEqual(result["enabled"], ["existing"])
+        self.launch.assert_not_called()
+
+    def test_patch_off_regression_veto(self):
+        sub = self._candidate("gdn", workload={"blocks": 1})
+        self.factor.update({"00-0-B0": 1.2, "01-1-B0": 1.2})
+        self.assertEqual(self.verify(sub)["verdict"], "patch_regression")
+        self.assertEqual(lab.validate_result(self.run_dir)["stopped_at"], "R1")
+
+    def test_switch_token_mismatch_stops_at_first_on(self):
+        sub = self.upstream()
+
+        def diverge(run, arm, plan, **kwargs):
+            self.measure(run, arm, plan, **kwargs)
+            if candidate(arm):
+                write_arm(run / f"{arm}.jsonl", tokens=(1, 3))
+
+        self.launch.side_effect = diverge
+        self.assertEqual(self.verify(sub)["verdict"], "reject_tokens")
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_switch_cannot_replace_patch_or_use_other_off_settings(self):
+        sub = self.upstream()
+        self.verify(sub)
+        plan = lab.read(self.run_dir / "plan.json")
+        with self.assertRaises(ValueError):
+            lab.evaluate(self.run_dir, dict(plan, order=lab.schedule(2, "patch")))
+        arms = self.run_dir / "arms.json"
+        hub._write_atomic(arms, dict(lab.read(arms), B0={}))
+        with self.assertRaisesRegex(ValueError, "关闭配置"):
+            lab.evaluate(self.run_dir, plan)
+
+    def test_single_reuse_rejects_drift_damaged_proof_and_late_failure(self):
+        sub = self._candidate("gdn", workload={"blocks": 1})
+        self.verify(sub)
+        proof, = self._proofs(self.run_dir, [sub["flag"]])
+        lab.attest(self.run_dir, proof)
+        hub.promote_submission("gdn")
+        self.launch.reset_mock()
+        with patch.object(lab, "engine_config", return_value=dict(lab.engine_config(), seed=13)):
+            with self.assertRaisesRegex(ValueError, "环境"):
+                lab.advance_baseline(self.run_dir, "next", [], confirm=True)
+        rank = self.run_dir / f"{sub['flag']}-0.csv"
+        original = rank.read_bytes()
+        rank.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "归因"):
+            lab.combine(["gdn"], "repeat")
+        rank.write_bytes(original)
+        self._verification(sub, "late", hit="correctness_failed")
+        with self.assertRaisesRegex(ValueError, "失败"):
+            lab.advance_baseline(self.run_dir, "next", [], confirm=True)
+        self.assertFalse((self.workspaces / "next").exists())
+        self.launch.assert_not_called()
+
+    def test_switch_off_noise_blocks_spurious_gain(self):
+        sub = self.upstream()
+        self.factor.update({"00-1-B0": 1.3})
+        self.assertEqual(self.verify(sub)["verdict"], "within_noise")
+        self.assertGreater(lab.validate_result(self.run_dir)["noise"]["tpot_s"], .2)
+
+    def test_reversed_pair_rejected_even_with_positive_median(self):
+        self.factor.update({"00-1-B1": 1.01})
+        self.assertEqual(self.verify(self.upstream())["verdict"], "needs_retest")
+
+    def test_lookup_before_submission_distinguishes_implementation_from_workload(self):
+        self.archive()
+        with patch.object(lab, "_print_json") as output:
+            lab._main(["evidence", "lookup", "existing", "--case", "D4"])
+        data = output.call_args.args[0]
+        self.assertEqual(data["recommendation"], "reuse_implementation")
+        self.assertIsNone(data["history_match"])
+        self.assertEqual(data["workload"]["batch"], 32)
+        self.launch.assert_not_called()

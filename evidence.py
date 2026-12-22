@@ -245,11 +245,40 @@ def confirmation_signal(result, blocks=None):
     )
 
 
-def schedule(blocks):
-    """Unpatched references bracket the candidate-OFF pair, before the ON/OFF blocks."""
-    return ["R0", "AA0", "AA1", "R1"] + [
-        f"{i:02d}-{arm}" for i in range(blocks) for arm in ("0-B0", "0-B1", "1-B1", "1-B0")
-    ]
+def schedule(blocks, protocol="legacy"):
+    """Keep old manifests, development runs and combination trials on their original order."""
+    arms = [f"{i:02d}-{arm}" for i in range(blocks) for arm in ("0-B0", "0-B1", "1-B1", "1-B0")]
+    if protocol == "legacy":
+        return ["R0", "AA0", "AA1", "R1", *arms]
+    if blocks < MIN_CONFIRM_BLOCKS:
+        raise ValueError("精简复验至少需要两组 ABBA")
+    if protocol == "patch":
+        return ["R0", *arms, "R1"]
+    if protocol == "switch":
+        # R0 is the first OFF observation, never a second copy of that sample.
+        return ["R0", *arms[1:]]
+    raise ValueError("未知复验协议")
+
+
+def formal_protocol(action):
+    return "switch" if action == "reuse" else "patch"
+
+
+def _off_label(protocol, block, pair):
+    if protocol == "switch" and block == pair == 0:
+        return "R0"
+    return f"{block:02d}-{pair}-B0"
+
+
+def _off_calibration(pair, plan):
+    # Pair the two distinct OFF launches within each block, pooling only OFF/OFF ratios.
+    protocol = plan["protocol"]
+    ratios = {}
+    for i in range(plan["blocks"]):
+        comparison = pair(_off_label(protocol, i, 0), _off_label(protocol, i, 1))
+        for key, values in comparison["ratios_b1_over_b0"].items():
+            ratios.setdefault(key, []).extend(values)
+    return {"ratios_b1_over_b0": ratios}
 
 
 def candidate(label):
@@ -273,13 +302,29 @@ def baseline_check(run, plan):
     def pair(a, b):
         return compare(run / f"{a}.jsonl", run / f"{b}.jsonl", plan)
 
-    clean = pair("R0", "R1")
-    off = pair("AA0", "AA1")
-    ref_noise = noise_band(clean, plan["noise_floor"])
+    protocol = plan.get("protocol", "legacy")
+    off = pair("AA0", "AA1") if protocol == "legacy" else _off_calibration(pair, plan)
     off_noise = noise_band(off, plan["noise_floor"])
-    checks = [pair("R0", "AA0"), pair("R1", "AA1")]
+    if protocol == "switch":
+        return {"verdict": None, "reason": "empty_patch", "reference_noise": {}, "off_noise": off_noise,
+                "off_calibration": off["ratios_b1_over_b0"]}
+    clean = pair("R0", "R1")
+    ref_noise = noise_band(clean, plan["noise_floor"])
+    first, last = ("AA0", "AA1") if protocol == "legacy" else ("00-0-B0", f"{plan['blocks'] - 1:02d}-1-B0")
+    checks = [pair("R0", first), pair("R1", last)]
     effects = {k: [gain(k, p["median"][k]) for p in checks] for k in ref_noise}
-    changes = {k: stats.median(v) for k, v in effects.items()}
+    return {
+        "reference_noise": ref_noise,
+        "off_noise": off_noise,
+        "reference_calibration": clean["ratios_b1_over_b0"],
+        "off_calibration": off["ratios_b1_over_b0"],
+        "off_vs_reference": effects,
+        "gains": {k: stats.median(v) for k, v in effects.items()},
+        **_patch_parity(effects, ref_noise),
+    }
+
+
+def _patch_parity(effects, ref_noise):
     regressions = [k for k, v in effects.items() if all(x < -ref_noise[k] for x in v)]
     # An improvement with the switch OFF also confounds attribution.
     shifted = [k for k, v in effects.items() if all(x > ref_noise[k] for x in v)]
@@ -298,16 +343,49 @@ def baseline_check(run, plan):
         verdict = "within_noise"
     return {
         "verdict": verdict,
-        "reference_noise": ref_noise,
-        "off_noise": off_noise,
-        "reference_calibration": clean["ratios_b1_over_b0"],
-        "off_calibration": off["ratios_b1_over_b0"],
-        "off_vs_reference": effects,
-        "gains": changes,
         "regressions": regressions,
         "shifted": shifted,
         "inconsistent": inconsistent,
     }
+
+
+def check_formal_inputs(run, plan, order):
+    change = json.loads((run / "change.json").read_bytes())
+    patch = run / "candidate.patch"
+    if (not plan.get("verification_of") or plan["order"] != order
+            or plan["protocol"] != formal_protocol(change["action"])
+            or (patch.stat().st_size == 0) != (plan["protocol"] == "switch")
+            or digest(patch) != plan["submission_patch_sha256"]):
+        raise ValueError("复验协议、补丁与测量顺序不匹配")
+    if plan["protocol"] == "switch":
+        arms = json.loads((run / "arms.json").read_bytes())
+        if arms["reference"] != arms["B0"] or arms["B0"] != plan["baseline"] or arms["B0"] == arms["B1"]:
+            raise ValueError("空补丁复验的原始基线与关闭配置必须一致，开启配置必须不同")
+
+
+def _check_sequence(run, plan, path):
+    protocol = plan.get("protocol", "legacy")
+    sequence = schedule(plan["blocks"], protocol)
+    if protocol != "legacy":
+        check_formal_inputs(run, plan, sequence)
+    parity = None
+    for label in sequence[1:]:
+        check = compare(path("R0"), path(label), plan)
+        if check["mismatches"]:
+            if candidate(label):
+                verdict = "reject_tokens"
+            elif label == "R1":
+                verdict = "unstable_reference"
+            elif label == "AA0" or (protocol == "patch" and label == "00-0-B0"):
+                verdict = "patch_tokens"
+            else:
+                verdict = "unstable_baseline"
+            return dict(check, stopped_at=label, verdict=verdict)
+        if label == "R1":
+            parity = baseline_check(run, plan)
+            if parity["verdict"] != "within_noise":
+                return dict(check, stopped_at=label, verdict=parity["verdict"], baseline_check=parity)
+    return parity if parity is not None else baseline_check(run, plan)
 
 
 def evaluate(run, plan):
@@ -318,28 +396,15 @@ def evaluate(run, plan):
 
     if plan["mode"] == "replay":
         return compare(path("B0"), path("B1"), plan)
-    sequence = schedule(plan["blocks"])
-    for label in sequence[1:]:
-        check = compare(path("R0"), path(label), plan)
-        if check["mismatches"]:
-            if candidate(label):
-                verdict = "reject_tokens"
-            elif label == "R1":
-                verdict = "unstable_reference"
-            elif label == "AA0":
-                verdict = "patch_tokens"
-            else:
-                verdict = "unstable_baseline"
-            return dict(check, stopped_at=label, verdict=verdict)
-        if label == "R1":
-            parity = baseline_check(run, plan)
-            if parity["verdict"] != "within_noise":
-                return dict(check, stopped_at=label, verdict=parity["verdict"], baseline_check=parity)
-    noise = {k: max(v, parity["reference_noise"][k]) for k, v in parity["off_noise"].items()}
+    protocol = plan.get("protocol", "legacy")
+    parity = _check_sequence(run, plan, path)
+    if "stopped_at" in parity:
+        return parity
+    noise = {k: max(v, parity["reference_noise"].get(k, 0)) for k, v in parity["off_noise"].items()}
     pairs = []
     for i in range(plan["blocks"]):
         for j in (0, 1):
-            left, right = f"{i:02d}-{j}-B0", f"{i:02d}-{j}-B1"
+            left, right = _off_label(protocol, i, j), f"{i:02d}-{j}-B1"
             pairs.append(dict(compare(path(left), path(right), plan), baseline=left, candidate=right))
     med = {k: stats.median(p["median"][k] for p in pairs) for k in noise}
     effects = {k: gain(k, v) for k, v in med.items()}
