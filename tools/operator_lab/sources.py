@@ -12,6 +12,7 @@ import lab
 import profile_reuse
 from evidence import digest, validate_files
 from hub_records import canonical_sha256
+from profile_reuse import GDN_CONTEXT_FILES
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,13 @@ def _metadata(profile, manifest, plan, pairs):
     return None
 
 
+def _gdn_sources(manifest):
+    if not any(name in manifest for name in profile_reuse.GDN_FILES):
+        return {}
+    names = (*profile_reuse.GDN_FILES, *GDN_CONTEXT_FILES)
+    return {name: manifest[name] for name in names if name in manifest}
+
+
 def profile_inputs(profile: Path) -> tuple[dict, dict, dict, dict, dict, list]:
     """Validate and load one TP2 aligned profile directory.
 
@@ -62,7 +70,7 @@ def profile_inputs(profile: Path) -> tuple[dict, dict, dict, dict, dict, list]:
     files = {k: manifest[k] for k in ("plan.json", "alignment.json", *paths.values())}
     if "profile.graph.json" in manifest:
         files["profile.graph.json"] = manifest["profile.graph.json"]
-    files.update({name: manifest[name] for name in profile_reuse.GDN_FILES if name in manifest})
+    files.update(_gdn_sources(manifest))
     files["inputs.json"] = manifest_sha
     validate_files(profile, files)
     plan = lab.read(profile / "plan.json")

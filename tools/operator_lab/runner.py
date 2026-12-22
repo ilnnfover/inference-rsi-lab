@@ -32,6 +32,7 @@ from .contracts import GDN_TRIAL_FILE, gdn_trial_variants
 from .dispatch.audit import _collect_stage_evals
 from .dispatch.selector import select_discovery
 from .registry import get_adapter
+from .replay_inputs import load_batch_inputs
 from .stats import load_and_validate_batch_samples
 
 DEFAULT_LAUNCH_SCRIPT = """
@@ -216,9 +217,7 @@ def _prepare_patched_checkout(root: Path, plan: dict[str, Any], *, engine_overri
 def preview_batch(root: Path, *, devices: str, stage: str = "discovery") -> dict[str, Any]:
     """Build a zero-side-effect preview for `operator_lab run`."""
     root = root.resolve()
-    plan = load_json(root / "plan.json")
-    check_version_header(plan)
-    workloads = load_jsonl(root / "workloads.jsonl")
+    plan, workloads = load_batch_inputs(root)
     adapter_id = plan["operator_id"]
     spec = get_adapter(adapter_id)
     inputs = batch_inputs(plan, workloads, stage)
@@ -283,9 +282,7 @@ def run_batch(
     if not execute:
         return preview_batch(root, devices=devices, stage=stage)
 
-    plan = load_json(root / "plan.json")
-    check_version_header(plan)
-    workloads = load_jsonl(root / "workloads.jsonl")
+    plan, workloads = load_batch_inputs(root)
     adapter_id = plan["operator_id"]
     worker = worker_override or _resolve_worker_path(adapter_id)
     if not worker.is_file():

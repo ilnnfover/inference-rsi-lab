@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import catalog
 from hub_records import canonical_sha256
 
 from ..contracts import (
@@ -218,6 +219,32 @@ def _native_guard(profile, static, strides):
     )
 
 
+def _branch_gaps(profile, info, chain_kind):
+    if info.get("event") not in ("replay", "direct"):
+        return []
+    gaps = [] if chain_kind in _CHAIN_BRANCH else ["branch"]
+    if info["branch"] != "fused":
+        return gaps
+    # The profile reader verified the pin, settings and registry of this launch.
+    registry = profile.plan["environment"]["registry_files"]
+    known = any(
+        row.get("target") == "ops/gdn.py"
+        and row.get("method") == "pack-norm-gates"
+        and set(row.get("flags", ())) == {FLAG, ENV_ALIAS}
+        for row in catalog.read("upstream", registry)
+    )
+    if not known:
+        return [*gaps, "fusion_switches"]
+    settings = profile.plan["baseline"]
+    configured = settings["additional_config"].get(FLAG, False)
+    alias = settings["env"].get(ENV_ALIAS, "0")
+    if type(configured) is not bool or alias not in ("0", "1"):
+        raise ValueError("GDN 融合开关类型或取值无效")
+    if not configured and alias != "1":
+        raise ValueError("GDN 实测融合分支与采集时两个开关均关闭的配置冲突")
+    return gaps
+
+
 def _decode_case(profile, step, sig, context_id, allow_derived_layout, tokens):
     rows, width, kh, vh, dim, raw_dtype, chain_kind = sig
     dtype = "bfloat16" if raw_dtype == "DT_BF16" else raw_dtype.lower()
@@ -240,8 +267,7 @@ def _decode_case(profile, step, sig, context_id, allow_derived_layout, tokens):
     )
     if origin == "unknown":
         missing = [*strides, *missing]
-    if graph["graph_key"] and chain_kind not in _CHAIN_BRANCH:
-        missing.append("branch")
+    missing.extend(_branch_gaps(profile, info, chain_kind))
     origins.update(dict.fromkeys((*static, "logical_tokens", "packed_width"), "observed"))
     origins.update(dict.fromkeys(strides, origin))
     observed = graph["graph_key"] and not missing

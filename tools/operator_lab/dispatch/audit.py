@@ -9,10 +9,15 @@ from typing import Any
 from evidence import digest
 from hub_records import canonical_sha256
 
-from ..artifacts import check_version_header, load_json, load_jsonl, policy_sha256, verify_manifest
+from ..artifacts import check_version_header, load_json, policy_sha256, verify_manifest
 from ..batches import verify_batch_inputs
 from ..contracts import BASELINE_VARIANT_ID, require_finite_payload
-from ..stats import evaluate_case_variant, evaluate_fallback_samples, load_and_validate_batch_samples
+from ..replay_inputs import load_batch_inputs
+from ..stats import (
+    evaluate_case_variant,
+    evaluate_fallback_samples,
+    load_and_validate_batch_samples,
+)
 from .render import build_table_source
 from .selector import select_discovery, verify_heldout
 
@@ -227,9 +232,7 @@ def audit_experiment(root: Path, *, require_experiment_eligible: bool = False) -
     """Read-only full-chain audit without executing any Python file from the target dir."""
     root = root.resolve()
     root_manifest = verify_manifest(root)
-    plan = load_json(root / "plan.json")
-    check_version_header(plan)
-    workloads = load_jsonl(root / "workloads.jsonl")
+    plan, workloads = load_batch_inputs(root)
 
     selection = load_json(root / "selection.json")
     check_version_header(selection)

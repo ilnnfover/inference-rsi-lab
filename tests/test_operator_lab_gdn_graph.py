@@ -1,5 +1,6 @@
 """TP2 fixtures exercise graph provenance via the same build and selection paths as the CLI."""
 
+import json
 import sys
 import tempfile
 import unittest
@@ -11,14 +12,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import catalog
 import lab
 from evidence import digest
 from tests.test_capture import step
 from tests.test_operator_lab_gdn import _bind, _bind_gdn, _metadata
 from tests.test_operator_lab_s2 import _make_profile
 from tools import quick_graphs
-from tools.operator_lab import artifacts, service
+from tools.operator_lab import artifacts, runner, service
 from tools.operator_lab.dispatch.selector import select_discovery
+from tools.operator_lab.replay_inputs import gdn_build_digest
 
 
 def _descriptor(rows, lora=False):
@@ -27,15 +30,64 @@ def _descriptor(rows, lora=False):
     )
 
 
-def _graph_profile(root, name, valid, *, rows=4, lora=False):
-    prof = _make_profile(root, name, batch=valid, op_rows=rows)
+def _bind_anchors(prof, alignment):
+    ranks = {}
+    for rank in ("0", "1"):
+        references = [pair["ranks"][rank] for pair in alignment["pairs"]]
+        for ref in references:
+            ref["anchor"].pop("start_us", None)
+            ref["anchor"].pop("end_us", None)
+        ranks[rank] = {ref["step"]: ref["anchor"] for ref in references}
+        _bind(prof, f"raw/anchors-{rank}.json", ranks[rank])
+    _bind(prof, "raw/step_map.json", dict(ranks=ranks, evidence="scheduler", clock_aligned=False))
+    _bind(
+        prof, "alignment.json", dict(alignment, mapping_sha256=digest(prof / "raw/step_map.json"))
+    )
+
+
+def _bind_launch(prof, plan):
+    env = plan["environment"]
+    pin = dict(development=env["commit"], host=env["host_commit"])
+    row = dict(
+        target="ops/gdn.py",
+        method="pack-norm-gates",
+        flags=["qwen35_gdn_decode_preprocess", "VLLM_HUST_GDN_DECODE_PREPROCESS"],
+    )
+    snapshot = {"baseline.json": json.dumps(pin), "upstream.json": json.dumps([row])}
+    env.update(
+        runtime=dict(pin=pin),
+        source="/clean",
+        registry_files=snapshot,
+        registry=catalog.fingerprint(snapshot),
+    )
+    plan.update(devices="0,1", gdn_meta=True)
+    _bind(prof, "plan.json", plan)
+    _bind(prof, "profile.settings.json", plan["baseline"])
+    _bind(
+        prof,
+        "profile.command.json",
+        dict(
+            cmd=["bash", "/repo/launch.sh", str(prof), "profile"],
+            devices=plan["devices"],
+            exit_code=0,
+            source_kind="clean",
+            source=env["source"],
+            commit=env["commit"],
+        ),
+    )
+
+
+def _graph_profile(root, name, valid, *, rows=4, lora=False, chain="baseline"):
+    prof = _make_profile(root, name, batch=valid, op_rows=rows, chain=chain)
     plan = lab.read(prof / "plan.json")
     plan["engine"].update(model="/models/Qwen3.5-35B-A3B", max_num_seqs=1024, enable_lora=lora)
     plan["environment"]["model_files"] = {
         "config.json": "5e4d7f74fec2f360eb9cfbfcd6ec0c4c76e684d3a11caaed259d9fd9bfbc7944",
     }
     plan["engine"]["compilation_config"] = {"cudagraph_mode": "FULL_AND_PIECEWISE"}
-    _bind(prof, "plan.json", dict(plan, gdn_meta=True))
+    plan["baseline"]["additional_config"] = {"qwen35_gdn_decode_preprocess": False}
+    _bind_launch(prof, plan)
+    _bind_anchors(prof, lab.read(prof / "alignment.json"))
     _bind(
         prof,
         "profile.graph.json",
@@ -47,6 +99,8 @@ def _graph_profile(root, name, valid, *, rows=4, lora=False):
     )
     layout = _metadata(0)["records"][0]
     layout["op_rows"] = rows
+    if chain == "fused":
+        layout["branch"] = "fused"
     for key in ("mixed_qkv_non_spec", "a", "b"):
         layout[key]["shape"][0] = rows
     desc = _descriptor(rows, lora)
@@ -193,7 +247,7 @@ class GraphKeys(unittest.TestCase):
                 spec_tokens=1,
                 spec_tokens_by_request=[1],
             )
-        _bind(prof, "alignment.json", aligned)
+        _bind_anchors(prof, aligned)
         for config in (None, {"num_speculative_tokens": 1}):
             plan["engine"]["speculative_config"] = config
             _bind(prof, "plan.json", plan)
@@ -278,6 +332,113 @@ class GraphKeys(unittest.TestCase):
         self.assertEqual(row["source_kind"], "unknown")
         self.assertIn("packed_stride", row["missing_required_fields"])
         self.assertFalse(plan["route_envelopes"][row["route_key_id"]]["envelope_closed"])
+
+    def test_only_original_aligned_local_steps_are_accepted(self):
+        for name in ("raw/anchors-1.json", "raw/step_map.json"):
+            for rebind in (False, True):
+                prof = _graph_profile(self.root, f"bad-{Path(name).stem}-{rebind}", 1, rows=1)
+                data = lab.read(prof / name)
+                anchor = data["ranks"]["1"]["1"] if "ranks" in data else data["1"]
+                anchor["logical_step"] = "another"
+                if rebind:
+                    _bind(prof, name, data)
+                else:
+                    artifacts.save_json(prof / name, data)
+                with self.subTest(name=name, rebind=rebind), self.assertRaises(ValueError):
+                    self.build([prof], name=f"exp-{prof.name}")
+        prof = _graph_profile(self.root, "local", 1, rows=1)
+        alignment = lab.read(prof / "alignment.json")
+        alignment["pairs"][0]["ranks"]["1"]["step"] = "7"
+        _bind(prof, "alignment.json", alignment)
+        with self.assertRaisesRegex(ValueError, "GDN"):
+            self.build([prof])
+
+    def test_fusion_requires_an_actual_enabled_switch(self):
+        prof = _graph_profile(self.root, "fused", 1, rows=1, chain="fused")
+        plan = lab.read(prof / "plan.json")
+        with self.assertRaisesRegex(ValueError, "GDN"):
+            self.build([prof], name="off")
+        for field, value in (("additional_config", True), ("env", "1")):
+            selected = deepcopy(plan)
+            key = next(iter(selected["baseline"][field]))
+            selected["baseline"][field][key] = value
+            _bind_launch(prof, selected)
+            built, _ = self.build([prof], name=field)
+            self.assertEqual(built["source_kind"], "observed")
+        _bind(prof, "profile.settings.json", plan["baseline"])
+        with self.assertRaisesRegex(ValueError, "GDN"):
+            self.build([prof], name="swapped")
+
+    def test_launch_and_version_must_match_the_original_registry(self):
+        prof = _graph_profile(self.root, "launch", 1, rows=1)
+        plan = lab.read(prof / "plan.json")
+        env = plan["environment"]
+        env["runtime"]["pin"]["host"] = "unrelated"
+        _bind(prof, "plan.json", plan)
+        with self.assertRaisesRegex(ValueError, "GDN"):
+            self.build([prof], name="wrong-pin")
+        _bind_launch(prof, plan)
+        command = lab.read(prof / "profile.command.json")
+        _bind(prof, "profile.command.json", dict(command, commit="another"))
+        with self.assertRaisesRegex(ValueError, "GDN"):
+            self.build([prof], name="wrong-launch")
+
+    def test_rebinding_report_cannot_hide_missing_evidence_or_a_probe(self):
+        prof = _graph_profile(self.root, "verified", 1, rows=1)
+        for edit in ("erase", "probe"):
+            plan, rows = self.build([prof], name=edit)
+            out = self.root / edit
+            self.assertEqual(runner.preview_batch(out, devices="0,1")["status"], "preview")
+            if edit == "erase":
+                rows[0]["occurrences"][0].pop("descriptor")
+            else:
+                plan["probe"] = {"round": 1}
+            artifacts.save_json(out / "plan.json", plan)
+            artifacts.save_jsonl(out / "workloads.jsonl", rows)
+            report = lab.read(out / "build_report.json")
+            report["gdn_inputs_sha256"] = gdn_build_digest(plan, rows)
+            artifacts.save_json(out / "build_report.json", report)
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "GDN"):
+                runner.preview_batch(out, devices="0,1")
+            self.assertFalse((out / "attempts").exists())
+
+    def test_edited_observed_inputs_cannot_run_or_preview(self):
+        profiles = [_graph_profile(self.root, f"p{n}", n) for n in (3, 4)]
+        for issue in ("erase", "padding", "flip", "original"):
+            subset = profiles[1:] if issue == "flip" else profiles
+            plan, rows = self.build(subset, name=issue)
+            out = self.root / issue
+            if issue == "erase":
+                rows[0]["occurrences"][0].pop("descriptor")
+            elif issue == "padding":
+                row = next(r for r in rows if r["logical_tokens"] == 3)
+                row.update(logical_tokens=4, observed_logical_tokens=[4], padding_class="full")
+            elif issue == "flip":
+                env = next(iter(plan["route_envelopes"].values()))
+                env["envelope_closed"] = True
+                env["class_coverage"]["valid_3_padding"] = "proven_unreachable"
+            elif issue == "original":
+                with (profiles[0] / "raw/anchors-1.json").open("a") as handle:
+                    handle.write(" ")
+            artifacts.save_json(out / "plan.json", plan)
+            artifacts.save_jsonl(out / "workloads.jsonl", rows)
+            for execute in (False, True):
+                with (
+                    self.subTest(issue=issue, execute=execute),
+                    patch.object(
+                        runner, "launch_dual_rank", side_effect=AssertionError("worker started")
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    runner.run_batch(
+                        out,
+                        execute=execute,
+                        worker_override=Path(__file__),
+                        env_override={},
+                        acquire_lock=False,
+                        use_env_wrapper=False,
+                    )
+                self.assertFalse((out / "attempts").exists())
 
     def test_legacy_layout_cannot_claim_replay_by_adding_a_descriptor(self):
         prof = _make_profile(self.root, "legacy", batch=31)

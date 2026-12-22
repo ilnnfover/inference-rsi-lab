@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+import catalog
 import node
 import worker
 from alignment import validate_capture
@@ -12,6 +13,16 @@ from evidence import digest, evidence_files, validate_files
 from tools.quick_graphs import check_resolved
 
 GDN_FILES = ("raw/gdn-meta-0.json", "raw/gdn-meta-1.json")
+GDN_CONTEXT_FILES = (
+    "plan.json",
+    "profile.graph.json",
+    "profile.command.json",
+    "profile.settings.json",
+    "alignment.json",
+    "raw/anchors-0.json",
+    "raw/anchors-1.json",
+    "raw/step_map.json",
+)
 # Only these small files are needed by the worker and the matrix R0 comparison.
 LOCAL = ("profile.settings.json", "profile.graph.json", "profile-rounds.jsonl")
 REQUIRED = (*LOCAL, "plan.json", "profile.command.json", "alignment.json", "profile.json",
@@ -349,6 +360,67 @@ def _gdn_ranks(source, tokens):
     return meta
 
 
+def _check_original_anchors(source, files, pairs):
+    aligned = _read(source / "alignment.json")
+    mapping = _read(source / "raw/step_map.json")
+    if (
+        not _same_json(aligned["pairs"], pairs)
+        or aligned.get("mapping_sha256") != files["raw/step_map.json"]
+    ):
+        raise ValueError("GDN 对齐结果与原始 step_map 摘要不符")
+    if mapping.get("clock_aligned") is not False or not mapping.get("evidence"):
+        raise ValueError("GDN 缺少调度锚点依据")
+    ranks = {rank: _read(source / f"raw/anchors-{rank}.json") for rank in ("0", "1")}
+    if not _same_json(mapping.get("ranks"), ranks):
+        raise ValueError("GDN 双卡原始锚点与 step_map 不符")
+    for rank, anchors in ranks.items():
+        refs = [pair["ranks"][rank] for pair in pairs]
+        local = {ref["step"]: ref["anchor"] for ref in refs}
+        if len(local) != len(refs) or not _same_json(local, anchors):
+            raise ValueError(f"GDN rank {rank} 本地步号或锚点与原始采集不符")
+
+
+def _check_gdn_launch(source, plan):
+    env = plan["environment"]
+    command = _read(source / "profile.command.json")
+    expected = dict(
+        commit=env["commit"],
+        source=env["source"],
+        source_kind="clean",
+        devices=plan["devices"],
+        exit_code=0,
+    )
+    if not _same_json({key: command.get(key) for key in expected}, expected):
+        raise ValueError("GDN 采集启动、引擎或设备与计划不符")
+    if command["cmd"][-1] != "profile" or not _same_json(
+        _read(source / "profile.settings.json"), plan["baseline"]
+    ):
+        raise ValueError("GDN 采集开关与原始计划不符")
+    # Use the launch's own registry, including a private baseline overlay.
+    if not env.get("registry_files"):
+        raise ValueError("GDN 缺少采集时的登记表快照")
+    registry = catalog.offline_registry(env)
+    pin = catalog.read("baseline", registry)
+    if (
+        pin.get("development") != env["commit"]
+        or pin.get("host") != env["host_commit"]
+        or not _same_json(env["runtime"]["pin"], pin)
+    ):
+        raise ValueError("GDN 采集时的引擎或宿主身份冲突")
+
+
+def _load_graph_records(source, files, pairs, tokens, meta):
+    if not all(name in files for name in GDN_CONTEXT_FILES):
+        raise ValueError("GDN 缺少原始调度、启动或图配置证据")
+    validate_files(source, {name: files[name] for name in GDN_CONTEXT_FILES})
+    plan = _read(source / "plan.json")
+    graph = _read(source / "profile.graph.json")
+    _check_original_anchors(source, files, pairs)
+    _check_gdn_launch(source, plan)
+    _check_decode_anchors(plan, graph, pairs)
+    return _graph_records(meta, tokens, plan, graph)
+
+
 def load_gdn_meta(source: Path, files: dict[str, str], pairs: list[dict]) -> list[dict]:
     """校验 TP2 摘要、调度和图身份。返回 v1 布局或 v2 逐步记录，冲突抛出 ValueError。"""
     if not all(name in files for name in GDN_FILES):
@@ -360,13 +432,7 @@ def load_gdn_meta(source: Path, files: dict[str, str], pairs: list[dict]) -> lis
     if type(version) is not int or version not in (1, 2):
         raise ValueError("GDN 元数据版本无效")
     if version == 2:
-        names = ("plan.json", "profile.graph.json")
-        if not all(name in files for name in names):
-            raise ValueError("GDN 缺少计划或实测图配置")
-        validate_files(source, {name: files[name] for name in names})
-        plan, graph = (_read(source / name) for name in names)
-        _check_decode_anchors(plan, graph, pairs)
-        return _graph_records(meta, tokens, plan, graph)
+        return _load_graph_records(source, files, pairs, tokens, meta)
     records = meta.pop("records", None)
     if (not isinstance(records, list) or not records
             or meta != dict(schema_version=1, replay_descriptor="unknown")):

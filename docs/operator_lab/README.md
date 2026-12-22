@@ -109,6 +109,10 @@ python -m tools.operator_lab compare "$ROOT" runs/.operator-lab/gdn-v2
 
 构建时逐步核对两卡的执行链。能识别的未融合七算子链和融合预处理链还须与所选元数据的 `branch` 一致。冲突时停止构建。
 
+版本 2 还要核对两卡的原始 `raw/anchors-*.json`、`raw/step_map.json`、`alignment.json` 及本地步号。构建时以采集目录中的启动记录、设置和登记表快照核对引擎版本及开关。对登记了两个融合开关的实现，只有 `additional_config.qwen35_gdn_decode_preprocess=true` 或 `VLLM_HUST_GDN_DECODE_PREPROCESS=1` 才允许采集结果声明命中融合。未融合采集仍可用于对照。
+
+含实测图证据的 GDN 实验会在 `plan.json` 保留采集原件路径，并将计划和完整负载的联合摘要写入 `build_report.json`。预览、执行及导出审计会只读核对该摘要，重新从原件提取各步证据与覆盖范围。请保留原始目录。路径变更、构建回执缺失或需要更新负载时，在新目录重新构建。
+
 #### 重算 FULL 图覆盖
 
 以下命令针对 Qwen3.5-35B-A3B、910B2、BF16、TP2、EP 关闭、无推测的单 token Decode。逐项预览，确认设备、预算、来源和新编号后，按需去掉 `--preview` 串行采集。使用复用时，构建要指向原始目录。

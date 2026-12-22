@@ -11,7 +11,14 @@ from tools import subgraph_replay
 from .adapters import SUBGRAPH_ADAPTER_IDS, get_adapter
 from .adapters.subgraphs import run_subgraphs
 from .analysis import compare_trials, fit_experiment
-from .artifacts import check_version_header, code_digests, load_json, save_json, save_jsonl, write_manifest
+from .artifacts import (
+    check_version_header,
+    code_digests,
+    load_json,
+    save_json,
+    save_jsonl,
+    write_manifest,
+)
 from .contracts import (
     BASELINE_VARIANT_ID,
     SCHEMA_VERSION,
@@ -26,6 +33,7 @@ from .contracts import (
 from .dispatch.audit import audit_experiment
 from .dispatch.render import render_policy
 from .registry import resolve as resolve_adapter
+from .replay_inputs import gdn_build_digest, requires_gdn_binding
 from .report import explain_case
 from .runner import run_batch
 from .sources import load_profiles
@@ -263,6 +271,16 @@ def _patch_variants(adapter, context, patch):
     return data, {"file": "candidate.patch", "sha256": sha}, variants
 
 
+def _bind_build_sources(plan, workloads, loaded, is_synthetic):
+    bind_gdn = requires_gdn_binding(plan, workloads)
+    if is_synthetic:
+        plan["replay_scripts"] = subgraph_replay.script_digests()
+    if is_synthetic or bind_gdn:
+        for source, profile in zip(plan["profiles"], loaded, strict=True):
+            source["path"] = str(profile.path)
+    return {"gdn_inputs_sha256": gdn_build_digest(plan, workloads)} if bind_gdn else {}
+
+
 def build_experiment(
     *,
     op: str | list[str] | tuple[str, ...],
@@ -435,10 +453,7 @@ def build_experiment(
         "alerts": [],
         "code_digests": code_digests(),
     }
-    if is_synthetic:
-        plan["replay_scripts"] = subgraph_replay.script_digests()
-        for source, profile in zip(plan["profiles"], loaded, strict=True):
-            source["path"] = str(profile.path)
+    receipt = _bind_build_sources(plan, workloads, loaded, is_synthetic)
     save_json(root / "plan.json", plan)
     save_jsonl(root / "workloads.jsonl", workloads)
     if is_synthetic:
@@ -455,6 +470,7 @@ def build_experiment(
             "dedup_report": dedup_report,
             "missing_fields_report": missing_fields_report,
             "diagnostics": diagnostics,
+            **receipt,
         },
     )
     return {
