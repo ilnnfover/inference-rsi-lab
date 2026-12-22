@@ -530,3 +530,187 @@ class LocalBaseline(MultiAgentFixture):
             cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
             with self.assertRaises(subprocess.TimeoutExpired):
                 execution._launch(cmd, {}, log, time.monotonic() + 0.2)
+
+    def _veto(self, *, comment=False):
+        hub.add_review(
+            "gdn",
+            review_id="later",
+            verdict="comment" if comment else "request_changes",
+            correctness_risk="high",
+            guard_check="pass" if comment else "fail",
+            summary="unexpected branch",
+            reviewer=node.identity(self.node_cfg, agent="other"),
+        )
+
+    def _profile(self):
+        self.node_cfg["locks_dir"] = str(self.root / ".locks")
+        self.enterContext(patch.object(lab.analyst, "binary", return_value="fixture"))
+        self.candidate()
+        return [*self.args, "--profile", "pilot", "--max-starts", "1", "--max-card-minutes", "1"]
+
+    def _capture(self, run, arm, plan):
+        self.env = plan["environment"]
+        test_profile_reuse.Reuse.execute(self, run, arm, plan)
+
+    def test_reject_unproven_guard_despite_valid_adjacent_boundary_and_review(self):
+        make_run = self._make_dev_run
+
+        def extra(*args, **kwargs):
+            data = list(args)
+            data[5] = data[5].replace("rows == 1", "rows in (1, 8)")
+            return make_run(*data, **kwargs)
+
+        with patch.object(self, "_make_dev_run", side_effect=extra):
+            self.candidate()
+        report = self.baseline(*self.args)
+        self.assertIsNone(report["approval_sha256"])
+        self.assertIn("守卫", str(report["blockers"]))
+        self.launch.assert_not_called()
+
+    def test_individually_consistent_ranks_require_equal_step_denominators(self):
+        receipt = self.receipt
+
+        def mismatch(run, sub):
+            file = receipt(run, sub)
+            result = lab.read(file)
+            rank = result["ranks"]["1"]
+            path = run / rank["file"]
+            doc = lab.read(path)
+            for arm in ["B0", "B1"]:
+                doc[arm]["steps"][0]["expected_layers"] = doc[arm]["totals"]["expected"] = 2
+            doc["B1"]["steps"][0]["hits"] = doc["B1"]["totals"]["hits"] = 2
+            doc["boundaries"][0].update(expected_layers=2, fallback=2)
+            doc["summary"].update(B1=2, expected=2)
+            hub._write_atomic(path, doc)
+            rank.update(B1=2, expected=2, sha256=digest(path))
+            hub._write_atomic(file, result)
+            return file
+
+        with patch.object(self, "receipt", side_effect=mismatch):
+            self.candidate()
+        self.assertIn("两卡", str(self.baseline(*self.args)["blockers"]))
+        self.launch.assert_not_called()
+
+    def test_high_risk_comment_vetoes_guard(self):
+        self.candidate()
+        self._veto(comment=True)
+        self.assertIn("守卫", str(self.baseline(*self.args)["blockers"]))
+
+    def test_vetoed_ancestor_blocks_current_and_next_and_rollback_skips_it(self):
+        self.candidate()
+        first = self.baseline(*self.approve(self.args))["current"]
+        self.base_commit = first["development"]
+        with lab.local_parent("v1"):
+            self.seed_engine = lab.ENGINE
+            self.candidate("moe", "second")
+        self.baseline(*self.approve(["plan", "moe", "--workspace", "v2"]))
+        self._veto()
+        with self.assertRaisesRegex(ValueError, "守卫"):
+            self.cli("current", "inventory")
+        report = self.baseline("plan", "other", "--workspace", "v3")
+        self.assertIsNone(report["approval_sha256"])
+        self.assertIn("守卫", str(report["blockers"]))
+        rollback = self.baseline("rollback")
+        self.assertIsNone(rollback["rollback"]["workspace"])
+        restored = self.baseline("rollback", "--approve", rollback["approval_sha256"])
+        self.assertIsNone(restored["current"]["workspace"])
+        self.launch.assert_not_called()
+
+    def test_approval_binds_workspace_and_lock_roots(self):
+        approved = self.approve(self._profile())
+        for name in ["workspaces_dir", "locks_dir"]:
+            replacement = self.root / name
+            with patch.dict(self.node_cfg, {name: str(replacement)}):
+                with self.assertRaisesRegex(ValueError, "审批"):
+                    self.baseline(*approved)
+                self.assertFalse(replacement.exists())
+        self.launch.assert_not_called()
+
+    def test_incomplete_capture_preserves_previous_pointer_and_consumes_attempt(self):
+        approved = self.approve(self._profile())
+        self.launch.side_effect = RuntimeError("profile failed")
+        with self.assertRaisesRegex(RuntimeError, "profile failed"):
+            self.baseline(*approved)
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])
+        with self.assertRaises(ValueError):
+            self.baseline(*approved)
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_recover_raw_but_never_relaunch_on_resume_or_follow_shared_hub_links(self):
+        approved = self.approve(self._profile())
+        self.launch.side_effect = self._capture
+        with patch.object(lab, "complete_profile", side_effect=RuntimeError("stop before align")):
+            with self.assertRaisesRegex(RuntimeError, "stop before align"):
+                self.baseline(*approved)
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])
+        with patch.object(lab.analyst, "diagnose", side_effect=RuntimeError("stop diagnosis")):
+            with self.assertRaisesRegex(RuntimeError, "stop diagnosis"):
+                self.baseline(*approved)
+        current = self.baseline("status")["current"]
+        self.assertEqual(current["workspace"], "v1")
+        private = self.runs / ".local-hubs" / "v1" / current["development"]
+        private.parent.mkdir(parents=True, exist_ok=True)
+        previous = private.with_name("saved-private")
+        if private.exists():
+            private.rename(previous)
+        private.symlink_to(self.hub_root, target_is_directory=True)
+        with patch.object(lab.analyst, "diagnose", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "链接"):
+                self.baseline(*approved)
+            private.unlink()
+            private.mkdir()
+            (private / "opportunities").symlink_to(self.hub_root, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "链接"):
+                self.baseline(*approved)
+            (private / "opportunities").unlink()
+            private.rmdir()
+            if previous.exists():
+                previous.rename(private)
+            (self.run / "qwen35_gdn-original-0.json").unlink()
+            with self.assertRaises(ValueError):
+                self.baseline(*approved)
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_profile_id_and_preparation_checked_before_locking(self):
+        args = self._profile()
+        with self.assertRaises(ValueError):
+            self.baseline(*["A" * 65 if x == "pilot" else x for x in args])
+        approved = self.approve(args)
+
+        def delay(*args, **kwargs):
+            self.assertFalse(node.inspect_locks(self.node_cfg["locks_dir"]))
+            raise TimeoutError("slow preparation")
+
+        with patch.object(lab, "start", side_effect=delay):
+            with self.assertRaisesRegex(TimeoutError, "slow preparation"):
+                self.baseline(*approved)
+        self.assertEqual(lab.read(self.runs / "pilot/capture-cost.json")["card_minutes_upper"], 0)
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])
+        self.launch.assert_not_called()
+
+    def test_capture_resume_rechecks_late_veto_without_taking_devices(self):
+        from rsi_lab.lab import baseline_capture
+
+        approved = self.approve(self._profile())
+        with patch.object(baseline_capture, "capture", side_effect=RuntimeError("stop")):
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                self.baseline(*approved)
+        self._veto()
+        with patch.object(node, "acquire_devices", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "审批"):
+                self.baseline(*approved)
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])
+        self.launch.assert_not_called()
+
+    def test_recovery_rejects_changed_raw_before_alignment(self):
+        approved = self.approve(self._profile())
+        self.launch.side_effect = self._capture
+        with patch.object(lab, "complete_profile", side_effect=RuntimeError("stop")):
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                self.baseline(*approved)
+        (self.runs / "pilot/raw/anchors-1.json").write_text("{}")
+        with patch.object(lab, "complete_profile", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "变化"):
+                self.baseline(*approved)
+        self.assertEqual(self.launch.call_count, 1)
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])

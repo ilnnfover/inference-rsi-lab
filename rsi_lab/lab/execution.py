@@ -9,6 +9,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from argparse import Namespace
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
@@ -400,7 +401,38 @@ def _plan_profile_request(lab, args):
     return plan, preview
 
 
-def start(lab, run, args, *, capture_only=False, prepared=None):
+@contextmanager
+def _profile_devices(lab, plan, owner):
+    devices = lab._parse_tp2_devices(plan["devices"])
+    cfg = lab.NODE_CFG
+    budget = cfg.get("profile_budget")
+    started = time.monotonic()
+    with node.acquire_devices(devices, owner, cfg["locks_dir"]):
+        if not budget:
+            yield
+            return
+        cfg["profile_deadline"] = started + budget["seconds"]
+        try:
+            _remaining(cfg["profile_deadline"])
+            yield
+            _remaining(cfg["profile_deadline"])
+        finally:
+            cfg.pop("profile_deadline")
+            budget["elapsed"] = time.monotonic() - started
+
+
+def start(
+    lab: ModuleType,
+    run: Path,
+    args: Namespace,
+    *,
+    capture_only: bool = False,
+    prepared: dict | None = None,
+) -> None:
+    """Write a fresh profile plan, then reuse or capture under the device lock.
+
+    Preparation runs outside this lock. Failures propagate with partial inputs retained.
+    """
     plan = prepared or lab._profile_plan(args)
     if plan["mode"] == "live":
         lab.save(run / "inventory.json", catalog.audit(lab.ENGINE, lab.HOST))
@@ -423,7 +455,7 @@ def start(lab, run, args, *, capture_only=False, prepared=None):
         }
         if plan.get("sweep"):
             exp_owner["sweep"] = plan["sweep"]
-        with node.acquire_devices(lab._parse_tp2_devices(plan["devices"]), exp_owner, lab.NODE_CFG["locks_dir"]):
+        with _profile_devices(lab, plan, exp_owner):
             lab.execute(run, "profile", plan)
     if not capture_only:
         lab.complete_profile(run, args.csv)

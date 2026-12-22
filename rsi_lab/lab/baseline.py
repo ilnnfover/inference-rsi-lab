@@ -16,13 +16,20 @@ from types import ModuleType
 import catalog
 import hub
 import node
-import profile_reuse
 
-from .baseline_checks import evidence_paths, proposals
+from . import baseline_capture
+from .baseline_capture import follow_up as _follow_up
+from .baseline_checks import INVALID, evidence_paths, proposals
 
 
 def _pointer(lab):
     return Path(lab.NODE_CFG["workspaces_dir"]).resolve() / ".current.json"
+
+
+def _locations(lab):
+    roots = [lab.RUNS, lab.ENGINE, lab.HOST, hub.HUB, catalog.REGISTRY]
+    roots.extend(Path(lab.NODE_CFG[k]) for k in ("runs_dir", "workspaces_dir", "locks_dir"))
+    return hub.canonical_sha256([str(root.resolve()) for root in roots])
 
 
 def _version(lab):
@@ -55,10 +62,12 @@ def _state(lab):
     if path.is_symlink():
         raise ValueError("当前指针不能是符号链接")
     if not path.exists():
-        return {"revision": 0, "versions": [_version(lab)]}
+        return {"revision": 0, "versions": [_version(lab)], "layers": []}
     state = lab.read(path)
     if state.pop("sha256") != hub.canonical_sha256(state):
         raise ValueError("本机版本指针损坏")
+    if state["locations_sha256"] != _locations(lab):
+        raise ValueError("审批绑定的工作区、锁或证据目录已变化")
     return state
 
 
@@ -78,9 +87,35 @@ def _verify(lab, version):
         raise ValueError("当前版本与审批的源码或开关不符")
 
 
-def _check_lineage(lab, versions):
-    """Keep inherited optimizations subject to the original Hub's latest vetoes."""
-    for previous, child in zip(versions, versions[1:]):
+def _proof(report):
+    keys = (
+        "id",
+        "run",
+        "binding_sha256",
+        "patch_sha256",
+        "manifest_sha256",
+        "attribution_sha256",
+        "scope",
+    )
+    originals = [{key: row[key] for key in keys} for row in report["candidates"]]
+    return hub.canonical_sha256(
+        [
+            originals,
+            report["reuse_run"],
+            report["manifest_sha256"],
+            report["attribution_sha256"],
+            report["switches_sha256"],
+            report.get("combination", {}).get("scope"),
+        ]
+    )
+
+
+def _check_lineage(lab, state, depth=None):
+    """Reopen each approved ticket and its originals in the Hub of that specific parent."""
+    versions = state["versions"][:depth]
+    if len(state["layers"]) != len(state["versions"]) - 1:
+        raise ValueError("本机父版本链不完整")
+    for previous, child, layer in zip(versions, versions[1:], state["layers"]):
         with _select(lab, child):
             path = lab.ENGINE.parent / "baseline-source.json"
             if lab.digest(path) != child["source_sha256"]:
@@ -89,17 +124,36 @@ def _check_lineage(lab, versions):
         if source["base_commit"] != previous["development"] or source["host"] != previous["host"]:
             raise ValueError("本机父版本链不完整")
         with _select(lab, previous):
-            for part in source["parts"]:
-                sub, _, _, _ = hub.promotion_evidence(part["id"], hub.HUB, runs_dir=lab.RUNS)
-                if sub["patch_sha256"] != part["patch_sha256"]:
-                    raise ValueError("继承优化与当轮补丁不符，请回滚")
+            _verify(lab, previous)
+            checked = proposals(lab, layer["request"])
+            if checked["blockers"]:
+                raise ValueError("继承依据失效 " + "，".join(checked["blockers"]))
+            if _proof(checked) != layer["proof_sha256"]:
+                raise ValueError("继承的独立票或实测原件已变化，请回滚")
+
+
+def _rollback(lab, state, report):
+    versions = state["versions"]
+    report["skipped"] = []
+    for depth in range(len(versions) - 1, 0, -1):
+        target = versions[depth - 1]
+        try:
+            _check_lineage(lab, state, depth)
+            with _select(lab, target):
+                _verify(lab, target)
+            report["rollback"] = target
+            return
+        except INVALID as exc:
+            report["skipped"].append(dict(workspace=target["workspace"], reason=str(exc)))
+    report["rollback"] = None
+    report["blockers"].append("没有通过复核的回滚目标" if len(versions) > 1 else "已是原始版本")
 
 
 def current_workspace(lab: ModuleType) -> str:
     """Resolve a validated private workspace. The original baseline uses ordinary commands."""
-    versions = _state(lab)["versions"]
-    _check_lineage(lab, versions)
-    version = versions[-1]
+    state = _state(lab)
+    _check_lineage(lab, state)
+    version = state["versions"][-1]
     if not version["workspace"]:
         raise ValueError("当前为原始基线，请使用原命令")
     with _select(lab, version):
@@ -115,6 +169,7 @@ def _plan(lab, state, request):
     report = dict(
         lab_commit=lab.git(lab.ROOT, "rev-parse", "HEAD").decode().strip(),
         request=request,
+        locations_sha256=_locations(lab),
         revision=state["revision"],
         current=current,
         rollback=target,
@@ -123,25 +178,27 @@ def _plan(lab, state, request):
         approval_sha256=None,
         cost=dict(engine_starts=0, combination_starts=0, profile_starts=0, card_minutes=0),
     )
-    if action == "rollback" and not target:
-        report["blockers"].append("已是原始版本")
-        return report
-    selected = target if action == "rollback" else current
-    if action == "plan":
-        _check_lineage(lab, versions)
-    with _select(lab, selected):
-        _verify(lab, selected)
-        if action == "status":
-            report["last_request"] = state.get("request")
-            report["profile_reserved"] = state.get("attempted", False)
+    if action == "rollback":
+        _rollback(lab, state, report)
+    else:
+        try:
+            _check_lineage(lab, state)
+        except INVALID as exc:
+            report["blockers"].append(str(exc))
             return report
-        if action == "plan":
+        with _select(lab, current):
+            _verify(lab, current)
+            if action == "status":
+                report["last_request"] = state.get("request")
+                report["profile_reserved"] = "profile_source" in state
+                return report
             report.update(proposals(lab, request), rollback=current)
             _profile_budget(lab, request, report)
     if not report["blockers"]:
         report["approval_sha256"] = hub.canonical_sha256(report)
         if action == "plan":
             _check_destination(lab, report)
+            baseline_capture.check_destination(lab, report)
     return report
 
 
@@ -166,8 +223,6 @@ def _profile_budget(lab, request, report):
         report["blockers"].append("后续采集需要启动预算和双卡卡分钟预算")
     if not lab.analyst.binary():
         report["blockers"].append("未安装 msAgent")
-    if (lab.RUNS / request["profile"]).exists() or (lab.RUNS / request["profile"]).is_symlink():
-        report["blockers"].append("后续采集编号已存在")
     report["cost"].update(
         engine_starts=1,
         profile_starts=1,
@@ -182,6 +237,8 @@ def command(lab: ModuleType, args: Namespace) -> dict:
     if args.action == "plan":
         node.sanitize_id(args.workspace, "workspace")
         lab._parse_tp2_devices(args.devices)
+        if args.profile is not None:
+            node.sanitize_id(args.profile, "实验编号")
         if args.profile == "auto" or (
             args.profile is not None
             and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args.profile)
@@ -271,6 +328,11 @@ def _verify_new(lab, report):
         patch = lab.git(lab.ENGINE, "diff", "--binary", "HEAD^", "HEAD")
         if hashlib.sha256(patch).hexdigest() != fields["patch_sha256"]:
             raise ValueError("目标工作区源码与实测补丁不符")
+        for row in report["candidates"]:
+            target = lab.ENGINE / "vllm_ascend" / row["target"]
+            selector = row["scope"][row["flag"]]["selector_sha256"]
+            if target.resolve() != target or lab.digest(target) != selector:
+                raise ValueError("新版本实际守卫与实测源码不一致")
         runtime = lab.doctor()
         original = lab.read(run / "plan.json")["environment"]["runtime"]
         for key in ("versions", "extensions", "logical_to_physical"):
@@ -279,28 +341,41 @@ def _verify_new(lab, report):
     return version
 
 
-def _publish(lab, state, report):
-    versions = state["versions"].copy()
-    request = report["request"]
-    if request["action"] == "rollback":
-        versions.pop()
-    else:
-        _materialize(lab, report)
-        versions.append(_verify_new(lab, report))
-    if _state(lab) != state or _plan(lab, state, request) != report:
+def _approved(lab, state, report):
+    if _state(lab) != state or _plan(lab, state, report["request"]) != report:
         raise ValueError("审批后证据或当前版本已变化")
+
+
+def _publish(lab, state, report):
+    request = report["request"]
     committed = dict(
         revision=state["revision"] + 1,
-        versions=versions,
         request=request,
+        locations_sha256=report["locations_sha256"],
         approval_sha256=report["approval_sha256"],
     )
-    if request.get("profile"):
-        committed["workload"] = report["workload"]
-        with _select(lab, versions[-1]):
-            committed["execution_sha256"] = _capture_settings(lab)
+    starts = 0
+    if request["action"] == "rollback":
+        index = state["versions"].index(report["rollback"])
+        committed.update(versions=state["versions"][: index + 1], layers=state["layers"][:index])
+    else:
+        _materialize(lab, report)
+        version = _verify_new(lab, report)
+        layer = dict(request=request, proof_sha256=_proof(report))
+        committed.update(versions=[*state["versions"], version], layers=[*state["layers"], layer])
+        if request.get("profile"):
+            _approved(lab, state, report)
+            with _select(lab, version), redirect_stdout(sys.stderr):
+                _verify(lab, version)
+                committed["workload"] = report["workload"]
+                committed["profile_source"], starts = baseline_capture.capture(
+                    lab, report, time.monotonic
+                )
+            if _verify_new(lab, report) != version:
+                raise ValueError("采集后工作区与审批版本不符")
+    _approved(lab, state, report)
     _save_state(lab, committed)
-    return committed
+    return committed, starts
 
 
 def _save_state(lab, state):
@@ -311,103 +386,29 @@ def _save_state(lab, state):
 
 def _execute(lab, request, approved):
     root = _pointer(lab).parent
-    root.mkdir(exist_ok=True, parents=True)
+    if not root.is_dir():
+        raise ValueError("审批工作区根目录不存在")
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(fd), root.stat(follow_symlinks=False)):
+            raise ValueError("审批期间工作区根目录被替换")
         state = _state(lab)
+        starts = 0
         if state.get("approval_sha256") != approved or state.get("request") != request:
             report = _plan(lab, state, request)
             if report["approval_sha256"] != approved:
                 raise ValueError("审批不匹配或已失效，请重新预览并核对缺口")
-            state = _publish(lab, state, report)
+            state, starts = _publish(lab, state, report)
+        else:
+            _check_lineage(lab, state)
         current = state["versions"][-1]
-        if request.get("profile"):
-            _check_lineage(lab, state["versions"])
         with _select(lab, current):
             _verify(lab, current)
             result = dict(current=current, revision=state["revision"], acceptance_passed=None)
             if request.get("profile"):
                 with redirect_stdout(sys.stderr):
-                    result["profile"] = _follow_up(lab, state)
+                    result["profile"] = dict(_follow_up(lab, state), starts=starts)
             return result
     finally:
         os.close(fd)
-
-
-def _capture_settings(lab):
-    snapshot = lab.snapshot({"engine": lab.engine_config()})
-    return hub.canonical_sha256(
-        [snapshot, lab.engine_config(), profile_reuse.runtime_settings(lab.NODE_CFG)]
-    )
-
-
-def _capture(lab, run, state):
-    request = state["request"]
-    workload = state["workload"]
-    argv = [
-        "profile",
-        run.name,
-        "--devices",
-        request["devices"],
-        "--msagent",
-        "--discover",
-        "--csv",
-    ]
-    for key, value in workload.items():
-        if value is not None:
-            argv.extend(["--" + key.replace("_", "-"), str(value)])
-    if run.exists() or run.is_symlink():
-        raise ValueError("采集编号已占用，请核对原件")
-    # Reserve the single attempt before acquiring devices. An interrupted capture
-    # cannot silently consume a second start under the same approval.
-    _save_state(lab, dict(state, attempted=True))
-    started = time.monotonic()
-    lab.NODE_CFG["profile_deadline"] = started + request["max_card_minutes"] * 30
-    try:
-        lab._main(argv, capture_only=True)
-    finally:
-        lab.NODE_CFG.pop("profile_deadline")
-        elapsed = time.monotonic() - started
-        if run.is_dir() and not run.is_symlink():
-            lab.save(run / "capture-cost.json", {"card_minutes_upper": elapsed / 30})
-    with lab.record_failure(run, "profile"):
-        lab.complete_profile(run, True)
-
-
-def _follow_up(lab, state):
-    request = state["request"]
-    run = lab.RUNS / request["profile"]
-    if _capture_settings(lab) != state["execution_sha256"]:
-        raise ValueError("新版本执行环境与批准时不同，暂停采集或诊断")
-    if not state.get("attempted"):
-        _capture(lab, run, state)
-    if run.is_symlink() or not (run / "inputs.json").is_file():
-        raise ValueError("采集未完成，保留原件，不再启动")
-    with lab.record_failure(run, "profile"):
-        plan = lab.read(run / "plan.json")
-        if (
-            plan["environment"] != lab.snapshot(plan)
-            or plan["devices"] != request["devices"]
-            or plan["baseline"] != catalog.switches()
-            or hub.canonical_workload(plan) != state["workload"]
-            or plan["engine"] != lab.engine_config()
-            or plan["profile_runtime"] != profile_reuse.runtime_settings(lab.NODE_CFG)
-        ):
-            raise ValueError("后续采集输入、环境或新版本不匹配")
-        lab.validate_files(run, lab.read(run / "inputs.json"))
-        source, _ = profile_reuse.select(lab.RUNS, plan, run.name)
-        if not any(lab.read(run / "diagnosis.json").values()):
-            lab.analyst.diagnose(run, lab.ENGINE)
-        if not (run / "opportunities.json").exists():
-            lab.analyst.discover(run, lab.ENGINE)
-        found = lab.read(run / "opportunities.json")
-        if found["run_id"] != run.name:
-            raise ValueError("发现结果不属于本轮")
-    return dict(
-        starts=int(not state.get("attempted")),
-        source=source,
-        cost=lab.read(run / "capture-cost.json"),
-        opportunities=found["published"],
-        next="审核本机诊断和机会，未认领或启动下一轮",
-    )

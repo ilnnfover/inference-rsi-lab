@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
@@ -53,7 +54,9 @@ def _combined_workload(workload, sub, passed):
         raise ValueError("组合必须使用相同 Workload 场景")
     workload = workload or hub.confirmation(sub["workload"])
     for key in ("blocks", "rounds", "noise_floor"):
-        workload[key] = max(workload[key], sub["workload"][key], *(v["workload"][key] for v in passed))
+        workload[key] = max(
+            workload[key], sub["workload"][key], *(v["workload"][key] for v in passed)
+        )
     return workload
 
 
@@ -154,10 +157,17 @@ def combine(
             return reuse
     lab._create_run(run)
     flags = [p["flag"] for p in parts]
-    plan = dict(wl, mode="live", combination=parts, engine=lab.engine_config(), node=node.identity(lab.NODE_CFG),
-                devices=devices,
-                profile_rounds=1 if wl["phase"] == "decode" else 5,
-                baseline=catalog.switches(), order=lab.schedule(wl["blocks"]))
+    plan = dict(
+        wl,
+        mode="live",
+        combination=parts,
+        engine=lab.engine_config(),
+        node=node.identity(lab.NODE_CFG),
+        devices=devices,
+        profile_rounds=1 if wl["phase"] == "decode" else 5,
+        baseline=catalog.switches(),
+        order=lab.schedule(wl["blocks"]),
+    )
     with tempfile.TemporaryDirectory() as root:
         engine = node.prepare_workspace("combo", catalog.read("baseline"),
                                         cfg=dict(lab.NODE_CFG, workspaces_dir=root), seed_repo=lab.ENGINE)
@@ -383,13 +393,20 @@ def _materialize(lab, workspace, chain, hub_root, *, publish=None, evidence=None
         catalog.REGISTRY = original
 
 
+def check_private_directory(path: Path) -> None:
+    """Reject links that could redirect reads or writes outside a private tree."""
+    if path.resolve() != path.absolute() or any(p.is_symlink() for p in path.rglob("*")):
+        raise ValueError("私有目录不接受符号链接")
+
+
 @contextmanager
-def local_parent(lab, workspace):
+def local_parent(lab: ModuleType, workspace: str) -> Iterator[None]:
     """Scope all task and submission state to a verified private parent, for one CLI invocation."""
     previous = lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB
     try:
         engine = node.workspace_engine(workspace, lab.NODE_CFG)
         overlay = engine / ".git/registry"
+        check_private_directory(overlay)
         if not (overlay / "baseline.json").is_file() or not (engine.parent / "baseline-source.json").is_file():
             raise ValueError("local 需要 advance-baseline 创建的本机父工作区")
         pin = lab.read(overlay / "baseline.json")
@@ -404,7 +421,8 @@ def local_parent(lab, workspace):
         if hub.canonical_sha256(catalog.switches()) != source["switches_sha256"]:
             raise ValueError("本机父工作区的开关与实测不一致")
         lab.NODE_CFG = dict(lab.NODE_CFG, local_parent=workspace)
-        hub.HUB = lab.RUNS / ".local-hubs" / workspace / pin["development"]
+        hub.HUB = lab.RUNS.resolve() / ".local-hubs" / workspace / pin["development"]
+        check_private_directory(hub.HUB)
         yield
     finally:
         lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB = previous

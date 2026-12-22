@@ -465,7 +465,9 @@ def baseline_args(argv: list[str]) -> argparse.Namespace:
     )
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("status", help="检查唯一当前版本、启用开关与上一版本")
-    rollback = sub.add_parser("rollback", allow_abbrev=False, help="只回滚一层，保留所有工作区")
+    rollback = sub.add_parser(
+        "rollback", allow_abbrev=False, help="退回最近通过复核的祖先，保留所有工作区"
+    )
     plan = sub.add_parser("plan", allow_abbrev=False, help="复核已完成的独立复验或组合，不自动补测")
     for command in (plan, rollback):
         command.add_argument("--approve", metavar="SHA256", help="用户明确批准后，给出本次预览摘要")
@@ -476,7 +478,7 @@ def baseline_args(argv: list[str]) -> argparse.Namespace:
     plan.add_argument(
         "--evidence", nargs="+", default=[], help="组合目录内每个开关的归因 JSON 文件名"
     )
-    plan.add_argument("--profile", help="可选，切换后在同一场景采集并诊断发现一次，给出新实验编号")
+    plan.add_argument("--profile", help="可选，指定新编号。切换前采集一次，切换后诊断并发现机会")
     plan.add_argument("--max-starts", type=int, default=0, help="批准的采集启动预算，默认 0")
     plan.add_argument("--max-card-minutes", type=int, default=0, help="双卡采集卡分钟上限，默认 0")
     args = parser.parse_args(argv)

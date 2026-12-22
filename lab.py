@@ -159,9 +159,29 @@ def main() -> None:
         argv = ["local", _baseline.current_workspace(_lab), *argv[1:]]
     if argv[:1] == ["local"]:
         if len(argv) < 3 or argv[2] not in (
-            "task", "submit", "verify-submission", "combine", "advance-baseline", "board", "explore",
-            "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "capabilities", "report",
-            "next", "learn", "evidence", "pipeline", "history", "agent", "review",
+            "task",
+            "submit",
+            "verify-submission",
+            "combine",
+            "advance-baseline",
+            "board",
+            "explore",
+            "profile",
+            "diagnose",
+            "check",
+            "verify",
+            "attest",
+            "inventory",
+            "doctor",
+            "capabilities",
+            "report",
+            "next",
+            "learn",
+            "evidence",
+            "pipeline",
+            "history",
+            "agent",
+            "review",
         ):
             raise ValueError("用法：lab.py local <本机父工作区> <实验命令>，不支持远端操作")
         with local_parent(argv[1]):

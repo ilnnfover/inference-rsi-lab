@@ -12,6 +12,7 @@ from evidence import activation_receipts, check_measurement_arms
 from tools.quick_graphs import check_resolved
 
 from . import workspace
+from .baseline_guard import check_selector
 
 INVALID = (
     ValueError,
@@ -84,6 +85,7 @@ def _scope(doc, graph, plan):
         "tokens": tokens,
         "graph_key": key,
         "layout": layout,
+        "expected_layers": [step["expected_layers"] for step in on],
         "fallback": boundary,
     }
 
@@ -115,7 +117,12 @@ def _guard(sub, sha):
     author = (sub.get("contributors") or {}).get("code_implementation") or sub["author"]
     for review in hub.list_reviews(sub["submission_id"]):
         hub.validate_review_record(review, sub)
-        if review["verdict"] == "request_changes" or review["guard_check"] != "pass":
+        if (
+            review["verdict"] == "request_changes"
+            or review["guard_check"] != "pass"
+            or review["correctness_risk"] != "low"
+            or review["task_id"] != sub["task_id"]
+        ):
             raise ValueError("守卫评审仍有风险或修改请求")
         independent = any(review["reviewer"][k] != author[k] for k in ("node_id", "agent_id"))
         if (
@@ -143,6 +150,8 @@ def _activation(lab, run, plan, records, files):
             raise ValueError("两卡实测范围不一致")
         sub, _ = hub.load_submission(docs[0]["submission_id"])
         scopes[flag] = dict(left, reviews=_guard(sub, lab.digest(file)))
+        if not files:
+            scopes[flag]["selector_sha256"] = check_selector(lab, sub, plan, left["op_rows"])
     return scopes
 
 
@@ -284,6 +293,14 @@ def _combine(lab, request, report):
     report["combination"] = combo
     paths = evidence_paths(lab, request)
     _originals(lab, combo, ids, paths)
+    for row in report["candidates"]:
+        if not row["reusable"]:
+            continue
+        flag = row["flag"]
+        single = row["scope"][flag]
+        paired = combo["scope"][flag]
+        if any(single[key] != value for key, value in paired.items() if key != "reviews"):
+            raise ValueError("组合和已核验的单项守卫范围不一致")
     report["blockers"].extend(combo["blockers"])
     return combo
 

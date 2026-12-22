@@ -60,7 +60,10 @@ python -m unittest discover -s tests -v
 
 [本机审批与恢复](docs/local-baseline.md)由 `lab.py baseline` 调用
 [`baseline_checks.py`](rsi_lab/lab/baseline_checks.py) 只读复核候选、逐卡原件、图和边界，
-[`baseline.py`](rsi_lab/lab/baseline.py) 计算审批摘要并管理唯一的工作区指针。
+并调用 [`baseline_guard.py`](rsi_lab/lab/baseline_guard.py) 对原复验源码和实测行数做静态核验，返回选择器摘要，无法证明则拒绝。
+[`baseline.py`](rsi_lab/lab/baseline.py) 计算审批摘要、复核继承证据并管理唯一的工作区指针。
+获批后可调用 [`baseline_capture.py`](rsi_lab/lab/baseline_capture.py) 在新工作区预约一次启动、
+记录占卡成本并返回已校验采集摘要。采集失败保留旧指针、预约和现场，不重复启动。
 输入为提交、目标工作区和可选的后续采集预算（启动次数与双卡卡分钟），输出为本机 JSON。
 仅匹配批准后才在隔离环境登记、建版和切换。切换前失败保留原指针，
 诊断中断可从已校验采集继续。见[本机 CLI 回归](tests/test_local_baseline.py)。
