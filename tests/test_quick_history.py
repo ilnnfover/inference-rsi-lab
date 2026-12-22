@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,8 +10,8 @@ import lab
 from tools import quick_history
 
 
-class QuickHistory(unittest.TestCase):
-    def setUp(self):
+class HistoryFixture(unittest.TestCase):
+    def _make_run(self, durations):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = self.run_dir = Path(tmp.name)
@@ -36,7 +38,7 @@ class QuickHistory(unittest.TestCase):
             lab.save(root / f"{arm}.settings.json", {"flag": on})
             lab.save(
                 root / f"{arm}.command.json",
-                {"process_s": 30, "exit_code": 0, "source_kind": source},
+                {"process_s": durations.get(arm, 30), "exit_code": 0, "source_kind": source},
             )
             lab.save(
                 root / f"{arm}.timing.json",
@@ -69,6 +71,44 @@ class QuickHistory(unittest.TestCase):
     def read(self):
         with patch.object(lab.hub, "load_submission", return_value=(self.sub, None)):
             return quick_history.history(self.run_dir, "one")
+
+
+class HistoryCosts(HistoryFixture):
+    def test_nonuniform_arms_charge_all_starts_but_only_first_pair_for_screen(self):
+        self._make_run({"R0": 45, "AA0": 60, "00-0-B1": 75, "00-1-B1": 90})
+        before = lab.evidence_files(self.run_dir)
+        row = self.read()
+        self.assertEqual(row["process_card_min"], 17)
+        self.assertEqual(row["pair_process_card_min"], 4)
+        self.assertEqual(
+            row["seconds"], {"engine_init_s": 192, "warmup_s": 24, "measurement_s": 60}
+        )
+        self.assertEqual(quick_history.summarize([row])["estimated_extra_process_card_min"], 4)
+        self.assertEqual(lab.evidence_files(self.run_dir), before)
+
+    def test_zero_or_missing_duration_even_outside_pair_blocks_replay(self):
+        for duration, error in ((0, "无效测量值"), (None, "未完成")):
+            with self.subTest(duration=duration):
+                self._make_run({"01-1-B0": duration})
+                before = lab.evidence_files(self.run_dir)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.read()
+                self.assertEqual(lab.evidence_files(self.run_dir), before)
+
+    def test_cli_requires_explicit_cases(self):
+        command = [sys.executable, "-m", "tools.quick_history"]
+        help_text = subprocess.run(
+            [*command, "--help"], capture_output=True, text=True, timeout=10, check=True
+        )
+        self.assertIn("--case SUBMISSION RUN_DIR", help_text.stdout)
+        invalid = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual((invalid.returncode, invalid.stdout), (2, ""))
+        self.assertIn("--case", invalid.stderr)
+
+
+class QuickHistory(HistoryFixture):
+    def setUp(self):
+        self._make_run({})
 
     def test_development_only(self):
         before = lab.evidence_files(self.run_dir)

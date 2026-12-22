@@ -133,6 +133,28 @@ class Confirmation(MultiAgentFixture):
         self._verification(sub, "failure", "regression", gain=-.1, blocks=4)
         self.assertEqual(lab._verification_plan("gdn", audit=True)[1]["recommendation"], "blocked")
 
+    def test_preview_rejects_wrong_quick_script_without_changing_the_original(self):
+        self._confirmation_candidate()
+        original = self._confirmation_screen(tpot=0.96)
+        before = lab.evidence_files(original)
+        damaged = shutil.copytree(original, self.root / "damaged")
+        plan = damaged / "plan.json"
+        plan.write_text(json.dumps(dict(lab.read(plan), screen_script_sha256="0" * 64)))
+        args = ["pipeline", "confirm", "gdn", "--preview", "--devices", "0,1", "--quick-batch"]
+        with (
+            patch.object(hub, "verification_lease") as lease,
+            patch.object(node, "acquire_devices") as devices,
+            patch.object(lab, "_print_json") as output,
+        ):
+            with self.assertRaisesRegex(ValueError, "脚本"):
+                lab._main([*args, str(damaged)])
+            output.assert_not_called()
+            lab._main([*args, str(original)])
+            self.assertEqual(output.call_args.args[0]["planned_starts"], 10)
+            lease.assert_not_called()
+            devices.assert_not_called()
+        self.assertEqual(lab.evidence_files(original), before)
+
     def test_confirmation_requires_matching_quick_runtime(self):
         from tools import quick_value
 

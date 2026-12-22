@@ -197,6 +197,32 @@ class Pipeline(unittest.TestCase):
             lab._main(["pipeline", "screen", "one", "--limit", "1", "--min-e2e-gain", *args])
         return output.call_args.args[0]["candidates"][0]
 
+    def test_legacy_quick_keeps_diagnostics_out_of_pipeline_attempts(self):
+        run = self.create()
+        before = evidence_files(run)
+        args = ["verify", "one", "--workspace", "one", "--quick"]
+        lab._main(args)
+        (trial,) = (self.root / ".quick" / "one").glob("trial-*")
+        self.assertEqual([arm for arm, _, _ in self.calls], ["R0", "00-0-B1"])
+        summary = lab.read(trial / "quick.json")
+        self.assertEqual(summary["order"], ["R0", "00-0-B1"])
+        self.assertEqual(summary["next"], "needs_full_verify")
+        self.assertIsNone(summary["acceptance_passed"])
+        (note,) = (self.root / ".experience").glob("*.json")
+        self.assertEqual(lab.read(note)["evidence_sha256"], digest(trial / "quick.json"))
+        with (
+            patch.object(lab, "execute", side_effect=RuntimeError("stopped")),
+            self.assertRaisesRegex(RuntimeError, "stopped"),
+        ):
+            lab._main(args)
+        (failed,) = trial.parent.glob("trial-*/failures.jsonl")
+        self.assertNotEqual(failed.parent, trial)
+        self.assertFalse((failed.parent / "quick.json").exists())
+        with self.assertRaisesRegex(ValueError, "未找到.*预筛登记"):
+            pipeline.handoff("one")
+        self.assertFalse((self.root / ".pipeline").exists())
+        self.assertEqual(evidence_files(run), before)
+
     def test_quick_gate_and_read_only_next_skip_developer_measurements(self):
         self.create(task_id="test")
         hub.create_task("test", title="quick", phase="decode")

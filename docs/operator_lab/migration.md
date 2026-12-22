@@ -1,6 +1,6 @@
-# Operator Lab 现状冻结与迁移台账（S0–S6）
+# Operator Lab 现状冻结与迁移台账（S0–S6、Quick #145）
 
-> 对应任务书 v2.1（2026-12-20）。记录冻结基线、最新全仓调用方扫描结果、旧制品与脚本摘要约束、PR #124/#125/#126 与 S4/S5/S6 进展，以及 A1–A5、B1–B4、C1–C5 的完整迁移状态与回滚方法。
+> S0–S6 的快照保留当时的提交与行号。Quick C1–C5 于 #145 对照 `6cbbd0a` 重新核查，详见第 4、5 节。
 
 ## 1. 冻结基线快照
 
@@ -23,7 +23,7 @@
 - **CLI 拆分**：`lab_cli.py` 定义参数与互斥选项，`lab.py` 负责分派和编排；新增 CLI 参数必须改 `lab_cli.py` 并补充 `tests/test_lab_cli.py`。
 - **Hub 拆分**：`hub_records.py` 定义记录格式、`canonical_bytes`、`canonical_sha256`；`hub_views.py` 与 `hub_capabilities.py` 分别处理看板与能力统计；`hub.py` 负责协作写入、认领与晋升。
 - **测试夹具**：新增协作测试优先复用 `tests/hub_fixture.py` / `tests/multiagent_fixture.py`；多 Agent 场景拆分为 11 个 `test_multiagent*.py`。
-- **脚本 SHA 强绑定（已按当前代码行号核实）**：
+- **脚本 SHA 强绑定（S0–S6 记录，Quick 的当前约束见第 4 节）**
   - `screen_script_sha256` 校验/写入点位于：`tools/pipeline.py:160,806`（原 S0 文档注记的 `632` 已因 S3 新增逻辑后移至 `806`）、`tools/operator_replay.py:213`、`tools/quick_requests.py:113`、`tools/quick_submissions.py:74,324`、`tools/region_screen.py:92`、`tools/startup_probe.py:190`。
   - `tools/subgraph_replay.py` 校验 `scripts` 摘要（含 `subgraph_replay_worker.py`、`subgraph_replay.py`、`operator_replay.py`）。
   - `compact_graphs` / `quick_graphs` 摘要强绑定跨越 `tools/quick_graphs.py`、`tools/quick_submissions.py:70-71`、`tools/quick_requests.py:30-32`、`tools/quick_value.py:103-104`、`tools/region_report.py:37-46`、`tools/region_screen.py:72-81`、`worker.py:95`、`hub_records.py:392-397`、`profile_reuse.py:12`、`report.py:360-361`。
@@ -35,12 +35,12 @@
 | `python -m tools.operator_replay --case SID PROFILE --devices 0,1 [--extract-only]` | `scope="operator_replay"`、`acceptance_passed=null` | 省略 `--extract-only` 时会获取 TP2 锁并在隔离检出中执行双卡 HCCL 回放，写入 `runs/.operator-replay/` |
 | `python -m tools.subgraph_replay PROFILE --op ... --step N [--candidate C] [--execute]` | `scope="synthetic_subgraph"`、`acceptance_passed=null` | 默认只提取并打印 JSON；传 `--execute` 才双卡执行单步合成回放，导入可信 `--candidate`；聚合方式为“先各卡取中位再取最大” |
 | `python lab.py verify RUN --quick` | `scope="quick_screen"`、`quick.json` | 实测 `R0 → 00-0-B1`，写诊断结果，**不登记** Pipeline attempt、不授予 `submit --from-quick` 资格 |
-| `python lab.py pipeline plan/screen/report/verify/confirm` | `pipeline_screen` / `pipeline.json` | `plan` 预览，`screen` 实测，`report` 只读复算，`confirm` 强校验 `screen_script_sha256`（`tools/pipeline.py:806`） |
+| `python lab.py pipeline plan/screen/report/verify/confirm` | `pipeline_screen` / `pipeline.json` | `plan` 预览，`screen` 登记后实测，`report` 只读复算，`verify` 做开发计时。`confirm --preview --quick-batch DIR` 按 `tools.pipeline._confirmation_row` 核验提交批次 |
 | `python lab.py pipeline replay/analyze/dispatch` | `scope="operator_lab"`, `schema_version=1` | `replay` 默认预览（`--execute` 才双卡执行）；`analyze` 转发 `fit`；`dispatch` 转发 `audit + render` |
 
-## 4. 全仓调用方扫描结果（排除 `.git/`、`runs/`、`engine/`、`hub/`、`.engine-ref-*`、`.msagent`、`docs/operator_lab/`）
+## 4. 调用方扫描与历史绑定
 
-覆盖范围：`tools/`、`tests/`、根目录 `*.py`、`docs/`、`AGENTS.md`、`ARCHITECTURE.md`、`README.md`。其中 `AGENTS.md`、`ARCHITECTURE.md`、`README.md` 均无上述旧/新符号命中。
+以下 A、B 条目保留 S0–S6 扫描结果。Quick 条目复查了根目录、`rsi_lab/`、`tools/`、`tests/` 和文档中的导入、模块名称和命令字符串。外部脚本可能依赖现有 CLI 或 Python 名称，保留这些入口。
 
 | 符号 / 模块 | 实际调用与引用位置 | 关键发现 |
 | --- | --- | --- |
@@ -56,12 +56,28 @@
 | `replay_result` | `tools/pipeline.py:255,282,368,638`、`tests/test_operator_lab_s3.py:130,141,147,156` | 按版本只读分派旧 `operator_replay` 与新 `operator_lab` v1 |
 | `operator_replay_summary` | `experience.py:157`、`history.py:294-295`、`tests/test_operator_lab_s3.py:159,193-194` | 新格式写入/读取路径，标注仅局部证据 |
 | `gain_by_rows` / `operator_replay_gain_by_rows` | `tools/pipeline.py:380`、`experience.py:154-155`、`history.py:291-292`、`tests/test_dev_pipeline.py:884,886`、`tests/test_operator_lab_s3.py:136,159,192` | 仅旧格式路径读写；新 v1 格式不再写出该字段 |
-| `quick_submissions` | 70 处引用：`tools/pipeline.py:27`、`tools/operator_replay.py:19`、`tools/quick_batches.py:11`、`tools/quick_requests.py:30,113`、`tools/quick_value.py:14,384`、`tools/region_report.py:14`、`tools/region_screen.py:15`、`tools/startup_probe.py:12`、`docs/quick-screening.md`、`docs/startup.md`、`tools/startup_handoff.md`、`tests/multiagent_fixture.py` 及 8 个测试文件 | 高耦合核心入口，受 C2 `screen_script_sha256` 强保护 |
-| `screen_script_sha256` | `tools/pipeline.py:160,806`、`tools/operator_replay.py:213`、`tools/quick_requests.py:113`、`tools/quick_submissions.py:74,324`、`tools/region_screen.py:92`、`tools/startup_probe.py:190` | **关键约束**：修改 `quick_submissions.py` 会使历史未 confirm 批次失配 |
-| `quick_screen` / `_screen_pair` | `lab.py:473,565,582,2095`、`hub.py:2213`、`hub_records.py:414`、`hub_views.py:101`、`report.py:228`、`tools/quick_submissions.py:385`、`tools/quick_value.py:85,144`、`docs/verification.md:125`、`tests/test_dev_pipeline.py`、`tests/test_loop.py`、`tests/test_quick_value.py` | 保持“无交接资格”语义 |
-| `quick_batches` | `tools/quick_requests.py:30`、`docs/quick-screening.md:182-205`、`tests/test_multiagent_batches.py`、`tests/test_quick_batches.py` | 依赖 C2 |
-| `region_screen` / `region_report` | `hub.py:2231,2233`、`tools/quick_submissions.py:154`、`tools/region_report.py:13,110-153`、`tools/region_screen.py:75,90`、`docs/quick-screening.md:152-259`、`tests/test_region_screen.py` | 依赖 C2，保留人工解除边界 |
-| `quick_value` / `quick_history` / `quick_graphs` / `compact_graphs` | 192 处引用（跨 `worker.py:95`、`hub_records.py:392-397`、`profile_reuse.py:12`、`report.py:360-361`、`tools/pipeline.py` 等 8 个工具及 10 个测试文件） | 独立于 Shape Dispatch，禁止混改 |
+| `quick_submissions` | `rsi_lab/pipeline/screening.py`、`tools/{pipeline,operator_replay,quick_batches,quick_value,region_screen,region_report,startup_probe}.py` | 既有模块导入，也有 `python -m tools.quick_submissions` 命令和 `quick_requests.fingerprint` 中的脚本名 |
+| `screen_script_sha256` | `screening.prepare_local`、`quick_submissions.screen`、`operator_replay`、`region_screen`、`startup_probe` 写入 | 指向 `tools/quick_submissions.py`。`ArmSet.check`、`quick_requests.Request.verify` 及 `pipeline._confirmation_row` 核对 |
+| `quick_screen` / `_screen_pair` | `lab.py` 绑定 `rsi_lab/lab/execution.py`，`verify --quick` 调用，`quick_value.load_pair` 复算 | `experience.remember` 记本机摘要。`rsi_lab/lab/submissions.py` 交接只读 Pipeline 的 `handoff`，再由 `publishing_handoff` 核对最新登记 |
+| `quick_batches` | `python -m tools.quick_batches` → `quick_submissions.load_groups/screen`、`quick_value.load_batch`、`quick_requests.Request` | 默认预览。显式 `--run` 才执行，`--request-id` 只复用完整批次前缀 |
+| `region_screen` / `region_report` | `python -m tools.region_screen`、`python -m tools.region_report`，`hub._region_alerts` 延迟导入 `region_report.pending` | 前者默认预览，`--execute` 实测。后者复算，显式 `--resolve` 加 `--reason` 才写本机复核凭据 |
+| `quick_value` / `quick_history` / `quick_graphs` | 前两者可用 `python -m tools.<模块>`。复算工具与 Pipeline 共用 `quick_value.cost` 和 `check_graphs`，`quick_history` 读 `startup.single_report` | `quick_graphs.WORKER` 以字符串 `tools.quick_graph_worker.CompactGraphWorker` 加载，按步调用 `check_step` |
+
+### #145 的兼容边界
+
+- **本地开发与已提交候选**。 `lab._pipeline()` 导入 `tools.pipeline`，该模块也支持直接脚本启动，在原名称下绑定 `rsi_lab.pipeline.screening`。
+  本地 `prepare_local` 用 `lab.checked_candidate` 和原采集图冻结工作区。已提交候选从 Hub 验证提交、任务和补丁，经 `prepare` 调用 `candidate_arm` 在隔离工作区应用补丁。
+  两条路径已经共用 `ArmSet`、`reference`、`measure` 和 `results`。不合并准备步骤，避免改变候选身份。
+- **未完成的确认或重试**。基点的 `quick_submissions.py` SHA256 为
+  `886b04ef8bc1adda6907208bdfe7ceebfc0538be8d3ac66cee679ba9be8c3e49`。
+  `lab.snapshot` 还覆盖根目录 `*.py` 和 `rsi_lab/**/*.py`。
+  `confirm --quick-batch` 复查当前脚本、设备、基线、环境快照、运行时文件以及插件与继承配置，压缩模式另核对 `quick_graphs.py`、`quick_graph_worker.py`。
+  命名请求还绑定 `quick_batches.py`、`quick_requests.py`、`quick_submissions.py`、`quick_value.py` 及可选压缩脚本。
+  `region_screen.py` 记录自身摘要，`startup_probe.py` 和 `spawn_probe.py` 也记录 `startup.py`。这些文件均保留原字节。
+- **只读复算**。用 `pipeline report RUN --trial TRIAL` 查旧批次，不改变最新登记。
+  `quick_value.load_batch` 可复算早于运行时绑定的历史成本，`check_graphs` 按旧规划器摘要选用原网格。
+  能复算成本不授予复验资格。版本不符时保留原件，在可信的原版本和匹配的环境核验，禁止修改历史摘要或执行归档内的脚本。
+  本次仅在 `quick_history.history` 迁移已绑定开发记录的进程成本，与 #138 协议、选点和执行路径分开。
 
 ## 5. 迁移与清理台账（A1–A5、B1–B4、C1–C5）
 
@@ -82,11 +98,11 @@
 | B2 | `tools/pipeline.py` `run_replay`, `replay_result` | `tools/pipeline.py` + `tools/operator_lab/service.py` | `tools/pipeline.py:227,255,282,368,505,638`, `tests/test_operator_lab_s3.py` | `scope=operator_replay` | 按版本分派只读复算；区分缺失跳过与篡改/冲突阻断；新增 `lab.py pipeline replay/analyze/dispatch` | `tests/test_operator_lab_s3.py` | 旧 trial 仍走 legacy 解码 | **已迁移并兼容（S3）** | 无 | `git revert 4b2b7e2` |
 | B3 | `experience.py:154-155`, `history.py:291-292` | `experience.py:157`, `history.py:294-295` | `tools/pipeline.py:380`, `tests/test_dev_pipeline.py:884,886`, `tests/test_operator_lab_s3.py:192-194` | `operator_replay_gain_by_rows` | 新格式写/读 `operator_replay_summary`（不写出 `gain_by_rows`）；旧格式保留兼容 | `tests/test_operator_lab_s3.py` + `tests/test_dev_pipeline.py` | 旧字段需待全部历史经验淘汰后才可删 | **已迁移并兼容（S3）** | 无 | `git revert 4b2b7e2` |
 | B4 | `tools/pipeline_matrix.py` `controls` | `tools/operator_lab/planner.py`（`plan_controls`, `coverage_for_selected`, `validate_evidence_map`） | `tools/pipeline_matrix.py:32`（`select(..., evidence_map=None)`；无其他外部调用方） | 固定关键词排序 | 有真实 `evidence_map` 时按 `(priority_tag_count, weight_sum)` 贪心覆盖，输出 `selection_source="evidence"` 与 `covered_cases`/`uncovered_cases`；否则回退 `keyword_fallback` | `planner.py` 强校验 `context_id` 与 `evidence_digest` | 未传 `evidence_map` 时保持原关键词兜底 | **已实现并接入（S4）** | 无（保留 `controls` 作为兜底） | 回退 `tools/operator_lab/planner.py` 与 `tools/pipeline_matrix.py` 变更 |
-| C1 | `lab.py` `quick_screen`, `verify`, `_screen_pair` | 无（延后） | `lab.py:473,565,582,2095`, `hub.py:2213`, `hub_records.py:414`, `hub_views.py:101`, `report.py:228` | `scope=quick_screen`, `quick.json` | 保留无交接资格语义 | 基线 494 测试通过 | 见 C2 强约束 | **保留（延后至独立课题）** | 禁止删除 | 无改动 |
-| C2 | `tools/pipeline.py`, `tools/quick_submissions.py` | 无（延后） | `tools/pipeline.py:160,806`, `tools/operator_replay.py:213`, `tools/quick_requests.py:113`, `tools/quick_submissions.py:74,324`, `tools/region_screen.py:92`, `tools/startup_probe.py:190` | `screen_script_sha256` | 修改 `quick_submissions.py` 会破坏未 confirm 的历史 Quick 批次 | 6 处 SHA 校验点已全部核实 | **SHA 强绑定** | **保留（延后至独立课题）** | 禁止删除 | 无改动 |
-| C3 | `tools/quick_batches.py` | 无（延后） | `tools/quick_requests.py:30`, `tests/test_quick_batches.py`, `tests/test_multiagent_batches.py` | 批次元数据 | 不降级为单条 screen | 基线 494 测试通过 | 依赖 C2 | **保留（延后至独立课题）** | 禁止删除 | 无改动 |
-| C4 | `tools/region_screen.py`, `tools/region_report.py` | 无（延后） | `hub.py:2231,2233`, `tools/quick_submissions.py:154`, `tests/test_region_screen.py` | K+2 首尾基线与反例追踪 | 保留人工解除边界 | 基线 494 测试通过 | 依赖 C2 | **保留（延后至独立课题）** | 禁止删除 | 无改动 |
-| C5 | `tools/quick_value.py`, `quick_history.py`, `quick_graphs.py` | 无（延后） | `worker.py:95`, `hub_records.py:392-397`, `profile_reuse.py:12`, `report.py:360-361`, `tools/pipeline.py` 等 | 历史口径与图档压缩 | 独立于 Shape Dispatch | 基线 494 测试通过 | `compact_graphs` SHA 强绑定 | **保留（延后至独立课题）** | 禁止删除 | 无改动 |
+| C1 | `lab.quick_screen`、`_screen_pair` | `rsi_lab/lab/execution.py` | `verify RUN --quick` | `.quick/RUN/trial-*/quick.json` | R0 → 00-0-B1，保留经验和失败日志，无 attempt 或交接资格 | `test_dev_pipeline`、`test_loop` | 环境快照、设备顺序 | **保留** | 无 | 无改动 |
+| C2 | `tools/pipeline.py`、`quick_submissions.py` | `rsi_lab/pipeline/screening.py` 与既有公共函数 | Pipeline、本地与提交预筛 | `pipeline.json`、`quick.json`、脚本摘要 | 保持最新登记、共享基线和两种绑定 | `test_dev_pipeline`、`test_multiagent_confirmation` | 旧批次待确认 | **保留** | 无 | 无改动 |
+| C3 | `quick_batches.py`、`quick_requests.py` | 既有 `plan`、`Request` | 提交排批与恢复 | `requests/ID/state.json` | 同补丁多负载，冲突分批，完整批次只计一次 | `test_quick_batches`、`test_multiagent_batches` | 脚本或输入变化会拒绝复用 | **保留** | 无 | 无改动 |
+| C4 | `region_screen.py`、`region_report.py` | 既有 `quick.results`、`quick_value.cost` | 区域预筛、Hub 本机提醒 | `summary.json`、`manifest.json` | K+2、双端漂移、token 首差、精确范围解除 | `test_region_screen` | 不得清除 Hub 反例 | **保留** | 无 | 无改动 |
+| C5 | `quick_history.history` | `_process_costs` | `python -m tools.quick_history --case SUBMISSION RUN_DIR` | 绑定的开发记录 | 全轮与首对进程卡分钟分列 | `test_quick_history`、`test_quick_value`、`test_quick_graphs` | 启动报告允许零秒，历史复算仍拒绝 | **迁移计费代码** | 暂不删除，保留 `quick_value` 和图校验 | 撤销迁移提交 |
 
 ## 6. S0 冻结的脱敏兼容样例
 
@@ -115,9 +131,9 @@
 3. **合成子图回放**：`adapters/subgraphs.py` 薄封装并委托 `tools/subgraph_replay.py` + `tools/subgraph_replay_worker.py`（`replay_only=true`），聚合口径“先中位后最大”与新 `stats.py` 逐轮慢卡口径并存（见 `compat/legacy.py`）。
 4. **Pipeline 证据字段**：`tools/pipeline.py:380`、`experience.py:154-155`、`history.py:291-292` 仍保留旧 `operator_replay_gain_by_rows` 读写路径，与新 `operator_replay_summary` 并存。
 5. **控制场景选择**：`tools/pipeline_matrix.py:controls` 保留为 `planner.plan_controls` 在未提供 `evidence_map` 时的 `keyword_fallback`。
-6. **C1–C5 Quick 体系**：`lab.py quick_screen`、`tools/quick_submissions.py`、`quick_batches.py`、`region_screen.py`/`region_report.py`、`quick_value.py`/`quick_history.py`/`quick_graphs.py` 完整保留。
+6. **C1–C5 Quick 体系**。保留各命令和兼容入口。仅 C5 历史进程成本按第 5 节处理。
 
-## 9. 精确回滚命令
+## 9. S0–S6 历史回滚命令
 
 ```bash
 # 仅撤销当前未提交的 S4 工作区改动（保留 S0-S3 提交与 docs/operator_lab 文档）

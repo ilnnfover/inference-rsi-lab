@@ -9,8 +9,23 @@ from evidence import positive
 from tools import startup
 
 
-def history(run, submission_id):
-    """Compare R0 with the first B1. Other arms ran in between, so this is a proxy."""
+def _process_costs(report: dict, first: str) -> dict:
+    rows = report["arms"]
+    cost = {r["arm"]: positive(r["process_s"]) / 30 for r in rows}
+    return {
+        "process_card_min": sum(cost.values()),
+        "pair_process_card_min": cost["R0"] + cost[first],
+        "seconds": {key: sum(r[key] for r in rows) for key in startup.TIMINGS},
+    }
+
+
+def history(run: Path, submission_id: str) -> dict:
+    """Read a bound TP2 development run and estimate the cost of a fresh R0 / first B1 pair.
+
+    Return gains as fractions, process costs in card-minutes and phase totals in seconds.
+    Other arms ran between these starts, so the gain is a proxy. Missing or invalid
+    evidence raises an error without launching, retrying or writing to the run.
+    """
     sub, _ = lab.hub.load_submission(submission_id)
     if sub["submission_kind"] != "verified_run" or sub["schema_version"] < 3:
         raise ValueError("需要有证据绑定的开发提交")
@@ -49,7 +64,8 @@ def history(run, submission_id):
         or lab.read(run / f"{first}.command.json")["source_kind"] != "candidate"
     ):
         raise ValueError("两臂源码或开关不符")
-    rows = startup.single_report(run)["arms"]
+    report = startup.single_report(run)
+    rows = report["arms"]
     if [r["arm"] for r in rows] != plan["order"] or any(
         r["status"] != "complete" for r in rows
     ):
@@ -57,7 +73,7 @@ def history(run, submission_id):
     pair = lab.compare(run / "R0.jsonl", run / f"{first}.jsonl", plan)
     primary = plan["primary"]
     valid = not pair["mismatches"]
-    cost = {r["arm"]: positive(r["process_s"]) / 30 for r in rows}
+    costs = _process_costs(report, first)
     return {
         "submission_id": submission_id,
         "manifest_sha256": bound["files"]["manifest.json"],
@@ -68,9 +84,7 @@ def history(run, submission_id):
         "dev_verdict": result["verdict"],
         "dev_gain": result.get("gains", {}).get(primary),
         "proxy_gain": lab.gain(primary, pair["median"][primary]) if valid else None,
-        "process_card_min": sum(cost.values()),
-        "pair_process_card_min": cost["R0"] + cost[first],
-        "seconds": {key: sum(r[key] for r in rows) for key in startup.TIMINGS},
+        **costs,
     }
 
 
