@@ -221,7 +221,30 @@
     ]
   },
   "developer_results": null,
-  "independent_verifications": [],
+  "independent_verifications": [
+    {
+      "verify_id": "v-opt01-d4-srv-a",
+      "verifier": "srv-a/codex-d4-verifier",
+      "verifier_identity": "openai/gpt-6@codex",
+      "independent": true,
+      "hardware_tag": "Ascend910B2",
+      "verified_at": "2026-12-22T09:12:34.700423+00:00",
+      "verdict": "review_signal",
+      "primary": "tpot_s",
+      "primary_gain": 0.03333575042414472,
+      "gains": {
+        "output_tokens_per_s": 0.028019030005292045,
+        "ttft_s": -0.0013342792533741488,
+        "tpot_s": 0.03333575042414472
+      },
+      "baseline_check_verdict": null,
+      "sign_test_p": 0.25,
+      "mismatches_count": 0,
+      "attribution_verdict": null,
+      "manifest_sha256": "33cdf7d7b53f9471040b16e46115a2e63e3236643cead5545e9aa6c33bfb6e3e",
+      "binding_sha256": "2a29c4313fc89ae05e873397fb7124f4594fcbfccc10918200f3414d0f4b9b12"
+    }
+  ],
   "code_reviews": [],
   "takeaways": "独立重载两次，两个进程合计 1171.2 s。每档 7 轮，2576 个配对请求中的 329728 个输出 token 逐一相同，图配置一致。各臂 TPOT 是每轮请求均值的中位数，降幅按每轮配对比值取中位数，正值表示更快。D4 主场景 32×1024→128，TPOT 32.795→31.792 ms，配对降幅 +2.741%，7/7 轮降低。D2 8×1024→128，TPOT 18.246→17.287 ms，配对降幅 +5.128%，7/7 轮降低。D5 128×512→128，TPOT 60.255→59.542 ms，配对降幅 +1.183%，7/7 轮降低。D6 200×512→128，TPOT 77.440→77.807 ms，配对降幅 -0.505%，0/7 轮降低，超出 128 行上限，预期回退。",
   "limitations": "仅筛选信号。使用单向顺序 R0→B1，未消除顺序与时间漂移，图配置一致仍需实际激活证据。D6 超限回退对照 7 轮 TPOT 均略慢，降幅中位数为 −0.505%，位于项目 1% 波动带内。未实测该档的运行时回退次数，后续需区分顺序漂移与持续回退成本。未做本机正式复验、L4、晋升或服务验收。接收方从干净基线按提交的 D4 负载至少两组 ABBA 复验，通过后独立核验两卡每步各 30 次融合、调用前后算子、回退及输出哈希。对混合、推测解码及其他并行配置不作收益承诺。",
@@ -259,5 +282,6 @@
   },
   "acceptance_passed": null,
   "report_binding_sha256": "55b5766bc48478d0263e0e3f43936958ba44f9e90731017f31944045cf493af3",
-  "live_binding_sha256": "8555348f7367266f2f3133f609c4c398a32f5bc4b34b7f78684876dbd59203d3"
+  "live_binding_sha256": "84404bfab8b30248652fe9d8771acf6eb3ac4e0c493f4c72a6cdd619a4eb344e",
+  "refreshed_at": "2026-12-22T09:12:34.704089+00:00"
 }

@@ -1,0 +1,99 @@
+{
+  "schema_version": 4,
+  "verify_id": "v-opt01-d4-srv-a",
+  "submission_id": "opt01-d4-gdn-preprocess",
+  "task_id": "task-opp-decode-gdn-preprocess",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "flag": "qwen35_gdn_decode_preprocess",
+  "verifier": {
+    "node_id": "srv-a",
+    "agent_id": "codex-d4-verifier",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "independent": true,
+  "verified_at": "2026-12-22T09:12:34.700423+00:00",
+  "run_id": "v-opt01-d4-srv-a",
+  "devices": "0,1",
+  "hardware_tag": "Ascend910B2",
+  "runtime_versions": {
+    "vllm": "0.28.1.post1.dev143+gf18cf803c.empty",
+    "vllm-ascend": "0.25.1rc2.dev125+hust.20260903.4.g74f0c0a27",
+    "torch": "2.13.0+cpu",
+    "torch-npu": "2.13.0rc1",
+    "triton-ascend": "3.2.2"
+  },
+  "environment_sha256": "7188203f87a5e96ee671da0f7db230e89029e1989c8fe92724d3dd764cff3888",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 128,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "340937e75254ff4bf3f6ec54eb41533e538da5916056b6f9be910ee54e9d5c18",
+  "verdict": "review_signal",
+  "primary": "tpot_s",
+  "gains": {
+    "output_tokens_per_s": 0.028019030005292045,
+    "ttft_s": -0.0013342792533741488,
+    "tpot_s": 0.03333575042414472
+  },
+  "median": {
+    "output_tokens_per_s": 1.028019030005292,
+    "ttft_s": 1.0013342792533741,
+    "tpot_s": 0.9666642495758553
+  },
+  "noise": {
+    "output_tokens_per_s": 0.01,
+    "ttft_s": 0.014585962945345053,
+    "tpot_s": 0.01
+  },
+  "block_gains": [
+    0.030867168649740595,
+    0.03671966136857102
+  ],
+  "baseline_check_verdict": null,
+  "sign_test_p": 0.25,
+  "mismatches_count": 0,
+  "requests": 896,
+  "manifest_sha256": "33cdf7d7b53f9471040b16e46115a2e63e3236643cead5545e9aa6c33bfb6e3e",
+  "result_sha256": "393c6437164f0912acdf1b1574f0edc8638b0aabe7a2253cd94ea63c45ba8fd5",
+  "evidence_digests": {
+    "files": {
+      "plan.json": "5b85559f5a25856e611b289327c562bf40fdfeb0d724a1014a02de55cceee11e",
+      "arms.json": "e13e27849c35dabc0c0d445937405cbbcea7d07b6dc461f75cf4ded22fd3b1be",
+      "diagnosis.json": "d3f398b02c5018960f6a0589007b442b08ff7dd2620f14ea7309ead5edfd6c15",
+      "change.json": "b568f0acf691c56b339906d780b61aea501a621b6bd5cc0004ed6429a88a98a9",
+      "review.json": "482a2b64894c01284de82f267eb3b269803730925d041da00c839f03419ab957",
+      "candidate.patch": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "result.json": "393c6437164f0912acdf1b1574f0edc8638b0aabe7a2253cd94ea63c45ba8fd5",
+      "manifest.json": "33cdf7d7b53f9471040b16e46115a2e63e3236643cead5545e9aa6c33bfb6e3e"
+    },
+    "arm_jsonl": {
+      "00-0-B1.jsonl": "d596070f68c36e4645c3a3a4d6a17edf1e8743bff4b87033bdd2b4bbf94f343d",
+      "00-1-B0.jsonl": "22d8e3d1e90d60c091fe2ea7804b47dd9f436207dc4e7b1beb4db4d51109ef70",
+      "00-1-B1.jsonl": "58ed3955b631ac78265f98c4884a4878ff2d1ad33bb30df1779b65199d1cc8b8",
+      "01-0-B0.jsonl": "5ee6eafdf797beed76691a5a6e014013ad67889eaa03caecde7d280d9fc39e98",
+      "01-0-B1.jsonl": "c056435489c0730edbed8ce273353573a3eb8cfcfe3d53ff09befda7e4632a5a",
+      "01-1-B0.jsonl": "fb6a096ace25280af98f3e2d677d18181b63a3eddcaf617cf4c7dbafad7f425f",
+      "01-1-B1.jsonl": "d9f5df2210858d108b6c15fa65b28abb46d9536c1a0aa702c59b0066caa308f5",
+      "R0.jsonl": "d253aebf9a5a78a22fd87eb9f6933a71b4ac1a4c1b102aebe268c9e9605cef75"
+    }
+  },
+  "attribution_verdict": null,
+  "attribution_sha256": null,
+  "attribution_binding_sha256": null,
+  "acceptance_passed": null,
+  "binding_sha256": "2a29c4313fc89ae05e873397fb7124f4594fcbfccc10918200f3414d0f4b9b12"
+}
