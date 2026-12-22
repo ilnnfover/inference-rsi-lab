@@ -67,6 +67,16 @@ def _capture_key(plan):
     }
 
 
+def execution_differences(original: dict, current: dict) -> dict:
+    """Return changed execution fields for local review, ignoring the promotion registry."""
+    before, after = _capture_key(original), _capture_key(current)
+    return {
+        k: {"original": before[k], "current": after[k]}
+        for k in before
+        if k != "registry" and before[k] != after[k]
+    }
+
+
 def same_execution(original, current):
     """Promotion changes the local registry. Compare effective switches and measured runtime instead."""
     before, after = _capture_key(original), _capture_key(current)

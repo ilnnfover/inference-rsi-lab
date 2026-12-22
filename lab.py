@@ -41,8 +41,9 @@ from evidence import (
     schedule as schedule,
     validate_files as validate_files,
 )
-from lab_cli import HUB_COMMANDS, experiment_parser, history_parser
+from lab_cli import HUB_COMMANDS, baseline_args, experiment_parser, history_parser
 from lab_cli import hub_parser as hub_parser, workload_from_args as workload_from_args
+from rsi_lab.lab import baseline as _baseline
 from rsi_lab.lab import commands as _commands
 from rsi_lab.lab import execution as _execution
 from rsi_lab.lab import submissions as _submissions
@@ -148,13 +149,19 @@ def _ident_from_args(args):
     )
 
 
-def main():
+def main() -> None:
+    """Dispatch one CLI request, restoring the private context on success or failure."""
     argv = sys.argv[1:]
+    if argv[:1] == ["baseline"]:
+        _print_json(_baseline.command(_lab, baseline_args(argv[1:])))
+        return
+    if argv[:1] == ["current"]:
+        argv = ["local", _baseline.current_workspace(_lab), *argv[1:]]
     if argv[:1] == ["local"]:
         if len(argv) < 3 or argv[2] not in (
             "task", "submit", "verify-submission", "combine", "advance-baseline", "board", "explore",
             "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "capabilities", "report",
-            "next", "learn", "evidence", "pipeline", "history", "agent",
+            "next", "learn", "evidence", "pipeline", "history", "agent", "review",
         ):
             raise ValueError("用法：lab.py local <本机父工作区> <实验命令>，不支持远端操作")
         with local_parent(argv[1]):

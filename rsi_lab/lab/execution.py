@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -151,7 +152,63 @@ def runtime_env(lab, plan, source):
     return env
 
 
-def execute(lab, run, arm, plan, *, source=None, engine=None, probe_cache=None):
+def _remaining(deadline):
+    if deadline is None:
+        return 45
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("采集预算已耗尽")
+    return seconds
+
+
+def _launch(cmd, env, log, deadline):
+    if deadline is None:
+        return subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
+    _remaining(deadline)
+    # The launcher is a shell. Terminate its private group, including worker processes.
+    with subprocess.Popen(
+        cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+    ) as child:
+        try:
+            child.wait(timeout=_remaining(deadline))
+        except BaseException:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            raise
+        return subprocess.CompletedProcess(cmd, child.returncode)
+
+
+def _check_devices(plan, devices, log, deadline):
+    check = subprocess.run(
+        ["npu-smi", "info"],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        check=False,
+        timeout=min(45, _remaining(deadline)),
+    )
+    mapping = plan.get("environment", {}).get("runtime", {}).get("logical_to_physical", {})
+    if (
+        check.returncode
+        or any(not Path("/dev/davinci" + mapping.get(d, d)).exists() for d in devices)
+        or (mapping and not set(devices) <= mapping.keys())
+    ):
+        raise RuntimeError(f"NPU 不可用，请检查 {log.name}")
+
+
+def execute(
+    lab: ModuleType,
+    run: Path,
+    arm: str,
+    plan: dict,
+    *,
+    source: Path | None = None,
+    engine: Path | None = None,
+    probe_cache: Path | None = None,
+) -> None:
+    """Run one locked TP2 arm. Keep logs and propagate nonzero exits or capture timeouts."""
     profile_reuse.check_runtime(plan, lab.NODE_CFG)
     devices = lab._parse_tp2_devices(plan["devices"])
     active_engine = Path(engine) if engine else lab.ENGINE
@@ -186,18 +243,10 @@ def execute(lab, run, arm, plan, *, source=None, engine=None, probe_cache=None):
     ):
         start = lab.now()
         with (run / (arm + ".log")).open("x") as log:
-            check = subprocess.run(
-                ["npu-smi", "info"], stdout=log, stderr=subprocess.STDOUT, check=False, timeout=45
-            )
-            mapping = plan.get("environment", {}).get("runtime", {}).get("logical_to_physical", {})
-            if (
-                check.returncode
-                or any(not Path("/dev/davinci" + mapping.get(d, d)).exists() for d in devices)
-                or (mapping and not set(devices) <= mapping.keys())
-            ):
-                raise RuntimeError(f"NPU 不可用，请检查 {log.name}")
+            deadline = lab.NODE_CFG.get("profile_deadline")
+            _check_devices(plan, devices, log, deadline)
             launched = time.perf_counter()
-            proc = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
+            proc = _launch(cmd, env, log, deadline)
             elapsed = time.perf_counter() - launched
         lab.save(
             run / (arm + ".command.json"),

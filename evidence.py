@@ -618,6 +618,25 @@ def _check_gdn_rank(path, identity, reference, row, numerical_passed):
     return layout
 
 
+def activation_receipts(run: Path, record: dict, directory: Path) -> list[dict]:
+    """After assess_attribution, recheck bound TP2 step receipts for automatic advancement.
+
+    A manual CSV or missing original raises ValueError or OSError. No files are modified.
+    """
+    identities, reference = _gdn_rank_context(run, record["manifest_sha256"], record["flag"])
+    documents = []
+    for identity in identities:
+        row = record["ranks"][str(identity["rank"])]
+        validate_files(directory, {row["file"]: row["sha256"]})
+        path = directory / row["file"]
+        try:
+            _check_gdn_rank(path, identity, reference, row, record["numerical_passed"])
+        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("自动推进需要可复算的逐卡 JSON 原件和逐步数值对照") from exc
+        documents.append(json.loads(path.read_bytes()))
+    return documents
+
+
 def rank_hit(row: dict) -> bool:
     """Validate shared rank fields and return full activation. Invalid evidence raises ValueError."""
     if not isinstance(row, dict) or not row.get("sha256"):

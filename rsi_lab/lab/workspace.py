@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
 
 import catalog
 import hub
@@ -36,12 +37,7 @@ def _combination(lab, ids, hub_root, *, local_only=False):
                 or sub["base_commit"] != pin["development"] or sub["host_commit"] != pin["host"]
                 or not any(v["verify_id"] in item["verifications"] for v in passed)):
             raise ValueError(f"{sid} 未晋升或基线、复验证据不匹配")
-        if workload is not None and hub.scenario(workload) != hub.scenario(sub["workload"]):
-            raise ValueError("组合必须使用相同 Workload 场景")
-        # Freeze a single conservative protocol for this new experiment.
-        workload = workload or hub.confirmation(sub["workload"])
-        for key in ("blocks", "rounds", "noise_floor"):
-            workload[key] = max(workload[key], sub["workload"][key], *(v["workload"][key] for v in passed))
+        workload = _combined_workload(workload, sub, passed)
         upstream = next((x for x in catalog.read("upstream") if flag in x["flags"]), None)
         owner = upstream or item
         if owner["id"] in used or owner["id"] in pin["enabled"]:
@@ -50,6 +46,15 @@ def _combination(lab, ids, hub_root, *, local_only=False):
         parts.append({"id": sid, "flag": flag, "owner": owner["id"], "patch_sha256": sub["patch_sha256"]})
         patches.append(path)
     return parts, patches, workload
+
+
+def _combined_workload(workload, sub, passed):
+    if workload is not None and hub.scenario(workload) != hub.scenario(sub["workload"]):
+        raise ValueError("组合必须使用相同 Workload 场景")
+    workload = workload or hub.confirmation(sub["workload"])
+    for key in ("blocks", "rounds", "noise_floor"):
+        workload[key] = max(workload[key], sub["workload"][key], *(v["workload"][key] for v in passed))
+    return workload
 
 
 def _apply_combination(lab, engine, parts, patches):
@@ -73,6 +78,10 @@ def _single_proof(lab, run, plan, part, hub_root):
     sid = part["id"]
     _, _, passing, _ = hub.promotion_evidence(sid, hub_root, runs_dir=lab.RUNS)
     registered = catalog.promotions()[sid]["verifications"]
+    return _original(lab, run, plan, part, passing, registered)
+
+
+def _original(lab, run, plan, part, passing, registered):
     matches = [v for v in passing if v["verify_id"] == v["run_id"] == run.name and v["independent"]]
     if len(matches) != 1 or run.name not in registered or run.is_symlink():
         raise ValueError("只允许复用已晋升的独立复验原件")
@@ -89,12 +98,22 @@ def _single_proof(lab, run, plan, part, hub_root):
             or part["patch_sha256"] != manifest["candidate.patch"]
             or lab.read(run / "change.json")["numerical_passed"] is not True):
         raise ValueError("复验或归因与晋升记录不一致")
-    current = dict(plan, environment=lab.snapshot(plan), engine=lab.engine_config(),
-                   profile_runtime=profile_reuse.runtime_settings(lab.NODE_CFG), node=node.identity(lab.NODE_CFG))
+    current = current_execution(lab, plan)
     if not profile_reuse.same_execution(plan, current):
         raise ValueError("复验环境、设备或模型已变化")
     check_measurement_arms(run, plan, lab.read(run / "arms.json"), manifest)
     return lab.read(path)["evidence"]
+
+
+def current_execution(lab: ModuleType, plan: dict) -> dict:
+    """Snapshot current read-only execution settings, raising on unresolved dependencies."""
+    return dict(
+        plan,
+        environment=lab.snapshot(plan),
+        engine=lab.engine_config(),
+        profile_runtime=profile_reuse.runtime_settings(lab.NODE_CFG),
+        node=node.identity(lab.NODE_CFG),
+    )
 
 
 def _single_reuse(lab, part, wl, devices, hub_root):
@@ -116,7 +135,16 @@ def _single_reuse(lab, part, wl, devices, hub_root):
     return None
 
 
-def combine(lab, ids, run_name, devices=None, *, hub_root=None, remeasure=False):
+def combine(
+    lab: ModuleType,
+    ids: list[str],
+    run_name: str,
+    devices: str | None = None,
+    *,
+    hub_root: Path | None = None,
+    remeasure: bool = False,
+) -> dict:
+    """Reuse one valid original or run a new combination. Never use for a read-only preview."""
     parts, patches, wl = lab._combination(ids, hub_root, local_only=True)
     run = lab.RUNS / node.sanitize_id(run_name, "run")
     devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
@@ -128,6 +156,7 @@ def combine(lab, ids, run_name, devices=None, *, hub_root=None, remeasure=False)
     flags = [p["flag"] for p in parts]
     plan = dict(wl, mode="live", combination=parts, engine=lab.engine_config(), node=node.identity(lab.NODE_CFG),
                 devices=devices,
+                profile_rounds=1 if wl["phase"] == "decode" else 5,
                 baseline=catalog.switches(), order=lab.schedule(wl["blocks"]))
     with tempfile.TemporaryDirectory() as root:
         engine = node.prepare_workspace("combo", catalog.read("baseline"),
@@ -155,6 +184,19 @@ def _baseline_inputs(lab, run, evidence, hub_root, *, local_only):
     ids = [sid] if sid else [p["id"] for p in plan.get("combination", [])]
     parts, _, wl = lab._combination(ids, hub_root, local_only=local_only)
     flags = [p["flag"] for p in parts]
+    arms = _checked_arms(lab, run, result, plan, wl, flags)
+    saved = None
+    if sid:
+        saved = _single_proof(lab, run, plan, parts[0], hub_root)
+        if not evidence:
+            evidence = [run / "attribution.json"]
+    elif plan["combination"] != parts or plan["environment"]["registry"] != catalog.fingerprint():
+        raise ValueError("组合未通过验证或基线已变化")
+    records = _baseline_attributions(lab, run, result, flags, evidence, saved)
+    return parts, arms, records
+
+
+def _checked_arms(lab, run, result, plan, wl, flags):
     arms = lab.read(run / "arms.json")
     if (hub.workload_sha256(plan) != hub.workload_sha256(wl)
             or plan["baseline"] != catalog.switches()
@@ -166,15 +208,35 @@ def _baseline_inputs(lab, run, evidence, hub_root, *, local_only):
             }
             or not lab.confirmation_signal(result, plan["blocks"])):
         raise ValueError("组合未通过验证或基线已变化")
-    saved = None
-    if sid:
-        saved = _single_proof(lab, run, plan, parts[0], hub_root)
-        if not evidence:
-            evidence = [run / "attribution.json"]
-    elif plan["combination"] != parts or plan["environment"]["registry"] != catalog.fingerprint():
-        raise ValueError("组合未通过验证或基线已变化")
-    records = _baseline_attributions(lab, run, result, flags, evidence, saved)
-    return parts, arms, records
+    return arms
+
+
+def checked_originals(lab: ModuleType, run: Path, ids: list[str], files: list[Path]) -> dict:
+    """Read and verify an existing run only. Never start combine or grant promotion.
+
+    One pending independent submission can be audited before isolated registration.
+    Actual materialization still requires the full promotion and advancement checks.
+    """
+    plan = lab.read(run / "plan.json")
+    sid = plan.get("verification_of")
+    if run.is_symlink() or (run / "manifest.json").is_symlink():
+        raise ValueError("原件不接受符号链接")
+    if sid and ids != [sid]:
+        raise ValueError("复验原件提交不匹配")
+    if not sid or sid in catalog.promotions():
+        parts, _, records = _baseline_inputs(lab, run, files, hub.HUB, local_only=False)
+        if [p["id"] for p in parts] != ids:
+            raise ValueError("组合原件与审批候选不一致")
+        return records
+    sub, task, passing, _ = hub.promotion_evidence(sid, hub.HUB, runs_dir=lab.RUNS)
+    if task.get("promoted_submission") or files:
+        raise ValueError("晋升登记不完整或未使用原始归因")
+    hub.check_baseline(task)
+    result = lab.validate_result(run)
+    flags = [sub["flag"]]
+    _checked_arms(lab, run, result, plan, _combined_workload(None, sub, passing), flags)
+    saved = _original(lab, run, plan, sub, passing, [v["verify_id"] for v in passing])
+    return _baseline_attributions(lab, run, result, flags, [run / "attribution.json"], saved)
 
 
 def _baseline_attributions(lab, run, result, flags, evidence, saved):
@@ -303,7 +365,10 @@ def _materialize(lab, workspace, chain, hub_root, *, publish=None, evidence=None
             for index, entry in enumerate(chain):
                 name = "registry" if index == len(chain) - 1 else f"registry-{index}"
                 pin = lab._install_layer(engine, entry, engine / ".git" / name, hub_root)
-            lab.save(dest / "baseline-source.json", {"source": chain[-1], "evidence": evidence})
+            source = {"source": chain[-1], "evidence": evidence}
+            if approval := lab.NODE_CFG.get("baseline_approval"):
+                source["local_approval_sha256"] = approval
+            lab.save(dest / "baseline-source.json", source)
             if publish:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 lab.save(path, dict(chain[-1], sha256=hub.canonical_sha256(chain[-1])))

@@ -1,0 +1,532 @@
+"""Local-only approval through lab.main using isolated Git trees, TP2 receipts and capture."""
+
+import fcntl
+import hashlib
+import io
+import json
+import os
+import runpy
+import subprocess
+import sys
+import time
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+import catalog
+import hub
+import lab
+import node
+from evidence import digest, save
+from rsi_lab.lab import execution
+from tests import test_compact_verification, test_profile_reuse
+from tests.multiagent_fixture import MultiAgentFixture
+
+
+class LocalBaseline(MultiAgentFixture):
+    def setUp(self):
+        super().setUp()
+        self._use_local_lab()
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(patch.object(lab, "doctor", side_effect=self.doctor))
+        self.launch = self.enterContext(patch.object(lab, "execute", side_effect=self.measure))
+        self.enterContext(patch.object(hub, "verification_lease", side_effect=AssertionError))
+        self.enterContext(patch.object(hub, "atomic_claim_git", side_effect=AssertionError))
+        self.explicit_combine = lab.combine
+        self.enterContext(patch.object(lab, "combine", side_effect=AssertionError))
+        self.factor = {}
+        self.args = ["plan", "gdn", "--workspace", "v1"]
+        self.run = self.runs / "formal"
+
+    def doctor(self, **kwargs):
+        return dict(
+            node=node.identity(lab.NODE_CFG),
+            extensions={},
+            versions={},
+            pin=catalog.read("baseline"),
+            logical_to_physical={"0": "0", "1": "1"},
+        )
+
+    def measure(self, run, arm, plan, **kwargs):
+        test_compact_verification.CompactVerification.measure(self, run, arm, plan, **kwargs)
+        hub._write_atomic(run / f"{arm}.graph.json", test_profile_reuse.graph())
+
+    def cli(self, *args):
+        with patch.object(sys, "argv", ["lab.py", *args]), redirect_stdout(io.StringIO()) as out:
+            lab.main()
+        return json.loads(out.getvalue())
+
+    def baseline(self, *args):
+        return self.cli("baseline", *args)
+
+    def _submit(self, name):
+        target = f"ops/{name}.py"
+        flag = f"qwen35_{name}"
+        hub.create_task(name, title=name, phase="decode", target=target)
+        hub.claim_task(name, author=node.identity(self.node_cfg))
+        engine = lab.ENGINE
+        source = f"def dispatch({flag}, rows):\n    return 'new' if {flag} and rows == 1 else 'original'\n"
+        run = self._make_dev_run(name, engine, flag, target, name, source, workload={"blocks": 1})
+        plan = lab.read(run / "plan.json")
+        config = engine / "vllm_ascend/ascend_config.py"
+        if name == "gdn" and "# insert" in config.read_text():
+            lines = config.read_text().splitlines()
+            config.write_text("\n".join(lines[:-1]).replace("    # insert", lines[-1]) + "\n")
+        if parent := lab.NODE_CFG.get("local_parent"):
+            plan["environment"]["local_parent"] = parent
+            plan["baseline"] = catalog.switches()
+            hub._write_atomic(run / "plan.json", plan)
+        sub = lab.submit_run(name, task_id=name, submission_id=name, pre_verify=True)
+        lab.git(engine, "restore", "vllm_ascend")
+        return sub
+
+    def candidate(self, name="gdn", run="formal", *, promote=True, **options):
+        sub = self._submit(name)
+        lab.verify_submission(name, run_name=run, agent="verifier")
+        folder = self.runs / run
+        path = self.receipt(folder, sub, **options)
+        lab.attest(folder, path)
+        hub.add_review(
+            name,
+            review_id="boundary",
+            verdict="approve",
+            summary="fixed row guard",
+            findings=["guard_sha256=" + digest(folder / "attribution.json")],
+            reviewer=node.identity(self.node_cfg, agent="reviewer"),
+        )
+        if promote:
+            hub.promote_submission(name)
+        self.launch.reset_mock()
+
+    @staticmethod
+    def _observed_step():
+        return dict(
+            expected_layers=1,
+            hits=1,
+            fallback=0,
+            op_rows=1,
+            tokens=1,
+            graph_key="decode-singleton",
+            runtime_mode="FULL",
+            unknown=0,
+            layout={"dtype": "bfloat16", "shape": [1], "stride": [1]},
+        )
+
+    def receipt(self, run, sub, *, fallback_hits=0):
+        flag = sub["flag"]
+        (file,) = self._proofs(run, [flag])
+        payload = lab.read(file)
+        plan = lab.read(run / "plan.json")
+        ref = json.loads((run / "R0.jsonl").read_text().splitlines()[0])
+        tokens = [row["tokens"] for row in ref["requests"]]
+        for rank, row in payload["ranks"].items():
+            path = run / f"{flag}-original-{rank}.json"
+            step = self._observed_step()
+            doc = dict(
+                rank=int(rank),
+                physical_device=rank,
+                run_id=run.name,
+                submission_id=sub["submission_id"],
+                manifest_sha256=payload["manifest_sha256"],
+                flag=flag,
+                result_sha256=digest(run / "result.json"),
+                workload_sha256=hub.workload_sha256(plan),
+                patch_sha256=digest(run / "candidate.patch"),
+                model_config_sha256=plan["environment"]["model_files"]["config.json"],
+                summary={k: v for k, v in row.items() if k not in ("file", "sha256")},
+                B0=dict(totals=dict(expected=1, hits=0), steps=[dict(step, hits=0)]),
+                B1=dict(totals=dict(expected=1, hits=1, fallback=0), steps=[step]),
+                boundaries=[
+                    dict(
+                        step,
+                        hits=fallback_hits,
+                        fallback=1,
+                        op_rows=2,
+                        tokens=2,
+                        graph_key="decode-next",
+                        B1_vs_B0=0,
+                        layout={"dtype": "bfloat16", "shape": [2], "stride": [1]},
+                    )
+                ],
+                numerical=dict(
+                    prompt_sha256=ref["prompt_sha256"],
+                    l4_round=0,
+                    requests_per_arm=1,
+                    ordered_token_lists_sha256=hashlib.sha256(
+                        json.dumps(tokens).encode()
+                    ).hexdigest(),
+                    change_numerical_passed=True,
+                    formal_mismatches=0,
+                    B0_vs_R0=0,
+                    B1_vs_B0=0,
+                    B1_vs_R0=0,
+                ),
+            )
+            save(path, doc)
+            row.update(file=path.name, sha256=digest(path))
+        out = run / f"verified-{flag}.json"
+        save(out, payload)
+        return out
+
+    def test_preview_reuses_single_proof_without_writes_locks_or_launch(self):
+        self.candidate()
+        before = lab.evidence_files(self.root)
+        with patch.object(node, "acquire_devices", side_effect=AssertionError):
+            report = self.baseline(*self.args)
+        self.assertEqual(report["blockers"], [])
+        self.assertEqual(report["reuse_run"], "formal")
+        self.assertEqual(report["cost"]["engine_starts"], 0)
+        self.assertTrue(report["approval_sha256"])
+        self.assertEqual(before, lab.evidence_files(self.root))
+        self.launch.assert_not_called()
+
+    def test_explicit_manual_advance_preserves_existing_cli(self):
+        self.candidate()
+        result = self.cli("advance-baseline", "formal", "--workspace", "manual", "--confirm")
+        self.assertEqual(result["enabled"], ["gdn"])
+        self.launch.assert_not_called()
+
+    def approve(self, args):
+        report = self.baseline(*args)
+        self.assertEqual(report["blockers"], [])
+        return [*args, "--approve", report["approval_sha256"]]
+
+    def test_two_versions_rollback_and_repeated_approval(self):
+        self.candidate(promote=False)
+        original = {p: lab.evidence_files(p) for p in (self.hub_root, self.registry)}
+        apply = self.approve(self.args)
+        with patch.object(hub, "promote_submission", wraps=hub.promote_submission) as promote:
+            first = self.baseline(*apply)["current"]
+            self.assertEqual(first, self.baseline(*apply)["current"])
+            self.assertEqual(promote.call_count, 1)
+        self.assertEqual(first["enabled"], ["gdn"])
+        self.assertEqual(original, {p: lab.evidence_files(p) for p in original})
+        self.base_commit = first["development"]
+        with lab.local_parent("v1"):
+            self.seed_engine = lab.ENGINE
+            self.candidate(name="moe", run="second")
+        self.assertTrue(
+            lab.read(self.runs / "second/arms.json")["reference"]["additional_config"]["qwen35_gdn"]
+        )
+        second = self.baseline(*self.approve(["plan", "moe", "--workspace", "v2"]))["current"]
+        self.assertEqual(second["enabled"], ["gdn", "moe"])
+        self.assertEqual(self.baseline("status")["current"], second)
+        with lab.local_parent("v2"):
+            dispatch = runpy.run_path(str(lab.ENGINE / "vllm_ascend/ops/gdn.py"))["dispatch"]
+            active = catalog.switches()["additional_config"]["qwen35_gdn"]
+            self.assertEqual(
+                [dispatch(active, rows) for rows in (1, 2, 8)], ["new", "original", "original"]
+            )
+        self.assertEqual(
+            [r["id"] for r in self.cli("current", "inventory") if r["enabled"]], ["gdn", "moe"]
+        )
+        self.assertEqual(
+            [r["id"] for r in self.cli("local", "v1", "inventory") if r["enabled"]], ["gdn"]
+        )
+        self.assertEqual(self.baseline(*self.approve(["rollback"]))["current"], first)
+        self.assertEqual(self.baseline(*self.approve(["rollback"]))["current"]["workspace"], None)
+        with self.assertRaisesRegex(ValueError, "审批"):
+            self.baseline(*apply)
+        self.assertEqual(original, {p: lab.evidence_files(p) for p in original})
+        self.launch.assert_not_called()
+
+    def test_invalid_scope_and_missing_combo_never_remeasure(self):
+        self.candidate(fallback_hits=1)
+        self.assertIn("回退", str(self.baseline(*self.args)["blockers"]))
+        self.candidate(name="moe", run="second")
+        self.assertIn(
+            "组合", str(self.baseline("plan", "gdn", "moe", "--workspace", "both")["blockers"])
+        )
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])
+        self.launch.assert_not_called()
+
+    def test_drift_missing_arm_and_stale_approval_preserve_original(self):
+        self.candidate()
+        approved = self.approve(self.args)
+        source = lab.read(self.run / "plan.json")
+        for mutate, expected in (
+            (lambda p: p.pop("profile_runtime"), "profile_runtime"),
+            (
+                lambda p: p["environment"]["code"].update({"step_worker.py": "a" * 64}),
+                "step_worker.py",
+            ),
+        ):
+            plan = json.loads(json.dumps(source))
+            mutate(plan)
+            hub._write_atomic(self.run / "plan.json", plan)
+            before = lab.evidence_files(self.root)
+            self.assertIn(expected, str(self.baseline(*self.args)["candidates"][0]["differences"]))
+            self.assertIsNone(self.baseline(*self.args)["approval_sha256"])
+            with self.assertRaisesRegex(ValueError, "审批"):
+                self.baseline(*approved)
+            self.assertEqual(before, lab.evidence_files(self.root))
+        hub._write_atomic(self.run / "plan.json", source)
+        (self.run / "R0.graph.json").unlink()
+        self.assertIn("R0.graph.json", str(self.baseline(*self.args)["blockers"]))
+        self.launch.assert_not_called()
+
+    def test_budget_wrong_parent_and_missing_rank_fail_closed(self):
+        self.candidate()
+        self.assertIn("预算", str(self.baseline(*self.args, "--profile", "pilot")["blockers"]))
+        with self.assertRaisesRegex(ValueError, "审批"):
+            self.baseline(
+                *self.approve(self.args),
+                "--profile",
+                "pilot",
+                "--max-starts",
+                "1",
+                "--max-card-minutes",
+                "2",
+            )
+        latest = self.approve(self.args)
+        (self.run / "qwen35_gdn-original-0.json").unlink()
+        self.assertIsNone(self.baseline(*self.args)["approval_sha256"])
+        with self.assertRaisesRegex(ValueError, "审批"):
+            self.baseline(*latest)
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])
+        self.launch.assert_not_called()
+
+    def test_resume_diagnosis_keeps_private_hub_and_one_capture(self):
+        self.node_cfg["locks_dir"] = str(self.root / ".locks")
+        self.candidate()
+        self.enterContext(patch.object(lab.analyst, "binary", return_value="fixture"))
+        args = [*self.args, "--profile", "pilot", "--max-starts", "1", "--max-card-minutes", "2"]
+        approved = self.approve(args)
+
+        def capture(run, arm, plan):
+            self.assertEqual(plan["environment"]["local_parent"], "v1")
+            self.assertTrue(plan["baseline"]["additional_config"]["qwen35_gdn"])
+            self.env = plan["environment"]
+            test_profile_reuse.Reuse.execute(self, run, arm, plan)
+
+        def diagnose(run, engine):
+            self.assertEqual(hub.HUB, self.runs / ".local-hubs/v1" / self.env["commit"])
+            hub._write_atomic(run / "diagnosis.json", {"target": "vllm_ascend/ops/gdn.py"})
+
+        def discover(run, engine):
+            self.assertEqual(hub.HUB, self.runs / ".local-hubs/v1" / self.env["commit"])
+            save(run / "opportunities.json", {"run_id": run.name, "published": []})
+
+        self.launch.side_effect = capture
+        with patch.object(lab.analyst, "diagnose", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.baseline(*approved)
+        self.assertTrue((self.runs / "pilot/failures.jsonl").exists())
+        self.assertFalse(node.inspect_locks(self.node_cfg["locks_dir"]))
+        with (
+            patch.object(lab.analyst, "diagnose", side_effect=diagnose) as d,
+            patch.object(lab.analyst, "discover", side_effect=discover) as o,
+        ):
+            report = self.baseline(*approved)
+            self.assertEqual(report["current"]["development"], self.env["commit"])
+            self.assertEqual(report["profile"]["starts"], 0)
+            self.baseline(*approved)
+            self.assertEqual((self.launch.call_count, d.call_count, o.call_count), (1, 1, 1))
+            (self.runs / "pilot/raw/anchors-1.json").write_text("{}")
+            with self.assertRaises(ValueError):
+                self.baseline(*approved)
+        self.assertEqual(self.launch.call_count, 1)
+        self.assertEqual(hub.HUB, self.hub_root)
+
+    def test_new_counterexample_invalidates_independent_promotion(self):
+        self.candidate()
+        approved = self.approve(self.args)
+        sub, _ = hub.load_submission("gdn")
+        hub.add_note(
+            "bad",
+            kind="dead_end",
+            title="wrong slot",
+            body="state mismatch",
+            task_id="gdn",
+            run_id="edge",
+            evidence_refs=["rank0", "patch_sha256=" + sub["patch_sha256"]],
+        )
+        hub.record_counterexample("gdn", "bad")
+        self.assertIn("counterexample:bad", str(self.baseline(*self.args)["blockers"]))
+        with self.assertRaisesRegex(ValueError, "审批"):
+            self.baseline(*approved)
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])
+        self.launch.assert_not_called()
+
+    def test_interrupted_publication_reuses_version_and_registration(self):
+        self.candidate(promote=False)
+        approved = self.approve(self.args)
+        original = hub._write_atomic
+
+        def fail(path, payload):
+            if path.name == ".current.json":
+                raise OSError("interrupted")
+            return original(path, payload)
+
+        with patch.object(hub, "_write_atomic", side_effect=fail):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.baseline(*approved)
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])
+        with (
+            patch.object(hub, "promote_submission", side_effect=AssertionError),
+            patch.object(lab, "advance_baseline", side_effect=AssertionError),
+        ):
+            self.assertEqual(self.baseline(*approved)["current"]["workspace"], "v1")
+        self.launch.assert_not_called()
+
+    def test_parent_mismatch_review_and_manual_rank_block_automatic_only(self):
+        self._submit("gdn")
+        lab.verify_submission("gdn", run_name="formal", agent="verifier")
+        (proof,) = self._proofs(self.run, ["qwen35_gdn"])
+        lab.attest(self.run, proof)
+        hub.promote_submission("gdn")
+        self.launch.reset_mock()
+        report = self.baseline(*self.args)
+        self.assertIn("JSON", str(report["blockers"]))
+        self.assertIsNone(report["approval_sha256"])
+        self.assertTrue(lab.advance_baseline(self.run, "manual", [], confirm=True))
+        with lab.local_parent("manual"):
+            self.assertFalse(hub.list_submissions())
+        other = dict(catalog.read("baseline"), development="a" * 40)
+        hub._write_atomic(catalog.REGISTRY / "baseline.json", other)
+        with self.assertRaisesRegex(ValueError, "未匹配"):
+            self.baseline(*self.args)
+        self.launch.assert_not_called()
+
+    def test_self_and_unreviewed_proofs_cannot_switch(self):
+        self._submit("gdn")
+        lab.verify_submission("gdn", run_name="own")
+        sub, _ = hub.load_submission("gdn")
+        lab.attest(self.runs / "own", self.receipt(self.runs / "own", sub))
+        hub.promote_submission("gdn", allow_self=True)
+        self.assertIn("独立", str(self.baseline(*self.args)["blockers"]))
+        lab.verify_submission("gdn", run_name="formal", agent="verifier")
+        lab.attest(self.run, self.receipt(self.run, sub))
+        hub.promote_submission("gdn")
+        self.launch.reset_mock()
+        self.assertIn("独立审核", str(self.baseline(*self.args)["blockers"]))
+        self.launch.assert_not_called()
+
+    def test_complete_combination_requires_both_new_l4_proofs(self):
+        config = self.seed_engine / "vllm_ascend/ascend_config.py"
+        config.write_text(config.read_text() + "    # insert\n" + "    # padding\n" * 10)
+        lab.git(self.seed_engine, "commit", "-qam", "separate edits")
+        self.base_commit = lab.git(self.seed_engine, "rev-parse", "HEAD").decode().strip()
+        pin = dict(catalog.read("baseline"), development=self.base_commit)
+        hub._write_atomic(self.registry / "baseline.json", pin)
+        self.candidate()
+        self.candidate("moe", "second")
+        ids = ["gdn", "moe"]
+        self.explicit_combine(ids, "paired")
+        self.launch.reset_mock()
+        files = []
+        for sid in ids:
+            sub, _ = hub.load_submission(sid)
+            file = self.receipt(self.runs / "paired", sub)
+            hub.add_review(
+                sid,
+                review_id="together",
+                verdict="approve",
+                summary="both",
+                findings=["guard_sha256=" + digest(file)],
+                reviewer=node.identity(self.node_cfg, agent="reviewer"),
+            )
+            files.append(file.name)
+        args = ["plan", *ids, "--workspace", "joined", "--run", "paired", "--evidence", *files]
+        self.assertIsNone(self.baseline(*args[:-1])["approval_sha256"])
+        result = self.baseline(*self.approve(args))
+        self.assertEqual(result["current"]["enabled"], ids)
+        self.launch.assert_not_called()
+
+    def test_historical_runtime_absent_with_intact_manifest(self):
+        def old_save(path, row):
+            if path == self.run / "plan.json":
+                row = {k: v for k, v in row.items() if k != "profile_runtime"}
+            save(path, row)
+
+        with patch.object(lab, "save", side_effect=old_save):
+            self.candidate()
+        lab.validate_result(self.run)
+        report = self.baseline(*self.args)
+        self.assertIsNone(report["approval_sha256"])
+        self.assertEqual(list(report["candidates"][0]["differences"]), ["profile_runtime"])
+
+    def test_historical_runner_drift_without_editing_the_measurement(self):
+        original = lab.snapshot
+
+        def old_snapshot(*args, **kwargs):
+            env = original(*args, **kwargs)
+            env["runner"] = env["code"]["worker.py"] = "a" * 64
+            env["code"]["step_worker.py"] = "b" * 64
+            return env
+
+        with patch.object(lab, "snapshot", side_effect=old_snapshot):
+            self.candidate()
+        lab.validate_result(self.run)
+        report = self.baseline(*self.args)
+        self.assertIsNone(report["approval_sha256"])
+        self.assertEqual(set(report["candidates"][0]["differences"]), {"runner", "capture_code"})
+
+    def test_missing_historical_arm_with_valid_manifest_blocks(self):
+        def old_measure(run, arm, plan, **kwargs):
+            self.measure(run, arm, plan, **kwargs)
+            if arm == "R1":
+                (run / "R1.graph.json").unlink()
+
+        self.launch.side_effect = old_measure
+        self.candidate()
+        lab.validate_result(self.run)
+        report = self.baseline(*self.args)
+        self.assertIsNone(report["approval_sha256"])
+        self.assertIn("R1.graph.json", str(report["blockers"]))
+        self.launch.assert_not_called()
+
+    def test_inherited_veto_stops_use_and_leaves_rollback_available(self):
+        self.candidate()
+        current = self.baseline(*self.approve(self.args))["current"]
+        source = self.workspaces / current["workspace"] / "baseline-source.json"
+        original = lab.read(source)
+        hub._write_atomic(source, dict(original, evidence={}))
+        with self.assertRaisesRegex(ValueError, "来源"):
+            self.cli("current", "inventory")
+        hub._write_atomic(source, original)
+        sub, _ = hub.load_submission("gdn")
+        hub.add_note(
+            "bad",
+            kind="dead_end",
+            title="wrong slot",
+            body="state mismatch",
+            task_id="gdn",
+            run_id="edge",
+            evidence_refs=["rank0", "patch_sha256=" + sub["patch_sha256"]],
+        )
+        hub.record_counterexample("gdn", "bad")
+        with self.assertRaisesRegex(ValueError, "counterexample:bad"):
+            self.cli("current", "inventory")
+        self.assertIsNone(self.baseline(*self.approve(["rollback"]))["current"]["workspace"])
+        self.launch.assert_not_called()
+
+    def test_writer_conflict_and_failed_verification_leave_original_selected(self):
+        self.candidate()
+        approved = self.approve(self.args)
+        fd = os.open(self.workspaces, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(self.baseline(*self.args)["blockers"])
+            with self.assertRaises(BlockingIOError):
+                self.baseline(*approved)
+        finally:
+            os.close(fd)
+        original = lab.advance_baseline
+
+        def corrupt(*args, **kwargs):
+            original(*args, **kwargs)
+            (self.workspaces / "v1/engine/vllm_ascend/ops/gdn.py").write_text("broken")
+
+        with patch.object(lab, "advance_baseline", side_effect=corrupt):
+            with self.assertRaises(ValueError):
+                self.baseline(*approved)
+        self.assertIsNone(self.baseline("status")["current"]["workspace"])
+        self.launch.assert_not_called()
+
+    def test_expired_capture_budget_does_not_start_and_timeout_reaps_group(self):
+        with (self.root / "log").open("w") as log:
+            with self.assertRaises(TimeoutError):
+                execution._launch(["no-such-program"], {}, log, time.monotonic() - 1)
+            cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                execution._launch(cmd, {}, log, time.monotonic() + 0.2)

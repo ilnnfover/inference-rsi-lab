@@ -55,3 +55,12 @@ python -m unittest discover -s tests -v
 ```
 
 新增测试优先复用 [HubFixture](tests/hub_fixture.py)。需要模型文件、模拟候选或双卡归因样例时，复用 [MultiAgentFixture](tests/multiagent_fixture.py)。新建实验记录和模拟远端仓库时使用测试临时目录。离线测试通过后，实机结论仍需按[验证流程](docs/verification.md)单独取得。
+
+## 本机统一研发版本
+
+[本机审批与恢复](docs/local-baseline.md)由 `lab.py baseline` 调用
+[`baseline_checks.py`](rsi_lab/lab/baseline_checks.py) 只读复核候选、逐卡原件、图和边界，
+[`baseline.py`](rsi_lab/lab/baseline.py) 计算审批摘要并管理唯一的工作区指针。
+输入为提交、目标工作区和可选的后续采集预算（启动次数与双卡卡分钟），输出为本机 JSON。
+仅匹配批准后才在隔离环境登记、建版和切换。切换前失败保留原指针，
+诊断中断可从已校验采集继续。见[本机 CLI 回归](tests/test_local_baseline.py)。

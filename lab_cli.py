@@ -389,8 +389,12 @@ def hub_parser():
     return parser
 
 
-def experiment_parser(description):
-    parser = argparse.ArgumentParser(description=description)
+def experiment_parser(description: str | None) -> argparse.ArgumentParser:
+    """Construct the manual experiment parser without running any command."""
+    parser = argparse.ArgumentParser(
+        description=description,
+        epilog="本机统一版本见 lab.py baseline --help。用 lab.py current <实验命令> 选择已批准的当前工作区。",
+    )
     parser.add_argument(
         "cmd",
         choices=[
@@ -452,3 +456,33 @@ def history_parser():
     parser.add_argument("--task", help="仅为本次查询补充任务编号，不改变采集或认领")
     parser.add_argument("--limit", type=int, default=10)
     return parser
+
+
+def baseline_args(argv: list[str]) -> argparse.Namespace:
+    """Parse local baseline requests. Invalid combinations exit with status 2 before access."""
+    parser = argparse.ArgumentParser(
+        prog="lab.py baseline", description="本机统一研发版本。默认只读 JSON 预览，缺证保留旧版本。"
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("status", help="检查唯一当前版本、启用开关与上一版本")
+    rollback = sub.add_parser("rollback", allow_abbrev=False, help="只回滚一层，保留所有工作区")
+    plan = sub.add_parser("plan", allow_abbrev=False, help="复核已完成的独立复验或组合，不自动补测")
+    for command in (plan, rollback):
+        command.add_argument("--approve", metavar="SHA256", help="用户明确批准后，给出本次预览摘要")
+    plan.add_argument("ids", nargs="+", help="当前父版本上的提交编号")
+    plan.add_argument("--workspace", required=True, help="新建本机工作区名称")
+    plan.add_argument("--devices", default="0,1", help="复核双卡逻辑设备，默认 0,1")
+    plan.add_argument("--run", help="指定原独立复验或已完成的组合实测编号")
+    plan.add_argument(
+        "--evidence", nargs="+", default=[], help="组合目录内每个开关的归因 JSON 文件名"
+    )
+    plan.add_argument("--profile", help="可选，切换后在同一场景采集并诊断发现一次，给出新实验编号")
+    plan.add_argument("--max-starts", type=int, default=0, help="批准的采集启动预算，默认 0")
+    plan.add_argument("--max-card-minutes", type=int, default=0, help="双卡采集卡分钟上限，默认 0")
+    args = parser.parse_args(argv)
+    if args.action == "plan":
+        if len(set(args.ids)) != len(args.ids) or (len(args.ids) == 1 and args.evidence):
+            parser.error("提交不得重复，单开关只复核原独立归因")
+        if min(args.max_starts, args.max_card_minutes) < 0:
+            parser.error("预算不能为负")
+    return args
