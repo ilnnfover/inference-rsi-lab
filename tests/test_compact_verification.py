@@ -6,7 +6,7 @@ import catalog
 import hub
 import lab
 import node
-from evidence import candidate, save
+from evidence import candidate, positive_archive_metrics, save
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import GRAPH, MultiAgentFixture
 from tools import pipeline
@@ -183,6 +183,93 @@ class CompactVerification(MultiAgentFixture):
         self.publish(repo)
         self.assertEqual(pipeline.confirmation_plan("repeat", None, "0,1")["planned_starts"], 8)
         self.launch.assert_not_called()
+
+    def test_inconsistent_archive_requires_a_real_confirmation(self):
+        repo, row = self.archive()
+        source = repo / lab.split_batch.HISTORY / "source.json"
+        measurement = row["measurement"]
+        metrics = {m["name"]: m for m in measurement["metrics"]}
+
+        def altered(name, **changes):
+            updated = dict(metrics)
+            updated[name] = dict(metrics[name], **changes)
+            return list(updated.values())
+
+        for case, values in {
+            "contradictory": altered("tpot_s", median_b1_over_b0=1.1),
+            "latency": altered("ttft_s", median_b1_over_b0=1.25, gain=-0.25),
+            "throughput": altered("output_tokens_per_s", median_b1_over_b0=0.8, gain=-0.2),
+            "floor": altered("tpot_s", median_b1_over_b0=0.99, gain=1 - 0.99),
+            "bool": altered("ttft_s", median_b1_over_b0=True),
+            "missing": [metrics["tpot_s"]],
+            "duplicate": [*metrics.values(), metrics["ttft_s"]],
+        }.items():
+            with self.subTest(case=case):
+                hub._write_atomic(source, dict(row, measurement=dict(measurement, metrics=values)))
+                self.publish(repo)
+                self.assertEqual(pipeline.confirmation_plan("repeat", None, "0,1")["planned_starts"], 8)
+        self.assertFalse(hub.list_verifications("repeat"))
+        self.launch.assert_not_called()
+        lab.verify_submission("repeat", run_name="rechecked", devices="0,1")
+        self.assertEqual(self.launch.call_count, 8)
+
+    def test_prefill_archive_needs_complete_finite_throughput_metrics(self):
+        workload = {"primary": "input_tokens_per_s", "output_len": 1, "noise_floor": 0.01}
+        timing = {"name": "ttft_s", "gain": 0.1, "median_b1_over_b0": 0.9, "noise": 0.01}
+        rate = {"name": workload["primary"], "gain": 0.1, "median_b1_over_b0": 1.1, "noise": 0.01}
+        output = dict(rate, name="output_tokens_per_s")
+        self.assertTrue(positive_archive_metrics([timing, rate, output], workload))
+        for change in (
+            {"median_b1_over_b0": None}, {"median_b1_over_b0": float("inf")}, {"gain": float("nan")},
+            {"noise": 0.001}, {"noise": True}, {"gain": -0.1, "median_b1_over_b0": 0.9},
+        ):
+            with self.subTest(change=change):
+                rows = [timing, rate, dict(output, **change)]
+                self.assertFalse(positive_archive_metrics(rows, workload))
+
+    def test_incomplete_host_checks_do_not_waive_measurement(self):
+        repo, _ = self.archive()
+        host = repo / "ops/existing/evidence.json"
+        evidence = lab.read(host)
+        for key in ("l3_numerical_guard", "l4_attribution"):
+            with self.subTest(key=key):
+                hub._write_atomic(host, {k: v for k, v in evidence.items() if k != key})
+                self.publish(repo)
+                self.assertEqual(pipeline.confirmation_plan("repeat", None, "0,1")["planned_starts"], 8)
+        self.launch.assert_not_called()
+
+    def test_archive_requires_valid_per_rank_measurements_and_provenance(self):
+        repo, row = self.archive()
+        source = repo / lab.split_batch.HISTORY / "source.json"
+        proof = row["attribution"]
+        ranks = proof["ranks"]
+        for field, value in (
+            ("B1", True), ("B0", False), ("expected", 1.0), ("fallback", 0.0),
+            ("duration_us", 0), ("shape", None), ("shape", [True]), ("shape", [2, 3]),
+            ("sha256", ranks["0"]["sha256"]),
+        ):
+            with self.subTest(field=field, value=value):
+                changed = dict(ranks["1"], **{field: value})
+                new_proof = dict(proof, ranks={"0": ranks["0"], "1": changed})
+                hub._write_atomic(source, dict(row, attribution=new_proof))
+                self.publish(repo)
+                self.assertEqual(pipeline.confirmation_plan("repeat", None, "0,1")["planned_starts"], 8)
+        del row["provenance"]["environment_sha256"]
+        hub._write_atomic(source, row)
+        self.publish(repo)
+        self.assertEqual(pipeline.confirmation_plan("repeat", None, "0,1")["planned_starts"], 8)
+        self.launch.assert_not_called()
+
+    def test_equal_noise_is_neither_a_gain_nor_a_regression(self):
+        sub = self.upstream()
+        self.factor.update({arm: 0.99 for arm in lab.schedule(2, "switch") if candidate(arm)})
+        self.assertEqual(self.verify(sub)["verdict"], "within_noise")
+        plan = lab.read(self.run_dir / "plan.json")
+        for tpot, expected in ((1.01, "within_noise"), (1.0101, "regression"), (0.9899, "review_signal")):
+            with self.subTest(tpot=tpot):
+                for arm in self.factor:
+                    write_arm(self.run_dir / f"{arm}.jsonl", tpot=tpot)
+                self.assertEqual(lab.evaluate(self.run_dir, plan)["verdict"], expected)
 
     def test_failed_host_guard_blocks_reuse(self):
         repo, _ = self.archive()

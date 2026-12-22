@@ -67,8 +67,16 @@ def table(path):
         return list(csv.DictReader(f))
 
 
-def positive(x):
-    if type(x) not in (int, float) or not math.isfinite(x) or x <= 0:
+def _finite_number(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def positive(x: float) -> float:
+    """Return a positive finite timing/rate or reject the measurement with ValueError."""
+    if not _finite_number(x) or x <= 0:
         raise ValueError(f"无效测量值 {x!r}")
     return x
 
@@ -289,6 +297,44 @@ def gain(key, ratio):
     return (ratio - 1) if key.endswith("per_s") else (1 - ratio)
 
 
+# A ratio near one loses precision when converted to a gain by subtraction.
+_GAIN_TOLERANCE = 4 * math.ulp(1.0)
+
+
+def _above_noise(effect, noise):
+    return effect > noise and effect - noise > _GAIN_TOLERANCE
+
+
+def _consistent_metric(metric, floor):
+    ratio = metric.get("median_b1_over_b0")
+    reported = metric.get("gain")
+    noise = metric.get("noise")
+    if not all(_finite_number(v) for v in (ratio, reported, noise)):
+        return False
+    if ratio <= 0 or noise < floor:
+        return False
+    effect = gain(metric["name"], ratio)
+    return abs(effect - reported) <= _GAIN_TOLERANCE and not _above_noise(-effect, noise)
+
+
+def positive_archive_metrics(metrics: object, workload: dict) -> bool:
+    """Check all exported metric ratios against the live scoring rules, without granting a vote."""
+    expected = {"ttft_s", "output_tokens_per_s"}
+    expected.add("tpot_s" if workload["output_len"] > 1 else "input_tokens_per_s")
+    if not isinstance(metrics, list) or len(metrics) != len(expected):
+        return False
+    if not all(isinstance(m, dict) and isinstance(m.get("name"), str) for m in metrics):
+        return False
+    rows = {m["name"]: m for m in metrics}
+    if rows.keys() != expected or workload["primary"] not in rows:
+        return False
+    if not all(_consistent_metric(m, workload["noise_floor"]) for m in metrics):
+        return False
+    main = rows[workload["primary"]]
+    effect = gain(main["name"], main["median_b1_over_b0"])
+    return _above_noise(min(effect, main["gain"]), main["noise"])
+
+
 def noise_band(calibration, floor):
     return {
         k: max(floor, percentile([abs(x - 1) for x in values], 0.95))
@@ -325,13 +371,13 @@ def baseline_check(run, plan):
 
 
 def _patch_parity(effects, ref_noise):
-    regressions = [k for k, v in effects.items() if all(x < -ref_noise[k] for x in v)]
+    regressions = [k for k, v in effects.items() if all(_above_noise(-x, ref_noise[k]) for x in v)]
     # An improvement with the switch OFF also confounds attribution.
-    shifted = [k for k, v in effects.items() if all(x > ref_noise[k] for x in v)]
+    shifted = [k for k, v in effects.items() if all(_above_noise(x, ref_noise[k]) for x in v)]
     inconsistent = [
         k
         for k, v in effects.items()
-        if k not in regressions + shifted and any(abs(x) > ref_noise[k] for x in v)
+        if k not in regressions + shifted and any(_above_noise(abs(x), ref_noise[k]) for x in v)
     ]
     if regressions:
         verdict = "patch_regression"
@@ -414,13 +460,13 @@ def evaluate(run, plan):
         stats.mean(gain(primary, p["median"][primary]) for p in pairs[i : i + 2])
         for i in range(0, len(pairs), 2)
     ]
-    wins = sum(b > noise[primary] for b in blocks)
+    wins = sum(_above_noise(b, noise[primary]) for b in blocks)
     n = len(blocks)
     sign_p = sum(math.comb(n, k) for k in range(wins, n + 1)) / 2**n
-    regressions = [k for k, v in effects.items() if v < -noise[k]]
+    regressions = [k for k, v in effects.items() if _above_noise(-v, noise[k])]
     if regressions:
         verdict = "regression"
-    elif abs(effects[primary]) <= noise[primary]:
+    elif not _above_noise(abs(effects[primary]), noise[primary]):
         verdict = "within_noise"
     elif not all(gain(primary, p["median"][primary]) > 0 for p in pairs):
         verdict = "needs_retest"
@@ -525,6 +571,23 @@ def _check_gdn_rank(path, identity, reference, row, numerical_passed):
     return layout
 
 
+def rank_hit(row: dict) -> bool:
+    """Validate shared rank fields and return full activation. Invalid evidence raises ValueError."""
+    if not isinstance(row, dict) or not row.get("sha256"):
+        raise ValueError("无效归因证据")
+    shape = row.get("shape")
+    if not isinstance(shape, list) or not shape or any(type(v) is not int or v < 1 for v in shape):
+        raise ValueError("无效归因形状")
+    for key in ("expected", "B0", "B1", "fallback"):
+        if type(row.get(key)) is not int or row[key] < 0:
+            raise ValueError("无效归因计数")
+    if row["expected"] == 0:
+        raise ValueError("无效归因预期次数")
+    if row["B1"]:
+        positive(row.get("duration_us"))
+    return row["B0"] == 0 and row["B1"] == row["expected"] and row["fallback"] == 0
+
+
 def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=None, saved_verdict=None, run_dir=None):
     """Recompute L4. Intake, advancement and export have originals; historical stats may not."""
     if result["mode"] != "live" or result["mismatches"]:
@@ -560,17 +623,7 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
         if identity in files:
             raise ValueError("两卡必须使用独立的逐卡文件")
         files.add(identity)
-        if (
-            not isinstance(r["shape"], list)
-            or not r["shape"]
-            or any(type(v) is not int or v < 1 for v in r["shape"])
-            or any(type(r[k]) is not int or r[k] < 0 for k in ("expected", "B0", "B1", "fallback"))
-            or r["expected"] == 0
-            or not r["sha256"]
-        ):
-            raise ValueError("无效归因证据")
-        if r["B1"]:
-            positive(r["duration_us"])
+        hit &= rank_hit(r)
         if gdn:
             try:
                 layout = _check_gdn_rank(path, identities[int(rank)], reference, r, record["numerical_passed"])
@@ -579,7 +632,6 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
                 gdn_layout = layout
             except (KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise ValueError("GDN 逐卡原件缺少必需字段或格式无效") from exc
-        hit &= r["B0"] == 0 and r["B1"] == r["expected"] and r["fallback"] == 0
     verdict = result["verdict"] if hit else "not_activated"
     if verdict == "review_signal":
         verdict = "verified_faster" if confirmation_signal(result) else "needs_retest"
