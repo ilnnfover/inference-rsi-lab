@@ -13,7 +13,7 @@
 | Baseline / Host | `432430529560` / `f18cf803c5f6` |
 | Dev Verdict | `pre_verify (未本地计时)` |
 | Independent Verifications | 1 条独立复验（共 1 条） |
-| Code Reviews | 0 条代码审查 |
+| Code Reviews | 1 条代码审查 |
 
 ## 0. 分阶段贡献者（真实模型身份）
 
@@ -59,7 +59,9 @@
 
 ### 4.3 代码审查记录（Code Reviews）
 
-- 暂无独立代码审查记录，可通过 `python lab.py review add` 提交。
+| Review ID | 审查者身份 | 独立 | 结论 | 风险 | 守卫 | 摘要 |
+|---|---|---|---|---|---|---|
+| `aiv-151-originals` | `openai/gpt-6@codex` | `True` | `comment` | `low` | `pass` | #151 已从留档恢复 87 原验证者的 v-1217-aiv，独立复验 TPOT 降 3.700%，通信归因通过。建议按启动配置交接，限定本次 Decode 工况，默认关闭。 |
 
 ## 5. 可迁移经验与局限（Takeaways & Limitations）
 
@@ -78,6 +80,6 @@ python lab.py report verify coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-
 - `workload_sha256`: `07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7`
 - `submission_binding_sha256`: `d9a972a0bd31992740029c6c65f182c0249482d8637c8314dea05dffee2ba9ce`
 - `report_binding_sha256`: `28e5935d8186fcef8b6f8e938f7d1c7bcad3e20611f54f6f07b50e6aecd6449f`
-- `live_binding_sha256`: `f6facad48888b56454c7b62c1b27c13226b9d0bf6baba8b114d1f6cdf2fad337`
+- `live_binding_sha256`: `33c9c07096a75f0eff62a9570c328838a8bb7dccfcd774a969fc6fd76c53ef1d`
 
 > **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。

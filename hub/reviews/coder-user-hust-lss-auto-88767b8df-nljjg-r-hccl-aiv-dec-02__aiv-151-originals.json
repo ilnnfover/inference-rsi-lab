@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "review_id": "aiv-151-originals",
+  "submission_id": "coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-dec-02",
+  "task_id": "task-opp-decode-hccl-aiv-expansion",
+  "patch_sha256": "d6ba602429bc4ecc4166c30ad66424ccbb26b37076e158845c55a4a4d19ee5ab",
+  "reviewer": {
+    "node_id": "srv-a",
+    "agent_id": "codex-d4-verifier",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "independent": true,
+  "reviewed_at": "2026-12-22T09:54:55.781387+00:00",
+  "verdict": "comment",
+  "summary": "#151 已从留档恢复 87 原验证者的 v-1217-aiv，独立复验 TPOT 降 3.700%，通信归因通过。建议按启动配置交接，限定本次 Decode 工况，默认关闭。",
+  "findings": [
+    "核对原件 81 项、清单 a4d24df638a4、同补丁 d6ba602429bc、vLLM-Ascend 432430529560、vLLM f18cf803c5f6 和两份逐卡文件。独立节点 87 双卡 910B2，TP2 BF16 32×1024→64，32 步，完整 FULL_AND_PIECEWISE 图桶一致。旧协议 12 次正式启动合计 192.63 卡分钟。此前两次 10/24、3/24 的中断不参与。此次新增正式、通信微基准和 Prefill 启动均为 0。未取得 87 的逐臂 CFS 日志或独立采集进程耗时，不能用本机 40 核配额或前次 16 核诊断代填。",
+    "两组 ABBA 各臂七轮，四对 TPOT 降 2.670%、4.123%、3.278%、5.226%，跨对降 3.700%（噪声 2.434%）。关闭与干净路径对照 TPOT 偏移 0.665%，在噪声内。整请求按请求配对降 3.246%（2.061%），输出吞吐增 3.265%（1.859%），TTFT 降 2.638%（1.732%）。896 对请求的 57344 个输出位置一致。p=0.25，不声称显著性或服务收益。",
+    "4 次 B1 均在两个 rank 建组前由 platform 设置 HCCL_OP_EXPANSION_MODE=AIV。其余 8 次日志未见该设置。两卡分别 2560/0/2560/0（预期/OFF/ON/回退）。逐步原件按图、开始及持续时间对应 AivKernel 和 hcom_allReduce，32 步各 80 次图内归约，消息由 32×2048 BF16 推断为 128 KiB。图外词嵌入归约和词表 AllGather 另计。保留逐卡文件及来源哈希，未取回原始 kernel_details CSV 或进程环境快照。",
+    "只需在干净服务启动前显式设置环境变量并重启整个 TP 组。补丁增加默认关的入口和建组前兜底，外部显式值优先。恢复原环境并重启才可回滚，不按请求切换。已有同补丁 Prefill TTFT 降 2.578% 落在 2.979% 噪声内。混合流量、mix33 交互、服务与 MOD 均未由本次单项证实。evidence accept 本地预览 d3664aeb0977 通过，不重复发布宿主代码。"
+  ],
+  "correctness_risk": "low",
+  "guard_check": "pass",
+  "review_binding_sha256": "b610ce53f203a9e466a060cf5c77b68d422ad008b5a03e6e4dfffe38ee8f4672"
+}
