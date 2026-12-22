@@ -24,7 +24,9 @@ GRAPH = dict(
 )
 
 
-def _capture(root: Path, name: str, source: dict, batch: int, prompt: int, rows: int) -> Path:
+def _capture(
+    root: Path, name: str, source: dict, batch: int, prompt: int, rows: int, *, mm_only=False
+) -> Path:
     """Expand the one-step operator fixture to the actual fixed 32-step Decode window."""
     path = _make_profile(root, name, batch=batch, op_rows=rows)
     plan = dict(source, batch=batch, input_len=prompt, profile_rounds=1)
@@ -51,7 +53,7 @@ def _capture(root: Path, name: str, source: dict, batch: int, prompt: int, rows:
             kernels = [
                 r
                 for r in csv.DictReader(stream)
-                if r["Type"] not in ("MatMulV2", "hcom_allReduce_")
+                if (r["Type"] in ("MatMulV2", "hcom_allReduce_")) == mm_only
             ]
         _write_csv(
             csv_path, [dict(row, **{"Step Id": str(i + 1)}) for i in range(32) for row in kernels]
@@ -367,6 +369,70 @@ class PipelineCoverage(unittest.TestCase):
         self.assertEqual(fallback["selection_source"], "keyword_fallback")
         self.assertTrue(fallback["skipped_evidence"])
         with self.assertRaisesRegex(ValueError, "算子证据"):
+            self._cli("plan", "--evidence-root", self.archive)
+
+    def test_legacy_demo_without_worker_plan_is_skipped(self):
+        service.create_demo(self.archive)
+        service.fit_experiment(self.archive)
+        preview = self._preview()
+        self.assertEqual(preview["selection_source"], "keyword_fallback")
+        self.assertIn("夹具", str(preview["skipped_evidence"]))
+
+    def test_auto_rejects_drift_in_frozen_identity_before_testing_compatibility(self):
+        self._build()
+        path = self.archive / "plan.json"
+        original = lab.read(path)
+        changes = dict(devices="1,0", context_id="broken", operator_id="other", fixture_only=True)
+        for field, value in changes.items():
+            artifacts.save_json(path, {**original, field: value})
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "算子证据"):
+                self._cli("plan")
+        artifacts.save_json(path, original)
+        self.assertEqual(self._preview()["selection_source"], "evidence")
+
+    def test_mm_cpu_cost_without_device_binding_cannot_change_quick_selection(self):
+        artifacts.save_json(
+            self.run / "diagnosis.json",
+            dict(target="vllm_ascend/ops/linear.py", method="mm-allreduce"),
+        )
+        artifacts.save_json(
+            self.run / "change.json", dict(flag="qwen35_mm_allreduce_fused", action="new")
+        )
+        before = self._preview()
+        profile = _capture(
+            self.root, "mm", self.plan, *profile_matrix.FIXED["D4"], 32, mm_only=True
+        )
+        patch_file = self.root / "mm.patch"
+        patch_file.write_text("diff --git a/x b/x\n")
+        service.build_experiment(
+            op="mm_allreduce",
+            profiles=[profile],
+            out_root=self.archive,
+            allow_derived_layout=True,
+            patch_path=patch_file,
+        )
+        worker = self.root / "fake.py"
+        worker.write_text(_FAKE_WORKER_SRC)
+        runner.run_batch(
+            self.archive,
+            stage="discovery",
+            execute=True,
+            worker_override=worker,
+            env_override={},
+            acquire_lock=False,
+            use_env_wrapper=False,
+        )
+        service.fit_experiment(self.archive)
+        (batch,) = (self.archive / "batches").iterdir()
+        self.assertNotIn("trial_environment", lab.read(batch / "cost.json"))
+        after = self._preview()
+        with self.subTest(automatic=True):
+            self.assertEqual(after["selection_source"], "keyword_fallback")
+            self.assertEqual(after["workloads"], before["workloads"])
+            self.assertIsNone(after["evidence_summary"])
+            self.assertEqual(after.get("covered_baseline_us", 0), 0)
+            self.assertIn("双卡环境绑定", str(after["skipped_evidence"]))
+        with self.subTest(named=True), self.assertRaisesRegex(ValueError, "双卡环境绑定"):
             self._cli("plan", "--evidence-root", self.archive)
 
     def test_explicit_cpu_worker_is_not_a_device_observation(self):

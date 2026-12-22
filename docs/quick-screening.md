@@ -24,7 +24,8 @@ python lab.py pipeline screen d01 --evidence-root "$root" --limit 3 \
 
 `--evidence-root` 可以重复。目录适用于全部候选，`--evidence-root d01="$root"` 只指定 d01，
 其他候选继续自动查找。指定来源须可复算，损坏、身份冲突或原件缺失会报错，显式选场景也一样。
-自动查找时跳过其他算子、其他环境或缺少设备绑定的旧归档，在 `skipped_evidence` 列出原因。
+自动查找先核对批次冻结的计划摘要，冲突时报错。再跳过其他算子、其他环境或缺少双卡环境绑定的归档，
+在 `skipped_evidence` 列出原因。当前 MM-AllReduce 回放未记录双卡环境绑定，不参与覆盖计权。
 同一身份的原件、发现集、留出集或补测父链损坏时，预览与执行均在登记前报错。
 不同算子基线、推导布局设置或回放图模式不能混合计权。
 没有可用映射时使用 `selection_source=keyword_fallback`。用 `--cases D3 D7` 可固定对照及顺序，

@@ -89,8 +89,31 @@ def _profiles(run, source, plan, planner):
     return loaded, scenarios
 
 
+def _check_frozen_plan(root, plan):
+    """Check the archived identity before using it to skip an unrelated experiment."""
+    plan_sha = canonical_sha256(plan)
+    discovery = {}
+    for folder in (root / "batches").iterdir():
+        if not folder.is_dir():
+            continue
+        path = folder / "manifest.json"
+        manifest = artifacts.load_json(path)
+        if manifest["batch"]["stage"] == "discovery":
+            discovery[folder.name] = digest(path)
+        # S1 demo fixtures have neither a backend nor a frozen worker plan.
+        if "backend" not in plan and manifest["batch"]["fixture_only"] is True:
+            continue
+        validate_files(folder, {"batch_plan.json": manifest["files"]["batch_plan.json"]})
+        if artifacts.load_json(folder / "batch_plan.json")["plan_sha256"] != plan_sha:
+            raise ValueError("算子归档与批次冻结的计划摘要不一致")
+    selection = artifacts.load_json(root / "selection.json")
+    if not discovery or selection["discovery_digest"] != canonical_sha256(discovery):
+        raise ValueError("算子归档与冻结的发现批次不一致")
+
+
 def _check_plan(root, plan, source, adapter, planner):
     artifacts.check_version_header(plan)
+    _check_frozen_plan(root, plan)
     if plan["operator_id"] != adapter.adapter_id or plan["fixture_only"] is True:
         raise _Incompatible("算子身份或夹具来源不兼容")
     if (
@@ -158,11 +181,9 @@ def _check_batches(root, discovery):
 def _check_runtime(cost, plan, source):
     if cost["stage"] != "discovery":
         raise ValueError("发现批次成本的阶段不一致")
-    if plan["operator_id"] != "gdn_decode_preprocess":
-        return None
     trial = cost.get("trial_environment")
     if not trial:
-        raise _Incompatible("旧发现集缺少双卡环境绑定")
+        raise _Incompatible("发现集缺少双卡环境绑定")
     if trial.get("backend") == "cpu_test_worker":
         raise _Incompatible("CPU 测试批次不能作为设备证据")
     runtime = source["environment"]["runtime"]
@@ -173,8 +194,8 @@ def _check_runtime(cost, plan, source):
         or any(trial[key] != runtime["node"][key] for key in ("node_id", "hardware_tag"))
         or any(trial[key] != runtime[key] for key in ("versions", "extensions"))
     ):
-        raise ValueError("GDN 试验环境或设备不一致")
-    return trial["f_sha256"]
+        raise ValueError("算子试验环境或设备不一致")
+    return trial["f_sha256"] if plan["operator_id"] == "gdn_decode_preprocess" else None
 
 
 def _probe_chain(root, parent, environment):
