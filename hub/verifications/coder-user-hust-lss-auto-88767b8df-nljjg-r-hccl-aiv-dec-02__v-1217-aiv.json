@@ -1,0 +1,104 @@
+{
+  "schema_version": 3,
+  "verify_id": "v-1217-aiv",
+  "submission_id": "coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-dec-02",
+  "task_id": "task-opp-decode-hccl-aiv-expansion",
+  "patch_sha256": "d6ba602429bc4ecc4166c30ad66424ccbb26b37076e158845c55a4a4d19ee5ab",
+  "base_commit": "432430529560260f942b880c609c590fe2ba7752",
+  "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
+  "flag": "qwen35_hccl_aiv_expansion",
+  "verifier": {
+    "node_id": "coder-user-hust-lss-87-56fb695f47-2g2ql",
+    "agent_id": "codex-verify-1217",
+    "hardware_tag": "Ascend910B2",
+    "model_provider": "openai",
+    "model_name": "gpt-6",
+    "agent_harness": "codex",
+    "model_declared": true,
+    "identity_key": "openai/gpt-6@codex"
+  },
+  "independent": true,
+  "verified_at": "2026-12-18T00:30:17.223034+00:00",
+  "run_id": "v-1217-aiv",
+  "devices": "0,1",
+  "hardware_tag": "Ascend910B2",
+  "runtime_versions": {
+    "vllm": "0.28.1.post1.dev143+gf18cf803c.empty",
+    "vllm-ascend": "0.25.1rc2.dev125+hust.20260903.4.g74f0c0a27",
+    "torch": "2.13.0+cpu",
+    "torch-npu": "2.13.0rc1",
+    "triton-ascend": "3.2.2"
+  },
+  "environment_sha256": "380997b9557ae14cb5f39b3c7176bb2314f419e9d5f018c3b5b858db8151ec9e",
+  "workload": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01
+  },
+  "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+  "verdict": "review_signal",
+  "primary": "tpot_s",
+  "gains": {
+    "output_tokens_per_s": 0.03265479266226867,
+    "ttft_s": 0.02637938162331732,
+    "tpot_s": 0.03700295396363473
+  },
+  "median": {
+    "output_tokens_per_s": 1.0326547926622687,
+    "ttft_s": 0.9736206183766827,
+    "tpot_s": 0.9629970460363653
+  },
+  "noise": {
+    "output_tokens_per_s": 0.018586806464909105,
+    "ttft_s": 0.01731640371669404,
+    "tpot_s": 0.02433735785075443
+  },
+  "block_gains": [
+    0.033964549641145036,
+    0.04251670305669447
+  ],
+  "baseline_check_verdict": "within_noise",
+  "sign_test_p": 0.25,
+  "mismatches_count": 0,
+  "requests": 896,
+  "manifest_sha256": "a4d24df638a40340c7773fb36a2ee95b9719f10129a2b0575c909411c96405bf",
+  "result_sha256": "561943504928517fd0c3139b51c6951334ae9a4a112d0a6a746abce90472c025",
+  "evidence_digests": {
+    "files": {
+      "plan.json": "1025bcf35795ed99ba5ea69badda393ad513c33d0250971e2be2e17edcf6d44b",
+      "arms.json": "abdc4ee0e32e4d883337ae6408f8f4dc572898eb79bd18d41ba75bc6c6705b36",
+      "diagnosis.json": "6c86892d4d139638eae0d635e4da1e3793857622989ed9b9c4c19939e8bf2c93",
+      "change.json": "7b133d587ef1dcd45a8ee6b34259a14932bc45a393e6832edc8dec5cd933a5fe",
+      "review.json": "50f20ce31015577c885c357bad106593d9ca3535ac28a372c35ba9cc4f111449",
+      "candidate.patch": "d6ba602429bc4ecc4166c30ad66424ccbb26b37076e158845c55a4a4d19ee5ab",
+      "result.json": "561943504928517fd0c3139b51c6951334ae9a4a112d0a6a746abce90472c025",
+      "manifest.json": "a4d24df638a40340c7773fb36a2ee95b9719f10129a2b0575c909411c96405bf"
+    },
+    "arm_jsonl": {
+      "00-0-B0.jsonl": "4626e1fa7e7478c2cbcebebb26025ef6a78e514f86828f1379ce1499de70a76b",
+      "00-0-B1.jsonl": "1d9a7f7f0d456aceded4eac77668a0c8619c39c82ede708a2e43569897dd5f8f",
+      "00-1-B0.jsonl": "283b19715618b23045b51de9313e00ceed27b2dee306aca14abd0416231d30df",
+      "00-1-B1.jsonl": "5bca5bffc61dd247ea366e11064e572fa066170301cbcc324a72928de2104cfa",
+      "01-0-B0.jsonl": "e44c7022b39c234db9b95b1d3084b268228eb43da607dcdd2502b245930fce24",
+      "01-0-B1.jsonl": "f802964aa6682622244985df514c9e7f69c8e4f7bf3819283ddb8e27f4d28462",
+      "01-1-B0.jsonl": "20ab1315dde496560bc4a5364003ca15c569cda632b9b2b77cf472e13afc1d84",
+      "01-1-B1.jsonl": "8dfece72d5e89f7b13283ab2576ba9711e98810b5372e20d0f7cc3b244c0aaf0",
+      "AA0.jsonl": "ff92a2baf9bbe7fda5eaf1f5c281efba938835f46426db23aa5749d4e143b190",
+      "AA1.jsonl": "955466c623721c309121d714679d1664e46db0a70282d477eff507da84ef1738",
+      "R0.jsonl": "7902301bbfab7bffbc6057df810c1fa010381400ad5694bd27d788ce5259b032",
+      "R1.jsonl": "323f374076b37111be3e87d168193b8f1e85cb22b65fd337d6d48d9019e6f07d"
+    }
+  },
+  "attribution_verdict": "verified_faster",
+  "attribution_sha256": "98c26e4378305dcd734b0e3ecf3ec8966ce253ce61ff5d0b91777281dbdb2d47",
+  "attribution_binding_sha256": "9b65094f9ce5909912308b101fa144d768f81e4b8170e3f3b1e13826be228257",
+  "acceptance_passed": null,
+  "binding_sha256": "66eaac388dc53c4832d41caec37fc462f703d2fdc94a8763f9d2daebc740cd07",
+  "attribution_updated_at": "2026-12-18T01:27:38.693103+00:00"
+}

@@ -187,7 +187,30 @@
     "related_dead_ends": []
   },
   "developer_results": null,
-  "independent_verifications": [],
+  "independent_verifications": [
+    {
+      "verify_id": "v-1217-aiv",
+      "verifier": "coder-user-hust-lss-87-56fb695f47-2g2ql/codex-verify-1217",
+      "verifier_identity": "openai/gpt-6@codex",
+      "independent": true,
+      "hardware_tag": "Ascend910B2",
+      "verified_at": "2026-12-18T00:30:17.223034+00:00",
+      "verdict": "review_signal",
+      "primary": "tpot_s",
+      "primary_gain": 0.03700295396363473,
+      "gains": {
+        "output_tokens_per_s": 0.03265479266226867,
+        "ttft_s": 0.02637938162331732,
+        "tpot_s": 0.03700295396363473
+      },
+      "baseline_check_verdict": "within_noise",
+      "sign_test_p": 0.25,
+      "mismatches_count": 0,
+      "attribution_verdict": "verified_faster",
+      "manifest_sha256": "a4d24df638a40340c7773fb36a2ee95b9719f10129a2b0575c909411c96405bf",
+      "binding_sha256": "66eaac388dc53c4832d41caec37fc462f703d2fdc94a8763f9d2daebc740cd07"
+    }
+  ],
   "code_reviews": [],
   "takeaways": "L0 2x910B2 FULL NPUGraph 80x128KB AllReduce speeds up 2.52x (2.800ms -> 1.110ms, max_diff=0.000000); live Qwen3.5-35B-A3B Decode smoke (batch=32, kv=1024, 224 reqs) measured tpot_s -5.16% (mean -5.42%), output_tokens_per_s +4.58% (7/7 rounds won), ttft_s -2.63%, 0/224 mismatches.",
   "limitations": "Submitted as pre_verify_patch for independent Mode-C 12-arm/24-arm verification.",
@@ -216,5 +239,6 @@
   },
   "acceptance_passed": null,
   "report_binding_sha256": "28e5935d8186fcef8b6f8e938f7d1c7bcad3e20611f54f6f07b50e6aecd6449f",
-  "live_binding_sha256": "7e536be18c95ad211d853a4d614c5d0ea8cfe3ff7f79ab6d4926ffc89f4136b9"
+  "live_binding_sha256": "f6facad48888b56454c7b62c1b27c13226b9d0bf6baba8b114d1f6cdf2fad337",
+  "refreshed_at": "2026-12-22T09:52:35.346072+00:00"
 }
