@@ -185,7 +185,7 @@ def _layout(profile, step, static, width, derive):
     info = dict(branch=record["branch"], layout_source=source,
                 observed_mode=record["runtime_mode"], uniform=record["uniform"])
     for key in ("event", "descriptor", "expected_descriptor", "graph_instance", "dispatch_tokens",
-                "reachable_tokens", "calls"):
+                "reachable_tokens"):
         if key in record:
             info[key] = record[key]
     return strides, info, "observed"
@@ -201,6 +201,8 @@ def _graph_fields(profile, info, derive):
     origins = dict(runtime_mode="observed" if runtime != "UNKNOWN" else "unknown",
                    graph_key="observed" if replay else "derived" if derive else "unknown")
     missing = [] if derive else [key for key, origin in origins.items() if origin == "unknown"]
+    if replay and not info["reachable_tokens"]:
+        missing.append("dispatch_map")
     return graph, origins, missing
 
 
@@ -260,6 +262,8 @@ def _route_envelope(group):
     occurrences = [occ for case in group for occ in case["occurrences"]]
     reference = occurrences[0]
     reachable = reference.get("reachable_tokens")
+    if reachable and any(occ.get("branch") != reference["branch"] for occ in occurrences):
+        raise ValueError("同一 GDN 图键的预处理分支冲突")
     if any(occ.get("reachable_tokens") != reachable for occ in occurrences):
         raise ValueError("同一 GDN 图键的有效行调度映射冲突")
     coverage = _row_coverage(group, rows, reachable)
@@ -314,13 +318,26 @@ def _profile_windows(prof, chain_counts):
     if s0 != _pair_step_summary(w1) or len(s0) != len(prof.pairs):
         raise ValueError(f"双卡 GDN 预处理窗口数量、形状或执行链不一致: {prof.name}")
     chain_counts.update(w["chain_kind"] for w in w0)
+    counts = {r["logical_step"]: r["calls"] for r in prof.gdn_meta or [] if "calls" in r}
     for pair in prof.pairs:
         step = pair["logical_step"]
+        step_calls = len(s0[step])
+        if counts.get(step, step_calls) != step_calls:
+            raise ValueError(f"GDN 捕获次数与双卡窗口调用总数冲突: {prof.name}/{step}")
         tokens = int(pair["ranks"]["0"]["anchor"]["tokens"])
         for sig, calls in sorted(Counter(s0[step]).items()):
             if not 0 < tokens <= sig[0]:
                 raise ValueError(f"GDN 调度 token 数 {tokens} 与实际执行行数 {sig[0]} 不符")
             yield step, tokens, sig, calls
+
+
+def _merge_case(entry, case):
+    # A second profile cannot repair a missing branch in the first (or vice versa).
+    if entry["source_kind"] != case["source_kind"]:
+        entry["source_kind"] = "unknown"
+    entry["missing_required_fields"] = sorted(
+        set(entry["missing_required_fields"]) | set(case["missing_required_fields"])
+    )
 
 
 class GdnDecodePreprocessAdapter:
@@ -342,9 +359,9 @@ class GdnDecodePreprocessAdapter:
         for prof in profiles:
             for step, tokens, sig, calls in _profile_windows(prof, chain_counts):
                 case, info = _decode_case(prof, step, sig, context_id, allow_derived_layout, tokens)
-                if info.get("calls", calls) != calls:
-                    raise ValueError(f"GDN 捕获次数与双卡窗口调用数冲突: {prof.name}/{step}")
                 entry = by_case.setdefault(case["case_id"], case)
+                if entry is not case:
+                    _merge_case(entry, case)
                 entry.setdefault("logical_tokens", tokens)
                 entry["weight"] += float(calls)
                 if tokens not in entry["observed_logical_tokens"]:
@@ -352,7 +369,8 @@ class GdnDecodePreprocessAdapter:
                     entry["observed_logical_tokens"].sort()
                 entry["occurrences"].append({
                     "profile": prof.name, "inputs_sha256": prof.inputs_sha256, "logical_step": step,
-                    "scheduled_tokens": tokens, "calls": calls, "rank_counts": {"0": calls, "1": calls}, **info,
+                    "scheduled_tokens": tokens, "calls": calls, "rank_counts": {"0": calls, "1": calls},
+                    "chain_kind": sig[-1], **info,
                 })
 
         workloads = [by_case[k] for k in sorted(by_case)]

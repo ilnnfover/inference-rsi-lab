@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import lab
+from evidence import digest
 from tests.test_capture import step
 from tests.test_operator_lab_gdn import _bind, _bind_gdn, _metadata
 from tests.test_operator_lab_s2 import _make_profile
@@ -28,7 +30,10 @@ def _descriptor(rows, lora=False):
 def _graph_profile(root, name, valid, *, rows=4, lora=False):
     prof = _make_profile(root, name, batch=valid, op_rows=rows)
     plan = lab.read(prof / "plan.json")
-    plan["engine"].update(max_num_seqs=1024, enable_lora=lora)
+    plan["engine"].update(model="/models/Qwen3.5-35B-A3B", max_num_seqs=1024, enable_lora=lora)
+    plan["environment"]["model_files"] = {
+        "config.json": "5e4d7f74fec2f360eb9cfbfcd6ec0c4c76e684d3a11caaed259d9fd9bfbc7944",
+    }
     plan["engine"]["compilation_config"] = {"cudagraph_mode": "FULL_AND_PIECEWISE"}
     _bind(prof, "plan.json", dict(plan, gdn_meta=True))
     _bind(
@@ -76,6 +81,29 @@ def _graph_profile(root, name, valid, *, rows=4, lora=False):
             ),
         )
     return prof
+
+
+def _alter_chain(prof, *, duplicate=False):
+    manifest = lab.read(prof / "inputs.json")
+    for name in manifest:
+        if not name.endswith("/kernel_details.csv"):
+            continue
+        path = prof / name
+        data = path.read_bytes()
+        changed = data.replace(b"ConcatD", b"UnknownMid")
+        if duplicate:
+            changed = data + b"".join(changed.splitlines(keepends=True)[1:10])
+        path.write_bytes(changed)
+        manifest[name] = digest(path)
+    artifacts.save_json(prof / "inputs.json", manifest)
+
+
+def _update_meta(prof, transform):
+    for rank in (0, 1):
+        name = f"raw/gdn-meta-{rank}.json"
+        meta = lab.read(prof / name)
+        transform(meta)
+        _bind(prof, name, meta)
 
 
 class GraphKeys(unittest.TestCase):
@@ -129,6 +157,127 @@ class GraphKeys(unittest.TestCase):
         self.assertEqual(old["field_origins"]["graph_key"], "unknown")
         self.assertIsNone(old["route_key"]["graph_key"])
         self.assertFalse(plan["route_envelopes"][old["route_key_id"]]["envelope_closed"])
+
+    def test_unknown_chain_blocks_whole_case_in_either_profile_order(self):
+        legal = _graph_profile(self.root, "legal", 1, rows=1)
+        unknown = _graph_profile(self.root, "unknown", 1, rows=1)
+        _alter_chain(unknown)
+        for index, paths in enumerate(([legal, unknown], [unknown, legal])):
+            plan, (row,) = self.build(paths, name=f"order-{index}")
+            self.assertEqual(plan["source_kind"], "unknown")
+            self.assertEqual(row["source_kind"], "unknown")
+            self.assertIn("branch", row["missing_required_fields"])
+            self.assertFalse(plan["route_envelopes"][row["route_key_id"]]["envelope_closed"])
+
+    def test_count_all_step_calls_before_grouping_by_chain(self):
+        prof = _graph_profile(self.root, "mixed", 1, rows=1)
+        _alter_chain(prof, duplicate=True)
+        with self.assertRaisesRegex(ValueError, "GDN.*调用"):
+            self.build([prof])
+        _update_meta(prof, lambda meta: meta["captures"][0].update(calls=2))
+        plan, (row,) = self.build([prof], name="matched")
+        self.assertEqual(plan["source_kind"], "unknown")
+        self.assertEqual(sum(occ["calls"] for occ in row["occurrences"]), 2)
+        self.assertEqual(row["weight"], 2)
+
+    def test_speculative_token_cannot_impersonate_a_two_request_step(self):
+        prof = _graph_profile(self.root, "spec", 2, rows=2)
+        plan = lab.read(prof / "plan.json")
+        plan.update(batch=1)
+        aligned = lab.read(prof / "alignment.json")
+        for rank in aligned["pairs"][0]["ranks"].values():
+            rank["anchor"].update(
+                batch=1,
+                kv_lengths=[1024],
+                prompt_lengths=[1024],
+                spec_tokens=1,
+                spec_tokens_by_request=[1],
+            )
+        _bind(prof, "alignment.json", aligned)
+        for config in (None, {"num_speculative_tokens": 1}):
+            plan["engine"]["speculative_config"] = config
+            _bind(prof, "plan.json", plan)
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "GDN"):
+                self.build([prof], name=f"spec-{bool(config)}")
+
+    def test_mismatched_plan_or_model_identity_cannot_close(self):
+        prof = _graph_profile(self.root, "mode", 1, rows=1)
+        original = lab.read(prof / "plan.json")
+        for field, value in (
+            ("compilation_config", {"cudagraph_mode": "NONE"}),
+            ("dtype", "float16"),
+            ("enable_expert_parallel", True),
+            ("data_parallel_size", 2),
+            ("speculative_config", {"num_speculative_tokens": 1}),
+        ):
+            plan = deepcopy(original)
+            plan["engine"][field] = value
+            _bind(prof, "plan.json", plan)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "GDN"):
+                self.build([prof], name=f"invalid-{field}")
+        original["environment"]["model_files"]["config.json"] = "f" * 64
+        _bind(prof, "plan.json", original)
+        with self.assertRaisesRegex(ValueError, "GDN"):
+            self.build([prof], name="foreign")
+
+    def test_lora_lookup_cannot_prove_reachability(self):
+        prof = _graph_profile(self.root, "lora", 4, lora=True)
+        plan, (row,) = self.build([prof])
+        self.assertEqual(row["source_kind"], "unknown")
+        self.assertIn("dispatch_map", row["missing_required_fields"])
+        env = plan["route_envelopes"][row["route_key_id"]]
+        self.assertFalse(env["envelope_closed"])
+        self.assertNotIn("proven_unreachable", env["class_coverage"].values())
+        _update_meta(prof, lambda meta: meta["dispatch_map"][2].update(descriptor=_descriptor(4)))
+        with self.assertRaisesRegex(ValueError, "GDN"):
+            self.build([prof], name="split")
+
+    def test_impossible_replay_event_or_overlapping_pitch_is_rejected(self):
+        for issue in ("direct", "stale", "pitch"):
+
+            def change(meta):
+                if issue == "direct":
+                    meta["events"][0].update(
+                        records=[
+                            dict(
+                                meta["captures"][0]["layout"],
+                                logical_step="step-1",
+                                branch="fused",
+                                runtime_mode="NONE",
+                            )
+                        ]
+                    )
+                if issue == "stale":
+                    other = deepcopy(meta["captures"][0])
+                    other["graph_instance"] = 2
+                    other["layout"]["branch"] = "fused"
+                    meta["captures"].append(other)
+                if issue == "pitch":
+                    meta["captures"][0]["layout"]["a"]["stride"] = [1, 1]
+
+            prof = _graph_profile(self.root, issue, 1, rows=1)
+            _update_meta(prof, change)
+            with self.subTest(issue=issue), self.assertRaisesRegex(ValueError, "GDN"):
+                self.build([prof], name=f"{issue}-invalid")
+
+    def test_latest_capture_is_valid_but_missing_layout_remains_unknown(self):
+        def recapture(meta):
+            old = meta["captures"][0]
+            new = dict(deepcopy(old), graph_instance=2)
+            old["layout"]["branch"] = "fused"
+            meta["captures"].append(new)
+            meta["events"][0]["graph_instance"] = 2
+
+        prof = _graph_profile(self.root, "recapture", 1, rows=1)
+        _update_meta(prof, recapture)
+        plan, (row,) = self.build([prof])
+        self.assertTrue(plan["route_envelopes"][row["route_key_id"]]["envelope_closed"])
+        self.assertEqual(row["occurrences"][0]["graph_instance"], 2)
+        _update_meta(prof, lambda meta: meta["captures"][1].update(layout=None, calls=0))
+        plan, (row,) = self.build([prof], name="no-layout")
+        self.assertEqual(row["source_kind"], "unknown")
+        self.assertIn("packed_stride", row["missing_required_fields"])
+        self.assertFalse(plan["route_envelopes"][row["route_key_id"]]["envelope_closed"])
 
     def test_legacy_layout_cannot_claim_replay_by_adding_a_descriptor(self):
         prof = _make_profile(self.root, "legacy", batch=31)
