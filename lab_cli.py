@@ -465,6 +465,11 @@ def baseline_args(argv: list[str]) -> argparse.Namespace:
     )
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("status", help="检查唯一当前版本、启用开关与上一版本")
+    coverage = sub.add_parser(
+        "coverage", allow_abbrev=False, help="只读比较同版本双卡实测图、算子分支和输出，不生成审批摘要"
+    )
+    coverage.add_argument("reference", help="关闭侧诊断编号")
+    coverage.add_argument("candidate", help="开启侧诊断编号")
     rollback = sub.add_parser(
         "rollback", allow_abbrev=False, help="退回最近通过复核的祖先，保留所有工作区"
     )

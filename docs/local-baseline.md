@@ -41,6 +41,33 @@ flowchart TD
 
 遇到环境漂移，先查看 `differences` 并回到原可信检出。即使历史计数完整，也要逐项查看 `scope_gaps`。例如实测图档从 24 跳到 32 时，25 到 32 个有效 token 都可能使用 32 行。此时不能把 32 行的归因摘要当成 32 个有效 token 的实测图键。图档推断仅用于说明缺口。
 
+## 核对同一版本的算子适用范围
+
+有两份已经封存的本机诊断时，可以只读复算。它按每张卡的重放步统计，保留输出差异，不能生成审批摘要。此入口不导入引擎、不持卡、不启动测量，也不接受 `--approve`。读档成功时需查看 `mismatches`、`missing_decode_tokens` 和未归属的步骤。
+
+```bash
+python -B lab.py baseline coverage sweep-off sweep-both
+```
+
+- **图与分支**　对照和实验共用一个工作区和同一份单行 MoE 补丁，固定 Qwen3.5-35B-A3B、TP2、BF16、非 EP、默认图档位和所有环境别名。每张卡只用本进程的图实例序号关联捕获和重放。两卡、两臂核对调度、FULL 图描述符、实际输入布局与层数。不同进程会为请求编号附加随机后缀，先在两卡内逐步核对，再按各进程的首次出现顺序对齐请求组和分块，保留组复用关系、KV 进度、原始提示长度和输入摘要。
+- **作用范围**　`decode_buckets` 以物理图行数为键，`missing` 给出该档位内未实测的有效行数。另列 `missing_decode_tokens` 覆盖 1 至 128 及首个越界值 129，连整个漏测的图档也可见。25 至 32 个有效 token 可以落到同一个 32 行图。融合上限的相邻回退要看 129 对应的图。单行 MoE 则应在物理两行时回退。一次命中只说明执行路径，不能推出时延收益。
+- **阶段**　`replays` 按图列出 Prefill、Decode、混批以及 GDN、MoE 分支。用 KV 进度和提示长度复核阶段，包括混批中每个已进入 Decode 的位置。分块后只剩一个提示 token 的请求可能重放单行图。只看捕获时的 `num_prefills` 不能证明重放时没有 Prefill。相同物理形状的不同阶段分开计数。`excluded_modes` 中的 NONE 和 PIECEWISE 不会计入 FULL 命中或回退。普通单 token 提示不能由尾块结果代证。
+- **证据界限**　此命令只读取下述开发探针的两份诊断，复核计划、清单摘要、设备映射、图、两卡事件及逐请求输出。它不能鉴别被整体替换的归档，也不代替逐卡 L4、性能对照或独立评审。历史获胜的 D1、D4 和 GDN Prefill 是不同证据。不得把诊断结果补入旧归因文件。跨阶段路径无法解释或有数值反例时保留原版本。
+
+### 另行采集诊断
+
+仅在已批准新采集和卡分钟预算后运行[开发探针](../tools/baseline_probe/collect.py)。需要独立的实验输出目录及全机共用的锁目录。指定已有的实验工作区，引擎基于登记的开发提交，仅装入 [#148 的候选补丁](../hub/submissions/opt02-d1-moe-sparse-gmm/candidate.patch)。`--graph-source` 指向可信的 [#152 检出](https://github.com/ilnnfover/inference-rsi-lab/tree/a578207d551c75c5052f022ccea10a5dde1f124f)。启动前核对其图探针、采集器和调度锚点源码。只读复算不依赖这份检出。
+
+```bash
+python -B -m tools.baseline_probe.collect sweep --workspace "$PROBE_WORKSPACE" \
+    --graph-source "$GRAPH_SOURCE" --devices "$TP2_DEVICES" \
+    --variant both --max-card-minutes "$APPROVED_CARD_MINUTES"
+```
+
+一次调用依次启动关闭侧和指定开启侧，共用双卡锁和总时限。可选 `gdn`、`moe`、`both`，每次使用新前缀。启动、编译、采集及清理均占用预算，超时终止进程组。设备不空闲或首臂失败时不会启动下一臂。归档保留在配置的 `runs_dir` 中，失败目录不覆盖。命令不改当前版本，不提交共享记录，不产生正式票。
+
+153 个诊断场景含短提示的 1 至 129 请求、长提示、分块尾部、混批和边界。所有请求暂停后一起入队，每例只有一轮贪心输出。实际调度步可能小于名义并发。实验开关只在固定版本的算子守卫内生效。计时要另起无探针进程。参见[共图和跨阶段反例](../tests/test_baseline_coverage.py)、[原件复核](../tests/test_baseline_range_cli.py)与[预算和失败恢复](../tests/test_baseline_probe.py)。
+
 ## 自动推进的范围
 
 沿用 `promotion_evidence`、逐臂实测检查和 [逐卡 L4](../AGENTS.md#4-逐卡归因格式l4)。自动路径只接收可复算的独立复验。自复验、Quick、人工 CSV、文字 guard、缺少逐臂图和仍有反例的候选不能推进。旧的手动命令保留原契约。

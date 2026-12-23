@@ -16,7 +16,7 @@ from types import ModuleType
 import catalog
 import node
 
-from . import baseline_capture
+from . import baseline_capture, baseline_range
 from .baseline_capture import follow_up as _follow_up
 from .baseline_checks import INVALID, evidence_paths, proposals
 
@@ -256,6 +256,8 @@ def _profile_budget(lab, request, report):
 
 def command(lab: ModuleType, args: Namespace) -> dict:
     """Return a JSON-ready preview. Only a matching explicit approval can change state."""
+    if args.action == "coverage":
+        return baseline_range.compare(lab, args.reference, args.candidate)
     request = {k: v for k, v in vars(args).items() if k != "approve"}
     if args.action == "plan":
         node.sanitize_id(args.workspace, "workspace")

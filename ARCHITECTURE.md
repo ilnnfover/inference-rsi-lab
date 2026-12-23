@@ -63,6 +63,9 @@ python -m unittest discover -s tests -v
 并调用 [`baseline_guard.py`](rsi_lab/lab/baseline_guard.py) 对原复验源码、图模式和输入布局做静态核验。
 已被拒绝的单项通过 [历史证据复核](rsi_lab/lab/baseline_evidence.py) 读取绑定的逐卡回执或派发索引，
 报告计数和缺口，不能据此生成审批摘要。见[范围与回退反例](tests/test_baseline_scope.py)。
+独立的 [TP2 开发探针](tools/baseline_probe/collect.py) 复用 #152 图采集器。
+[`baseline coverage`](rsi_lab/lab/baseline_range.py) 只读复算两臂原件，
+按[物理图和调度阶段](rsi_lab/lab/baseline_coverage.py)报告覆盖缺口。此数据不进入晋升或审批。
 [`baseline.py`](rsi_lab/lab/baseline.py) 计算审批摘要、复核继承证据并管理唯一的工作区指针。
 获批后可调用 [`baseline_capture.py`](rsi_lab/lab/baseline_capture.py) 在新工作区预约一次启动、
 记录占卡成本并返回已校验采集摘要。采集失败保留旧指针、预约和现场，不重复启动。
