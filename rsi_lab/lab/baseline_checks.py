@@ -1,5 +1,6 @@
 """Read-only checks for automatic local advancement. No promotion, leases or measurement."""
 
+import csv
 import subprocess
 from pathlib import Path
 from types import ModuleType
@@ -10,9 +11,11 @@ import profile_reuse
 from evidence import activation_receipts, check_measurement_arms
 from tools.quick_graphs import check_resolved
 
+from .baseline_evidence import OBSERVATIONS, inspect_originals
 from .baseline_guard import check_selector
 
 INVALID = (
+    csv.Error,
     ValueError,
     KeyError,
     TypeError,
@@ -23,7 +26,14 @@ INVALID = (
 )
 
 
+class _MissingObservation(ValueError):
+    """Missing step fields are enumerated per arm by the historical reader."""
+
+
 def _observed(step):
+    missing = [key for key in OBSERVATIONS if key not in step]
+    if missing:
+        raise _MissingObservation("缺少逐步实测 " + ", ".join(missing))
     rows, tokens, key = step["op_rows"], step["tokens"], step["graph_key"]
     if type(rows) is not int or type(tokens) is not int or not 0 < tokens <= rows:
         raise ValueError("缺少实测有效 token 或物理行数")
@@ -96,6 +106,9 @@ def _fallback(step, layers):
 
 def _boundaries(doc, graph, rows, key, plan):
     boundaries = []
+    active = doc["B1"]["steps"][0]["layout"]
+    keys = {}
+    buckets = {}
     for step in doc.get("boundaries", []):
         shape = _observed(step)
         _fallback(step, doc["B1"]["steps"][0]["expected_layers"])
@@ -104,7 +117,15 @@ def _boundaries(doc, graph, rows, key, plan):
         bucket = next((n for n in graph["cudagraph_capture_sizes"] if n >= shape[1]), None)
         if shape[0] != bucket:
             raise ValueError("边界图档位或预期层数不符")
-        boundaries.append((*shape, _layout(step, plan)))
+        layout = _layout(step, plan)
+        if layout["shape"][1:] != active["shape"][1:] or layout["stride"] != active["stride"]:
+            raise ValueError("边界输入与启用范围的非行维度或布局不一致")
+        if (
+            keys.setdefault(bucket, shape[2]) != shape[2]
+            or buckets.setdefault(shape[2], bucket) != bucket
+        ):
+            raise ValueError("边界图键与物理档位不一致")
+        boundaries.append((*shape, layout))
     if not {n for n in (rows - 1, rows + 1) if n > 0} <= {b[1] for b in boundaries}:
         raise ValueError("缺少相邻输入的逐卡回退与数值证据")
     return boundaries
@@ -136,6 +157,13 @@ def _guard(lab, sub, sha):
     return bindings
 
 
+def _matching_scope(docs, graph, plan):
+    left, right = [_scope(doc, graph, plan) for doc in docs]
+    if left != right or docs[0]["summary"]["shape"] != docs[1]["summary"]["shape"]:
+        raise ValueError("两卡实测范围不一致")
+    return left
+
+
 def _activation(lab, run, plan, records, files):
     scopes = {}
     for file in files or [run / "attribution.json"]:
@@ -143,13 +171,11 @@ def _activation(lab, run, plan, records, files):
         docs = activation_receipts(run, records[flag], file.parent)
         graph = lab.read(run / "R0.graph.json")
         check_resolved(plan["engine"], graph)
-        left, right = [_scope(doc, graph, plan) for doc in docs]
-        if left != right or docs[0]["summary"]["shape"] != docs[1]["summary"]["shape"]:
-            raise ValueError("两卡实测范围不一致")
+        left = _matching_scope(docs, graph, plan)
         sub, _ = lab.hub.load_submission(docs[0]["submission_id"])
         scopes[flag] = dict(left, reviews=_guard(lab, sub, lab.digest(file)))
         if not files:
-            scopes[flag]["selector_sha256"] = check_selector(lab, sub, plan, left["op_rows"])
+            scopes[flag]["selector_sha256"] = check_selector(lab, sub, plan, left["layout"])
     return scopes
 
 
@@ -180,7 +206,62 @@ def _compatibility(lab, run, plan, row):
     row["measurement_arms"] = "verified"
 
 
-def _originals(lab, row, ids, files):
+def _graph_gaps(lab, run, plan, report, gaps, docs):
+    shape = report["ranks"]["0"]["shape"]
+    try:
+        manifest = lab.read(run / "manifest.json")
+        if "R0.graph.json" not in manifest:
+            raise ValueError("原始清单未绑定 R0.graph.json")
+        lab.validate_files(run, {"R0.graph.json": manifest["R0.graph.json"]})
+        graph = lab.read(run / "R0.graph.json")
+        check_resolved(plan["engine"], graph)
+        sizes = graph["cudagraph_capture_sizes"]
+        rows = shape[0]
+        if rows in sizes and rows > 1 and rows - 1 not in sizes:
+            start = max((n for n in sizes if n < rows), default=0) + 1
+            gaps.append(
+                f"R0 图档 {rows} 可由 {start}..{rows} 个有效 token 共用，不能从摘要推断图键"
+            )
+    except INVALID as exc:
+        gaps.append(f"缺少可核验的 R0 实测图 {exc}")
+        return
+    if docs and plan["phase"] == "decode":
+        try:
+            _matching_scope(docs, graph, plan)
+        except _MissingObservation:
+            return
+        except INVALID as exc:
+            gaps.append(str(exc))
+
+
+def _diagnose(lab, row, run, plan, sub, ticket):
+    """Report independent failures without populating the scope used for approval."""
+    try:
+        report, gaps, docs = inspect_originals(lab, run, plan, sub, ticket)
+    except INVALID as exc:
+        row["blockers"].append(f"历史原件未通过复核 {exc}")
+        return
+    row["originals"] = report
+    row["scope_gaps"] = gaps
+    if plan["phase"] != "decode":
+        gaps.append(f"当前只支持固定 Decode，原件为 {plan['phase']}")
+    _graph_gaps(lab, run, plan, report, gaps, docs)
+    try:
+        layout = None
+        if docs and "layout" in docs[0]["B1"]["steps"][0]:
+            layout = _layout(docs[0]["B1"]["steps"][0], plan)
+        check_selector(lab, sub, plan, layout)
+    except INVALID as exc:
+        if str(exc) not in row["blockers"]:
+            gaps.append(f"源码守卫未通过 {exc}")
+    try:
+        _guard(lab, sub, lab.digest(run / "attribution.json"))
+    except INVALID as exc:
+        gaps.append(str(exc))
+    row["blockers"].extend(gap for gap in gaps if gap not in row["blockers"])
+
+
+def _originals(lab, row, ids, files, *, submission=None, ticket=None):
     run = lab.RUNS / node.sanitize_id(row["run"], "run")
     if run.is_symlink():
         raise ValueError("原件目录是符号链接")
@@ -202,9 +283,15 @@ def _originals(lab, row, ids, files):
         _compatibility(lab, run, plan, row)
     except INVALID as exc:
         row["blockers"].append(f"运行环境或逐臂证据未核验 {exc}")
-    records = lab.checked_originals(run, ids, files)
-    row["scope"] = _activation(lab, run, plan, records, files)
-    row["attribution_sha256"] = lab.hub.canonical_sha256(records)
+    try:
+        records = lab.checked_originals(run, ids, files)
+        row["scope"] = _activation(lab, run, plan, records, files)
+        row["attribution_sha256"] = lab.hub.canonical_sha256(records)
+    except INVALID as exc:
+        if submission is None:
+            raise
+        row["blockers"].append(str(exc))
+        _diagnose(lab, row, run, plan, submission, ticket)
 
 
 def _history(record):
@@ -269,8 +356,9 @@ def _candidate(lab, sid, devices, requested):
             eligible = [v for v in eligible if v["run_id"] == requested]
         if not eligible:
             raise ValueError("缺少指定卡组和编号的独立正式原件")
-        row["run"] = max(eligible, key=lambda v: (v["verified_at"], v["verify_id"]))["run_id"]
-        _originals(lab, row, [sid], [])
+        ticket = max(eligible, key=lambda v: (v["verified_at"], v["verify_id"]))
+        row["run"] = ticket["run_id"]
+        _originals(lab, row, [sid], [], submission=sub, ticket=ticket)
         enabled = catalog.read("baseline")["enabled"]
         row["protected_by"] = [
             item["id"]

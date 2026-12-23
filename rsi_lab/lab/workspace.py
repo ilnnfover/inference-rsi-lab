@@ -89,6 +89,20 @@ def _original(lab, run, plan, part, passing, registered):
     if len(matches) != 1 or run.name not in registered or run.is_symlink():
         raise ValueError("只允许复用已晋升的独立复验原件")
     rec, = matches
+    saved, manifest = bound_verification(lab, run, plan, part, rec)
+    current = current_execution(lab, plan)
+    if not profile_reuse.same_execution(plan, current):
+        raise ValueError("复验环境、设备或模型已变化")
+    check_measurement_arms(run, plan, lab.read(run / "arms.json"), manifest)
+    return saved
+
+
+def bound_verification(lab: ModuleType, run: Path, plan: dict, part: dict, rec: dict) -> tuple[dict, dict]:
+    """Check an independent ticket's archived bindings only. No current execution check."""
+    if (run.is_symlink() or (run / "manifest.json").is_symlink()
+            or rec["verify_id"] != run.name or rec["run_id"] != run.name
+            or rec["independent"] is not True):
+        raise ValueError("需要原始独立复验票")
     manifest = lab.read(run / "manifest.json")
     path = run / "attribution.json"
     expected = dict(
@@ -101,11 +115,7 @@ def _original(lab, run, plan, part, passing, registered):
             or part["patch_sha256"] != manifest["candidate.patch"]
             or lab.read(run / "change.json")["numerical_passed"] is not True):
         raise ValueError("复验或归因与晋升记录不一致")
-    current = current_execution(lab, plan)
-    if not profile_reuse.same_execution(plan, current):
-        raise ValueError("复验环境、设备或模型已变化")
-    check_measurement_arms(run, plan, lab.read(run / "arms.json"), manifest)
-    return lab.read(path)["evidence"]
+    return lab.read(path)["evidence"], manifest
 
 
 def current_execution(lab: ModuleType, plan: dict) -> dict:

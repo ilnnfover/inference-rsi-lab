@@ -93,6 +93,7 @@ _apply_combination = MethodType(_workspace._apply_combination, _lab)
 combine = MethodType(_workspace.combine, _lab)
 advance_baseline = MethodType(_workspace.advance_baseline, _lab)
 current_execution = MethodType(_workspace.current_execution, _lab)
+bound_verification = MethodType(_workspace.bound_verification, _lab)
 checked_originals = MethodType(_workspace.checked_originals, _lab)
 check_private_directory = _workspace.check_private_directory
 _version_path = _workspace._version_path

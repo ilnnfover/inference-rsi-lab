@@ -468,7 +468,12 @@ def baseline_args(argv: list[str]) -> argparse.Namespace:
     rollback = sub.add_parser(
         "rollback", allow_abbrev=False, help="退回最近通过复核的祖先，保留所有工作区"
     )
-    plan = sub.add_parser("plan", allow_abbrev=False, help="复核已完成的独立复验或组合，不自动补测")
+    plan = sub.add_parser(
+        "plan",
+        allow_abbrev=False,
+        help="复核已完成的独立复验或组合，不自动补测",
+        epilog="受阻单项可查看 originals 和 scope_gaps。历史计数不能代替当前准入，缺证不生成审批摘要。",
+    )
     for command in (plan, rollback):
         command.add_argument("--approve", metavar="SHA256", help="用户明确批准后，给出本次预览摘要")
     plan.add_argument("ids", nargs="+", help="当前父版本上的提交编号")
