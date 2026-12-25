@@ -105,9 +105,6 @@ class CodingTest(unittest.TestCase):
             lab._main(argv + list(args))
         return json.loads(out.getvalue())
 
-    def stats(self):
-        return hub.agent_capability_profiles(runs_dir=self.run.parent, model="astra")["profiles"][0]
-
     def test_two_phases_are_sent_and_reviewed_separately(self):
         before = evidence_files(self.run)
         preview = self.invoke("design", "--preview")
@@ -133,8 +130,7 @@ class CodingTest(unittest.TestCase):
         self.assertEqual(evidence_files(self.run), before)
         with self.assertRaisesRegex(ValueError, "已有记录"):
             self.invoke("code2")
-        self.assertEqual(self.stats()["local_agent_decisions"]["actions"], {"ignored": 1, "retried": 2})
-        self.assertEqual(self.stats()["self_improvement"]["history_decisions"], 0)
+        self.assertEqual(len(coding.receipts(self.run)), 2)
         progress.draft_lesson(self.run)
         progress.draft_lesson(self.run)
         final = lab.read(draft)
@@ -148,10 +144,6 @@ class CodingTest(unittest.TestCase):
         review = lab.read(path)
         self.assertIn("gdn 已脱敏", history._review_text(review))
         self.assertEqual(review["rsi"]["agent_decisions"][0]["outcome"], "inconclusive")
-        stats = self.stats()["self_improvement"]
-        self.assertEqual(stats["history_decisions"], 3)
-        self.assertEqual(stats["history_by_source"]["notes/prior"]["actions"], {"ignored": 1, "retried": 1})
-        self.assertEqual(stats["history_by_source"]["notes/prior"]["outcomes"], {"inconclusive": 1, "pending": 1})
         final["agent_decisions"][0]["action"] = "adopted"
         hub._write_atomic(draft, final)
         with self.assertRaisesRegex(ValueError, "原始阶段"):
@@ -250,13 +242,13 @@ class CodingTest(unittest.TestCase):
     def test_no_history_and_unsuccessful_calls(self):
         with patch("rsi_lab.agent.history.for_run", return_value=[]):
             self.assertEqual(self.invoke("design")["decisions"], [])
-        self.assertEqual(self.stats()["local_agent_decisions"]["calls"], 1)
+        self.assertEqual(len(coding.receipts(self.run)), 1)
         for action in ("wrong", "fail", "timeout"):
             with self.subTest(action=action), patch.dict(os.environ, ACTION=action):
                 with self.assertRaises(subprocess.TimeoutExpired if action == "timeout" else ValueError):
                     self.invoke("code", "--timeout", "1")
                 self.assertFalse((self.records / "code").exists())
-        self.assertEqual(self.stats()["local_agent_decisions"]["calls"], 1)
+        self.assertEqual(len(coding.receipts(self.run)), 1)
 
     def test_incomplete_unknown_duplicate_and_self_scored_decisions_are_invalid(self):
         refs = [{"source": "notes/x", "excerpt": "x"}]
@@ -365,9 +357,8 @@ class CodingTest(unittest.TestCase):
         edited = lab.read(draft)
         edited["agent_decisions"][0]["outcome"] = "neutral"
         hub._write_atomic(draft, edited)
-        progress.save_review(self.run, node.identity(lab.NODE_CFG))
-        stats = self.stats()["self_improvement"]["history_by_source"]
-        self.assertEqual(stats["notes/prior"]["outcomes"], {"neutral": 1})
+        review_path = progress.save_review(self.run, node.identity(lab.NODE_CFG))
+        self.assertEqual(lab.read(review_path)["rsi"]["agent_decisions"][0]["outcome"], "neutral")
         with patch("rsi_lab.core.node.utc_now", return_value="2030-01-01T00:00:00+00:00"):
             self.invoke("code")
         self.assertFalse(self.invoke("report")["stages"][1]["subsequent"])

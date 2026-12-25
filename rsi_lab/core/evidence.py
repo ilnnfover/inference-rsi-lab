@@ -690,3 +690,40 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
     if record["numerical_passed"] is not True:
         verdict = "correctness_failed"
     return verdict, hit
+
+
+def local_result(run, plan):
+    """Validate small local result records used by agent receipts and progress checks."""
+    manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
+    validate_files(run, {name: manifest[name] for name in ("plan.json", "result.json")})
+    result = json.loads((run / "result.json").read_text(encoding="utf-8"))
+    if result["mode"] != "live" or not isinstance(result["mismatches"], list):
+        raise ValueError("实机结果无效")
+    verdict = result["verdict"]
+    if not isinstance(verdict, str) or not verdict:
+        raise ValueError("缺少实验判定")
+    gain = None
+    if "gains" in result:
+        gain = result["gains"][plan["primary"]]
+        if type(gain) not in (int, float) or not math.isfinite(gain):
+            raise ValueError("主指标收益无效")
+    if verdict == "review_signal":
+        positive(gain)
+    return result, gain
+
+
+def local_attribution(run, result):
+    """Validate saved local L4 attribution against the local manifest and change record."""
+    path = run / "attribution.json"
+    if not path.is_file():
+        return None
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
+    validate_files(run, {"change.json": manifest["change.json"]})
+    flag = json.loads((run / "change.json").read_text(encoding="utf-8"))["flag"]
+    verdict, hit = assess_attribution(
+        result, saved["evidence"], digest(run / "manifest.json"), flag, saved_verdict=saved["verdict"]
+    )
+    if verdict != saved["verdict"]:
+        raise ValueError("本机归因判定不一致")
+    return verdict, hit

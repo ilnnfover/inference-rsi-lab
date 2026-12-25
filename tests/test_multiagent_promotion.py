@@ -433,15 +433,12 @@ class Promotion(MultiAgentFixture):
         self._use_local_lab()
         sub = self._candidate("gdn")
 
-        def check(stage, effective=0, evaluated=0):
+        def check(stage):
             self.assertEqual(hub.board()["tasks"][0]["stage"], stage)
             actions = hub.explore()["suggested_next_actions"]
             self.assertEqual([a["stage"] for a in actions], ["defer" if stage == "retest" else stage])
             for filters in ({"phase": "prefill"}, {"target": "moe"}, {"query": "unrelated"}):
                 self.assertFalse(hub.explore(**filters)["suggested_next_actions"])
-            row, = hub.agent_capability_profiles(agent=self.node_cfg["agent_id"])["profiles"]
-            counts = row["code_implementation"]["by_direction"]["gdn"]
-            self.assertEqual(counts, {"effective": effective, "evaluated": evaluated})
 
         check("verify")
         self._verification(sub, "noise", "within_noise")
@@ -450,9 +447,9 @@ class Promotion(MultiAgentFixture):
         check("attest")
         for name in ("faster", "again"):
             self._verification(sub, name, hit="verified_faster")
-            check("promote", 1, 1)
+            check("promote")
         self._verification(sub, "failure", "patch_tokens")
-        check("revise", 0, 1)
+        check("revise")
 
     def test_single_self_promotion_upgrade_and_late_failure(self):
         self._use_local_lab()
@@ -489,8 +486,6 @@ class Promotion(MultiAgentFixture):
             self.assertIsNone(registered["performance_verified"])
             row, = hub.compare_task("gdn")["leaderboard"]
             self.assertEqual((row["stage"], row["gain_samples"]), ("self_verified", 0))
-            profile, = hub.agent_capability_profiles(agent=self.node_cfg["agent_id"])["profiles"]
-            self.assertEqual(profile["solution_design"]["verified_faster"], 0)
             lab.combine(["gdn"], "single")
             single = self.runs / "single"
             proofs = self._proofs(single, [sub["flag"]])

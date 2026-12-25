@@ -16,7 +16,7 @@ from rsi_lab.agent import history
 from rsi_lab import hub
 from rsi_lab.core import node
 from rsi_lab.agent import opportunity
-from rsi_lab.core.evidence import digest, save, validate_files
+from rsi_lab.core.evidence import digest, local_attribution, local_result, save, validate_files
 from rsi_lab.runs import measurement_started, review_parent
 
 MODEL = "gpt-6.3-astra"
@@ -373,8 +373,8 @@ def _observations(run, plan, plan_sha):
                 },
             )
     if (run / "result.json").is_file() and (run / "manifest.json").is_file():
-        result, gain = hub._local_result(run, plan)
-        attribution = hub._local_attribution(run, result)
+        result, gain = local_result(run, plan)
+        attribution = local_attribution(run, result)
         verdict = attribution[0] if attribution else None
         baseline = result.get("baseline_check", {}).get("verdict")
         manifest = json.loads((run / "manifest.json").read_bytes())
@@ -576,6 +576,3 @@ def command(argv, runs, cfg, rules):
     if args.assessment and args.assessment["decision"] == "reject":
         return {"stage": args.stage, "dispatched": False, "assessment": args.assessment}
     return _dispatch(run, cfg, args, plan_sha, prompt, refs)
-
-
-hub.register_coding_receipts(receipts)

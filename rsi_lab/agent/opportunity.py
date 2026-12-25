@@ -7,7 +7,7 @@ import statistics as stats
 from rsi_lab.agent import experience
 from rsi_lab.agent import history
 from rsi_lab import hub
-from rsi_lab.core.evidence import batch_timing, digest, positive, table, validate_files
+from rsi_lab.core.evidence import batch_timing, digest, local_result, positive, table, validate_files
 
 from rsi_lab.paths import ROOT
 
@@ -126,7 +126,7 @@ def reference(folder, plan):
     other = read(folder / "plan.json")
     if not compatible(plan, other):
         raise ValueError("原生 R0 的模型、环境或负载不匹配")
-    result, _ = hub._local_result(folder, other)
+    result, _ = local_result(folder, other)
     if result.get("baseline_check", {}).get("verdict") != "within_noise":
         raise ValueError("原生对照未通过同源检查")
     samples = []

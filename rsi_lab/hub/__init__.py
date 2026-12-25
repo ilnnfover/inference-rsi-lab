@@ -25,17 +25,12 @@ from rsi_lab.core.evidence import (
     schedule as schedule,
     validate_files as validate_files,
 )
-from rsi_lab.hub import capabilities as hub_capabilities
 from rsi_lab.hub import claims as _claims
 from rsi_lab.hub import opportunities as _opportunities
 from rsi_lab.hub import promotion as _promotion
 from rsi_lab.hub import reports as hub_reports
 from rsi_lab.hub import submissions as _submissions
 from rsi_lab.hub import views as hub_views  # noqa: F401  # facade attribute for hub.opportunities
-from rsi_lab.hub.capabilities import (
-    _local_attribution as _local_attribution,
-    _local_result as _local_result,
-)
 from rsi_lab.hub.records import (
     CANDIDATE_FILES as CANDIDATE_FILES,
     OPP_PRIORITIES as OPP_PRIORITIES,
@@ -360,15 +355,6 @@ class _HubSnapshot:
         return _assessment(sub, records, task, self.base)
 
 
-def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir=None):
-    """Group local experiments and shared contributions by their recorded identities."""
-    base = Path(hub_root) if hub_root else HUB
-    return hub_capabilities.build_profiles(
-        _HubSnapshot(base), list_reviews(hub_root=base), model=model, agent=agent, runs_dir=runs_dir
-    )
-
-
-register_coding_receipts = hub_capabilities.register_coding_receipts
 _REGION_ALERTS_PROVIDER = None
 
 

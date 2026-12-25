@@ -22,19 +22,5 @@ class HubViews(unittest.TestCase):
             with self.subTest(name=name):
                 task, = hub.board(root)["tasks"]
                 self.assertEqual(task["task_id"], name)
-                profile, = hub.agent_capability_profiles(root)["profiles"]
-                self.assertEqual(profile["observed_agents"], [name])
                 overview = hub.explore(root, phase="decode")
                 self.assertEqual(overview["suggested_next_actions"][0]["items"], [name])
-
-    def test_verification_totals_use_one_read_per_report_and_refresh_next_time(self):
-        record = {"submission_id": "s", "independent": True, "verdict": "review_signal",
-                  "verifier": {"agent_id": "reviewer", "node_id": "b"}}
-        with patch.object(hub, "list_verifications", side_effect=[[record], [record, dict(record, verdict="reject_tokens")]]):
-            first, = hub.agent_capability_profiles()["profiles"]
-            second, = hub.agent_capability_profiles()["profiles"]
-        counts = "code_review_and_verification"
-        self.assertEqual(first[counts]["independent_verifications_run"], 1)
-        self.assertEqual(first[counts]["bugs_or_regressions_caught"], 0)
-        self.assertEqual(second[counts]["independent_verifications_run"], 2)
-        self.assertEqual(second[counts]["bugs_or_regressions_caught"], 1)

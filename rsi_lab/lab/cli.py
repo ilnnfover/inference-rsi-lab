@@ -19,7 +19,6 @@ HUB_COMMANDS = {
     "checkout-baseline",
     "review",
     "report",
-    "capabilities",
     "note",
     "board",
     "explore",
@@ -324,10 +323,6 @@ def _add_report_commands(sub):
     p_rlv = rev_sub.add_parser("list", help="列出代码审查记录")
     p_rlv.add_argument("--submission")
     p_rlv.add_argument("--task")
-
-    p_cap = sub.add_parser("capabilities", help="汇总本机实验、归因及共享研发记录，生成 Agent 能力画像")
-    p_cap.add_argument("--model", help="按真实模型名或 identity_key 筛选")
-    p_cap.add_argument("--agent", help="按各阶段贡献者的 agent_id 精确匹配")
 
     p_rep = sub.add_parser("report", help="查看、索引、刷新与核验每次提交的 Agent 研发报告")
     rep_sub = p_rep.add_subparsers(dest="action", required=True)

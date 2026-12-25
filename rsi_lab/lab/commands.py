@@ -386,10 +386,6 @@ _COMMANDS = {
     ),
     "verify-submission": _verify_submission,
     "review": _review,
-    "capabilities": lambda lab, a: (
-        lab._wire_hub_providers(),
-        lab._print_json(hub.agent_capability_profiles(model=a.model, agent=a.agent, runs_dir=lab.RUNS)),
-    ),
     "report": _report,
     "note": _note,
     "board": lambda lab, a: (

@@ -119,9 +119,6 @@ def _pipeline() -> ModuleType:
 
 
 def _wire_hub_providers() -> None:
-    from rsi_lab.agent import coding
-
-    hub.register_coding_receipts(coding.receipts)
     if (RUNS / ".regions").is_dir():
         from tools.quick import region_report
 
@@ -165,7 +162,7 @@ def main():
     if argv[:1] == ["local"]:
         if len(argv) < 3 or argv[2] not in (
             "task", "submit", "verify-submission", "combine", "advance-baseline", "board", "explore",
-            "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "capabilities", "report",
+            "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "report",
             "next", "learn", "evidence", "pipeline", "history", "agent",
         ):
             raise ValueError("用法：lab.py local <本机父工作区> <实验命令>，不支持远端操作")
