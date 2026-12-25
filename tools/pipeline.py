@@ -19,7 +19,6 @@ if __name__ == "__main__" and not __package__:
     _sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from rsi_lab.core import catalog
-from rsi_lab.agent import experience
 from rsi_lab import hub
 import lab
 from rsi_lab.core import node

@@ -143,8 +143,8 @@ def bench(case, plan, candidate):
 
 if __name__ == "__main__":
     import torch
-    import torch_npu
-    import vllm_ascend.vllm_ascend_C  # noqa: F401
+    import torch_npu  # noqa: F401  # registers torch.npu
+    import vllm_ascend.vllm_ascend_C  # noqa: F401  # registers Ascend custom ops
 
     folder, rank = Path(sys.argv[1]), int(sys.argv[2])
     plan = json.loads((folder / "replay.json").read_text())

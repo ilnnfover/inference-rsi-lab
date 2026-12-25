@@ -5,16 +5,13 @@ import csv
 import math
 import os
 import re
-import signal
 import statistics
 import subprocess
 import tempfile
 import time
 from collections import Counter
-from contextlib import ExitStack, suppress
 from pathlib import Path
 
-from rsi_lab.core import alignment
 import lab
 from tools.quick import quick_submissions as quick
 from tools.operator_lab import runner as _lab_runner, sources as _lab_sources

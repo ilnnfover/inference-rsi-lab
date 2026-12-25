@@ -9,7 +9,7 @@ from rsi_lab.core import node
 import worker
 from rsi_lab.core.alignment import validate_capture
 from rsi_lab.core.evidence import digest, evidence_files, validate_files
-from tools.quick.quick_graphs import check_resolved
+from rsi_lab.core.graphs import check_resolved
 
 GDN_FILES = ("raw/gdn-meta-0.json", "raw/gdn-meta-1.json")
 # Only these small files are needed by the worker and the matrix R0 comparison.
