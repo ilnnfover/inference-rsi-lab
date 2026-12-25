@@ -161,14 +161,14 @@ class ProbeTests(unittest.TestCase):
         fixture_hub = Path(__file__).resolve().parent / "fixtures" / "hub"
         with patch.object(hub, "HUB", fixture_hub):
             workloads = probe.load_workloads({}, [], tasks)
-        self.assertEqual([w["phase"] for w in workloads], ["prefill", "decode"])
-        with self.assertRaisesRegex(ValueError, "依次提供"):
-            probe.load_workloads({}, [], tasks[::-1])
-        with self.assertRaisesRegex(ValueError, "两个采集目录"):
-            probe.load_workloads({}, [Path("ignored")], tasks)
-        stale = dict(probe.lab.hub.get_task(tasks[0]), workload_sha256="stale")
-        with patch.object(probe.lab.hub, "get_task", return_value=stale), self.assertRaisesRegex(ValueError, "哈希"):
-            probe.load_workloads({}, [], tasks)
+            self.assertEqual([w["phase"] for w in workloads], ["prefill", "decode"])
+            with self.assertRaisesRegex(ValueError, "依次提供"):
+                probe.load_workloads({}, [], tasks[::-1])
+            with self.assertRaisesRegex(ValueError, "两个采集目录"):
+                probe.load_workloads({}, [Path("ignored")], tasks)
+            stale = dict(probe.lab.hub.get_task(tasks[0]), workload_sha256="stale")
+            with patch.object(probe.lab.hub, "get_task", return_value=stale), self.assertRaisesRegex(ValueError, "哈希"):
+                probe.load_workloads({}, [], tasks)
 
     def test_decorated_log_and_token_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
