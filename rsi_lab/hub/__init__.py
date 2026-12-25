@@ -368,9 +368,17 @@ def agent_capability_profiles(hub_root=None, *, model=None, agent=None, runs_dir
     )
 
 
-def _region_alerts(runs_dir, subs):
-    if not (Path(runs_dir) / ".regions").is_dir():
-        return {}
-    from tools.quick import region_report
+register_coding_receipts = hub_capabilities.register_coding_receipts
+_REGION_ALERTS_PROVIDER = None
 
-    return region_report.pending(runs_dir, subs)
+
+def register_region_alerts(provider) -> None:
+    """Register the quick region-alert reader without introducing a hub -> tools dependency."""
+    global _REGION_ALERTS_PROVIDER
+    _REGION_ALERTS_PROVIDER = provider
+
+
+def _region_alerts(runs_dir, subs):
+    if not (Path(runs_dir) / ".regions").is_dir() or _REGION_ALERTS_PROVIDER is None:
+        return {}
+    return _REGION_ALERTS_PROVIDER(runs_dir, subs)

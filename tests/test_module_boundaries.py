@@ -101,15 +101,19 @@ class ModuleBoundaries(unittest.TestCase):
                     self.fail(f"Layer inversion: {path.relative_to(ROOT)} imports {name}")
 
     def test_hub_layer_boundary(self):
-        """rsi_lab/hub/ must not import lab, delivery, pipeline, or tools (aside from tracked legacy hooks)."""
-        forbidden = ("lab", "rsi_lab.lab", "rsi_lab.delivery", "rsi_lab.pipeline", "tools")
-        tracked_legacy = {("rsi_lab/hub/__init__.py", "tools.quick")}
+        """rsi_lab/hub/ must not import lab, agent, delivery, pipeline, or tools."""
+        forbidden = (
+            "lab",
+            "rsi_lab.lab",
+            "rsi_lab.agent",
+            "rsi_lab.delivery",
+            "rsi_lab.pipeline",
+            "tools",
+        )
         for path in sorted((ROOT / "rsi_lab" / "hub").rglob("*.py")):
             rel = path.relative_to(ROOT).as_posix()
             for name in imports(path):
                 if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden):
-                    if (rel, name) in tracked_legacy:
-                        continue
                     self.fail(f"Layer inversion: {rel} imports {name}")
 
     def test_delivery_layer_boundary(self):
