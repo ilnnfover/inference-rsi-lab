@@ -130,7 +130,7 @@ class CodingTest(unittest.TestCase):
         self.assertEqual(evidence_files(self.run), before)
         with self.assertRaisesRegex(ValueError, "已有记录"):
             self.invoke("code2")
-        self.assertEqual(len(coding.receipts(self.run)), 2)
+        self.assertEqual(len(list(coding.receipts(self.run))), 2)
         progress.draft_lesson(self.run)
         progress.draft_lesson(self.run)
         final = lab.read(draft)
@@ -242,13 +242,13 @@ class CodingTest(unittest.TestCase):
     def test_no_history_and_unsuccessful_calls(self):
         with patch("rsi_lab.agent.history.for_run", return_value=[]):
             self.assertEqual(self.invoke("design")["decisions"], [])
-        self.assertEqual(len(coding.receipts(self.run)), 1)
+        self.assertEqual(len(list(coding.receipts(self.run))), 1)
         for action in ("wrong", "fail", "timeout"):
             with self.subTest(action=action), patch.dict(os.environ, ACTION=action):
                 with self.assertRaises(subprocess.TimeoutExpired if action == "timeout" else ValueError):
                     self.invoke("code", "--timeout", "1")
                 self.assertFalse((self.records / "code").exists())
-        self.assertEqual(len(coding.receipts(self.run)), 1)
+        self.assertEqual(len(list(coding.receipts(self.run))), 1)
 
     def test_incomplete_unknown_duplicate_and_self_scored_decisions_are_invalid(self):
         refs = [{"source": "notes/x", "excerpt": "x"}]

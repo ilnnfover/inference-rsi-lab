@@ -486,9 +486,9 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(pending["dev_verdict"], "quick_screen")
         preflight = lab._preflight_verification("sample", agent="other")
         self.assertEqual(preflight[4]["blocks"], 3)
-        quick["gain_vs_R0"] = 1
+        quick["candidate_sha256"] = "0" * 64
         (path.parent / "submission.json").write_text(json.dumps(sub))
-        with self.assertRaisesRegex(ValueError, "绑定"):
+        with self.assertRaisesRegex(ValueError, "与 Quick 预筛不一致"):
             hub.load_submission("sample")
 
     def test_board_quarantines_invalid_screens_before_first_verification(self):

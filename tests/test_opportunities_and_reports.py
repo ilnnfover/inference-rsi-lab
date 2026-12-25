@@ -75,7 +75,7 @@ class OpportunitiesAndReports(HubFixture):
             path.write_text(json.dumps(dict(opp, phase="prefill")))
             with self.assertRaisesRegex(ValueError, "prefill.*decode"):
                 hub.claim_opportunity("old")
-            for folder in ("tasks", "claims", "locks"):
+            for folder in ("tasks", "claims"):
                 self.assertEqual(list((self.hub_root / folder).iterdir()), [])
 
     def test_pr1_opportunity_pool_batch_publish_filter_claim_and_dismiss(self):
@@ -203,8 +203,8 @@ class OpportunitiesAndReports(HubFixture):
                 author={"node_id": "srv-a", "agent_id": "coder-a"},
                 hub_root=self.hub_root,
             )
-            self.assertTrue((self.hub_root / f"locks/{s1['task']['task_id']}.json").is_file())
-            with self.assertRaisesRegex(ValueError, "锁已被"):
+            self.assertTrue((self.hub_root / f"claims/{s1['task']['task_id']}__{s1['claim']['claim_id']}.json").is_file())
+            with self.assertRaisesRegex(ValueError, "已被.*认领"):
                 hub.claim_opportunity(
                     "opp-gdn-pack",
                     author={"node_id": "srv-b", "agent_id": "coder-b"},
