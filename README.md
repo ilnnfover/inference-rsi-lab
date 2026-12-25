@@ -9,7 +9,7 @@
 | 检查 msAgent、采集 Prefill 或 Decode、比较多个场景 | [双卡采集与分析](docs/profiling.md) |
 | 回放算子、筛选补丁、核算启动成本 | [Quick 预筛](docs/quick-screening.md) |
 | 独立复验、排查中断、逐卡归因、记录经验 | [验证与复盘](docs/verification.md) |
-| 认领任务、跨服务器交接、使用本机基线 | [多机协作](docs/collaboration.md) |
+| 认领任务、跨服务器交接、使用本机基线 | [多机协作](docs/collaboration.md)、[独立状态仓](docs/state-repo.md) |
 | 导出候选、检查研发证据、核对宿主交付状态 | [Split-Batch 与宿主交付](docs/delivery.md) |
 | 对照权重加载、编译缓存和 TP2 分片 | [启动诊断](docs/startup.md) |
 

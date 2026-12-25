@@ -3,8 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import hub
-import node
+from rsi_lab import hub
+from rsi_lab.core import node
 
 
 def proof(run):

@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import node
-from evidence import save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import save
 
 
 def init_git_repo(path, files):

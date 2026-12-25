@@ -7,11 +7,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import catalog
+from rsi_lab.core import catalog
 import lab
-import split_batch as sb
-import split_checks
-from evidence import candidate, digest, save, schedule
+from rsi_lab.delivery import split_batch as sb
+from rsi_lab.delivery import split_checks
+from rsi_lab.core.evidence import candidate, digest, save, schedule
 
 FLAG = "qwen35_gdn_decode_preprocess"
 OP = "gdn_decode_preprocess"

@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import analyst
-from evidence import save
+from rsi_lab.agent import analyst
+from rsi_lab.core.evidence import save
 
 
 class BatchAgentTests(unittest.TestCase):
@@ -27,9 +27,9 @@ class BatchAgentTests(unittest.TestCase):
         analyst.prepare(self.run, self.engine, hub_root=self.hub)
         self.original = (self.run / "diagnosis.json").read_bytes()
         self.enterContext(patch.dict(os.environ, MSAGENT_EVIDENCE_MODE="inline"))
-        self.enterContext(patch("analyst.binary", return_value="msagent"))
-        self.enterContext(patch("analyst.subprocess.run", side_effect=self.cli))
-        self.publish = self.enterContext(patch("hub.publish_opportunities_batch"))
+        self.enterContext(patch("rsi_lab.agent.analyst.binary", return_value="msagent"))
+        self.enterContext(patch("rsi_lab.agent.analyst.subprocess.run", side_effect=self.cli))
+        self.publish = self.enterContext(patch("rsi_lab.hub.publish_opportunities_batch"))
         self.events = []
         self.log = ""
         self.complete = {"type": "session_finished", "exit_code": 0}

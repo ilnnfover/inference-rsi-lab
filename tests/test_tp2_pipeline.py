@@ -9,8 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools import startup_probe, tp2_cost, tp2_pack
-from tools import tp2_pipeline as pipeline
+from tools.probes import startup_probe
+from tools.tp2 import tp2_cost, tp2_pack
+from tools.tp2 import tp2_pipeline as pipeline
 
 
 class TP2PipelineTest(unittest.TestCase):
@@ -86,7 +87,7 @@ class TP2PipelineTest(unittest.TestCase):
         self.assertNotIn("worker_cls", arms[0][2])
         for _, compiler, config in arms[1:-1]:
             self.assertEqual(compiler, "aot")
-            self.assertEqual(config["worker_cls"], "tools.tp2_ready.PreparedWorker")
+            self.assertEqual(config["worker_cls"], "tools.tp2.tp2_ready.PreparedWorker")
             self.assertEqual(config["safetensors_load_strategy"], "lazy")
 
     def log(self, trial, ranks, ready=True):

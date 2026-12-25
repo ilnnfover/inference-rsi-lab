@@ -15,9 +15,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-from evidence import digest, save
-from tools import operator_replay, subgraph_replay
-from tools import pipeline_matrix as matrix
+from rsi_lab.core.evidence import digest, save
+from tools.replay import operator_replay, subgraph_replay
+from tools.matrix import pipeline_matrix as matrix
 from tools.operator_lab import __main__ as cli
 from tools.operator_lab import (
     analysis,

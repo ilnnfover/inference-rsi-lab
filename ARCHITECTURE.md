@@ -4,19 +4,40 @@
 
 | 变更内容 | 代码入口 | 回归测试 |
 | --- | --- | --- |
-| 新增参数、帮助文本或互斥选项 | [lab_cli.py](lab_cli.py) 定义参数，[lab.py](lab.py) 分派命令、选择工作区并运行实验 | [命令解析和分派](tests/test_lab_cli.py) |
-| 修改任务协作、认领或交接 | [hub.py](hub.py) 管理状态变更和 Git 同步，[node.py](node.py) 管理本机工作区和锁 | [跨机认领及租约](tests/test_multiagent_claims.py)、[工作区隔离](tests/test_multiagent_workspaces.py) |
-| 检查提交、负载和证据 | [hub_records.py](hub_records.py) 定义记录格式和一致性检查，[evidence.py](evidence.py) 处理逐臂结果 | [提交、复验和晋升](tests/test_multiagent.py) |
-| 调整看板或统计 | [hub_views.py](hub_views.py) 生成任务看板和后续建议，[hub_capabilities.py](hub_capabilities.py) 按身份汇总贡献 | [查询隔离](tests/test_hub_views.py)、[能力统计](tests/test_capabilities_and_discovery.py) |
-| 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[delivery.py](delivery.py) 和 [split_batch.py](split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
+| 新增参数、帮助文本或互斥选项 | [rsi_lab/lab/cli.py](rsi_lab/lab/cli.py) 定义参数，[lab.py](lab.py) 分派命令、选择工作区并运行实验 | [命令解析和分派](tests/test_lab_cli.py) |
+| 修改任务协作、认领或交接 | [rsi_lab/hub/__init__.py](rsi_lab/hub/__init__.py) 管理状态变更和 Git 同步，[rsi_lab/core/node.py](rsi_lab/core/node.py) 管理本机工作区和锁 | [跨机认领及租约](tests/test_multiagent_claims.py)、[工作区隔离](tests/test_multiagent_workspaces.py)、[独立状态仓](tests/test_state_repo.py) |
+| 检查提交、负载和证据 | [rsi_lab/hub/records.py](rsi_lab/hub/records.py) 定义记录格式和一致性检查，[rsi_lab/core/evidence.py](rsi_lab/core/evidence.py) 处理逐臂结果 | [提交、复验和晋升](tests/test_multiagent.py) |
+| 调整看板或统计 | [rsi_lab/hub/views.py](rsi_lab/hub/views.py) 生成任务看板和后续建议，[rsi_lab/hub/capabilities.py](rsi_lab/hub/capabilities.py) 按身份汇总贡献 | [查询隔离](tests/test_hub_views.py)、[能力统计](tests/test_capabilities_and_discovery.py) |
+| 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[rsi_lab/delivery/delivery.py](rsi_lab/delivery/delivery.py) 和 [rsi_lab/delivery/split_batch.py](rsi_lab/delivery/split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
+
+## 目录与子包结构
+
+仓库根目录只保留两个入口脚本（`lab.py`、`worker.py`）；`tools/` 顶层只保留两个 CLI 入口（`tools/pipeline.py`、`tools/check_msagent.py`）。其余模块按职责收拢至子包，并由 [模块边界测试](tests/test_module_boundaries.py) 强制校验：
+
+| 目录 | 职责 |
+| --- | --- |
+| `rsi_lab/core/` | 节点隔离、基线注册表、证据校验、对齐、复用与动态负载 |
+| `rsi_lab/hub/` | 协作门面、记录校验、认领租约、提交复验、晋升、机会池、看板与能力统计 |
+| `rsi_lab/lab/` | CLI 参数定义、命令分派、工作区与基线管理、实验执行 |
+| `rsi_lab/agent/` | msAgent 分析、Astra 编码交互、历史引用、经验与进度提示 |
+| `rsi_lab/delivery/` | Split-Batch 与宿主交付校验 |
+| `rsi_lab/pipeline/` | 算子回放编排与 Quick 预筛流水线 |
+| `tools/probes/` | 一次性启动、缓存、HBM、进程派生与存储诊断探针 |
+| `tools/quick/` | Quick 预筛批次、紧缩图、区域筛选与价值核算 |
+| `tools/tp2/` | TP2 分片、打包、导出与原生对照 |
+| `tools/matrix/` | Profiling 矩阵、发现报告与 L4 采集脚本 |
+| `tools/replay/` | 算子与子图独立回放驱动及 Worker |
+| `tools/operator_lab/` | 算子隔离评测实验室 |
+
+动态协作状态（原 `hub/`）已拆分至独立私仓 `ilnnfover/inference-rsi-state`，详见 [独立状态仓指南](docs/state-repo.md)。
 
 ## 入口与实现子包
 
-三个入口的实现按职责放入 `rsi_lab/`，原路径保留为兼容门面，继续支持已有的命令行调用和公开导入。
+核心入口与实现子包的单向依赖关系如下：
 
-| 兼容门面 | 实现子包 | 职责 |
+| 入口 / 门面 | 实现子包 | 职责 |
 | --- | --- | --- |
-| `hub.py` | `rsi_lab/hub/` | 协作记录、认领与状态变更 |
+| `rsi_lab/hub/__init__.py` | `rsi_lab/hub/` | 协作记录、认领与状态变更 |
 | `lab.py` | `rsi_lab/lab/` | 命令分派、工作区选择与实验执行 |
 | `tools/pipeline.py` | `rsi_lab/pipeline/` | 编排预筛和复验步骤 |
 

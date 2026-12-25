@@ -2,11 +2,11 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-from evidence import candidate, digest, save, schedule
+from rsi_lab.core import node
+from rsi_lab.core.evidence import candidate, digest, save, schedule
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import MultiAgentFixture
 

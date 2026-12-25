@@ -9,11 +9,11 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-import catalog
-import hub
-import node
-import profile_reuse
-from evidence import check_measurement_arms
+from rsi_lab.core import catalog
+from rsi_lab import hub
+from rsi_lab.core import node
+from rsi_lab.core import profile_reuse
+from rsi_lab.core.evidence import check_measurement_arms
 
 
 def _combination(lab, ids, hub_root, *, local_only=False):

@@ -7,8 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import lab
-from tools import operator_replay as replay
-from tools import subgraph_replay as subgraphs
+from tools.replay import operator_replay as replay
+from tools.replay import subgraph_replay as subgraphs
 
 
 class TraceTests(unittest.TestCase):

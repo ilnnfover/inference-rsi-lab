@@ -7,8 +7,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-import catalog
-import node
+from rsi_lab.core import catalog
+from rsi_lab.core import node
 
 DEFAULT_LEASE_HOURS = 24.0
 
@@ -180,6 +180,8 @@ def _git_atomic_commit_push(repo_root, hub_root, mutate_fn, *, commit_message, r
     """Run a hub mutation inside a linearizable Git fetch + commit + fast-forward push CAS."""
     repo = Path(repo_root)
     base = Path(hub_root) if hub_root else repo / "hub"
+    if (base / ".git").exists():
+        repo = base
     dirty = subprocess.check_output(["git", "-C", repo, "status", "--porcelain"], text=True).strip()
     if dirty:
         raise ValueError("原子远端同步要求当前 Git 工作树干净，请先提交或暂存其他改动")
@@ -219,7 +221,10 @@ def _git_atomic_commit_push(repo_root, hub_root, mutate_fn, *, commit_message, r
             )
     except Exception:
         subprocess.run(["git", "-C", repo, "reset", "--hard", orig_head], check=True)
-        subprocess.run(["git", "-C", repo, "clean", "-fd", "--", str(rel_hub)], check=True)
+        clean_cmd = ["git", "-C", repo, "clean", "-fd"]
+        if rel_hub != Path("."):
+            clean_cmd.extend(["--", str(rel_hub)])
+        subprocess.run(clean_cmd, check=True)
         raise
     return dict(result, atomic_pushed=True, remote=remote, branch=target_branch)
 
@@ -228,7 +233,7 @@ def _git_atomic_commit_push(repo_root, hub_root, mutate_fn, *, commit_message, r
 def verification_lease(hub, submission_id, owner, *, hours=6, remote="origin", hub_root=None):
     """A successful fast-forward push is required before the first NPU operation."""
     base = Path(hub_root or hub.HUB)
-    repo = base.parent
+    repo = hub.git_root(base)
     sid = node.sanitize_id(submission_id, "submission_id")
     if hours <= 0:
         raise ValueError("复验租期必须为正数")

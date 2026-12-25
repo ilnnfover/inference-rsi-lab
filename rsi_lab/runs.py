@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
-import node
+from rsi_lab.core import node
 
 SCREEN_BLOCKS = 1
 MIN_CONFIRM_BLOCKS = 2

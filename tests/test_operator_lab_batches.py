@@ -8,7 +8,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 import lab
-from evidence import digest
+from rsi_lab.core.evidence import digest
 from tests.test_operator_lab_s2 import _FAKE_WORKER_SRC, _make_profile
 from tools.operator_lab import artifacts, runner, service
 

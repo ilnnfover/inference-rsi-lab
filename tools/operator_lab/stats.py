@@ -7,7 +7,7 @@ import statistics
 from pathlib import Path
 from typing import Any
 
-from alignment import percentile
+from rsi_lab.core.alignment import percentile
 
 from .artifacts import load_jsonl, verify_manifest
 from .contracts import BASELINE_VARIANT_ID, EPS, STAGES, sample_key, validate_sample_record

@@ -9,11 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import alignment
-import dynamic_workload
+from rsi_lab.core import alignment
+from rsi_lab.core import dynamic_workload
 import lab
 import worker
-from tools import profile_matrix as matrix
+from tools.matrix import profile_matrix as matrix
 
 
 class Matrix(unittest.TestCase):
@@ -74,7 +74,7 @@ class Matrix(unittest.TestCase):
                 asyncio.run(worker.matrix_r0(engine, self.root, "B1", plan, timing))
 
     def test_baseline_reenters_its_own_device_locks(self):
-        from tools import matrix_runner
+        from tools.matrix import matrix_runner
 
         # Stop inside the real lab.execute, after both device locks have been re-entered.
         class ReachedDeviceCheck(Exception):
@@ -118,7 +118,7 @@ class Matrix(unittest.TestCase):
                 self.assertEqual(lab.node.inspect_locks(locks), {})
 
     def test_retry_archives_partial_exports_and_rejects_changed_capture(self):
-        from tools import matrix_runner
+        from tools.matrix import matrix_runner
 
         run = self.root / "retry-P1"
         run.mkdir()

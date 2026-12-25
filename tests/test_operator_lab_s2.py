@@ -10,8 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from evidence import digest
-from tools import operator_replay as replay
+from rsi_lab.core.evidence import digest
+from tools.replay import operator_replay as replay
 from tools.operator_lab import artifacts, runner, service, sources
 from tools.operator_lab.workers import gdn_preprocess_worker as gw, mmar_lab_worker as mw
 
@@ -482,7 +482,7 @@ class S2Tests(unittest.TestCase):
             bp.pop("selection_sha256", None)
             bp["discovery_digest"] = "deadbeef"
             artifacts.save_json(bpp, bp)
-            m["files"]["batch_plan.json"] = __import__("evidence").digest(bpp)
+            m["files"]["batch_plan.json"] = __import__("rsi_lab.core.evidence", fromlist=["digest"]).digest(bpp)
             artifacts.save_json(mp, m)
 
             with self.assertRaisesRegex(ValueError, "selection_sha256|discovery_digest"):

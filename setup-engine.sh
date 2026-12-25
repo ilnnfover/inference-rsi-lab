@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 py="${RSI_PYTHON:-python3}"
 pin() { "$py" -c 'import json,sys; print(json.load(open("registry/baseline.json"))[sys.argv[1]])' "$1"; }
-node_val() { "$py" -c 'import node,sys; print(node.load_config()[sys.argv[1]])' "$1"; }
+node_val() { "$py" -c 'from rsi_lab.core import node; import sys; print(node.load_config()[sys.argv[1]])' "$1"; }
 base="${RSI_VA_BASE:-$(node_val va_base)}"
 dest_engine="${1:-${RSI_ENGINE_DIR:-engine}}"
 commit=$(pin development)

@@ -6,13 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import analyst
-import catalog
-import hub
+from rsi_lab.agent import analyst
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-import report as report_mod
-from evidence import candidate, digest, save, schedule
+from rsi_lab.core import node
+from rsi_lab.hub import report as report_mod
+from rsi_lab.core.evidence import candidate, digest, save, schedule
 from tests.hub_fixture import HubFixture, write_arm
 
 
@@ -293,8 +293,8 @@ class CapabilitiesAndDiscovery(HubFixture):
                 return SimpleNamespace(returncode=0)
 
             with (
-                patch("analyst.binary", return_value="msagent"),
-                patch("analyst.subprocess.run", side_effect=fake_msagent),
+                patch("rsi_lab.agent.analyst.binary", return_value="msagent"),
+                patch("rsi_lab.agent.analyst.subprocess.run", side_effect=fake_msagent),
             ):
                 disc = analyst.discover(
                     self.prof_run,

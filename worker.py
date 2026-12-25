@@ -168,7 +168,7 @@ def record_graph_config(folder, arm, config):
 
 async def matrix_r0(engine, folder, arm, plan, timing):
     """One clean process, serial workloads with separate warmups and request namespaces."""
-    from dynamic_workload import run_dynamic
+    from rsi_lab.core.dynamic_workload import run_dynamic
 
     cases = plan["matrix_workloads"]
     if (arm != "R0" or not cases or plan["engine"].get("enable_prefix_caching", True)
@@ -217,7 +217,7 @@ async def run(folder, arm):
     config = {"ascend_compilation_config": {"enable_npugraph_ex": False}, **settings["additional_config"]}
     extra = {}
     if arm == "profile":
-        extra["worker_cls"] = "step_worker.StepWorker"
+        extra["worker_cls"] = "rsi_lab.core.step_worker.StepWorker"
         extra["profiler_config"] = {
             "profiler": "torch",
             "torch_profiler_dir": str(folder / "raw"),
@@ -240,7 +240,7 @@ async def run(folder, arm):
         if plan.get("mode") == "matrix_r0":
             await matrix_r0(engine, folder, arm, plan, timing)
         elif plan.get("mode") == "dynamic_profile":
-            from dynamic_workload import run_dynamic
+            from rsi_lab.core.dynamic_workload import run_dynamic
 
             await run_dynamic(engine, folder, arm, plan, timing)
         elif workloads is None:
@@ -271,7 +271,7 @@ async def run(folder, arm):
         check_quick_arm(plan, arm)
         if arm != "R0" or not plan.get("shared_reference") or plan.get("quick_compile_cache") is not True:
             raise ValueError("编译文件诊断仅适用于隔离的干净 Quick 进程")
-        from tools import cache_audit
+        from tools.probes import cache_audit
 
         files = cache_audit.inventory(Path(os.environ["VLLM_CACHE_ROOT"]))
         with (folder / f"{arm}.inventory.json").open("x") as out:

@@ -10,8 +10,8 @@ from itertools import combinations, combinations_with_replacement, pairwise
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import quick_batches as batches
-from tools import quick_submissions as quick
+from tools.quick import quick_batches as batches
+from tools.quick import quick_submissions as quick
 
 
 def compatible(keys, chain):

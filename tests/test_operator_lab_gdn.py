@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import lab
-from evidence import digest
+from rsi_lab.core.evidence import digest
 from tests.test_capture import step
 from tests.test_operator_lab_s2 import _make_profile
 from tools.operator_lab import artifacts, service, sources
@@ -197,7 +197,7 @@ class GdnCapture(unittest.TestCase):
         }
         for mode in ("plain", "capture", "step"):
             with patch.dict(sys.modules, fake):
-                self.run_worker(mode, import_module("step_worker").StepWorker())
+                self.run_worker(mode, import_module("rsi_lab.core.step_worker").StepWorker())
                 self.assertIs(gdn._rearrange_mixed_qkv, split)
                 self.assertIs(gdn.DeviceOperator, device)
 

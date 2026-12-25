@@ -10,11 +10,12 @@ import unittest
 from unittest.mock import patch
 
 import lab
-import hub
-import node
+from rsi_lab import hub
+from rsi_lab.core import node
 import worker
-from evidence import candidate, digest, evidence_files, save
-from tools import operator_replay as replay, pipeline
+from rsi_lab.core.evidence import candidate, digest, evidence_files, save
+from tools.replay import operator_replay as replay
+from tools import pipeline
 
 
 GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 4],

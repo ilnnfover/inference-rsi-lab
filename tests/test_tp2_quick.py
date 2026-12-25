@@ -8,7 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools import quick_submissions, quick_value, tp2_pack, tp2_pipeline, tp2_quick
+from tools.quick import quick_submissions, quick_value
+from tools.tp2 import tp2_pack, tp2_pipeline, tp2_quick
 
 
 class QuickShardsTest(unittest.TestCase):
@@ -118,7 +119,7 @@ class QuickShardsTest(unittest.TestCase):
         self.assertEqual(common["tp2_shards"]["fallback"], "unreviewed_patch_or_switch")
 
     def test_changed_reference_stops_before_launch(self):
-        from evidence import digest
+        from rsi_lab.core.evidence import digest
 
         path = self.root / "reference"
         path.write_text("one")
@@ -157,7 +158,7 @@ class QuickShardsTest(unittest.TestCase):
         plan = {
             "tp2_shards": config, "flag": flag, "patch_sha256": digest,
             "environment": {"commit": base, "host_commit": host}, "quick_compile_cache": False,
-            "engine": {"worker_cls": "tools.tp2_ready.PreparedWorker", "language_model_only": True,
+            "engine": {"worker_cls": "tools.tp2.tp2_ready.PreparedWorker", "language_model_only": True,
                        "safetensors_load_strategy": "lazy"},
             "baseline": {"additional_config": {}},
         }

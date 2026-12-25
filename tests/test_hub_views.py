@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import hub
+from rsi_lab import hub
 
 
 class HubViews(unittest.TestCase):

@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tools import import_probe as probe
-from tools import import_workers
+from tools.probes import import_probe as probe
+from tools.probes import import_workers
 
 
 def report(mode):

@@ -11,12 +11,14 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-import experience
-import history
-import hub
+from rsi_lab.agent import experience
+from rsi_lab.agent import history
+from rsi_lab import hub
 import lab
-from evidence import digest, save
-from tools import operator_replay as replay, pipeline, pipeline_matrix as matrix
+from rsi_lab.core.evidence import digest, save
+from tools.replay import operator_replay as replay
+from tools import pipeline
+from tools.matrix import pipeline_matrix as matrix
 from tools.operator_lab import artifacts, registry, runner, service
 
 

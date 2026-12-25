@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from evidence import digest
+from rsi_lab.core.evidence import digest
 
 from ..artifacts import load_json, save_json
 from ..contracts import BASELINE_VARIANT_ID, SCHEMA_VERSION, SCOPE

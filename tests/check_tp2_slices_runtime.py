@@ -10,9 +10,9 @@ from unittest.mock import patch
 import torch
 from safetensors import safe_open
 
-from tools import tp2_cache, tp2_cpu, tp2_pack, tp2_pipeline
-from tools import tp2_slices as slices
-from tools.tp2_cache import write_safetensors
+from tools.tp2 import tp2_cache, tp2_cpu, tp2_pack, tp2_pipeline
+from tools.tp2 import tp2_slices as slices
+from tools.tp2.tp2_cache import write_safetensors
 
 
 class Slices(unittest.TestCase):

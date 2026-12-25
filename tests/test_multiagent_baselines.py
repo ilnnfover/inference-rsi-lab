@@ -2,11 +2,11 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-from evidence import candidate, digest, save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import candidate, digest, save
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import MultiAgentFixture
 

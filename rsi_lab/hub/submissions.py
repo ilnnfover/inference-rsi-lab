@@ -4,8 +4,8 @@ import hashlib
 import statistics
 from pathlib import Path
 
-import catalog
-import node
+from rsi_lab.core import catalog
+from rsi_lab.core import node
 
 
 def _plan_workload(hub, plan, decode_steps=None):

@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import alignment
+from rsi_lab.core import alignment
 import lab
-import profile_reuse
-from evidence import digest, validate_files
-from hub_records import canonical_sha256
+from rsi_lab.core import profile_reuse
+from rsi_lab.core.evidence import digest, validate_files
+from rsi_lab.hub.records import canonical_sha256
 
 
 @dataclass(frozen=True)

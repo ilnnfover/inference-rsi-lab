@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from tools import subgraph_replay
+from tools.replay import subgraph_replay
 
 from .adapters import SUBGRAPH_ADAPTER_IDS, get_adapter
 from .adapters.subgraphs import run_subgraphs
@@ -282,7 +282,7 @@ def build_experiment(
     candidate_path: Path | None = None,
 ) -> dict[str, Any]:
     """Freeze a CPU-only plan from aligned TP2 profiles. GdnTrial opts into F/V timing."""
-    from evidence import digest as file_digest
+    from rsi_lab.core.evidence import digest as file_digest
 
     op_list = [op] if isinstance(op, str) else list(op)
     if not op_list:

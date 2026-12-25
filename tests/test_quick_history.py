@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-from tools import quick_history
+from tools.quick import quick_history
 
 
 class QuickHistory(unittest.TestCase):

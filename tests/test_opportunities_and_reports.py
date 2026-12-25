@@ -2,12 +2,12 @@ import json
 import subprocess
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-import report as report_mod
-from evidence import candidate, save, schedule
+from rsi_lab.core import node
+from rsi_lab.hub import report as report_mod
+from rsi_lab.core.evidence import candidate, save, schedule
 from tests.hub_fixture import HubFixture, init_git_repo, write_arm
 
 

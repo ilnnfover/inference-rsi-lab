@@ -5,15 +5,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import analyst
-from evidence import save
-import hub
-import history
-import progress
-from tools import matrix_discover
+from rsi_lab.agent import analyst
+from rsi_lab.core.evidence import save
+from rsi_lab import hub
+from rsi_lab.agent import history
+from rsi_lab.agent import progress
+from tools.matrix import matrix_discover
 
 
-DATA = Path(__file__).resolve().parents[1] / "hub"
+DATA = Path(__file__).resolve().parent / "fixtures" / "hub"
 GATE = "opp-decode-moe-router-fp32"
 SYNC = "insight-delivery-index-sync-a2e2b55"
 PREFIX = "coder-user-hust-lss-auto-88767b8df-nljjg-r-"

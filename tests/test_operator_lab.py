@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import subgraph_replay_worker as replay
+from tools.replay import subgraph_replay_worker as replay
 from tools.operator_lab import artifacts, contracts, registry, stats
 from tools.operator_lab.dispatch.selector import select_discovery
 
@@ -59,7 +59,7 @@ def _make_pair_samples(
 
 class OptimizedChecks(unittest.TestCase):
     def test_gdn_rejects_optimized_python(self):
-        script = Path(__file__).resolve().parents[1] / "tools/gdn_prefill_l4.py"
+        script = Path(__file__).resolve().parents[1] / "tools/matrix/gdn_prefill_l4.py"
         cmd = [sys.executable, "-O", script, "--help"]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         self.assertNotEqual(proc.returncode, 0)

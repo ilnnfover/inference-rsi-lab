@@ -7,10 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import hub
+from rsi_lab import hub
 import lab
-import split_batch
-from evidence import digest, evidence_files, save
+from rsi_lab.delivery import split_batch
+from rsi_lab.core.evidence import digest, evidence_files, save
 
 
 class RankOriginals(unittest.TestCase):

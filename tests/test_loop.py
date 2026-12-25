@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-from evidence import analyze, candidate, compare, digest, evaluate, save, schedule
+from rsi_lab.core.evidence import analyze, candidate, compare, digest, evaluate, save, schedule
 from worker import prompts
 
 
@@ -264,7 +264,7 @@ class Loop(unittest.TestCase):
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab, "git", side_effect=lambda _, cmd, *args: b"diff" if cmd == "diff" else b""),
             patch.object(lab.catalog, "audit", return_value=[]),
-            patch("catalog.subprocess.check_output", return_value=""),
+            patch("rsi_lab.core.catalog.subprocess.check_output", return_value=""),
             patch.object(lab, "execute", fake_execute),
             patch.object(lab, "handoff", fake_handoff),
         ):

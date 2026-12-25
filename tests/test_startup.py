@@ -5,18 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-from tools.startup import report
-from tools.storage_probe import (
-    check_copy,
-    costs,
-    pcie_nvme,
-    preflight,
-    probe,
-    residency,
-    stage_stats,
-    task_plan,
-    track_cost,
-)
+from tools.probes.startup import report
+from tools.probes.storage_probe import check_copy, costs, pcie_nvme, preflight, probe, residency, stage_stats, task_plan, track_cost
 
 
 class Startup(unittest.TestCase):
@@ -211,7 +201,7 @@ class Startup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "清单"):
             check_copy(a, b)
         (b / "extra.json").unlink()
-        with patch("tools.storage_probe.mount_id", side_effect=[1, 2]), self.assertRaisesRegex(ValueError, "落盘"):
+        with patch("tools.probes.storage_probe.mount_id", side_effect=[1, 2]), self.assertRaisesRegex(ValueError, "落盘"):
             check_copy(a, b)
         shard = b / "a.safetensors"
         shard.write_bytes(b"no")
@@ -233,7 +223,7 @@ class Startup(unittest.TestCase):
         disk = {"backing": "pcie_nvme", "read_only": True, "available_bytes": 7}
         dest = self.root / "not-yet-copied"
         with (
-            patch("tools.storage_probe.storage", side_effect=[nfs, nfs, nfs, disk]) as storage,
+            patch("tools.probes.storage_probe.storage", side_effect=[nfs, nfs, nfs, disk]) as storage,
             patch.object(lab, "digest", side_effect=AssertionError("preflight must not hash weights")),
             patch.object(lab.node, "acquire_devices") as lock,
         ):
@@ -272,7 +262,7 @@ class Startup(unittest.TestCase):
 
     def test_storage_failure_charges_elapsed_lock_time(self):
         with (
-            patch("tools.storage_probe.time.monotonic", side_effect=[10, 100]),
+            patch("tools.probes.storage_probe.time.monotonic", side_effect=[10, 100]),
             self.assertRaisesRegex(RuntimeError, "stop"),
             track_cost(self.root, 60, 15, "yes"),
         ):
@@ -295,7 +285,8 @@ class Startup(unittest.TestCase):
 
     def test_storage_task_binds_current_engine_and_validates_workload(self):
         tid = "task-opp-prefill-comm-overlap"
-        task = lab.hub.get_task(tid)
+        fixture_hub = Path(__file__).resolve().parent / "fixtures" / "hub"
+        task = lab.hub.get_task(tid, hub_root=fixture_hub)
         pin = lab.catalog.read("baseline")
         env = {"commit": pin["development"], "host_commit": pin["host"]}
         with (
@@ -327,7 +318,7 @@ class Startup(unittest.TestCase):
     def test_residency_is_byte_weighted_and_clamps_partial_pages(self):
         (self.root / "a.safetensors").write_bytes(b"0" * 1025)
         (self.root / "b.safetensors").write_bytes(b"0" * 8192)
-        with patch("tools.storage_probe.subprocess.run") as run:
+        with patch("tools.probes.storage_probe.subprocess.run") as run:
             run.return_value.stdout = "4096 1025\n0 8192\n"
             row = residency(self.root)
             self.assertEqual(row, {"bytes": 9217, "resident_bytes": 1025, "fraction": 1025 / 9217})
@@ -368,7 +359,7 @@ class Startup(unittest.TestCase):
                 probe(run, local, 10, 3)
             with (
                 patch.object(lab, "RUNS", self.root),
-                patch("tools.storage_probe.storage", side_effect=[
+                patch("tools.probes.storage_probe.storage", side_effect=[
                     {"filesystem": "nfs4", "backing": "nfs"},
                     {"filesystem": "xfs", "backing": "pcie_nvme"},
                 ] * 2),
@@ -383,8 +374,8 @@ class Startup(unittest.TestCase):
                     return {"fraction": 0.8 if folder == self.root else 0.4}
 
                 with (
-                    patch("tools.storage_probe.task_plan", return_value=lab.read(run / "plan.json")),
-                    patch("tools.storage_probe.residency", side_effect=sample),
+                    patch("tools.probes.storage_probe.task_plan", return_value=lab.read(run / "plan.json")),
+                    patch("tools.probes.storage_probe.residency", side_effect=sample),
                 ):
                     probe(None, local, None, 3, task="task-name", devices="0,1", page_cache=True)
             existing = lab.read(next(self.root.glob(".storage/task-name-*/storage.json")))

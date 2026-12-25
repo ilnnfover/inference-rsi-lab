@@ -18,17 +18,18 @@ if __name__ == "__main__" and not __package__:
     # Direct script execution needs the repository root for lab and tools imports.
     _sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import catalog
-import experience as experience
-import hub
+from rsi_lab.core import catalog
+from rsi_lab.agent import experience
+from rsi_lab import hub
 import lab
-import node
-from evidence import digest, evidence_files, formal_protocol, matching_graphs, validate_files
-from evidence import positive as positive, save as save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import digest, evidence_files, formal_protocol, matching_graphs, validate_files
+from rsi_lab.core.evidence import positive as positive, save as save
 from rsi_lab.pipeline import operators as _operators
 from rsi_lab.pipeline import screening as _screening
-from tools import pipeline_matrix as matrix, quick_graphs, quick_submissions as quick, quick_value
-from tools import startup as startup
+from tools.matrix import pipeline_matrix as matrix
+from tools.quick import quick_graphs, quick_submissions as quick, quick_value
+from tools.probes import startup as startup
 
 # Keep the original module attributes available to callers and test doubles.
 replay = _operators.replay

@@ -5,9 +5,9 @@ import unittest
 from unittest.mock import patch
 
 import lab
-from evidence import digest, evidence_files, save
-from tools import matrix_report as report
-from tools import profile_matrix
+from rsi_lab.core.evidence import digest, evidence_files, save
+from tools.matrix import matrix_report as report
+from tools.matrix import profile_matrix
 
 
 class MatrixFixture(unittest.TestCase):
@@ -148,14 +148,14 @@ class MatrixReport(MatrixFixture):
                 self.assertIsNone(report.projection_padding(run, files, pairs))
 
     def test_partial_prefill_keeps_r0_but_cannot_generate_opportunities(self):
-        from tools import matrix_discover
+        from tools.matrix import matrix_discover
         self.collect(0, 1, observed=128)
         data = report.build("sample")
         case = data["cases"]["P1"]
         self.assertEqual(case["baseline"]["requests"], 3)
         self.assertIn("128/1024", case["analysis_blocker"])
         self.assertIn("跳过机会发现", report.markdown(data))
-        with patch("analyst._invoke_msagent") as call:
+        with patch("rsi_lab.agent.analyst._invoke_msagent") as call:
             results = matrix_discover.discover(data, report.write(data))
             self.assertIn("128/1024", results["missing"]["P1"])
             call.assert_not_called()

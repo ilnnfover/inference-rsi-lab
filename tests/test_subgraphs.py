@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from tools.subgraphs import summarize, trace
+from tools.replay.subgraphs import summarize, trace
 
 
 class StopCompiling(Exception):

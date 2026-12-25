@@ -2,12 +2,12 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-import catalog
-import delivery
-import hub
+from rsi_lab.core import catalog
+from rsi_lab.delivery import delivery
+from rsi_lab import hub
 import lab
-import node
-import split_batch
+from rsi_lab.core import node
+from rsi_lab.delivery import split_batch
 from tests.multiagent_fixture import MultiAgentFixture
 
 

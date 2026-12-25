@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any
 
 import lab
-from evidence import digest
-from tools import subgraph_replay
+from rsi_lab.core.evidence import digest
+from tools.replay import subgraph_replay
 
 from ..artifacts import load_jsonl, verify_manifest
 from ..contracts import BASELINE_VARIANT_ID, make_case_id, make_route_key, make_variant_id
