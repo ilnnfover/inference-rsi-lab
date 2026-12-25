@@ -4,6 +4,7 @@ These helpers use explicit paths or values and never select the active Hub.
 """
 
 import datetime as dt
+import hashlib
 import json
 import math
 import re
