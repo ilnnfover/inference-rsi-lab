@@ -12,7 +12,6 @@ from tools.quick import quick_graphs
 from tools.probes import startup
 from tools.quick import quick_submissions as quick
 
-SHUTDOWN_PROBES = ("shutdown", "shutdown-gc", "shutdown-runtime")
 PIPELINE_INSPECTION = ("pipeline-model-info", "pipeline-model-info-reverse")
 INSPECTION_PROBES = ("overlap-model-info", "overlap-model-info-reverse", *PIPELINE_INSPECTION)
 GRAPH_PROBES = ("compact-graphs", *INSPECTION_PROBES)
@@ -32,16 +31,7 @@ def variants(engine, threads, shards=None, diagnostic=None, *, workloads=None):
     if diagnostic and diagnostic != "tp2-order":
         if threads or shards is not None or engine.get("worker_cls"):
             raise ValueError("单项启动诊断不能组合加载器或自定义 worker")
-        if diagnostic in ("shutdown", "shutdown-gc"):
-            original = dict(lazy, worker_cls="tools.probes.exit_worker.ExitWorker")
-            yield "start", "aot", original
-            if diagnostic == "shutdown-gc":
-                for name in ("freeze-1", "freeze-2"):
-                    yield name, "aot", dict(lazy, worker_cls="tools.probes.exit_worker.FreezeExitWorker")
-            yield "end", "aot", original
-        elif diagnostic == "shutdown-runtime":
-            yield "runtime", "aot", dict(lazy, worker_cls="tools.probes.exit_worker.RuntimeExitWorker")
-        elif diagnostic == "compact-graphs":
+        if diagnostic == "compact-graphs":
             yield "start", "aot", lazy
             yield "compact", "aot", quick_graphs.compact_engine(lazy, workloads)
         elif diagnostic in INSPECTION_PROBES:
@@ -212,10 +202,6 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
 
         scripts.extend(Path(tp2_slices.__file__).with_name(name) for name in ("tp2_native.py", "tp2_cpu.py", "tp2_slices.py"))
         scripts.append(Path(engine["model"]) / "model.safetensors.index.json")
-    if diagnostic in SHUTDOWN_PROBES:
-        from tools.probes import exit_trace
-
-        scripts.extend([Path(exit_trace.__file__), Path(exit_trace.__file__).with_name("exit_worker.py")])
     if diagnostic == "subgraphs":
         from tools.probes import cache_audit
         from tools.replay import subgraphs
@@ -268,8 +254,6 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
                 use_cpu = pipeline is not None and trial.folder.name in ("serial", "parallel", "again")
                 if use_cpu:
                     context = pipeline.arm(trial.folder)
-                if diagnostic in SHUTDOWN_PROBES:
-                    context = exit_trace.watch(trial.folder)
                 if diagnostic == "tp2-native":
                     from tools.tp2.tp2_cpu import capture_directory
 
@@ -303,10 +287,6 @@ def run(engine, workloads, ids, devices, threads, shards, diagnostic=None, *, cp
                     row["manifest"] = {
                         str(rank): lab.digest(trial.folder / f"rank-{rank}.json") for rank in (0, 1)
                     }
-                if diagnostic in SHUTDOWN_PROBES:
-                    row["exit"] = lab.read(trial.folder / "shutdown.json")
-                    exit_trace.validate_exit(row["exit"], freeze=trial.folder.name.startswith("freeze-"),
-                                             runtime=diagnostic == "shutdown-runtime")
                 if diagnostic == "tp2-order" and reuse:
                     row["tensors"] = tp2_cost.order(log, "offset" in trial.folder.name)
                 if diagnostic == "subgraphs":
@@ -342,7 +322,7 @@ if __name__ == "__main__":
     group.add_argument("--threads", type=int, default=0, help="also test a threaded safetensors loader per rank")
     group.add_argument("--tp2-shards", action="store_true", help="probe sealed, temporary TP2 checkpoints")
     group.add_argument("--cpu-reference", type=Path, help="compare CPU preparation against a tp2-native probe")
-    group.add_argument("--diagnostic", choices=(*SHUTDOWN_PROBES, *GRAPH_PROBES, "subgraphs", "tp2-order", "tp2-native"))
+    group.add_argument("--diagnostic", choices=(*GRAPH_PROBES, "subgraphs", "tp2-order", "tp2-native"))
     args = parser.parse_args()
     probe(args.source, args.devices, args.threads, tp2_shards=args.tp2_shards, tasks=args.tasks,
           diagnostic=args.diagnostic, cpu_reference=args.cpu_reference, dense_control=args.dense_control)
