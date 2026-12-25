@@ -70,6 +70,7 @@ def _add_node_commands(sub):
     p_ninit.add_argument("--model-path")
     p_ninit.add_argument("--mcp-python")
     p_ninit.add_argument("--runs-dir")
+    p_ninit.add_argument("--hub-dir", help="独立协作状态仓目录（如 inference-rsi-state），默认 ./hub")
     p_ninit.add_argument("--evidence-dir")
     p_ninit.add_argument("--history-hub", dest="history_hubs", action="append",
                          help="额外只读历史 Hub 目录，可重复传入，替换本机来源列表")

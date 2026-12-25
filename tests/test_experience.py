@@ -18,7 +18,7 @@ import node
 import progress
 from evidence import digest, evidence_files, save
 
-DATA = Path(__file__).resolve().parents[1] / "hub"
+DATA = Path(__file__).resolve().parent / "fixtures" / "hub"
 SID = "gdn-prefill-v2-srv-a"
 
 

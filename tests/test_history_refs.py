@@ -13,7 +13,7 @@ import progress
 from tools import matrix_discover
 
 
-DATA = Path(__file__).resolve().parents[1] / "hub"
+DATA = Path(__file__).resolve().parent / "fixtures" / "hub"
 GATE = "opp-decode-moe-router-fp32"
 SYNC = "insight-delivery-index-sync-a2e2b55"
 PREFIX = "coder-user-hust-lss-auto-88767b8df-nljjg-r-"

@@ -87,7 +87,9 @@ def _claim(lab, args):
     if args.local_only:
         lab._print_json(local(key, **options))
     else:
-        lab._print_json(atomic(lab.ROOT, key, remote=args.remote, branch=args.branch, **options))
+        lab._print_json(atomic(
+            hub.git_root(), key, remote=args.remote, branch=args.branch, hub_root=hub.HUB, **options
+        ))
 
 
 def _discover(lab, args):
@@ -155,7 +157,7 @@ def _transfer(lab, args):
         lab._print_json(hub.transfer_claim(args.task_id, **options))
     else:
         lab._print_json(hub.atomic_transfer_git(
-            lab.ROOT, args.task_id, remote=args.remote, branch=args.branch, **options,
+            hub.git_root(), args.task_id, remote=args.remote, branch=args.branch, hub_root=hub.HUB, **options,
         ))
 
 
@@ -348,19 +350,26 @@ def _split_batch(lab, args):
 
 
 def _sync(lab, args):
+    hub_repo = hub.git_root()
+    separate_state = hub_repo.resolve() != lab.ROOT.resolve() and (hub_repo / ".git").exists()
+    target_repo = hub_repo if separate_state else lab.ROOT
     if not args.no_fetch:
-        subprocess.run(["git", "-C", lab.ROOT, "fetch", "origin"], check=True)
+        subprocess.run(["git", "-C", target_repo, "fetch", "origin"], check=True)
     if args.pull:
-        if lab.git(lab.ROOT, "status", "--porcelain").strip():
+        if lab.git(target_repo, "status", "--porcelain").strip():
             raise ValueError("当前协作仓存在未提交改动，请先提交或暂存后再 --pull")
-        subprocess.run(["git", "-C", lab.ROOT, "pull", "--rebase"], check=True)
+        subprocess.run(["git", "-C", target_repo, "pull", "--rebase"], check=True)
     status = lab.git(lab.ROOT, "status", "-sb").decode().splitlines()
     overview = hub.board(runs_dir=lab.RUNS)
-    lab._print_json({
+    payload = {
         "git_status": status,
         "board": overview["summary"],
         "claim_conflicts": overview["claim_conflicts"],
-    })
+    }
+    if separate_state:
+        payload["hub_repo"] = str(hub_repo)
+        payload["hub_git_status"] = lab.git(hub_repo, "status", "-sb").decode().splitlines()
+    lab._print_json(payload)
 
 
 _COMMANDS = {

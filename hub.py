@@ -3,6 +3,7 @@
 import hashlib as hashlib
 import json
 import math as math
+import os
 import statistics as statistics
 import subprocess as subprocess
 import sys
@@ -81,7 +82,28 @@ from rsi_lab.hub import submissions as _submissions
 from rsi_lab.hub.tx import commit_json_writes as commit_json_writes
 
 ROOT = Path(__file__).resolve().parent
-HUB = ROOT / "hub"
+
+
+def resolve_hub_root(cfg=None):
+    """Resolve the collaboration hub directory (external state repo or default ./hub)."""
+    env_dir = os.environ.get("RSI_HUB_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    configured = (cfg or node.load_config()).get("hub_dir", "")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return ROOT / "hub"
+
+
+def git_root(hub_root=None):
+    """Return the Git repository root enclosing hub_root (supports standalone state repo)."""
+    base = Path(hub_root) if hub_root else HUB
+    if (base / ".git").exists():
+        return base
+    return base.parent
+
+
+HUB = resolve_hub_root()
 TASK_MODES = ("solo", "competitive")
 TASK_STATUSES = ("open", "active", "promoted", "closed")
 CLAIM_STATUSES = ("active", "submitted", "released", "abandoned", "transferred")
