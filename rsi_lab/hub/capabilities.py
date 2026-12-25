@@ -9,6 +9,15 @@ from pathlib import Path
 
 from rsi_lab.core.evidence import assess_attribution, digest, positive, validate_files
 from rsi_lab.hub.records import _failed, _normalize_identity, _read_json
+from rsi_lab.runs import review_parent
+
+_CODING_RECEIPTS_PROVIDER = None
+
+
+def register_coding_receipts(provider) -> None:
+    """Register the agent-layer receipt reader without introducing a hub -> agent dependency."""
+    global _CODING_RECEIPTS_PROVIDER
+    _CODING_RECEIPTS_PROVIDER = provider
 
 
 def _directions(sub, task):
@@ -77,17 +86,15 @@ def _local_diagnosis_author(run, owner):
 
 
 def _add_local_decisions(run, plan, base, bucket):
-    if not (run.parent / ".coding" / run.name).is_dir():
+    if not (run.parent / ".coding" / run.name).is_dir() or _CODING_RECEIPTS_PROVIDER is None:
         return
-    from rsi_lab.agent import coding
-    from rsi_lab.agent import progress
-    parent = progress._review_parent(run, plan)
+    parent = review_parent(run, plan)
     if parent:
         if base != run.parent / ".local-hubs" / parent / plan["environment"]["commit"]:
             return
     elif ".local-hubs" in base.parts:
         return
-    for receipt in list(coding.receipts(run)):
+    for receipt in list(_CODING_RECEIPTS_PROVIDER(run)):
         stats = bucket(receipt["identity"])["local_agent_decisions"]
         stats["calls"] += 1
         for row in receipt["decisions"]:

@@ -58,12 +58,16 @@ def _make_pair_samples(
 
 
 class OptimizedChecks(unittest.TestCase):
-    def test_gdn_rejects_optimized_python(self):
+    def test_gdn_enforces_checks_without_asserts_under_optimized_python(self):
+        import ast
+
         script = Path(__file__).resolve().parents[1] / "tools/matrix/gdn_prefill_l4.py"
-        cmd = [sys.executable, "-O", script, "--help"]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("RuntimeError: Run without Python optimization", proc.stderr)
+        tree = ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
+        asserts = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+        self.assertEqual(asserts, [])
+        cmd = [sys.executable, "-O", "-m", "tools.matrix.gdn_prefill_l4", "--help"]
+        proc = subprocess.run(cmd, cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_replay_rejects_unknown_op_and_wrong_block_count(self):
         case = dict(op="unknown", rows=1)

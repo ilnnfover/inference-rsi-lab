@@ -27,10 +27,12 @@
 - **清理生产代码未使用导入并接入 CI 门禁**：删除 `opportunity.py`、`tools/pipeline.py`、`tools/replay/operator_replay.py` 中 6 处死导入，规范化 `lab.py` 与 `rsi_lab/hub/__init__.py` 显式重导出和折行，在 `.github/workflows/ci.yml` 中开启 `ruff --select E9,F63,F7,F82,F401`。
 - **统一换行符基线**：新增 `.gitattributes` 锁定 LF 换行符，匹配 `CODING_STANDARDS.md §2.1`。
 
+### 已完成清理（第二批：P1 清零）
+- **清理 10 个一次性历史诊断探针**：删除未接入主流程的 `early_spawn`、`spawn_entry`、`spawn_probe`、`exit_trace`、`exit_worker`、`hbm_probe`（含 `.md`）、`hbm_recovery`、`import_probe`、`import_workers`、`storage_probe` 及其 5 个专属测试文件（共减重 3000+ 行）。
+- **彻底清零 `hub/` 剩余 2 处延迟反向依赖**：`rsi_lab/hub/capabilities.py` 改用 `rsi_lab.runs.review_parent` 与注册回调替代 `agent.{coding,progress}`，`rsi_lab/hub/__init__.py` 改用 `register_region_alerts` 回调替代延迟导入 `tools.quick.region_report`，并在 `tests/test_module_boundaries.py` 取消 `hub/` 层的全部豁免。
+- **清零生产代码运行时 `assert`**：将 `tools/matrix/gdn_prefill_l4.py` 全部 83 处 `assert` 替换为显式 `_require()` / `ValueError` 校验，使其在 `python -O` 下依然完整生效，并在 `tests/test_module_boundaries.py` 新增全仓生产代码禁止 `assert` 的 CI 护栏。
+
 ### 登记待决策 / 增量治理技术债（按优先级）
-- **P1 · 临时诊断探针归档**（`tools/probes/` 中 `early_spawn`、`exit_trace`、`exit_worker`、`hbm_probe`、`hbm_recovery`、`import_probe`、`import_workers`、`spawn_entry`、`spawn_probe`、`storage_probe` 共 10 个模块未被主流程调用，仅服务于历史单次排查；确认排查结论不再复用后可整体归档或删除）。
-- **P1 · `tools/matrix/gdn_prefill_l4.py` 含 83 处运行时 `assert`**（违反 `CODING_STANDARDS.md §2.3`，后续迭代应替换为显式 `ValueError` 校验）。
-- **P1 · 剩余 2 处延迟跨层依赖**：`rsi_lab/hub/__init__.py` 延迟导入 `tools.quick.region_report`、`rsi_lab/hub/capabilities.py` 延迟导入 `rsi_lab.agent.{coding,progress}`，后续通过回调注入或上移聚合层解耦。
 - **P2 · 过度抽象的 `MethodType` 门面绑定**（`lab.py`、`rsi_lab/hub/__init__.py`、`tools/pipeline.py` 合计 97 处 `MethodType` 绑定，削弱 IDE 跳转与静态类型检查，建议随测试重构逐步改为直接上下文参数或轻量对象）。
 - **P2 · 规模与风格旧债**：12 个源文件超过 500 行（最高 `split_batch.py` 796 行）、57 个函数 >= 70 行（最高 `evaluate_case_variant` 240 行）、998 行超过 100 字符、公开函数类型标注覆盖率 13.7%、88 处 `.read_text()`/`.write_text()` 未显式声明 `encoding="utf-8"`，按 `CODING_STANDARDS.md` 增量规则在触及对应模块时收口。
 

@@ -118,6 +118,16 @@ def _pipeline() -> ModuleType:
     return pipeline
 
 
+def _wire_hub_providers() -> None:
+    from rsi_lab.agent import coding
+
+    hub.register_coding_receipts(coding.receipts)
+    if (RUNS / ".regions").is_dir():
+        from tools.quick import region_report
+
+        hub.register_region_alerts(region_report.pending)
+
+
 def read(path):
     return json.loads(path.read_text())
 

@@ -576,3 +576,6 @@ def command(argv, runs, cfg, rules):
     if args.assessment and args.assessment["decision"] == "reject":
         return {"stage": args.stage, "dispatched": False, "assessment": args.assessment}
     return _dispatch(run, cfg, args, plan_sha, prompt, refs)
+
+
+hub.register_coding_receipts(receipts)

@@ -101,15 +101,19 @@ class ModuleBoundaries(unittest.TestCase):
                     self.fail(f"Layer inversion: {path.relative_to(ROOT)} imports {name}")
 
     def test_hub_layer_boundary(self):
-        """rsi_lab/hub/ must not import lab, delivery, pipeline, or tools (aside from tracked legacy hooks)."""
-        forbidden = ("lab", "rsi_lab.lab", "rsi_lab.delivery", "rsi_lab.pipeline", "tools")
-        tracked_legacy = {("rsi_lab/hub/__init__.py", "tools.quick")}
+        """rsi_lab/hub/ must not import lab, agent, delivery, pipeline, or tools."""
+        forbidden = (
+            "lab",
+            "rsi_lab.lab",
+            "rsi_lab.agent",
+            "rsi_lab.delivery",
+            "rsi_lab.pipeline",
+            "tools",
+        )
         for path in sorted((ROOT / "rsi_lab" / "hub").rglob("*.py")):
             rel = path.relative_to(ROOT).as_posix()
             for name in imports(path):
                 if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden):
-                    if (rel, name) in tracked_legacy:
-                        continue
                     self.fail(f"Layer inversion: {rel} imports {name}")
 
     def test_delivery_layer_boundary(self):
@@ -119,6 +123,19 @@ class ModuleBoundaries(unittest.TestCase):
             for name in imports(path):
                 if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden):
                     self.fail(f"Layer inversion: {path.relative_to(ROOT)} imports {name}")
+
+    def test_production_has_no_runtime_asserts(self):
+        """Production code must raise explicit exceptions instead of relying on assert (stripped under -O)."""
+        paths = list(ROOT.glob("*.py"))
+        for folder in ("tools", "rsi_lab"):
+            paths.extend((ROOT / folder).rglob("*.py"))
+        offenders = []
+        for path in sorted(paths):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            lines = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+            if lines:
+                offenders.append(f"{path.relative_to(ROOT).as_posix()}: lines {lines[:5]}")
+        self.assertEqual(offenders, [], f"Runtime assert statements found in production code: {offenders}")
 
     def test_direct_cycles(self):
         """Only direct, mutual imports between root modules, including inside functions."""

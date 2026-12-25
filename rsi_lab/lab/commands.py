@@ -350,6 +350,7 @@ def _split_batch(lab, args):
 
 
 def _sync(lab, args):
+    lab._wire_hub_providers()
     hub_repo = hub.git_root()
     separate_state = hub_repo.resolve() != lab.ROOT.resolve() and (hub_repo / ".git").exists()
     target_repo = hub_repo if separate_state else lab.ROOT
@@ -385,12 +386,16 @@ _COMMANDS = {
     ),
     "verify-submission": _verify_submission,
     "review": _review,
-    "capabilities": lambda lab, a: lab._print_json(
-        hub.agent_capability_profiles(model=a.model, agent=a.agent, runs_dir=lab.RUNS)
+    "capabilities": lambda lab, a: (
+        lab._wire_hub_providers(),
+        lab._print_json(hub.agent_capability_profiles(model=a.model, agent=a.agent, runs_dir=lab.RUNS)),
     ),
     "report": _report,
     "note": _note,
-    "board": lambda lab, a: lab._print_json(hub.board(runs_dir=lab.RUNS)),
+    "board": lambda lab, a: (
+        lab._wire_hub_providers(),
+        lab._print_json(hub.board(runs_dir=lab.RUNS)),
+    ),
     "explore": _explore,
     "evidence": _split_batch,
     "host": _split_batch,
