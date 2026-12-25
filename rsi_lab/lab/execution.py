@@ -10,7 +10,6 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType
 
 from rsi_lab.agent import analyst
 from rsi_lab.core import catalog
@@ -19,6 +18,11 @@ from rsi_lab import hub
 from rsi_lab.core import node
 from rsi_lab.core import profile_reuse
 from rsi_lab.agent import progress
+import sys
+
+
+def _lab():
+    return sys.modules['lab']
 
 
 def device_map():
@@ -33,7 +37,8 @@ def device_map():
     }
 
 
-def doctor(lab, engine=None, host=None, cfg=None):
+def doctor(engine=None, host=None, cfg=None):
+    lab = _lab()
     cfg = cfg or lab.NODE_CFG
     engine = Path(engine) if engine else lab.ENGINE
     host = Path(host) if host else lab.HOST
@@ -63,7 +68,8 @@ def doctor(lab, engine=None, host=None, cfg=None):
     }
 
 
-def snapshot(lab, plan, engine=None, host=None):
+def snapshot(plan, engine=None, host=None):
+    lab = _lab()
     engine = Path(engine) if engine else lab.ENGINE
     host = Path(host) if host else lab.HOST
     if lab.git(engine, "ls-files", "--others", "--exclude-standard").strip():
@@ -98,8 +104,9 @@ def snapshot(lab, plan, engine=None, host=None):
 
 
 @contextmanager
-def reference_source(lab, plan, engine=None):
+def reference_source(plan, engine=None):
     """Use the exact profiled Git tree, including no staged or local candidate files."""
+    lab = _lab()
     base_engine = Path(engine) if engine else lab.ENGINE
     environment = plan["environment"]
     commit = environment["commit"]
@@ -136,7 +143,8 @@ def _parse_tp2_devices(devices_str):
     return devices
 
 
-def runtime_env(lab, plan, source):
+def runtime_env(plan, source):
+    lab = _lab()
     env = dict(
         os.environ,
         ASCEND_QWEN_SOURCE=str(source),
@@ -151,7 +159,8 @@ def runtime_env(lab, plan, source):
     return env
 
 
-def execute(lab, run, arm, plan, *, source=None, engine=None, probe_cache=None):
+def execute(run, arm, plan, *, source=None, engine=None, probe_cache=None):
+    lab = _lab()
     profile_reuse.check_runtime(plan, lab.NODE_CFG)
     devices = lab._parse_tp2_devices(plan["devices"])
     active_engine = Path(engine) if engine else lab.ENGINE
@@ -216,7 +225,8 @@ def execute(lab, run, arm, plan, *, source=None, engine=None, probe_cache=None):
         proc.check_returncode()
 
 
-def align_profile(lab, run, raw, csv_only, engine):
+def align_profile(run, raw, csv_only, engine):
+    lab = _lab()
     if raw == run / "raw":
         anchors = {str(i): lab.read(raw / f"anchors-{i}.json") for i in range(2)}
         plan = lab.read(run / "plan.json")
@@ -246,12 +256,14 @@ def align_profile(lab, run, raw, csv_only, engine):
             lab.save(run / "prefill_coverage.json", coverage)
 
 
-def handoff(lab, run, raw, csv_only):
+def handoff(run, raw, csv_only):
+    lab = _lab()
     lab.align_profile(run, raw, csv_only, lab.ENGINE)
     analyst.prepare(run, lab.ENGINE)
 
 
-def engine_config(lab):
+def engine_config():
+    lab = _lab()
     cfg = lab.read(lab.ROOT / "qwen35.json")
     if lab.NODE_CFG.get("model_path"):
         cfg["model"] = lab.NODE_CFG["model_path"]
@@ -280,7 +292,8 @@ def _decode_options(plan, args):
     return options
 
 
-def _profile_plan(lab, args):
+def _profile_plan(args):
+    lab = _lab()
     replay = args.cmd == "demo"
     phase = "prefill" if replay else args.phase
     default_in = 1024 if phase == "prefill" else getattr(args, "kv_len", 1024)
@@ -339,7 +352,8 @@ def _profile_plan(lab, args):
     return plan
 
 
-def _plan_profile_request(lab, args):
+def _plan_profile_request(args):
+    lab = _lab()
     plan = lab._profile_plan(args)
     source, skipped = profile_reuse.select(lab.RUNS, plan, args.reuse_profile) if args.reuse_profile else (None, {})
     if source:
@@ -351,7 +365,8 @@ def _plan_profile_request(lab, args):
     return plan, preview
 
 
-def start(lab, run, args, *, capture_only=False, prepared=None):
+def start(run, args, *, capture_only=False, prepared=None):
+    lab = _lab()
     plan = prepared or lab._profile_plan(args)
     if plan["mode"] == "live":
         lab.save(run / "inventory.json", catalog.audit(lab.ENGINE, lab.HOST))
@@ -380,8 +395,9 @@ def start(lab, run, args, *, capture_only=False, prepared=None):
         lab.complete_profile(run, args.csv)
 
 
-def complete_profile(lab: ModuleType, run: Path, csv_only: bool) -> None:
+def complete_profile(run: Path, csv_only: bool) -> None:
     """Check the source and TP2 metadata before binding the finished capture in inputs.json."""
+    lab = _lab()
     plan = lab.read(run / "plan.json")
     source = profile_reuse.bound_source(run, plan) if "profile_source" in plan else run
     lab.handoff(run, source / "raw", csv_only)
@@ -397,7 +413,8 @@ def complete_profile(lab: ModuleType, run: Path, csv_only: bool) -> None:
     print("按 AGENTS.md 完成诊断、填写候选并运行 check，研发测试后运行 verify", run.name)
 
 
-def proposal(lab, run):
+def proposal(run):
+    lab = _lab()
     plan = lab.read(run / "plan.json")
     inputs = lab.read(run / "inputs.json")
     lab.validate_files(run, inputs)
@@ -428,7 +445,8 @@ def proposal(lab, run):
     return decision
 
 
-def preflight(lab, run):
+def preflight(run):
+    lab = _lab()
     review = lab.proposal(run)
     if lab.git(lab.ENGINE, "status", "--porcelain").strip():
         raise ValueError("先查重再修改引擎")
@@ -440,7 +458,8 @@ def preflight(lab, run):
     print(json.dumps(review, ensure_ascii=False, indent=2))
 
 
-def quick_screen(lab, run):
+def quick_screen(run):
+    lab = _lab()
     root = run.parent / ".quick" / run.name
     root.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="trial-", dir=root))
@@ -450,8 +469,9 @@ def quick_screen(lab, run):
     return output
 
 
-def checked_candidate(lab, run):
+def checked_candidate(run):
     """One admission check for development Quick, staged screening and ordinary verify."""
+    lab = _lab()
     plan = lab.read(run / "plan.json")
     review = lab.proposal(run)
     if not (run / "review.json").exists() or review != lab.read(run / "review.json"):
@@ -477,7 +497,8 @@ def checked_candidate(lab, run):
     return plan, review, patch, frozen
 
 
-def verify(lab, run, *, screen=None, expected=None):
+def verify(run, *, screen=None, expected=None):
+    lab = _lab()
     plan, review, patch, frozen = lab.checked_candidate(run)
     if expected is not None and expected != dict(frozen, patch_sha256=hashlib.sha256(patch).hexdigest()):
         raise ValueError("候选已变化，请重新预筛")
@@ -532,7 +553,8 @@ def verify(lab, run, *, screen=None, expected=None):
     lab.finish(run, plan)
 
 
-def _screen_pair(lab, output, run, plan, arms, patch, source, check, review):
+def _screen_pair(output, run, plan, arms, patch, source, check, review):
+    lab = _lab()
     order = ["R0", "00-0-B1"]
     lab.save(output / "plan.json", dict(plan, order=order, quick=True))
     lab.save(output / "arms.json", arms)
@@ -566,7 +588,8 @@ def _screen_pair(lab, output, run, plan, arms, patch, source, check, review):
     lab._print_json(summary)
 
 
-def finish(lab, run, plan):
+def finish(run, plan):
+    lab = _lab()
     result = lab.evaluate(run, plan)
     lab.save(run / "result.json", result)
     lab.save(run / "manifest.json", lab.evidence_files(run))
@@ -577,7 +600,8 @@ def finish(lab, run, plan):
         experience.remember(run, result=result, parent=lab.NODE_CFG.get("local_parent"))
 
 
-def summarize(lab, run, plan, result):
+def summarize(run, plan, result):
+    lab = _lab()
     verdict = result["verdict"]
     summary = f"{plan['mode']} · {plan['phase']} · batch {plan['batch']} · {verdict}"
     if plan["phase"] == "decode":
@@ -603,7 +627,8 @@ def summarize(lab, run, plan, result):
     )
 
 
-def validate_result(lab, run):
+def validate_result(run):
+    lab = _lab()
     manifest = lab.read(run / "manifest.json")
     lab.validate_files(run, manifest)
     for path in run.rglob("*"):
@@ -622,7 +647,8 @@ def validate_result(lab, run):
     return result
 
 
-def learn(lab, run, rule, *, share_note=False, note_kind="insight", task_id="", agent=None, hub_root=None):
+def learn(run, rule, *, share_note=False, note_kind="insight", task_id="", agent=None, hub_root=None):
+    lab = _lab()
     result = lab.validate_result(run)
     plan = lab.read(run / "plan.json")
     if not rule or not rule.strip() or "\n" in rule:

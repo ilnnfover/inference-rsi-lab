@@ -8,6 +8,11 @@ from rsi_lab import hub
 from rsi_lab.core import node
 from rsi_lab.hub import report as report_mod
 from rsi_lab.delivery import split_batch
+import sys
+
+
+def _lab():
+    return sys.modules['lab']
 
 
 def _local_options(args):
@@ -21,7 +26,8 @@ def _local_options(args):
         raise ValueError("本机私有基线不能发布共享版本或标记已合入")
 
 
-def _dispatch_hub(lab, argv):
+def _dispatch_hub(argv):
+    lab = _lab()
     args = lab.hub_parser().parse_args(argv)
     if lab.NODE_CFG.get("local_parent"):
         _local_options(args)

@@ -5,10 +5,15 @@ from pathlib import Path
 
 from rsi_lab.core import catalog
 from rsi_lab.core import node
+import sys
+
+
+def _hub():
+    return sys.modules['rsi_lab.hub']
 
 
 def create_task(
-    hub,
+    
     task_id,
     *,
     title,
@@ -26,6 +31,7 @@ def create_task(
     opportunity_id="",
     hub_root=None,
 ):
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     tid = node.sanitize_id(task_id, "task_id")
     if mode not in hub.TASK_MODES:
@@ -72,8 +78,9 @@ def create_task(
     return record
 
 
-def check_task_owner(hub, task, author, hub_root=None, *, claim_id=None):
+def check_task_owner(task, author, hub_root=None, *, claim_id=None):
     """Verify the active claim belongs to the current node and agent."""
+    hub = _hub()
     tid = task["task_id"]
     base = Path(hub_root) if hub_root else hub.HUB
     active = hub.list_claims(tid, base, active_only=True)
@@ -100,8 +107,9 @@ def check_task_owner(hub, task, author, hub_root=None, *, claim_id=None):
         raise ValueError(f"任务 {tid} 的认领 {cid} 已失效或不属于当前节点和 Agent")
 
 
-def _new_claim_id(hub, base, tid, requested, default):
+def _new_claim_id(base, tid, requested, default):
     """Avoid overwriting a prior claim record."""
+    hub = _hub()
     cid = node.sanitize_id(requested or default, "claim_id")
     path = base / "claims" / f"{tid}__{cid}.json"
     if not path.exists():
@@ -115,7 +123,7 @@ def _new_claim_id(hub, base, tid, requested, default):
 
 
 def claim_task(
-    hub,
+    
     task_id,
     *,
     approach="",
@@ -126,6 +134,7 @@ def claim_task(
     hub_root=None,
 ):
     """Record a task claim locally in hub/claims/."""
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     task = hub.get_task(task_id, base)
     if task.get("baseline_version") or catalog.read("baseline").get("version"):
@@ -187,7 +196,8 @@ def claim_task(
     return record
 
 
-def update_claim(hub, task_id, claim_id, *, status, author=None, note="", hub_root=None):
+def update_claim(task_id, claim_id, *, status, author=None, note="", hub_root=None):
+    hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     if status not in hub.CLAIM_STATUSES:
         raise ValueError(f"无效认领状态 {status!r}")

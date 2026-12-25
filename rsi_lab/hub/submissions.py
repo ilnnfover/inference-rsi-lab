@@ -6,6 +6,11 @@ from pathlib import Path
 
 from rsi_lab.core import catalog
 from rsi_lab.core import node
+import sys
+
+
+def _hub():
+    return sys.modules['rsi_lab.hub']
 
 
 def _plan_workload(hub, plan, decode_steps=None):
@@ -114,7 +119,7 @@ def _contributors(hub, base, task, run, author, contributors):
 
 
 def publish_submission(
-    hub,
+    
     run_dir,
     *,
     submission_id,
@@ -132,6 +137,7 @@ def publish_submission(
     hub_root=None,
 ):
     """Export a lightweight, cryptographically bound candidate bundle with per-stage contributors."""
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     sid = node.sanitize_id(submission_id, "submission_id")
     task = hub.get_task(task_id, base)
@@ -217,7 +223,8 @@ def publish_submission(
     return record
 
 
-def load_submission(hub, submission_id, hub_root=None):
+def load_submission(submission_id, hub_root=None):
+    hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     sid = node.sanitize_id(submission_id, "submission_id")
     sub_dir = base / "submissions" / sid
@@ -265,8 +272,9 @@ def load_submission(hub, submission_id, hub_root=None):
     return meta, patch_path
 
 
-def available_verification_path(hub, submission_id, verify_id, run_id, hub_root=None):
+def available_verification_path(submission_id, verify_id, run_id, hub_root=None):
     """Both the immutable record and the later L4 lookup must be unique per submission."""
+    hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     sid = node.sanitize_id(submission_id, "submission_id")
     vid = node.sanitize_id(verify_id, "verify_id")
@@ -282,7 +290,7 @@ def available_verification_path(hub, submission_id, verify_id, run_id, hub_root=
 
 
 def record_verification(
-    hub,
+    
     submission,
     *,
     verify_id,
@@ -299,6 +307,7 @@ def record_verification(
     hub_root=None,
 ):
     """Write an immutable verification record cryptographically bound to patch, workload, env, and manifest."""
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     vid = node.sanitize_id(verify_id, "verify_id")
     sid = submission["submission_id"]
@@ -367,9 +376,10 @@ def record_verification(
 
 
 def attach_attribution(
-    hub, submission_id, run_id, attribution_verdict, attribution_sha256, hub_root=None, *, expected
+    submission_id, run_id, attribution_verdict, attribution_sha256, hub_root=None, *, expected
 ):
     """Bind one L4 decision to the measured run, even when two machines reuse a run name."""
+    hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     sub, _ = hub.load_submission(submission_id, base)
     matches = [(v, path) for v, path in hub._iter_json(base / "verifications")
@@ -393,8 +403,9 @@ def attach_attribution(
     return [data]
 
 
-def compare_task(hub, task_id, hub_root=None):
+def compare_task(task_id, hub_root=None):
     """Build a Mode B/C comparison leaderboard, verifying workload parity & full cryptographic bindings."""
+    hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     task = hub.get_task(task_id, base)
     subs = [hub.load_submission(s["submission_id"], base)[0] for s in hub.list_submissions(task_id, base)]
@@ -492,8 +503,9 @@ def _patch_scope(sub):
     return {k: sub[k] for k in ("base_commit", "host_commit", "patch_sha256")}
 
 
-def record_counterexample(hub, submission_id, note_id, *, hub_root=None):
+def record_counterexample(submission_id, note_id, *, hub_root=None):
     """Confirm an observed numerical failure without rewriting the original experiment."""
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     sub, patch = hub.load_submission(submission_id, base)
     nid = node.sanitize_id(note_id, "note_id")
@@ -527,8 +539,9 @@ def record_counterexample(hub, submission_id, note_id, *, hub_root=None):
     return record
 
 
-def _counterexamples(hub, sub, base):
+def _counterexamples(sub, base):
     # A change of task, approach or submission ID must not clear the same patch's failure.
+    hub = _hub()
     scope = hub._patch_scope(sub)
     folder = base / "counterexamples" / hub.canonical_sha256(scope)
     failures = []

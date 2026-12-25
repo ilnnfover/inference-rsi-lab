@@ -5,10 +5,16 @@ from pathlib import Path
 
 from rsi_lab.core import catalog
 from rsi_lab.core import node
+import sys
 
 
-def _measured(hub, record, primary):
+def _hub():
+    return sys.modules['rsi_lab.hub']
+
+
+def _measured(record, primary):
     """Include neutral, mixed and negative measurements, but never count a partial run."""
+    hub = _hub()
     blocks = record["workload"]["blocks"]
     gain = (record.get("gains") or {}).get(primary)
     return (
@@ -33,8 +39,9 @@ def _repeated_noise(samples):
             )))
 
 
-def evaluate_submission(hub, sub, records, task, *, allow_self=False, hub_root=None, formal_workload=None):
+def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, formal_workload=None):
     """One evidence gate for ranking, promotion, planning and attribution of credit."""
+    hub = _hub()
     hub.assert_workload_matches(task, sub["workload"], context="提交")
     if sub["base_commit"] != task["baseline_commit"] or sub["host_commit"] != task["host_commit"]:
         raise ValueError("提交和任务基线不一致")
@@ -102,7 +109,8 @@ def evaluate_submission(hub, sub, records, task, *, allow_self=False, hub_root=N
     }
 
 
-def promotion_evidence(hub, submission_id, base, *, allow_self=False, require_l4=True, runs_dir=None):
+def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True, runs_dir=None):
+    hub = _hub()
     sub, patch = hub.load_submission(submission_id, base)
     task = hub.get_task(sub["task_id"], base)
     records = hub.list_verifications(submission_id=submission_id, hub_root=base)
@@ -125,8 +133,9 @@ def promotion_evidence(hub, submission_id, base, *, allow_self=False, require_l4
     return sub, task, passing, patch
 
 
-def _register_phase(hub, items, entry, base):
+def _register_phase(items, entry, base):
     """Keep a single switch owner. Split out phase evidence only on a second promotion."""
+    hub = _hub()
     flag, phase = entry["flags"][0], entry["phase"]
     owner = next((x for x in items if flag in x.get("flags", [])), None)
     if owner is None:
@@ -168,7 +177,7 @@ def _register_phase(hub, items, entry, base):
 
 
 def promote_submission(
-    hub,
+    
     submission_id,
     *,
     registry_dir=None,
@@ -182,6 +191,7 @@ def promote_submission(
     merged=False,
 ):
     """Promote a verified submission into registry/local.json and mark the task promoted."""
+    hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     reg = Path(registry_dir) if registry_dir else catalog.REGISTRY
     sub, task, passing, _ = hub.promotion_evidence(
@@ -285,9 +295,10 @@ def _screening(sub):
 
 
 def verification_status(
-    hub, sub, task, verifier, *, runs_dir, hub_root=None, parallel=False,
+    sub, task, verifier, *, runs_dir, hub_root=None, parallel=False,
     assessment=None, formal_workload=None,
 ):
+    hub = _hub()
     base = Path(hub_root or hub.HUB)
     sid = sub["submission_id"]
     if assessment is None:

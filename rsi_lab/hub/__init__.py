@@ -1,19 +1,10 @@
 """Git-synced collaboration hub for multi-server, multi-agent R&D (Modes A/B/C)."""
 
-import hashlib as hashlib
 import json
-import math as math
 import os
-import statistics as statistics
-import subprocess as subprocess
-import sys
-import uuid as uuid
-from contextlib import contextmanager as contextmanager
 from pathlib import Path
-from types import MethodType as _MethodType
 
 from rsi_lab.core import catalog, node
-# Keep the existing hub imports available to callers as implementations move out.
 from rsi_lab.core.evidence import (
     MIN_CONFIRM_BLOCKS as MIN_CONFIRM_BLOCKS,
     SCREEN_BLOCKS as SCREEN_BLOCKS,
@@ -25,12 +16,48 @@ from rsi_lab.core.evidence import (
     schedule as schedule,
     validate_files as validate_files,
 )
-from rsi_lab.hub import claims as _claims
-from rsi_lab.hub import opportunities as _opportunities
-from rsi_lab.hub import promotion as _promotion
 from rsi_lab.hub import reports as hub_reports
-from rsi_lab.hub import submissions as _submissions
-from rsi_lab.hub import views as hub_views  # noqa: F401  # facade attribute for hub.opportunities
+from rsi_lab.hub import views as hub_views  # noqa: F401
+from rsi_lab.hub.claims import (
+    _new_claim_id as _new_claim_id,
+    check_task_owner as check_task_owner,
+    claim_task as claim_task,
+    create_task as create_task,
+    update_claim as update_claim,
+)
+from rsi_lab.hub.opportunities import (
+    _check_duplicate as _check_duplicate,
+    _extract_run_evidence as _extract_run_evidence,
+    add_note as add_note,
+    add_review as add_review,
+    board as board,
+    claim_opportunity as claim_opportunity,
+    create_opportunity as create_opportunity,
+    dismiss_opportunity as dismiss_opportunity,
+    explore as explore,
+    publish_opportunities_batch as publish_opportunities_batch,
+)
+from rsi_lab.hub.promotion import (
+    _measured as _measured,
+    _register_phase as _register_phase,
+    _repeated_noise as _repeated_noise,
+    _screening as _screening,
+    evaluate_submission as evaluate_submission,
+    promote_submission as promote_submission,
+    promotion_evidence as promotion_evidence,
+    verification_status as verification_status,
+)
+from rsi_lab.hub.submissions import (
+    _counterexamples as _counterexamples,
+    _patch_scope as _patch_scope,
+    attach_attribution as attach_attribution,
+    available_verification_path as available_verification_path,
+    compare_task as compare_task,
+    load_submission as load_submission,
+    publish_submission as publish_submission,
+    record_counterexample as record_counterexample,
+    record_verification as record_verification,
+)
 from rsi_lab.hub.records import (
     CANDIDATE_FILES as CANDIDATE_FILES,
     OPP_PRIORITIES as OPP_PRIORITIES,
@@ -99,44 +126,6 @@ NOTE_KINDS = ("bottleneck", "insight", "dead_end", "technique", "handoff", "deci
 OPP_STATUSES = ("open", "claimed", "dismissed", "completed")
 REVIEW_VERDICTS = ("approve", "request_changes", "comment")
 SUBDIRS = ("opportunities", "tasks", "claims", "submissions", "verifications", "reviews", "notes")
-
-# Bind the live facade so local_parent and patched readers/writers apply on every call.
-_hub = sys.modules[__name__]
-create_task = _MethodType(_claims.create_task, _hub)
-check_task_owner = _MethodType(_claims.check_task_owner, _hub)
-_new_claim_id = _MethodType(_claims._new_claim_id, _hub)
-claim_task = _MethodType(_claims.claim_task, _hub)
-update_claim = _MethodType(_claims.update_claim, _hub)
-
-publish_submission = _MethodType(_submissions.publish_submission, _hub)
-load_submission = _MethodType(_submissions.load_submission, _hub)
-available_verification_path = _MethodType(_submissions.available_verification_path, _hub)
-record_verification = _MethodType(_submissions.record_verification, _hub)
-attach_attribution = _MethodType(_submissions.attach_attribution, _hub)
-compare_task = _MethodType(_submissions.compare_task, _hub)
-_patch_scope = _submissions._patch_scope
-record_counterexample = _MethodType(_submissions.record_counterexample, _hub)
-_counterexamples = _MethodType(_submissions._counterexamples, _hub)
-
-_measured = _MethodType(_promotion._measured, _hub)
-_repeated_noise = _promotion._repeated_noise
-evaluate_submission = _MethodType(_promotion.evaluate_submission, _hub)
-promotion_evidence = _MethodType(_promotion.promotion_evidence, _hub)
-_register_phase = _MethodType(_promotion._register_phase, _hub)
-promote_submission = _MethodType(_promotion.promote_submission, _hub)
-_screening = _promotion._screening
-verification_status = _MethodType(_promotion.verification_status, _hub)
-
-_extract_run_evidence = _MethodType(_opportunities._extract_run_evidence, _hub)
-_check_duplicate = _MethodType(_opportunities._check_duplicate, _hub)
-create_opportunity = _MethodType(_opportunities.create_opportunity, _hub)
-publish_opportunities_batch = _MethodType(_opportunities.publish_opportunities_batch, _hub)
-claim_opportunity = _MethodType(_opportunities.claim_opportunity, _hub)
-dismiss_opportunity = _MethodType(_opportunities.dismiss_opportunity, _hub)
-add_review = _MethodType(_opportunities.add_review, _hub)
-add_note = _MethodType(_opportunities.add_note, _hub)
-board = _MethodType(_opportunities.board, _hub)
-explore = _MethodType(_opportunities.explore, _hub)
 
 
 def ensure_layout(hub_root=None):

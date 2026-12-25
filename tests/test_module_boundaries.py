@@ -137,6 +137,20 @@ class ModuleBoundaries(unittest.TestCase):
                 offenders.append(f"{path.relative_to(ROOT).as_posix()}: lines {lines[:5]}")
         self.assertEqual(offenders, [], f"Runtime assert statements found in production code: {offenders}")
 
+    def test_production_has_no_methodtype_facade_bindings(self):
+        """Do not use types.MethodType to bind module facades; import direct functions instead."""
+        paths = list(ROOT.glob("*.py"))
+        for folder in ("tools", "rsi_lab"):
+            paths.extend((ROOT / folder).rglob("*.py"))
+        offenders = []
+        for path in sorted(paths):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "types":
+                    if any(a.name == "MethodType" for a in node.names):
+                        offenders.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno}")
+        self.assertEqual(offenders, [], f"MethodType facade bindings found in production code: {offenders}")
+
     def test_direct_cycles(self):
         """Only direct, mutual imports between root modules, including inside functions."""
         dependencies = {

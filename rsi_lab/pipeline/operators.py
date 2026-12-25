@@ -17,6 +17,11 @@ from tools.operator_lab import (
     service as op_service,
 )
 from tools.operator_lab.dispatch import audit as op_audit, selector as op_selector
+import sys
+
+
+def _pipeline():
+    return sys.modules['tools.pipeline']
 
 _INTEGRITY_ERROR_MARKERS = (
     "已变化", "符号链接", "摘要", "篡改", "冲突", "不符", "不一致", "数值", "补丁",
@@ -28,9 +33,10 @@ _MISSING_COVERAGE_MARKERS = (
 )
 
 
-def _is_missing_coverage_error(pipeline, exc):
+def _is_missing_coverage_error(exc):
     # Integrity/tampering, identity conflicts, patch/baseline mismatches, and
     # numerical failures must ALWAYS propagate — never be overridden by filenames.
+    pipeline = _pipeline()
     if isinstance(exc, op_registry.ConfigConflictError):
         return False
     msg = str(exc)
@@ -61,8 +67,9 @@ def _replay_binding(run, adapter_id, binding):
     }
 
 
-def _check_replay_binding(pipeline, folder, plan, patch_sha256, *, expected=None, profile_sha=None):
+def _check_replay_binding(folder, plan, patch_sha256, *, expected=None, profile_sha=None):
     """Match the archive to the selected candidate before execution or offline recomputation."""
+    pipeline = _pipeline()
     binding = plan.get("pipeline_binding") or {}
     if expected is not None and binding != expected:
         raise ValueError("回放 pipeline_binding 与候选不一致")
@@ -92,7 +99,8 @@ def _check_replay_binding(pipeline, folder, plan, patch_sha256, *, expected=None
             raise ValueError("回放实现与当前候选补丁不一致")
 
 
-def run_replay(pipeline, trial, entry, skip):
+def run_replay(trial, entry, skip):
+    pipeline = _pipeline()
     if skip or not entry["replay_supported"]:
         return {"status": "skipped", "reason": "explicit" if skip else "unsupported"}
     adapter_id = pipeline._resolve_entry_adapter_id(entry)
@@ -213,7 +221,8 @@ def _discovery_summary(folder, plan, workloads, wl_map, batch_manifests):
     return numerical_failed, policy_status, manifest_sha, cases_summary
 
 
-def _replay_result_v1(pipeline, folder, patch_sha256, entry):
+def _replay_result_v1(folder, patch_sha256, entry):
+    pipeline = _pipeline()
     plan = op_artifacts.load_json(folder / "plan.json")
     op_artifacts.check_version_header(plan, expected_scope="operator_lab", expected_version=1)
     expected = profile_sha = None
@@ -259,7 +268,8 @@ def _replay_result_v1(pipeline, folder, patch_sha256, entry):
     }
 
 
-def replay_result(pipeline, folder, patch_sha256, *, entry=None):
+def replay_result(folder, patch_sha256, *, entry=None):
+    pipeline = _pipeline()
     if (folder / "plan.json").is_file():
         return pipeline._replay_result_v1(folder, patch_sha256, entry)
     if (folder / "replay.json").is_file():
@@ -276,14 +286,16 @@ def replay_result(pipeline, folder, patch_sha256, *, entry=None):
     raise ValueError("缺少有效算子回放清单或不支持的回放版本")
 
 
-def _pipeline_replay_cmd(pipeline, args):
+def _pipeline_replay_cmd(args):
+    pipeline = _pipeline()
     run = lab.RUNS / node.sanitize_id(args.run, "run")
     source = lab.read(run / "plan.json")
     with pipeline.workspace(source.get("workspace"), preview=not args.execute):
         return pipeline._replay_in_workspace(args, run)
 
 
-def _replay_in_workspace(pipeline, args, run):
+def _replay_in_workspace(args, run):
+    pipeline = _pipeline()
     source, _review, patch, frozen = lab.checked_candidate(run)
     patch_sha = hashlib.sha256(patch).hexdigest()
     binding = dict(frozen, patch_sha256=patch_sha)
