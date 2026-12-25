@@ -68,12 +68,15 @@ time.sleep(0.45)
             self.assertFalse(row["unfinished"])
 
     def test_workloads_and_variants(self):
+        from rsi_lab import hub
         ids = ["task-opp-prefill-comm-overlap", "task-decode-mm-allreduce-fused"]
-        self.assertEqual([w["phase"] for w in startup_probe.load_workloads(None, ids)], ["prefill", "decode"])
-        with self.assertRaises(ValueError):
-            startup_probe.load_workloads(None, ids[::-1])
-        with self.assertRaises(ValueError):
-            startup_probe.load_workloads(self.root, ids)
+        fixture_hub = Path(__file__).resolve().parent / "fixtures" / "hub"
+        with patch.object(hub, "HUB", fixture_hub):
+            self.assertEqual([w["phase"] for w in startup_probe.load_workloads(None, ids)], ["prefill", "decode"])
+            with self.assertRaises(ValueError):
+                startup_probe.load_workloads(None, ids[::-1])
+            with self.assertRaises(ValueError):
+                startup_probe.load_workloads(self.root, ids)
         variants = list(startup_probe.variants({}, 0, diagnostic="shutdown"))
         self.assertEqual([name for name, _, _ in variants], ["start", "end"])
         self.assertTrue(all(cfg["worker_cls"].endswith("ExitWorker") for _, _, cfg in variants))

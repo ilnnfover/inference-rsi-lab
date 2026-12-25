@@ -96,7 +96,7 @@ class WorkspaceIsolation(MultiAgentFixture):
             self.fail("measurement started during replacement")
         env = dict(os.environ, RSI_WORKSPACES_DIR=str(self.workspaces))
         script = (
-            "import os, node\n"
+            "import os\nfrom rsi_lab.core import node\n"
             "cfg = node.load_config()\n"
             "with node.workspace_guard(node.workspace_engine('active', cfg), cfg): os._exit(23)"
         )
@@ -138,7 +138,7 @@ class WorkspaceIsolation(MultiAgentFixture):
                     sys.executable,
                     "-c",
                     (
-                        f"import sys\nsys.path.insert(0, {str(lab.ROOT)!r})\nimport node\n"
+                        f"import sys\nsys.path.insert(0, {str(lab.ROOT)!r})\nfrom rsi_lab.core import node\n"
                         f"with node.acquire_devices(['0', '1'], {{'run': 'other'}}, {str(self.locks)!r}):\n    pass\n"
                     ),
                 ],

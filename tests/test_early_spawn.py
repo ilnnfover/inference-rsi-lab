@@ -156,8 +156,11 @@ class ProbeTests(unittest.TestCase):
                 entry.specs(folder)
 
     def test_hub_workloads_without_local_captures(self):
+        from rsi_lab import hub
         tasks = ["task-opp-prefill-comm-overlap", "task-decode-mm-allreduce-fused"]
-        workloads = probe.load_workloads({}, [], tasks)
+        fixture_hub = Path(__file__).resolve().parent / "fixtures" / "hub"
+        with patch.object(hub, "HUB", fixture_hub):
+            workloads = probe.load_workloads({}, [], tasks)
         self.assertEqual([w["phase"] for w in workloads], ["prefill", "decode"])
         with self.assertRaisesRegex(ValueError, "依次提供"):
             probe.load_workloads({}, [], tasks[::-1])

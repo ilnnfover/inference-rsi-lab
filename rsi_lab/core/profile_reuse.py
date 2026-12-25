@@ -35,7 +35,11 @@ def runtime_settings(cfg):
                  if (k.startswith(_RUNTIME_PREFIXES) or k in {"DYNAMIC_EPLB", "TASK_QUEUE_ENABLE"})
                  and k not in _REPLACED and not k.startswith("VLLM_HUST_")}
     env = Path(cfg["runtime_env"])
-    return {"runtime_env_sha256": digest(env) if env.is_file() else None, "vllm_plugins": cfg["vllm_plugins"],
+    try:
+        env_sha = digest(env) if env.is_file() else None
+    except OSError:
+        env_sha = None
+    return {"runtime_env_sha256": env_sha, "vllm_plugins": cfg["vllm_plugins"],
             "inherited_sha256": hashlib.sha256(json.dumps(inherited, sort_keys=True).encode()).hexdigest()}
 
 

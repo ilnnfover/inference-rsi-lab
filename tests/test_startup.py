@@ -285,7 +285,8 @@ class Startup(unittest.TestCase):
 
     def test_storage_task_binds_current_engine_and_validates_workload(self):
         tid = "task-opp-prefill-comm-overlap"
-        task = lab.hub.get_task(tid)
+        fixture_hub = Path(__file__).resolve().parent / "fixtures" / "hub"
+        task = lab.hub.get_task(tid, hub_root=fixture_hub)
         pin = lab.catalog.read("baseline")
         env = {"commit": pin["development"], "host_commit": pin["host"]}
         with (

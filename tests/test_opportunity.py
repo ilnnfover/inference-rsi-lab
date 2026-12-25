@@ -216,13 +216,15 @@ class ValueTest(unittest.TestCase):
         row = value.read(value.PRIORS / "hardware.json")[0]
         key = {k: row[k] for k in value.context(self.plan)}
         ops = value._operators(["GMM"])
-        self.assertEqual(len(list(value.failures(key, ops, "custom-bf16-gmm", "new"))), 2)
+        fixture_hub = Path(__file__).resolve().parent / "fixtures" / "hub"
+        with patch.object(hub, "HUB", fixture_hub):
+            self.assertEqual(len(list(value.failures(key, ops, "custom-bf16-gmm", "new"))), 2)
         case = dict(self.case, shape=row["shape"])
         r = value.roofline(key, ops, case, 2)
         self.assertTrue(0 < r["estimated_saving_ms"] < 2)
         self.assertIsNone(value.roofline(dict(key, hardware="other"), ops, case, 2))
         self.assertIsNone(value.roofline(key, ops, self.case, 2))
-        with patch.object(hub, "ROOT", self.root):
+        with patch.object(hub, "HUB", self.root / "hub"):
             self.assertFalse(list(value.failures(key, ops, "custom-bf16-gmm", "new")))
         csv = self.root / "native.csv"
         csv.write_text("index,active_experts,us1,us2,us3,median_us\n" +

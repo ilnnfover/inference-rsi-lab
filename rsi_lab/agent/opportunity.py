@@ -216,7 +216,7 @@ def failures(key, ops, family, method):
     for row in read(PRIORS / "failures.json"):
         if row["context"] != key or not _operators([row["operator"]]) & ops:
             continue
-        note = hub.ROOT / "hub" / (row["source"] + ".json")
+        note = hub.HUB / (row["source"] + ".json")
         if not note.is_file() or digest(note) != row["source_sha256"]:
             continue
         match = ("exact_method" if method == row["method"] else

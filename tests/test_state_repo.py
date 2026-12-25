@@ -18,19 +18,14 @@ from tests.hub_fixture import init_git_repo
 class StandaloneStateRepoTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.code_repo = init_git_repo(self.tmp / "code")
-        (self.code_repo / "README.md").write_text("code\n")
-        lab.git(self.code_repo, "add", "README.md")
-        lab.git(self.code_repo, "commit", "-qm", "init code")
+        self.code_repo = self.tmp / "code"
+        init_git_repo(self.code_repo, {"README.md": "code\n"})
 
         self.state_remote = self.tmp / "state-remote.git"
         subprocess.run(["git", "init", "--bare", "-q", str(self.state_remote)], check=True)
         self.state_repo = self.code_repo / "hub"
-        init_git_repo(self.state_repo)
+        init_git_repo(self.state_repo, {"README.md": "state\n"})
         hub.ensure_layout(self.state_repo)
-        (self.state_repo / "README.md").write_text("state\n")
-        lab.git(self.state_repo, "add", "README.md")
-        lab.git(self.state_repo, "commit", "-qm", "init state")
         lab.git(self.state_repo, "remote", "add", "origin", str(self.state_remote))
         lab.git(self.state_repo, "push", "-qu", "origin", "main")
 
@@ -74,7 +69,7 @@ class StandaloneStateRepoTests(unittest.TestCase):
         self.assertTrue(claimed["atomic_pushed"])
         # Code repo HEAD must NOT gain any claim commit.
         code_log = lab.git(self.code_repo, "log", "--format=%s").decode().splitlines()
-        self.assertEqual(code_log, ["init code"])
+        self.assertEqual(code_log, ["init"])
         # State repo HEAD must record the claim commit.
         state_log = lab.git(self.state_repo, "log", "-1", "--format=%s").decode().strip()
         self.assertIn("Claim task t-state-1", state_log)
