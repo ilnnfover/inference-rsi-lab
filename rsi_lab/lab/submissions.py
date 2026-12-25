@@ -430,7 +430,7 @@ def submit_run(
         limitations = limitations or notes_data.get("limitations", "")
 
     _, patch_path = hub.load_submission(record["submission_id"], hub_root)
-    rep = report_mod.generate_report(
+    report_mod.generate_report(
         record,
         patch_path,
         run_dir=run,
@@ -443,7 +443,6 @@ def submit_run(
     record = dict(
         record,
         report_md=f"hub/submissions/{record['submission_id']}/REPORT.md",
-        report_binding_sha256=rep["report_binding_sha256"],
     )
     if claim_id:
         hub.update_claim(

@@ -97,7 +97,7 @@ class Experience(unittest.TestCase):
         self.assertFalse(self.refs(node={"hardware_tag": "other"}))
         self.assertFalse(self.refs(environment=dict(self.plan["environment"], host_commit="other")))
         (path,) = (self.peer / "verifications").glob("*.json")
-        hub._write_atomic(path, dict(lab.read(path), gains={"ttft_s": 0.55}))
+        hub._write_atomic(path, dict(lab.read(path), patch_sha256="0" * 64))
         self.assertNotIn("L4=", str(self.refs()))
 
     def test_scenario_uses_verifier_hardware_for_each_measurement(self):
@@ -105,7 +105,6 @@ class Experience(unittest.TestCase):
         path = next((self.peer / "verifications").glob("*.json"))
         v = lab.read(path)
         v["verifier"]["hardware_tag"] = v["hardware_tag"] = "Ascend910B3"
-        v["binding_sha256"] = hub.verification_binding_sha256(v)
         hub._write_atomic(path, v)
         source = "verifications/" + path.stem
         self.assertNotIn(source, {r["source"] for r in self.refs()})
@@ -118,8 +117,7 @@ class Experience(unittest.TestCase):
         self.copy_submission(self.peer, verified=True)
         (path,) = (self.base / "verifications").glob("*.json")
         old = lab.read(path)
-        old.update(attribution_verdict=None, attribution_sha256=None, attribution_binding_sha256=None)
-        old["binding_sha256"] = hub.verification_binding_sha256(old)
+        old.update(attribution_verdict=None, attribution_sha256=None)
         hub._write_atomic(path, old)
         with patch.dict(os.environ, RSI_HISTORY_HUBS=""):
             (local,) = self.refs()

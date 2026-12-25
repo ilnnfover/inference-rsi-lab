@@ -164,7 +164,6 @@ class ClaimsAndLeases(MultiAgentFixture):
         self._verification(sub, "imported")
         record = self.hub_root / "verifications/gdn__imported.json"
         imported = dict(lab.read(record), run_id="elsewhere")
-        imported["binding_sha256"] = hub.verification_binding_sha256(imported)
         hub._write_atomic(record, imported)
         hub.validate_verification_record(imported, sub)
         with self.assertRaisesRegex(ValueError, "验证记录已存在"):

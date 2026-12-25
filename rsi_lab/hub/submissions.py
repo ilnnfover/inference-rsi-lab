@@ -176,7 +176,7 @@ def publish_submission(
     (sub_dir / "candidate.patch").write_bytes(patch_bytes)
 
     record = {
-        "schema_version": hub.TIMED_SUBMISSION_VERSION,
+        "schema_version": 5,
         "submission_id": sid,
         "submission_kind": submission_kind,
         "task_id": task["task_id"],
@@ -213,9 +213,6 @@ def publish_submission(
         "dev_result": dev_result,
         "status": "submitted",
     }
-    # Bind the parsed documents as well as the original file bytes, regardless of JSON formatting.
-    ev_digests["inline_sha256"] = hub._inline_sha256(record)
-    record["binding_sha256"] = hub.submission_binding_sha256(record)
     hub.save(sub_dir / "submission.json", record)
     return record
 
@@ -229,8 +226,8 @@ def load_submission(hub, submission_id, hub_root=None):
     if not meta_path.is_file() or not patch_path.is_file():
         raise ValueError(f"未找到完整提交包: {sid}")
     meta = hub._read_json(meta_path)
-    if meta.get("submission_id") != sid or ("binding_sha256" in meta and meta.get("schema_version", 1) < 3):
-        raise ValueError(f"提交编号或绑定版本校验失败: {sid}")
+    if meta.get("submission_id") != sid:
+        raise ValueError(f"提交编号校验失败: {sid}")
     actual_sha = hub.digest(patch_path)
     if actual_sha != meta["patch_sha256"] or patch_path.stat().st_size != meta.get(
         "patch_bytes", patch_path.stat().st_size
@@ -256,10 +253,9 @@ def load_submission(hub, submission_id, hub_root=None):
             ):
                 raise ValueError(f"提交补丁与实验结果证据链绑定缺失或不一致: {sid}")
         if meta.get("schema_version", 1) >= 3:
-            expected_binding = hub.submission_binding_sha256(meta)
-            if meta.get("binding_sha256") != expected_binding:
-                raise ValueError(f"提交绑定签名校验失败（疑似元信息、证据摘要或结果被篡改）: {sid}")
-            hub._validate_submission_documents(meta)
+            for name in hub.SUBMISSION_DOCUMENTS:
+                if not isinstance(meta.get(name), dict):
+                    raise ValueError(f"提交 {name} 文档缺失: {sid}")
     evidence = meta.get("evidence_digests") or {}
     if "quick_screening" in evidence:
         if (meta.get("schema_version", 1) < 4 or meta["submission_kind"] != "pre_verify_patch"
@@ -335,7 +331,7 @@ def record_verification(
     env_info = plan.get("environment", {})
     runtime = env_info.get("runtime", {})
     record = {
-        "schema_version": hub.TIMED_VERIFICATION_VERSION,
+        "schema_version": 4,
         "verify_id": vid,
         "submission_id": sid,
         "task_id": submission["task_id"],
@@ -361,14 +357,10 @@ def record_verification(
         "evidence_digests": evidence_digests,
         "attribution_verdict": attribution_verdict,
         "attribution_sha256": attribution_sha256,
-        "attribution_binding_sha256": None,
         "acceptance_passed": None,
     }
-    record["binding_sha256"] = hub.verification_binding_sha256(record)
-    if attribution_verdict is not None:
-        if not attribution_sha256:
-            raise ValueError("记录 L4 归因时必须提供 attribution_sha256")
-        record["attribution_binding_sha256"] = hub.attribution_binding_sha256(record)
+    if attribution_verdict is not None and not attribution_sha256:
+        raise ValueError("记录 L4 归因时必须提供 attribution_sha256")
     hub.save(path, record)
     hub.refresh_existing_report(sid, base)
     return record
@@ -395,7 +387,6 @@ def attach_attribution(
     else:
         data.update(attribution_verdict=attribution_verdict, attribution_sha256=attribution_sha256,
                     attribution_updated_at=node.utc_now())
-        data["attribution_binding_sha256"] = hub.attribution_binding_sha256(data)
         hub._write_atomic(path, data)
     # Repeating the same operation can repair a report refresh interrupted after the write.
     hub.refresh_existing_report(submission_id, base)

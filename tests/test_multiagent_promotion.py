@@ -167,7 +167,6 @@ class Promotion(MultiAgentFixture):
                 bad.update(verifier=dict(v["verifier"], agent_id="other"), independent=True)
             else:
                 bad[key] = "c" * 64
-            bad["binding_sha256"] = hub.verification_binding_sha256(bad)
             hub._write_atomic(path, bad)
             with self.assertRaises(ValueError):
                 lab.attest(run, proof)

@@ -394,7 +394,6 @@ def add_review(
         "correctness_risk": correctness_risk,
         "guard_check": guard_check,
     }
-    record["review_binding_sha256"] = hub.review_binding_sha256(record)
     hub.save(path, record)
     hub.refresh_existing_report(sub["submission_id"], base)
     return record

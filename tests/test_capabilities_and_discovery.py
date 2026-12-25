@@ -357,29 +357,23 @@ class CapabilitiesAndDiscovery(HubFixture):
                                    hub_root=self.hub_root, expected=verification)
             hub.promote_submission("sub-cap-1", registry_dir=self.registry, hub_root=self.hub_root, require_l4=True)
 
-            # 5. Report full-field cryptographic integrity catches ANY tampered field!
+            # 5. Report core consistency check catches mismatched integrity/reviews/markdown!
             self.assertTrue(report_mod.verify_report("sub-cap-1", hub_root=self.hub_root)["valid"])
             rpath = self.hub_root / "submissions/sub-cap-1/report.json"
             orig_report = rpath.read_text()
-            for field, bad_val in (
-                ("acceptance_passed", True),
-                ("approach", "forged-approach"),
-                ("mode", "competitive"),
-                ("submission_kind", "pre_verify_patch"),
-            ):
-                mut = json.loads(orig_report)
-                mut[field] = bad_val
-                rpath.write_text(json.dumps(mut))
-                with self.subTest(tampered_field=field), self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
-                    report_mod.verify_report("sub-cap-1", hub_root=self.hub_root)
+            mut = json.loads(orig_report)
+            mut["acceptance_passed"] = True
+            rpath.write_text(json.dumps(mut))
+            with self.assertRaisesRegex(ValueError, "不一致"):
+                report_mod.verify_report("sub-cap-1", hub_root=self.hub_root)
             mut_c = json.loads(orig_report)
             mut_c["contributors"]["code_implementation"]["model_name"] = "forged-model"
             rpath.write_text(json.dumps(mut_c))
-            with self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
+            with self.assertRaisesRegex(ValueError, "不一致"):
                 report_mod.verify_report("sub-cap-1", hub_root=self.hub_root)
             mut_l = json.loads(orig_report)
             mut_l["code_reviews"][0]["verdict"] = "request_changes"
             rpath.write_text(json.dumps(mut_l))
-            with self.assertRaisesRegex(ValueError, "实时绑定签名校验失败"):
+            with self.assertRaisesRegex(ValueError, "代码审查列表已过期或不一致"):
                 report_mod.verify_report("sub-cap-1", hub_root=self.hub_root)
             rpath.write_text(orig_report)

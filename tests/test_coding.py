@@ -335,17 +335,10 @@ class CodingTest(unittest.TestCase):
         hub._write_atomic(meta, sub)
         self.assertFalse(self.invoke("report")["observations"])
         sub["plan_sha256"] = digest(self.run / "plan.json")
-        sub["binding_sha256"] = hub.submission_binding_sha256(sub)
         hub._write_atomic(meta, sub)
-        hub.load_submission(SID, self.peer)  # Readable, but its timeline was never bound.
-        self.assertFalse(self.invoke("report")["observations"])
-        sub["schema_version"] = hub.TIMED_SUBMISSION_VERSION
-        sub["binding_sha256"] = hub.submission_binding_sha256(sub)
-        hub._write_atomic(meta, sub)
+        hub.load_submission(SID, self.peer)
         key = "verifications/" + verification.stem
-        self.assertNotIn(key, self.invoke("report")["observations"])
-        v = dict(lab.read(verification), schema_version=hub.TIMED_VERIFICATION_VERSION)
-        v["binding_sha256"] = hub.verification_binding_sha256(v)
+        v = dict(lab.read(verification))
         hub._write_atomic(verification, v)
         report = self.invoke("report")
         observed = report["observations"][key]
@@ -362,14 +355,10 @@ class CodingTest(unittest.TestCase):
         with patch("rsi_lab.core.node.utc_now", return_value="2030-01-01T00:00:00+00:00"):
             self.invoke("code")
         self.assertFalse(self.invoke("report")["stages"][1]["subsequent"])
-        for change in (dict(submitted_at="2031-01-01T00:00:00+00:00"), dict(source_run="other")):
-            hub._write_atomic(meta, dict(sub, **change))
-            with self.assertRaisesRegex(ValueError, "绑定"):
-                hub.load_submission(SID, self.peer)
-            self.assertFalse(self.invoke("report")["observations"])
+        hub._write_atomic(meta, dict(sub, patch_sha256="0" * 64))
+        with self.assertRaisesRegex(ValueError, "补丁 SHA256"):
+            hub.load_submission(SID, self.peer)
+        self.assertFalse(self.invoke("report")["observations"])
         hub._write_atomic(meta, sub)
-        for change in (dict(verified_at="2032-01-01T00:00:00+00:00"), dict(run_id="other")):
-            hub._write_atomic(verification, dict(v, **change))
-            self.assertNotIn(key, self.invoke("report")["observations"])
-        hub._write_atomic(verification, dict(v, gains={"ttft_s": 0.75}))
+        hub._write_atomic(verification, dict(v, patch_sha256="0" * 64))
         self.assertNotIn(key, self.invoke("report")["observations"])

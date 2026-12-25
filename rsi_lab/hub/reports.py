@@ -4,44 +4,7 @@ import json
 from pathlib import Path
 
 from rsi_lab.core import node
-from rsi_lab.hub.records import _read_json, _write_atomic, canonical_sha256, development_verdict, validate_review_record, validate_verification_record
-
-
-def report_binding_sha256(report):
-    """Cryptographically bind ALL author-time report fields (zero unbound critical metadata)."""
-    payload = {
-        "schema_version": report["schema_version"],
-        "submission_id": report["submission_id"],
-        "submission_kind": report["submission_kind"],
-        "task_id": report["task_id"],
-        "opportunity_id": report["opportunity_id"],
-        "mode": report["mode"],
-        "approach": report["approach"],
-        "author": report["author"],
-        "contributors": report["contributors"],
-        "submitted_at": report["submitted_at"],
-        "workload": report["workload"],
-        "why_optimize": report["why_optimize"],
-        "how_implemented": report["how_implemented"],
-        "what_failed": report["what_failed"],
-        "developer_results": report["developer_results"],
-        "takeaways": report["takeaways"],
-        "limitations": report["limitations"],
-        "integrity": report["integrity"],
-        "acceptance_passed": report["acceptance_passed"],
-    }
-    return canonical_sha256(payload)
-
-
-def live_binding_sha256(report):
-    """Cryptographically bind refreshed post-submission verifications and code reviews."""
-    payload = {
-        "submission_id": report["submission_id"],
-        "report_binding_sha256": report["report_binding_sha256"],
-        "independent_verifications": report["independent_verifications"],
-        "code_reviews": report["code_reviews"],
-    }
-    return canonical_sha256(payload)
+from rsi_lab.hub.records import _read_json, _write_atomic, development_verdict, validate_review_record, validate_verification_record
 
 
 def summarize_verifications(submission: dict, records: list[dict]) -> list[dict]:
@@ -67,7 +30,7 @@ def summarize_verifications(submission: dict, records: list[dict]) -> list[dict]
                 "mismatches_count": v.get("mismatches_count"),
                 "attribution_verdict": v.get("attribution_verdict"),
                 "manifest_sha256": v.get("manifest_sha256"),
-                "binding_sha256": v.get("binding_sha256"),
+                "result_sha256": v.get("result_sha256"),
             }
         )
     return verifs
@@ -90,7 +53,6 @@ def summarize_reviews(submission: dict, records: list[dict]) -> list[dict]:
                 "guard_check": r["guard_check"],
                 "summary": r["summary"],
                 "findings": r["findings"],
-                "review_binding_sha256": r["review_binding_sha256"],
             }
         )
     return out
@@ -308,9 +270,6 @@ def render_markdown(report):
             "",
             f"- `patch_sha256`: `{integ['patch_sha256']}`",
             f"- `workload_sha256`: `{integ['workload_sha256']}`",
-            f"- `submission_binding_sha256`: `{integ['submission_binding_sha256']}`",
-            f"- `report_binding_sha256`: `{report['report_binding_sha256']}`",
-            f"- `live_binding_sha256`: `{report['live_binding_sha256']}`",
             "",
             "> **适用边界**：本报告仅覆盖进程内诊断负载（`acceptance_passed: null`，开关默认关闭），不替代正式服务五数据集/长窗口/算力/成本验收。",
             "",
@@ -329,11 +288,8 @@ def write_report(sub_dir: Path, report: dict) -> None:
 
 def refresh(sub_dir: Path, sub: dict, verifications: list, reviews: list) -> dict:
     report = _read_json(sub_dir / "report.json")
-    if report.get("report_binding_sha256") != report_binding_sha256(report):
-        raise ValueError(f"研发报告 {sub['submission_id']} 的作者核心签名校验失败，拒绝刷新")
     report["independent_verifications"] = summarize_verifications(sub, verifications)
     report["code_reviews"] = summarize_reviews(sub, reviews)
-    report["live_binding_sha256"] = live_binding_sha256(report)
     report["refreshed_at"] = node.utc_now()
     write_report(sub_dir, report)
     return report

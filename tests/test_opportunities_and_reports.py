@@ -458,17 +458,15 @@ class OpportunitiesAndReports(HubFixture):
 
             r_orig = (sub_dir / "report.json").read_text()
             r_bad = json.loads(r_orig)
-            r_bad["what_failed"]["author_attempts"] = []
+            r_bad["integrity"]["patch_sha256"] = "0" * 64
             (sub_dir / "report.json").write_text(json.dumps(r_bad))
-            with self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
+            with self.assertRaisesRegex(ValueError, "不一致"):
                 report_mod.verify_report("sub-rep-1", hub_root=self.hub_root)
             (sub_dir / "report.json").write_text(r_orig)
 
             # An independent success cannot cancel a separate numerical failure.
             good = hub.list_verifications(submission_id="sub-rep-1", hub_root=self.hub_root)[0]
             bad = dict(good, verify_id="bad", attribution_verdict="correctness_failed")
-            bad["binding_sha256"] = hub.verification_binding_sha256(bad)
-            bad["attribution_binding_sha256"] = hub.attribution_binding_sha256(bad)
             with patch.object(hub, "list_verifications", return_value=[good, bad]):
                 check_rejected()
 

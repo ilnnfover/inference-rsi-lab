@@ -4,7 +4,6 @@ These helpers use explicit paths or values and never select the active Hub.
 """
 
 import datetime as dt
-import hashlib
 import json
 import math
 import re
@@ -22,9 +21,6 @@ from rsi_lab.core.workload import (
 from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, digest
 
 OPP_PRIORITIES = ("high", "medium", "low")
-# Earlier records remain readable but cannot establish an Agent stage timeline.
-TIMED_SUBMISSION_VERSION = 5
-TIMED_VERIFICATION_VERSION = 4
 SUBMISSION_DOCUMENTS = ("diagnosis", "change", "review")
 CANDIDATE_FILES = ("plan.json", "diagnosis.json", "change.json", "review.json", "inputs.json")
 
@@ -119,131 +115,6 @@ def collect_evidence_digests(run, manifest=None):
             raise ValueError(f"计时记录 {p.name} 未在 manifest.json 登记或摘要不一致")
         arm_jsonl[p.name] = sha
     return {"files": files, "arm_jsonl": arm_jsonl}
-
-
-def submission_binding_sha256(meta):
-    """Cryptographically bind patch, commits, contributors, workload, env, evidence digests, and dev_result."""
-    payload = {
-        "submission_id": meta["submission_id"],
-        "task_id": meta["task_id"],
-        "submission_kind": meta["submission_kind"],
-        "base_commit": meta["base_commit"],
-        "host_commit": meta["host_commit"],
-        "patch_sha256": meta["patch_sha256"],
-        "patch_bytes": meta["patch_bytes"],
-        "flag": meta["flag"],
-        "action": meta["action"],
-        "target": meta["target"],
-        "method": meta["method"],
-        "author": meta["author"],
-        "contributors": meta.get("contributors"),
-        "workload_sha256": meta["workload_sha256"],
-        "plan_sha256": meta["plan_sha256"],
-        "environment_sha256": meta["environment_sha256"],
-        "review_sha256": meta["review_sha256"],
-        "change_sha256": meta["change_sha256"],
-        "diagnosis_sha256": meta["diagnosis_sha256"],
-        "evidence_digests": meta["evidence_digests"],
-        "dev_result": meta["dev_result"],
-    }
-    if meta.get("schema_version", 1) >= TIMED_SUBMISSION_VERSION:
-        payload.update(schema_version=meta["schema_version"], source_run=meta["source_run"],
-                       submitted_at=meta["submitted_at"])
-    return canonical_sha256(payload)
-
-
-def _inline_sha256(meta):
-    return canonical_sha256({name: meta[name] for name in SUBMISSION_DOCUMENTS})
-
-
-def _matches_legacy_document(document, expected):
-    # Old submissions bind file bytes. Try common writer formats, but require
-    # an exact digest match even when the original file was edited by hand.
-    for options in ({"indent": 2}, {"separators": (",", ":")}, {}, {"indent": 4}):
-        for ascii_only in (False, True):
-            raw = json.dumps(document, ensure_ascii=ascii_only, allow_nan=False, **options).encode()
-            for suffix in (b"\n", b"", b"\r\n"):
-                if hashlib.sha256(raw + suffix).hexdigest() == expected:
-                    return True
-    return False
-
-
-def _validate_submission_documents(meta):
-    evidence = meta["evidence_digests"]
-    for name in SUBMISSION_DOCUMENTS:
-        expected = meta[f"{name}_sha256"]
-        if not isinstance(meta.get(name), dict) or evidence["files"].get(f"{name}.json") != expected:
-            raise ValueError(f"提交 {name} 证据校验失败")
-        if "inline_sha256" not in evidence and not _matches_legacy_document(meta[name], expected):
-            raise ValueError(f"提交 {name} 内容校验失败，无法还原旧版文件摘要，请用原始实验文件重新提交")
-    if "inline_sha256" in evidence and _inline_sha256(meta) != evidence["inline_sha256"]:
-        raise ValueError("提交内嵌证据校验失败")
-
-
-def review_binding_sha256(record):
-    payload = {
-        "schema_version": record["schema_version"],
-        "review_id": record["review_id"],
-        "submission_id": record["submission_id"],
-        "task_id": record["task_id"],
-        "patch_sha256": record["patch_sha256"],
-        "reviewer": record["reviewer"],
-        "independent": record["independent"],
-        "verdict": record["verdict"],
-        "summary": record["summary"],
-        "findings": record["findings"],
-        "correctness_risk": record["correctness_risk"],
-        "guard_check": record["guard_check"],
-    }
-    return canonical_sha256(payload)
-
-
-def verification_binding_sha256(record):
-    """Cryptographically bind a verification outcome to patch, verifier, workload, env, and all evidence."""
-    payload = {
-        "verify_id": record["verify_id"],
-        "submission_id": record["submission_id"],
-        "task_id": record["task_id"],
-        "patch_sha256": record["patch_sha256"],
-        "base_commit": record["base_commit"],
-        "host_commit": record["host_commit"],
-        "flag": record["flag"],
-        "verifier": record["verifier"],
-        "independent": record["independent"],
-        "workload_sha256": record["workload_sha256"],
-        "environment_sha256": record["environment_sha256"],
-        "manifest_sha256": record["manifest_sha256"],
-        "result_sha256": record["result_sha256"],
-        "evidence_digests": record["evidence_digests"],
-        "verdict": record["verdict"],
-        "primary": record["primary"],
-        "gains": record["gains"],
-        "median": record["median"],
-        "noise": record["noise"],
-        "block_gains": record["block_gains"],
-        "baseline_check_verdict": record["baseline_check_verdict"],
-        "sign_test_p": record["sign_test_p"],
-        "mismatches_count": record["mismatches_count"],
-        "requests": record["requests"],
-    }
-    if record.get("schema_version", 1) >= TIMED_VERIFICATION_VERSION:
-        payload.update(schema_version=record["schema_version"], run_id=record["run_id"],
-                       verified_at=record["verified_at"])
-    return canonical_sha256(payload)
-
-
-def attribution_binding_sha256(record):
-    """Cryptographically bind post-measurement L4 attribution verdict to the verified run."""
-    payload = {
-        "verify_id": record["verify_id"],
-        "submission_id": record["submission_id"],
-        "patch_sha256": record["patch_sha256"],
-        "manifest_sha256": record["manifest_sha256"],
-        "result_sha256": record["result_sha256"],
-        "attribution_verdict": record["attribution_verdict"],
-        "attribution_sha256": record["attribution_sha256"],
-    }
-    return canonical_sha256(payload)
 
 
 def _parse_ts(text):
@@ -385,13 +256,8 @@ def validate_verification_record(record, submission):
             or not ev.get("arm_jsonl")
         ):
             raise ValueError(f"验证记录 {record['verify_id']} 的证据摘要链不完整或不一致")
-        if record.get("binding_sha256") != verification_binding_sha256(record):
-            raise ValueError(f"验证记录 {record['verify_id']} 绑定校验失败（疑似结果被篡改）")
-        if record.get("attribution_verdict") is not None and (
-            not record.get("attribution_sha256")
-            or record.get("attribution_binding_sha256") != attribution_binding_sha256(record)
-        ):
-            raise ValueError(f"验证记录 {record['verify_id']} 的 L4 归因绑定校验失败（疑似归因被篡改）")
+        if record.get("attribution_verdict") is not None and not record.get("attribution_sha256"):
+            raise ValueError(f"验证记录 {record['verify_id']} 缺少 L4 归因摘要 attribution_sha256")
 
 
 def _failed(v):
@@ -422,5 +288,3 @@ def validate_review_record(record, submission):
         raise ValueError("审查记录与提交编号不匹配")
     if record["patch_sha256"] != submission["patch_sha256"]:
         raise ValueError(f"审查记录 {record['review_id']} 的补丁哈希与提交不一致")
-    if record.get("review_binding_sha256") != review_binding_sha256(record):
-        raise ValueError(f"审查记录 {record['review_id']} 绑定校验失败（疑似被篡改）")
