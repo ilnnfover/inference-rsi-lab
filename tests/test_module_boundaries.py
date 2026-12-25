@@ -124,6 +124,19 @@ class ModuleBoundaries(unittest.TestCase):
                 if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden):
                     self.fail(f"Layer inversion: {path.relative_to(ROOT)} imports {name}")
 
+    def test_production_has_no_runtime_asserts(self):
+        """Production code must raise explicit exceptions instead of relying on assert (stripped under -O)."""
+        paths = list(ROOT.glob("*.py"))
+        for folder in ("tools", "rsi_lab"):
+            paths.extend((ROOT / folder).rglob("*.py"))
+        offenders = []
+        for path in sorted(paths):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            lines = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+            if lines:
+                offenders.append(f"{path.relative_to(ROOT).as_posix()}: lines {lines[:5]}")
+        self.assertEqual(offenders, [], f"Runtime assert statements found in production code: {offenders}")
+
     def test_direct_cycles(self):
         """Only direct, mutual imports between root modules, including inside functions."""
         dependencies = {

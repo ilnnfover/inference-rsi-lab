@@ -1,8 +1,5 @@
 """Audit the first-chunk Qwen3.5 GDN TP2 kernel chains for the documented CANN 9.1 fixture."""
 
-if not __debug__:
-    raise RuntimeError("Run without Python optimization so all consistency checks execute.")
-
 import argparse
 import ast
 import hashlib
@@ -46,6 +43,11 @@ ZNAME = "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike"
 read = lab.read
 
 
+def _require(condition: bool, message: str = "GDN Prefill L4 一致性校验失败") -> None:
+    if not condition:
+        raise ValueError(message)
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -55,58 +57,58 @@ def array_hash(items):
 
 
 def tokens(row, n):
-    assert row["round"] == n and row["batch"] == len(row["requests"]) == 32
+    _require(row["round"] == n and row["batch"] == len(row["requests"]) == 32, 'row["round"] == n and row["batch"] == len(row["requests"]) == 32')
     out = [req["tokens"] for req in row["requests"]]
-    assert all(len(t) == 1 and type(t[0]) is int for t in out)
+    _require(all(len(t) == 1 and type(t[0]) is int for t in out), 'all(len(t) == 1 and type(t[0]) is int for t in out)')
     return out
 
 
 def _formal_inputs(run):
     p, rec, result = l4_capture.bound_measurement(run)
     arms = read(run / "arms.json")
-    assert rec["acceptance_passed"] is result["acceptance_passed"] is None
-    assert rec["requests"] == result["requests"] == 896 and not result["mismatches"] and p["blocks"] == 2
+    _require(rec["acceptance_passed"] is result["acceptance_passed"] is None, 'rec["acceptance_passed"] is result["acceptance_passed"] is None')
+    _require(rec["requests"] == result["requests"] == 896 and not result["mismatches"] and p["blocks"] == 2, 'rec["requests"] == result["requests"] == 896 and not result["mismatches"] and p["blocks...')
     change = rec if "combination" in p else read(run / "change.json")
     if change["numerical_passed"] is not True or rec["flag"] != F or change["flag"] != F:
         raise ValueError("缺少本轮 GDN 首块开关或数值检查")
-    assert p["phase"] == "prefill" and p["order"] == evidence.schedule(2, p.get("protocol", "legacy"))
-    assert (p["batch"], p["input_len"], p["output_len"], p["rounds"], p["blocks"]) == (32, 1024, 1, 7, 2)
+    _require(p["phase"] == "prefill" and p["order"] == evidence.schedule(2, p.get("protocol", "legacy")), 'p["phase"] == "prefill" and p["order"] == evidence.schedule(2, p.get("protocol", "legac...')
+    _require((p["batch"], p["input_len"], p["output_len"], p["rounds"], p["blocks"]) == (32, 1024, 1, 7, 2), '(p["batch"], p["input_len"], p["output_len"], p["rounds"], p["blocks"]) == (32, 1024, 1...')
     return p, arms, rec, result, change["numerical_passed"]
 
 
 def original(run):
     p, arms, rec, result, numerical_passed = _formal_inputs(run)
     eng, env = p["engine"], p["environment"]
-    assert eng["dtype"] == "bfloat16" and eng["tensor_parallel_size"] == 2
-    assert not eng["enable_prefix_caching"] and eng["max_num_batched_tokens"] == 8192
+    _require(eng["dtype"] == "bfloat16" and eng["tensor_parallel_size"] == 2, 'eng["dtype"] == "bfloat16" and eng["tensor_parallel_size"] == 2')
+    _require(not eng["enable_prefix_caching"] and eng["max_num_batched_tokens"] == 8192, 'not eng["enable_prefix_caching"] and eng["max_num_batched_tokens"] == 8192')
     devices = lab._parse_tp2_devices(p["devices"])
     mapping = env["runtime"]["logical_to_physical"]
-    assert len({mapping[d] for d in devices}) == 2
+    _require(len({mapping[d] for d in devices}) == 2, 'len({mapping[d] for d in devices}) == 2')
     patch = (run / "candidate.patch").read_bytes()
     for k in (*EXCLUSIVE, GATHER):
-        assert f"+def {k}(".encode() in patch
+        _require(f"+def {k}(".encode() in patch, 'f"+def {k}(".encode() in patch')
     config = Path(eng["model"]) / "config.json"
-    assert digest(config) == env["model_files"]["config.json"]
+    _require(digest(config) == env["model_files"]["config.json"], 'digest(config) == env["model_files"]["config.json"]')
     cfg = read(config)["text_config"]
     layers = cfg["layer_types"]
-    assert len(layers) == cfg["num_hidden_layers"] == 40
-    assert layers.count("linear_attention") == 30 and layers.count("full_attention") == 10
-    assert cfg["linear_num_key_heads"] == 16 and cfg["linear_num_value_heads"] == 32
-    assert cfg["linear_key_head_dim"] == cfg["linear_value_head_dim"] == 128
-    assert all(v is False for v in arms["reference"]["additional_config"].values())
+    _require(len(layers) == cfg["num_hidden_layers"] == 40, 'len(layers) == cfg["num_hidden_layers"] == 40')
+    _require(layers.count("linear_attention") == 30 and layers.count("full_attention") == 10, 'layers.count("linear_attention") == 30 and layers.count("full_attention") == 10')
+    _require(cfg["linear_num_key_heads"] == 16 and cfg["linear_num_value_heads"] == 32, 'cfg["linear_num_key_heads"] == 16 and cfg["linear_num_value_heads"] == 32')
+    _require(cfg["linear_key_head_dim"] == cfg["linear_value_head_dim"] == 128, 'cfg["linear_key_head_dim"] == cfg["linear_value_head_dim"] == 128')
+    _require(all(v is False for v in arms["reference"]["additional_config"].values()), 'all(v is False for v in arms["reference"]["additional_config"].values())')
     for arm in ARMS:
-        assert arms[arm]["env"] == arms["reference"]["env"]
-        assert arms[arm]["additional_config"] == {**arms["reference"]["additional_config"], F: arm == "B1"}
-    assert not any(int(v) for v in arms["B1"]["env"].values())
+        _require(arms[arm]["env"] == arms["reference"]["env"], 'arms[arm]["env"] == arms["reference"]["env"]')
+        _require(arms[arm]["additional_config"] == {**arms["reference"]["additional_config"], F: arm == "B1"}, 'arms[arm]["additional_config"] == {**arms["reference"]["additional_config"], F: arm == ...')
+    _require(not any(int(v) for v in arms["B1"]["env"].values()), 'not any(int(v) for v in arms["B1"]["env"].values())')
     prompts = [array_hash(worker.prompts(p, i)) for i in range(p["rounds"])]
     ref = None
     for label in p["order"]:
         data = [json.loads(x) for x in (run / f"{label}.jsonl").read_text().splitlines()]
-        assert [x["prompt_sha256"] for x in data] == prompts
+        _require([x["prompt_sha256"] for x in data] == prompts, '[x["prompt_sha256"] for x in data] == prompts')
         outputs = [tokens(x, i) for i, x in enumerate(data)]
         if label == "R0":
             ref = outputs
-        assert outputs == ref, label
+        _require(outputs == ref, label)
     return p, arms, rec, result, layers, prompts[0], ref[0], numerical_passed
 
 
@@ -115,45 +117,45 @@ def capture(root, arm, p, settings, rec, prompt, reference):
     raw = d / "raw"
     files = read(d / "inputs.json")
     evidence.validate_files(d, files)
-    assert {f.relative_to(d).as_posix() for f in d.rglob("*") if f.is_file()} == set(files) | {"inputs.json"}
+    _require({f.relative_to(d).as_posix() for f in d.rglob("*") if f.is_file()} == set(files) | {"inputs.json"}, '{f.relative_to(d).as_posix() for f in d.rglob("*") if f.is_file()} == set(files) | {"in...')
     q = read(d / "plan.json")
-    assert q == l4_capture.profile_plan(p, rec, arm, settings)
+    _require(q == l4_capture.profile_plan(p, rec, arm, settings), 'q == l4_capture.profile_plan(p, rec, arm, settings)')
     evidence.check_launch(d, "profile", q)
-    assert q["environment"]["commit"] == rec["base_commit"]
-    assert read(d / "profile.settings.json") == settings
+    _require(q["environment"]["commit"] == rec["base_commit"], 'q["environment"]["commit"] == rec["base_commit"]')
+    _require(read(d / "profile.settings.json") == settings, 'read(d / "profile.settings.json") == settings')
     configs = [
         ast.literal_eval(x.removeprefix("additional_config "))
         for x in (d / "profile.log").read_text().splitlines()
         if x.startswith("additional_config ")
     ]
-    assert configs == [dict(settings["additional_config"], ascend_compilation_config={"enable_npugraph_ex": False})]
+    _require(configs == [dict(settings["additional_config"], ascend_compilation_config={"enable_npugraph_ex": False})], 'configs == [dict(settings["additional_config"], ascend_compilation_config={"enable_npug...')
     row = read(d / "profile-rounds.jsonl")
-    assert row["prompt_sha256"] == prompt and tokens(row, 0) == reference
-    assert read(d / "crosscheck.json") == {"prompt_sha256": prompt, "requests": 32, "vs_R0": [], "steps": [4, 4]}
+    _require(row["prompt_sha256"] == prompt and tokens(row, 0) == reference, 'row["prompt_sha256"] == prompt and tokens(row, 0) == reference')
+    _require(read(d / "crosscheck.json") == {"prompt_sha256": prompt, "requests": 32, "vs_R0": [], "steps": [4, 4]}, 'read(d / "crosscheck.json") == {"prompt_sha256": prompt, "requests": 32, "vs_R0": [], "...')
     anchors = {r: read(raw / f"anchors-{r}.json") for r in RANKS}
     alignment.validate_capture(q, anchors)
-    assert anchors["0"] == anchors["1"] and read(raw / "step_map.json")["ranks"] == anchors
-    assert list(anchors["0"]) == ["1", "2", "3", "4"]
-    assert len({a["cohort_hash"] for a in anchors["0"].values()}) == 4
+    _require(anchors["0"] == anchors["1"] and read(raw / "step_map.json")["ranks"] == anchors, 'anchors["0"] == anchors["1"] and read(raw / "step_map.json")["ranks"] == anchors')
+    _require(list(anchors["0"]) == ["1", "2", "3", "4"], 'list(anchors["0"]) == ["1", "2", "3", "4"]')
+    _require(len({a["cohort_hash"] for a in anchors["0"].values()}) == 4, 'len({a["cohort_hash"] for a in anchors["0"].values()}) == 4')
     for a in anchors["0"].values():
-        assert a["logical_step"] == a["request_hash"] and a["phase"] == "prefill"
-        assert a["batch"] == 8 and a["prompt_lengths"] == [1024] * 8 and a["tokens"] == 8192
-        assert a["kv_lengths"] == [0] * 8 and a["spec_tokens"] == 0 and a["graph"] == "FULL_AND_PIECEWISE"
+        _require(a["logical_step"] == a["request_hash"] and a["phase"] == "prefill", 'a["logical_step"] == a["request_hash"] and a["phase"] == "prefill"')
+        _require(a["batch"] == 8 and a["prompt_lengths"] == [1024] * 8 and a["tokens"] == 8192, 'a["batch"] == 8 and a["prompt_lengths"] == [1024] * 8 and a["tokens"] == 8192')
+        _require(a["kv_lengths"] == [0] * 8 and a["spec_tokens"] == 0 and a["graph"] == "FULL_AND_PIECEWISE", 'a["kv_lengths"] == [0] * 8 and a["spec_tokens"] == 0 and a["graph"] == "FULL_AND_PIECEW...')
     steps = {}
     for rank in RANKS:
         (f,) = raw.glob(f"*_tp{rank}_*rank{rank}_*/ASCEND_PROFILER_OUTPUT/step_trace_time.csv")
         steps[rank] = f
-        assert [(x["Device_id"], x["Step"]) for x in table(f)] == [(rank, k) for k in anchors[rank]]
-        assert read(raw / f"skipped-{rank}.json") == {"empty": 1}
+        _require([(x["Device_id"], x["Step"]) for x in table(f)] == [(rank, k) for k in anchors[rank]], '[(x["Device_id"], x["Step"]) for x in table(f)] == [(rank, k) for k in anchors[rank]]')
+        _require(read(raw / f"skipped-{rank}.json") == {"empty": 1}, 'read(raw / f"skipped-{rank}.json") == {"empty": 1}')
         info = read(f.parents[1] / f"profiler_info_{rank}.json")
-        assert info["rank_id"] == int(rank) and info["cann_version"] == "9.1.0"
+        _require(info["rank_id"] == int(rank) and info["cann_version"] == "9.1.0", 'info["rank_id"] == int(rank) and info["cann_version"] == "9.1.0"')
     aligned = alignment.align(raw, steps)
     # evidence.analyze adds this digest after alignment.align returns.
     aligned["mapping_sha256"] = digest(raw / "step_map.json")
-    assert aligned == read(d / "alignment.json") and aligned["status"] == "anchored"
-    assert read(d / "profile.json")["alignment"] == {k: v for k, v in aligned.items() if k != "pairs"}
-    assert aligned["matched_steps"] == 4 and not aligned["excluded"] and not any(aligned["unmatched"].values())
-    assert aligned["clock_aligned"] is False
+    _require(aligned == read(d / "alignment.json") and aligned["status"] == "anchored", 'aligned == read(d / "alignment.json") and aligned["status"] == "anchored"')
+    _require(read(d / "profile.json")["alignment"] == {k: v for k, v in aligned.items() if k != "pairs"}, 'read(d / "profile.json")["alignment"] == {k: v for k, v in aligned.items() if k != "pai...')
+    _require(aligned["matched_steps"] == 4 and not aligned["excluded"] and not any(aligned["unmatched"].values()), 'aligned["matched_steps"] == 4 and not aligned["excluded"] and not any(aligned["unmatche...')
+    _require(aligned["clock_aligned"] is False, 'aligned["clock_aligned"] is False')
     print(arm, "input files", len(files), "anchored", len(aligned["pairs"]), "R0 differences 0/32")
     return anchors, steps, tokens(row, 0)
 
@@ -163,68 +165,70 @@ def shape(x, side="Input"):
 
 
 def tensor(x, ins, outs, itype, otype):
-    assert (shape(x), shape(x, "Output"), x["Input Data Types"], x["Output Data Types"]) == (
-        ins,
-        outs,
-        itype,
-        otype,
-    ), x
+    _require((
+        (shape(x), shape(x, "Output"), x["Input Data Types"], x["Output Data Types"]) == (
+            ins,
+            outs,
+            itype,
+            otype,
+        )
+    ), x)
 
 
 def crosscheck(directory, rank, rows):
     # Use the device task, never CPU launch counts or the name alone.
     trace = json.loads((directory / "trace_view.json").read_bytes(), parse_float=D)
     markers = [x for x in trace if x["name"].startswith("ProfilerStep#")]
-    assert [x["name"] for x in markers] == [f"ProfilerStep#{k}" for k in range(1, 5)]
-    assert all(f"_rank{rank}_{e['pid']}_" in directory.parent.name for e in markers)
+    _require([x["name"] for x in markers] == [f"ProfilerStep#{k}" for k in range(1, 5)], '[x["name"] for x in markers] == [f"ProfilerStep#{k}" for k in range(1, 5)]')
+    _require(all(f"_rank{rank}_{e['pid']}_" in directory.parent.name for e in markers), 'all(f"_rank{rank}_{e[\'pid\']}_" in directory.parent.name for e in markers)')
     events, tasks = {}, {}
     cores = {"AI_VECTOR_CORE", "AI_CORE", "MIX_AIC", "MIX_AIV"}
     for i, e in enumerate(trace):
         args = e.get("args", {})
         if e.get("ph") == "X" and args.get("Task Type") in cores:
             key = (str(args["Physic Stream Id"]), str(args["Task Id"]), D(e["ts"]))
-            assert key not in events
+            _require(key not in events, 'key not in events')
             events[key] = (i, e)
     for i, t in enumerate(table(directory / "task_time.csv"), 2):
         if t["kernel_type"] in cores:
             k = (t["stream_id"], t["task_id"], D(t["task_start(us)"]))
-            assert k not in tasks and t["Device_id"] == rank
+            _require(k not in tasks and t["Device_id"] == rank, 'k not in tasks and t["Device_id"] == rank')
             tasks[k] = (i, t)
     counts, total = Counter(), defaultdict(D)
     max_delta = D(0)
     for j, x in enumerate(rows, 2):
         x["line"] = j
-        assert x["Device_id"] == rank
+        _require(x["Device_id"] == rank, 'x["Device_id"] == rank')
         if x["Accelerator Core"] == "COMMUNICATION":
             continue
         k = (x["Stream ID"], x["Task ID"], D(x["Start Time(us)"]))
         ti, t = tasks.pop(k)
         ei, e = events.pop(k)
         duration = D(x["Duration(us)"])
-        assert e["name"] == x["Name"] and e["args"]["Task Type"] == x["Accelerator Core"] == t["kernel_type"]
-        assert duration > 0 and abs(duration - e["dur"]) <= D("0.0005")
-        assert D(0) <= duration - D(t["task_time(us)"]) <= D("0.001")
+        _require(e["name"] == x["Name"] and e["args"]["Task Type"] == x["Accelerator Core"] == t["kernel_type"], 'e["name"] == x["Name"] and e["args"]["Task Type"] == x["Accelerator Core"] == t["kernel...')
+        _require(duration > 0 and abs(duration - e["dur"]) <= D("0.0005"), 'duration > 0 and abs(duration - e["dur"]) <= D("0.0005")')
+        _require(D(0) <= duration - D(t["task_time(us)"]) <= D("0.001"), 'D(0) <= duration - D(t["task_time(us)"]) <= D("0.001")')
         max_delta = max(max_delta, abs(duration - e["dur"]))
         op = x["Type"]
         if op in (*EXCLUSIVE, GATHER):
-            assert (
+            _require((
                 op == x["Name"] == t["kernel_name"]
-                and x["Block Num"] == "48"
-                and x["Accelerator Core"] == "AI_VECTOR_CORE"
-            )
+                    and x["Block Num"] == "48"
+                    and x["Accelerator Core"] == "AI_VECTOR_CORE"
+            ), 'op == x["Name"] == t["kernel_name"] and x["Block Num"] == "48" and x["Accelerator Core"...')
         x.update(trace_index=ei, task_line=ti, raw_us=str(e["dur"]))
         counts[op] += 1
         total[op] += e["dur"]
-    assert not events and not tasks
+    _require(not events and not tasks, 'not events and not tasks')
     stats = table(directory / "op_statistic.csv")
-    assert counts == {x["OP Type"]: int(x["Count"]) for x in stats}
+    _require(counts == {x["OP Type"]: int(x["Count"]) for x in stats}, 'counts == {x["OP Type"]: int(x["Count"]) for x in stats}')
     for x in stats:
-        assert x["Device_id"] == rank
-        assert abs(total[x["OP Type"]] - D(x["Total Time(us)"])) <= D("0.0005"), x
+        _require(x["Device_id"] == rank, 'x["Device_id"] == rank')
+        _require(abs(total[x["OP Type"]] - D(x["Total Time(us)"])) <= D("0.0005"), x)
     ops = Counter(x["Name"] for x in table(directory / "operator_details.csv"))
-    assert ops["vllm::qwen_gdn_attention_core"] == ops["npu::npu_chunk_gated_delta_rule"] == counts[CORE]
+    _require(ops["vllm::qwen_gdn_attention_core"] == ops["npu::npu_chunk_gated_delta_rule"] == counts[CORE], 'ops["vllm::qwen_gdn_attention_core"] == ops["npu::npu_chunk_gated_delta_rule"] == count...')
     for name in (PRE, WRITE, GATHER, OLD[0], OLD[1]):
-        assert ops[name] == counts[name]
+        _require(ops[name] == counts[name], 'ops[name] == counts[name]')
     return {
         "device_events": counts.total(),
         "max_kernel_trace_delta_us": str(max_delta),
@@ -282,19 +286,19 @@ def classify(rows, i, *, combination=False):
         w = rows[start : start + len(pattern)]
         if start >= 0 and [x["Type"] for x in w] == pattern:
             matches.append((label, w))
-    assert len(matches) == 1, ("unexpected or incomplete kernel chain", rows[i]["line"])
+    _require(len(matches) == 1, ("unexpected or incomplete kernel chain", rows[i]["line"]))
     label, w = matches[0]
-    assert all(x["Step Id"] == rows[i]["Step Id"] for x in w)
-    assert all(x["Name"] == x["Type"] for x in w if x["Type"] in (*EXCLUSIVE, *OLD[:3], OLD[-1]))
-    assert all(x["Name"] == ZNAME for x in w if x["Type"] == "ZerosLike")
-    assert rows[i]["Name"] == "aclnnChunkGatedDeltaRule_ChunkGatedDeltaRule_ChunkGatedDeltaRule"
+    _require(all(x["Step Id"] == rows[i]["Step Id"] for x in w), 'all(x["Step Id"] == rows[i]["Step Id"] for x in w)')
+    _require(all(x["Name"] == x["Type"] for x in w if x["Type"] in (*EXCLUSIVE, *OLD[:3], OLD[-1])), 'all(x["Name"] == x["Type"] for x in w if x["Type"] in (*EXCLUSIVE, *OLD[:3], OLD[-1]))')
+    _require(all(x["Name"] == ZNAME for x in w if x["Type"] == "ZerosLike"), 'all(x["Name"] == ZNAME for x in w if x["Type"] == "ZerosLike")')
+    _require(rows[i]["Name"] == "aclnnChunkGatedDeltaRule_ChunkGatedDeltaRule_ChunkGatedDeltaRule", 'rows[i]["Name"] == "aclnnChunkGatedDeltaRule_ChunkGatedDeltaRule_ChunkGatedDeltaRule"')
     tensor(w[0], "8192,2048;6144,2048", "8192,6144", BF + ";" + BF, BF)
     tensor(w[1], "8192,2048;32,2048", "8192,32", BF + ";" + BF, BF)
     for x in w[2:4]:
         tensor(x, "8192,32;2;2", "8192,16", BF + ";INT64;INT64", BF)
     tensor(w[4], OUT, OUT, BF, BF)
     tensor(w[5], "8192,6144;2;2", "8192,4096", BF + ";INT64;INT64", BF)
-    assert shape(w[7], "Output") == "8192,4096" and w[7]["Output Data Types"] == BF
+    _require(shape(w[7], "Output") == "8192,4096" and w[7]["Output Data Types"] == BF, 'shape(w[7], "Output") == "8192,4096" and w[7]["Output Data Types"] == BF')
     tensor(
         rows[i],
         f"8192,8,128;8192,8,128;{OUT};8192,16;{STATE};8;8192,16",
@@ -382,10 +386,10 @@ def rank_arm(root, arm, rank, anchors, step_path, layers, *, combination):
     ]
     rows = table(base / "kernel_details.csv")
     checks = crosscheck(base, rank, rows)
-    assert all(D(x["Start Time(us)"]) <= D(y["Start Time(us)"]) for x, y in itertools.pairwise(rows))
-    assert {x["Step Id"] for x in rows} == set(anchors) | {""}
+    _require(all(D(x["Start Time(us)"]) <= D(y["Start Time(us)"]) for x, y in itertools.pairwise(rows)), 'all(D(x["Start Time(us)"]) <= D(y["Start Time(us)"]) for x, y in itertools.pairwise(rows))')
+    _require({x["Step Id"] for x in rows} == set(anchors) | {""}, '{x["Step Id"] for x in rows} == set(anchors) | {""}')
     nonstep = Counter((x["Type"], shape(x)) for x in rows if not x["Step Id"])
-    assert nonstep == {("Cast", "8"): 8, ("Cast", "8,248320"): 4, ("ArgMaxV2", "8,248320;"): 4}
+    _require(nonstep == {("Cast", "8"): 8, ("Cast", "8,248320"): 4, ("ArgMaxV2", "8,248320;"): 4}, 'nonstep == {("Cast", "8"): 8, ("Cast", "8,248320"): 4, ("ArgMaxV2", "8,248320;"): 4}')
     block = {
         "sources": {str(p.relative_to(root)): digest(p) for p in source_paths},
         "checks": checks,
@@ -399,17 +403,17 @@ def rank_arm(root, arm, rank, anchors, step_path, layers, *, combination):
     for step, anchor in anchors.items():
         subset = [x for x in rows if x["Step Id"] == step]
         boundary = [(i, x) for i, x in enumerate(rows) if x["Step Id"] == step and x["Type"] in (CORE, FULL)]
-        assert [x["Type"] for _, x in boundary] == [CORE if z == "linear_attention" else FULL for z in layers]
+        _require([x["Type"] for _, x in boundary] == [CORE if z == "linear_attention" else FULL for z in layers], '[x["Type"] for _, x in boundary] == [CORE if z == "linear_attention" else FULL for z in...')
         records = []
         for layer, (i, x) in enumerate(boundary):
             if x["Type"] == FULL:
                 continue
             label, w = classify(rows, i, combination=combination)
             occupied = {item["line"] for item in w}
-            assert not (used & occupied)
+            _require(not (used & occupied), 'not (used & occupied)')
             used.update(occupied)
             actual = signature(w)
-            assert block["signatures"].setdefault(label, actual) == actual
+            _require(block["signatures"].setdefault(label, actual) == actual, 'block["signatures"].setdefault(label, actual) == actual')
             events = {"common_core": detail(x), "common_output_zero": detail(w[4])}
             if label == "first_chunk":
                 events["state_zero"] = detail(w[9])
@@ -435,36 +439,40 @@ def rank_arm(root, arm, rank, anchors, step_path, layers, *, combination):
             )
         hits = sum(item["path"] == "first_chunk" for item in records)
         baseline = sum(item["path"] == "original" for item in records)
-        assert hits + baseline == expected
+        _require(hits + baseline == expected, 'hits + baseline == expected')
         cnt = Counter(x["Type"] for x in subset)
-        assert cnt[CORE] == cnt["CausalConv1d"] == expected
-        assert cnt[GATHER] == 0
-        assert all(cnt[k] == hits for k in EXCLUSIVE)
-        assert all(cnt[k] == baseline * (2 if k == OLD[2] else 1) for k in OLD)
+        _require(cnt[CORE] == cnt["CausalConv1d"] == expected, 'cnt[CORE] == cnt["CausalConv1d"] == expected')
+        _require(cnt[GATHER] == 0, 'cnt[GATHER] == 0')
+        _require(all(cnt[k] == hits for k in EXCLUSIVE), 'all(cnt[k] == hits for k in EXCLUSIVE)')
+        _require(all(cnt[k] == baseline * (2 if k == OLD[2] else 1) for k in OLD), 'all(cnt[k] == baseline * (2 if k == OLD[2] else 1) for k in OLD)')
         markers = {
             k: cnt[k]
             for k in (CORE, FULL, "CausalConv1d", *EXCLUSIVE, GATHER, *OLD, "ZerosLike", "Index", "Cast", "Sub")
         }
         zeros = [x for x in subset if x["Type"] == "ZerosLike"]
-        assert all(
-            x["Name"] == ZNAME
-            and x["Input Data Types"] == x["Output Data Types"] == BF
-            and shape(x) == shape(x, "Output")
-            for x in zeros
-        )
+        _require((
+            all(
+                x["Name"] == ZNAME
+                and x["Input Data Types"] == x["Output Data Types"] == BF
+                and shape(x) == shape(x, "Output")
+                for x in zeros
+            )
+        ), 'all( x["Name"] == ZNAME and x["Input Data Types"] == x["Output Data Types"] == BF and s...')
         markers["output_zero"] = sum(shape(x) == OUT for x in zeros)
         markers["state_zero"] = sum(shape(x) == STATE for x in zeros)
-        assert markers["output_zero"] == expected and markers["state_zero"] == hits
-        assert cnt["ZerosLike"] == expected + hits
+        _require(markers["output_zero"] == expected and markers["state_zero"] == hits, 'markers["output_zero"] == expected and markers["state_zero"] == hits')
+        _require(cnt["ZerosLike"] == expected + hits, 'cnt["ZerosLike"] == expected + hits')
         markers["state_index"] = sum(x["Type"] == "Index" and shape(x, "Output") == STATE for x in subset)
         markers["state_cast"] = sum(x["Type"] == "Cast" and STATE in (shape(x), shape(x, "Output")) for x in subset)
-        assert markers["state_index"] == baseline and markers["state_cast"] == 2 * baseline
-        assert all(
-            x["line"] in used
-            for x in subset
-            if x["Type"] in (*EXCLUSIVE, *OLD, "ZerosLike", CORE, "CausalConv1d")
-            or STATE in (shape(x), shape(x, "Output"))
-        )
+        _require(markers["state_index"] == baseline and markers["state_cast"] == 2 * baseline, 'markers["state_index"] == baseline and markers["state_cast"] == 2 * baseline')
+        _require((
+            all(
+                x["line"] in used
+                for x in subset
+                if x["Type"] in (*EXCLUSIVE, *OLD, "ZerosLike", CORE, "CausalConv1d")
+                or STATE in (shape(x), shape(x, "Output"))
+            )
+        ), 'all( x["line"] in used for x in subset if x["Type"] in (*EXCLUSIVE, *OLD, "ZerosLike", ...')
         durations = {
             k: str(sum((D(item["events"][k]["duration_us"]) for item in records if k in item["events"]), D(0)))
             for k in (
@@ -515,7 +523,7 @@ def _capture_source(root, plan):
 
 def build(run):
     root = run.parent / ".l4" / run.name
-    assert read(root / "captured.json") == {k: digest(root / k / "inputs.json") for k in ARMS}
+    _require(read(root / "captured.json") == {k: digest(root / k / "inputs.json") for k in ARMS}, 'read(root / "captured.json") == {k: digest(root / k / "inputs.json") for k in ARMS}')
     p, arms, rec, result, layers, prompt, ref, numerical_passed = original(run)
     p, shape_basis = _capture_source(root, p)
     for arm in ARMS:
@@ -536,7 +544,7 @@ def build(run):
         and not result["mismatches"]
         and not any(mismatches.values())
     )
-    assert passed
+    _require(passed, 'passed')
     record = {"manifest_sha256": rec["manifest_sha256"], "flag": F, "numerical_passed": passed, "ranks": {}}
     files = {}
     for rank in RANKS:
@@ -576,8 +584,8 @@ def build(run):
         for arm, (anc, paths, _) in captures.items():
             final[arm] = rank_arm(root, arm, rank, anc[rank], paths[rank], layers, combination="combination" in p)
         b0, b1 = (final[arm]["totals"] for arm in ARMS)
-        assert b0["hits"] == 0 and b0["original"] == b0["expected"] == b1["expected"] == b1["hits"]
-        assert b1["fallback"] == 0
+        _require(b0["hits"] == 0 and b0["original"] == b0["expected"] == b1["expected"] == b1["hits"], 'b0["hits"] == 0 and b0["original"] == b0["expected"] == b1["expected"] == b1["hits"]')
+        _require(b1["fallback"] == 0, 'b1["fallback"] == 0')
         (pre,) = [x for x in final["B1"]["signatures"]["first_chunk"] if x["op"] == PRE]
         packed = [int(n) for n in pre["inputs"].split(";")[0].split(",")]
         summary = {

@@ -120,9 +120,9 @@ class ProfileCapture(MultiAgentFixture):
                 l4_capture.check_round(row, dict(row, **change), plan)
         rows = [{"Type": op, "line": i} for i, op in enumerate(gdn.FIRST)]
         rows[gdn.FIRST.index(gdn.WRITE)]["Type"] = "IndexPutV2"
-        with self.assertRaisesRegex(AssertionError, "incomplete kernel chain"):
+        with self.assertRaisesRegex(ValueError, "incomplete kernel chain"):
             gdn.classify(rows, gdn.FIRST.index(gdn.CORE))
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             gdn.tokens(dict(row, batch=32, requests=[{"tokens": [1, 2]}] * 32), 0)
 
     def _single_combination(self):
@@ -300,7 +300,7 @@ class ProfileCapture(MultiAgentFixture):
         for row in [legacy, *(fields | {k: "N/A"} for k in fields),
                     fields | {"Input Shapes": "8192,16,128;8192,4096;128"},
                     fields | {"Output Data Types": "FLOAT"}]:
-            with self.subTest(row=row), self.assertRaises(AssertionError):
+            with self.subTest(row=row), self.assertRaises(ValueError):
                 gdn.check_output_norm(row, combination=True)
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             gdn.check_output_norm(fields, combination=False)
