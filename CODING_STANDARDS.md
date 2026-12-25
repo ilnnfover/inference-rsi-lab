@@ -32,17 +32,18 @@
 
 | 要回答的问题 | 维护规则的位置 | 调用方的边界 |
 | --- | --- | --- |
-| 参数是否合法，哪些选项互斥 | `lab_cli.py` | 只解析参数和帮助。禁止启动引擎、写状态或改判定 |
+| 参数是否合法，哪些选项互斥 | `rsi_lab/lab/cli.py` | 只解析参数和帮助。禁止启动引擎、写状态或改判定 |
 | 下一步调用谁，在哪个工作区执行 | `lab.py`、`tools/pipeline.py` | 负责分派、上下文和步骤顺序。禁止复制下层判据 |
-| 是否已有相同候选，单开关如何构造 | `catalog.review()`、`catalog.switches()` | 复用登记表与快照，禁止另建一套查重清单 |
-| 设备、工作区和本机配置由谁持有 | `node.py` | 管理锁、临时资源及生命周期。禁止判断实验收益 |
+| 是否已有相同候选，单开关如何构造 | `rsi_lab/core/catalog.py` | 复用登记表与快照，禁止另建一套查重清单 |
+| 设备、工作区和本机配置由谁持有 | `rsi_lab/core/node.py` | 管理锁、临时资源及生命周期。禁止判断实验收益 |
 | 开发候选能否计时 | `lab.checked_candidate()` | Quick、分阶段筛选和普通开发验证走同一入口 |
-| 负载和协作记录是否有效 | `hub_records.py` | 负责字段、版本、规范化、摘要和一致性。禁止依赖 CLI、看板或 Git 推送 |
-| 测量如何比较，逐卡归因是否成立 | `evidence.py`、`alignment.py` | 测量顺序、噪声、逐臂比较、对齐和归因只在各自入口维护 |
+| 负载契约与图档位纯规格 | `rsi_lab/core/workload.py`、`rsi_lab/core/graphs.py` | 无上层依赖的纯判定，供 `core`、`hub` 与 `tools` 共用 |
+| 协作记录是否有效 | `rsi_lab/hub/records.py` | 负责字段、版本、摘要和一致性。禁止依赖 CLI、看板或 Git 推送 |
+| 测量如何比较，逐卡归因是否成立 | `rsi_lab/core/evidence.py`、`rsi_lab/core/alignment.py` | 测量顺序、噪声、逐臂比较、对齐和归因只在各自入口维护 |
 | 候选处于什么阶段，能否晋升 | `hub.evaluate_submission()`、`hub.promotion_evidence()` | 前者汇总证据，后者核验晋升前提。状态写入由 `hub.promote_submission()` 负责 |
-| 看板、能力统计和报告如何展示 | `hub_views.py`、`hub_capabilities.py`、`report.py` | 读取同一次查询的结果。仅报告模块可生成约定的报告，禁止回写测量值、另算胜负或推动状态 |
-| 如何选择历史经验和下一步 | `history.py`、`experience.py`、`progress.py`、`coding.py` | 区分观察、建议和判定。来自历史的文本不得授予执行权限 |
-| 怎样交付或导出 | `delivery.py`、`split_batch.py`、`split_checks.py` | 验证导出范围与来源。不得提高结论的验证等级 |
+| 看板、能力统计和报告如何展示 | `rsi_lab/hub/views.py`、`rsi_lab/hub/capabilities.py`、`rsi_lab/hub/report.py` | 读取同一次查询的结果。仅报告模块可生成约定的报告，禁止回写测量值、另算胜负或推动状态 |
+| 如何选择历史经验和下一步 | `rsi_lab/agent/{history,experience,progress,coding}.py` | 区分观察、建议和判定。来自历史的文本不得授予执行权限 |
+| 怎样交付或导出 | `rsi_lab/delivery/{delivery,split_batch,split_checks}.py` | 验证导出范围与来源。不得提高结论的验证等级 |
 
 **示例**　增加一种 Quick 入口时，先调用 `lab.checked_candidate()`。读取已提交的候选时，按记录契约校验提交与补丁。读取记录不应要求本机存在开发引擎。两处共享的数值通过条件可以提取为纯函数，本机工作树和清单检查仍各有归属。
 
@@ -50,7 +51,7 @@
 
 - 外部调用方通过 `hub` 访问协作能力。保留有实际调用者的兼容入口。跨模块新增对私有名称的依赖前，应先明确公开契约。禁止从生产代码导入 `tests`。
 - 禁止新增反向依赖和循环依赖。函数内导入、别名、动态加载和转发函数同样计入。延迟加载硬件库可以隔离运行环境，不能用来掩盖模块依赖。
-- 例如当前 `evidence._gdn_rank_context()` 通过函数内导入访问 `hub.workload_sha256`，而 `hub` 也依赖 `evidence`。已有调用只按原位置登记。新增负载身份需求应复用同一实现，通过传入已验证的身份或提取无反向依赖的纯函数解决。
+- `rsi_lab/core/` 禁止反向依赖 `hub`、`lab`、`agent`、`delivery`、`pipeline` 或 `tools`，由 `tests/test_module_boundaries.py` 在 CI 中强制校验（此前 `evidence._gdn_rank_context()` 反向导入 `hub.workload_sha256`、`profile_reuse`/`hub.records` 反向导入 `tools.quick.quick_graphs` 均已通过提取 `rsi_lab/core/workload.py` 与 `rsi_lab/core/graphs.py` 清零）。
 - 一个函数应能用一句话说明它产生的可观察结果。大函数按解析、纯判定、执行、写入拆分。新加 CLI 子命令时，参数放在解析器中，处理函数接收明确输入，分派处只做路由。禁止机械拆行或堆叠无语义的包装层。
 - 新建模块时在 [ARCHITECTURE.md](ARCHITECTURE.md) 登记调用者、输入与单位、输出、允许的副作用、失败后留下的状态和对应测试。只有一种实现时优先用普通函数。引入基类、插件、通用注册表或核心依赖须说明当前需求、替代方案、离线影响和退出方式。
 - 修改判定逻辑必须同时检查全部消费者。静态导入检查之外，用同一组正反例通过真实入口验证看板、计划、晋升和报告在各自权限内给出一致结论。

@@ -20,6 +20,20 @@
 - **根目录与 `tools/` 收拢**：根目录 `.py` 从 25 个收敛至 2 个（`lab.py`、`worker.py`），其余迁入 `rsi_lab/{core,hub,lab,agent,delivery}/`；`tools/` 顶层 `.py` 从 50 个收敛至 2 个（`pipeline.py`、`check_msagent.py`），其余按职责迁入 `tools/{probes,quick,tp2,matrix,replay}/`。
 - **CI 与目录白名单**：新增 `.github/workflows/ci.yml` 自动运行全量离线测试，并在 [模块边界测试](../tests/test_module_boundaries.py) 强制卡死根目录、`tools/` 顶层白名单及 `hub/` 不可入代码仓。
 
+## 2026-12-25 · 全仓质量巡检与安全清理
+
+### 已完成清理
+- **消除 3 处分层反向依赖**：提取纯无依赖模块 `rsi_lab/core/workload.py` 与 `rsi_lab/core/graphs.py`，彻底清零 `core → hub`（`evidence._gdn_rank_context`）、`core → tools.quick`（`profile_reuse`）与 `hub → tools.quick.quick_graphs`（`hub.records`）的反向依赖，并在 `tests/test_module_boundaries.py` 中固化 `core`/`hub`/`delivery` 层级边界检查。
+- **清理生产代码未使用导入并接入 CI 门禁**：删除 `opportunity.py`、`tools/pipeline.py`、`tools/replay/operator_replay.py` 中 6 处死导入，规范化 `lab.py` 与 `rsi_lab/hub/__init__.py` 显式重导出和折行，在 `.github/workflows/ci.yml` 中开启 `ruff --select E9,F63,F7,F82,F401`。
+- **统一换行符基线**：新增 `.gitattributes` 锁定 LF 换行符，匹配 `CODING_STANDARDS.md §2.1`。
+
+### 登记待决策 / 增量治理技术债（按优先级）
+- **P1 · 临时诊断探针归档**（`tools/probes/` 中 `early_spawn`、`exit_trace`、`exit_worker`、`hbm_probe`、`hbm_recovery`、`import_probe`、`import_workers`、`spawn_entry`、`spawn_probe`、`storage_probe` 共 10 个模块未被主流程调用，仅服务于历史单次排查；确认排查结论不再复用后可整体归档或删除）。
+- **P1 · `tools/matrix/gdn_prefill_l4.py` 含 83 处运行时 `assert`**（违反 `CODING_STANDARDS.md §2.3`，后续迭代应替换为显式 `ValueError` 校验）。
+- **P1 · 剩余 2 处延迟跨层依赖**：`rsi_lab/hub/__init__.py` 延迟导入 `tools.quick.region_report`、`rsi_lab/hub/capabilities.py` 延迟导入 `rsi_lab.agent.{coding,progress}`，后续通过回调注入或上移聚合层解耦。
+- **P2 · 过度抽象的 `MethodType` 门面绑定**（`lab.py`、`rsi_lab/hub/__init__.py`、`tools/pipeline.py` 合计 97 处 `MethodType` 绑定，削弱 IDE 跳转与静态类型检查，建议随测试重构逐步改为直接上下文参数或轻量对象）。
+- **P2 · 规模与风格旧债**：12 个源文件超过 500 行（最高 `split_batch.py` 796 行）、57 个函数 >= 70 行（最高 `evaluate_case_variant` 240 行）、998 行超过 100 字符、公开函数类型标注覆盖率 13.7%、88 处 `.read_text()`/`.write_text()` 未显式声明 `encoding="utf-8"`，按 `CODING_STANDARDS.md` 增量规则在触及对应模块时收口。
+
 ## 后续复查
 
 本轮按有效行计（排除签名、首部文档字符串、空行和纯注释），`select_discovery` 从 160 增至 161 行，`evaluate_submission` 从 59 增至 61 行，`recompute` 从 79 增至 82 行。下次修改各自逻辑时，按职责简化对应函数，并补齐改动涉及的公开接口类型标注。

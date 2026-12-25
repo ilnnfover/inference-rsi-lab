@@ -11,6 +11,14 @@ import re
 from pathlib import Path
 
 from rsi_lab.core import node
+from rsi_lab.core.graphs import DEFAULT as _GRAPH_DEFAULT, compact_sizes as _compact_graph_sizes
+from rsi_lab.core.workload import (
+    WORKLOAD_KEYS as WORKLOAD_KEYS,
+    canonical_bytes as canonical_bytes,
+    canonical_sha256 as canonical_sha256,
+    canonical_workload as canonical_workload,
+    workload_sha256 as workload_sha256,
+)
 from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, digest
 
 OPP_PRIORITIES = ("high", "medium", "low")
@@ -19,17 +27,6 @@ TIMED_SUBMISSION_VERSION = 5
 TIMED_VERIFICATION_VERSION = 4
 SUBMISSION_DOCUMENTS = ("diagnosis", "change", "review")
 CANDIDATE_FILES = ("plan.json", "diagnosis.json", "change.json", "review.json", "inputs.json")
-WORKLOAD_KEYS = (
-    "phase",
-    "batch",
-    "input_len",
-    "output_len",
-    "decode_steps",
-    "primary",
-    "rounds",
-    "blocks",
-    "noise_floor",
-)
 
 
 def _read_json(path):
@@ -47,55 +44,6 @@ def _iter_json(directory):
     if not directory.is_dir():
         return []
     return [(_read_json(p), p) for p in sorted(directory.glob("*.json"))]
-
-
-def canonical_bytes(obj):
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-
-
-def canonical_sha256(obj):
-    return hashlib.sha256(canonical_bytes(obj)).hexdigest()
-
-
-def canonical_workload(data):
-    """Normalize and validate all comparable workload contract fields."""
-    phase = data.get("phase")
-    if phase not in ("prefill", "decode"):
-        raise ValueError(f"Workload 阶段必须为 prefill 或 decode，实际为 {phase!r}")
-    out = {
-        "phase": phase,
-        "batch": int(data["batch"]),
-        "input_len": int(data["input_len"]),
-        "output_len": int(data["output_len"]),
-        "decode_steps": None if phase == "prefill" else int(data["decode_steps"]),
-        "primary": str(data["primary"]),
-        "rounds": int(data["rounds"]),
-        "blocks": int(data["blocks"]),
-        "noise_floor": float(data["noise_floor"]),
-    }
-    valid_primaries = (
-        {"ttft_s", "input_tokens_per_s"} if phase == "prefill" else {"tpot_s", "output_tokens_per_s"}
-    )
-    if out["primary"] not in valid_primaries:
-        raise ValueError(f"Workload 主指标 {out['primary']!r} 与阶段 {phase} 不一致")
-    if (
-        out["batch"] < 1
-        or out["input_len"] < 1
-        or out["output_len"] < 1
-        or out["rounds"] < 3
-        or out["blocks"] < 1
-        or not 0 <= out["noise_floor"] < 1
-    ):
-        raise ValueError(f"无效 Workload 参数: {out}")
-    if phase == "prefill" and out["primary"] == "input_tokens_per_s" and out["output_len"] != 1:
-        raise ValueError("Prefill 以 input_tokens_per_s 为主指标时要求 output_len=1")
-    if phase == "decode" and (out["output_len"] < 2 or not 1 <= out["decode_steps"] < out["output_len"]):
-        raise ValueError(f"Decode workload 要求 output_len>=2 且 1 <= decode_steps < output_len: {out}")
-    return out
-
-
-def workload_sha256(workload):
-    return canonical_sha256(canonical_workload(workload))
 
 
 def scenario(workload):
@@ -390,15 +338,13 @@ def _validate_quick_screening(quick, workload, files, patch_sha):
     ):
         raise ValueError("并行检查模型描述需要快速预筛")
     if "compact_graphs" in quick:
-        from tools.quick.quick_graphs import DEFAULT, compact_sizes
-
         # The exact union depends on the local control workloads. The portable
         # record must at least cover the source batch, including its mixed tail.
         sizes = quick["compact_graphs"]
         if (quick.get("fast_start") is not True or not isinstance(sizes, list) or not sizes
-                or any(type(n) is not int or n not in DEFAULT for n in sizes)
-                or sizes != sorted(set(sizes)) or sizes == DEFAULT
-                or not set(compact_sizes([workload])).issubset(sizes)):
+                or any(type(n) is not int or n not in _GRAPH_DEFAULT for n in sizes)
+                or sizes != sorted(set(sizes)) or sizes == _GRAPH_DEFAULT
+                or not set(_compact_graph_sizes([workload])).issubset(sizes)):
             raise ValueError("Quick 精简图档位与快速预筛配置不符")
     if (not trial.startswith("trial-") or not re.fullmatch(r"[0-9a-f]{64}", str(quick.get("manifest_sha256")))
             or quick.get("primary") != workload["primary"] or quick.get("noise_floor") != workload["noise_floor"]

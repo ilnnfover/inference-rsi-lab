@@ -19,7 +19,7 @@ jobs:
           git config --global user.email "ci-test@example.com"
       - name: Run offline unit tests & layout guardrails
         run: python -m unittest discover -s tests -v
-      - name: Check Python fatal lint errors (ruff)
+      - name: Check Python fatal & unused-import lint errors (ruff)
         run: |
           pip install --quiet ruff
-          ruff check --select E9,F63,F7,F82 .
+          ruff check --select E9,F63,F7,F82,F401 rsi_lab tools lab.py worker.py

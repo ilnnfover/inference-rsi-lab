@@ -545,7 +545,7 @@ def evaluate(run, plan):
 
 def _gdn_rank_context(run, manifest_sha256, flag):
     # Keep the workload identity identical to the one used by the L4 producer.
-    from rsi_lab.hub.records import workload_sha256
+    from rsi_lab.core.workload import workload_sha256
 
     validate_files(run, {"manifest.json": manifest_sha256})
     manifest = json.loads((run / "manifest.json").read_bytes())

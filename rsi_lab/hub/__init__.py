@@ -12,21 +12,76 @@ from contextlib import contextmanager as contextmanager
 from pathlib import Path
 from types import MethodType as _MethodType
 
-from rsi_lab.core import catalog
-from rsi_lab.hub import capabilities as hub_capabilities
-from rsi_lab.hub import views as hub_views
-from rsi_lab.core import node
+from rsi_lab.core import catalog, node
 # Keep the existing hub imports available to callers as implementations move out.
-from rsi_lab.core.evidence import MIN_CONFIRM_BLOCKS as MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS as SCREEN_BLOCKS, assess_attribution as assess_attribution, confirmation_signal as confirmation_signal, digest as digest, schedule as schedule, positive as positive, save as save, validate_files as validate_files
-from rsi_lab.hub.capabilities import _local_attribution as _local_attribution, _local_result as _local_result
-from rsi_lab.hub.records import CANDIDATE_FILES as CANDIDATE_FILES, OPP_PRIORITIES as OPP_PRIORITIES, SUBMISSION_DOCUMENTS as SUBMISSION_DOCUMENTS, WORKLOAD_KEYS as WORKLOAD_KEYS, TIMED_SUBMISSION_VERSION as TIMED_SUBMISSION_VERSION, TIMED_VERIFICATION_VERSION as TIMED_VERIFICATION_VERSION, _build_workload as _build_workload, _failed as _failed, _inline_sha256 as _inline_sha256, _iter_json, _normalize_identity as _normalize_identity, _opportunity_key as _opportunity_key, _parse_ts as _parse_ts, _preferred_opportunities as _preferred_opportunities, _read_json, _validate_quick_screening as _validate_quick_screening, _validate_submission_documents as _validate_submission_documents, _write_atomic as _write_atomic, assert_workload_matches as assert_workload_matches, attribution_binding_sha256 as attribution_binding_sha256, canonical_bytes as canonical_bytes, canonical_sha256 as canonical_sha256, canonical_workload as canonical_workload, check_phase, collect_evidence_digests as collect_evidence_digests, confirmation as confirmation, development_verdict as development_verdict, is_claim_expired, quick_e2e_floor as quick_e2e_floor, review_binding_sha256 as review_binding_sha256, scenario as scenario, submission_binding_sha256 as submission_binding_sha256, validate_review_record as validate_review_record, validate_submission_change as validate_submission_change, validate_verification_record as validate_verification_record, verification_binding_sha256 as verification_binding_sha256, workload_sha256 as workload_sha256
-from rsi_lab.hub.views import _verification_decision as _verification_decision, confirmation_budget as confirmation_budget, inactive_reason as inactive_reason, latest_submissions as latest_submissions
+from rsi_lab.core.evidence import (
+    MIN_CONFIRM_BLOCKS as MIN_CONFIRM_BLOCKS,
+    SCREEN_BLOCKS as SCREEN_BLOCKS,
+    assess_attribution as assess_attribution,
+    confirmation_signal as confirmation_signal,
+    digest as digest,
+    positive as positive,
+    save as save,
+    schedule as schedule,
+    validate_files as validate_files,
+)
+from rsi_lab.hub import capabilities as hub_capabilities
 from rsi_lab.hub import claims as _claims
 from rsi_lab.hub import opportunities as _opportunities
 from rsi_lab.hub import promotion as _promotion
 from rsi_lab.hub import reports as hub_reports
 from rsi_lab.hub import submissions as _submissions
+from rsi_lab.hub import views as hub_views  # noqa: F401  # facade attribute for hub.opportunities
+from rsi_lab.hub.capabilities import (
+    _local_attribution as _local_attribution,
+    _local_result as _local_result,
+)
+from rsi_lab.hub.records import (
+    CANDIDATE_FILES as CANDIDATE_FILES,
+    OPP_PRIORITIES as OPP_PRIORITIES,
+    SUBMISSION_DOCUMENTS as SUBMISSION_DOCUMENTS,
+    TIMED_SUBMISSION_VERSION as TIMED_SUBMISSION_VERSION,
+    TIMED_VERIFICATION_VERSION as TIMED_VERIFICATION_VERSION,
+    WORKLOAD_KEYS as WORKLOAD_KEYS,
+    _build_workload as _build_workload,
+    _failed as _failed,
+    _inline_sha256 as _inline_sha256,
+    _iter_json,
+    _normalize_identity as _normalize_identity,
+    _opportunity_key as _opportunity_key,
+    _parse_ts as _parse_ts,
+    _preferred_opportunities as _preferred_opportunities,
+    _read_json,
+    _validate_quick_screening as _validate_quick_screening,
+    _validate_submission_documents as _validate_submission_documents,
+    _write_atomic as _write_atomic,
+    assert_workload_matches as assert_workload_matches,
+    attribution_binding_sha256 as attribution_binding_sha256,
+    canonical_bytes as canonical_bytes,
+    canonical_sha256 as canonical_sha256,
+    canonical_workload as canonical_workload,
+    check_phase,
+    collect_evidence_digests as collect_evidence_digests,
+    confirmation as confirmation,
+    development_verdict as development_verdict,
+    is_claim_expired,
+    quick_e2e_floor as quick_e2e_floor,
+    review_binding_sha256 as review_binding_sha256,
+    scenario as scenario,
+    submission_binding_sha256 as submission_binding_sha256,
+    validate_review_record as validate_review_record,
+    validate_submission_change as validate_submission_change,
+    validate_verification_record as validate_verification_record,
+    verification_binding_sha256 as verification_binding_sha256,
+    workload_sha256 as workload_sha256,
+)
 from rsi_lab.hub.tx import commit_json_writes as commit_json_writes
+from rsi_lab.hub.views import (
+    _verification_decision as _verification_decision,
+    confirmation_budget as confirmation_budget,
+    inactive_reason as inactive_reason,
+    latest_submissions as latest_submissions,
+)
 
 from rsi_lab.paths import ROOT
 
