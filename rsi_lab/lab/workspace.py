@@ -14,9 +14,15 @@ from rsi_lab import hub
 from rsi_lab.core import node
 from rsi_lab.core import profile_reuse
 from rsi_lab.core.evidence import check_measurement_arms
+import sys
 
 
-def _combination(lab, ids, hub_root, *, local_only=False):
+def _lab():
+    return sys.modules['lab']
+
+
+def _combination(ids, hub_root, *, local_only=False):
+    lab = _lab()
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("需要至少一个提交，且不得重复")
     pin = catalog.read("baseline")
@@ -52,7 +58,8 @@ def _combination(lab, ids, hub_root, *, local_only=False):
     return parts, patches, workload
 
 
-def _apply_combination(lab, engine, parts, patches):
+def _apply_combination(engine, parts, patches):
+    lab = _lab()
     for part, path in zip(parts, patches):
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != part["patch_sha256"]:
@@ -116,7 +123,8 @@ def _single_reuse(lab, part, wl, devices, hub_root):
     return None
 
 
-def combine(lab, ids, run_name, devices=None, *, hub_root=None, remeasure=False):
+def combine(ids, run_name, devices=None, *, hub_root=None, remeasure=False):
+    lab = _lab()
     parts, patches, wl = lab._combination(ids, hub_root, local_only=True)
     run = lab.RUNS / node.sanitize_id(run_name, "run")
     devices = devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
@@ -195,7 +203,8 @@ def _baseline_attributions(lab, run, result, flags, evidence, saved):
     return records
 
 
-def advance_baseline(lab, run, workspace, evidence, *, confirm=False, share=None, hub_root=None):
+def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub_root=None):
+    lab = _lab()
     if not confirm:
         raise ValueError("需人工确认 --confirm")
     parts, arms, records = _baseline_inputs(lab, run, evidence, hub_root, local_only=share is None)
@@ -219,7 +228,8 @@ def _version_path(version, hub_root):
     return Path(hub_root or hub.HUB) / "baselines" / (node.sanitize_id(version, "version") + ".json")
 
 
-def _read_version(lab, version, hub_root=None):
+def _read_version(version, hub_root=None):
+    lab = _lab()
     data = lab.read(lab._version_path(version, hub_root))
     checksum = data.pop("sha256")
     if data["version"] != version or checksum != hub.canonical_sha256(data):
@@ -227,7 +237,8 @@ def _read_version(lab, version, hub_root=None):
     return data
 
 
-def checkout_baseline(lab, version, workspace, hub_root=None):
+def checkout_baseline(version, workspace, hub_root=None):
+    lab = _lab()
     chain, seen = [], set()
     while version is not None:
         if version in seen:
@@ -239,7 +250,8 @@ def checkout_baseline(lab, version, workspace, hub_root=None):
     return lab._materialize(workspace, list(reversed(chain)), hub_root)
 
 
-def _install_layer(lab, engine, entry, overlay, hub_root):
+def _install_layer(engine, entry, overlay, hub_root):
+    lab = _lab()
     pin = catalog.read("baseline")
     if (entry["parent"] != pin.get("version") or entry["base_commit"] != pin["development"]
             or entry["host"] != pin["host"]):
@@ -286,7 +298,8 @@ def _install_layer(lab, engine, entry, overlay, hub_root):
     return pin
 
 
-def _materialize(lab, workspace, chain, hub_root, *, publish=None, evidence=None):
+def _materialize(workspace, chain, hub_root, *, publish=None, evidence=None):
+    lab = _lab()
     original = catalog.REGISTRY
     pin = catalog.read("baseline")
     if publish is not None:
@@ -319,8 +332,9 @@ def _materialize(lab, workspace, chain, hub_root, *, publish=None, evidence=None
 
 
 @contextmanager
-def local_parent(lab, workspace):
+def local_parent(workspace):
     """Scope all task and submission state to a verified private parent, for one CLI invocation."""
+    lab = _lab()
     previous = lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB
     try:
         engine = node.workspace_engine(workspace, lab.NODE_CFG)
@@ -345,7 +359,8 @@ def local_parent(lab, workspace):
         lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB = previous
 
 
-def _select_workspace(lab, workspace, *, preview_stack=None):
+def _select_workspace(workspace, *, preview_stack=None):
+    lab = _lab()
     if lab.NODE_CFG.get("local_parent") and workspace != lab.NODE_CFG["local_parent"]:
         raise ValueError("不能切换到其他父工作区")
     lab.ENGINE = node.workspace_engine(workspace, lab.NODE_CFG)

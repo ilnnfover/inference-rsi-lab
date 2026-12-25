@@ -6,12 +6,16 @@ from pathlib import Path
 from rsi_lab.core import catalog
 from rsi_lab.hub import views as hub_views
 from rsi_lab.core import node
+import sys
 
-from .claims import DEFAULT_LEASE_HOURS
+
+def _hub():
+    return sys.modules['rsi_lab.hub']
 
 
-def _extract_run_evidence(hub, run_dir):
+def _extract_run_evidence(run_dir):
     """Extract verifiable profiling evidence summary & hashes from a local run directory."""
+    hub = _hub()
     run = Path(run_dir)
     if not run.is_dir():
         raise ValueError(f"未找到采集目录: {run}")
@@ -57,7 +61,8 @@ def _extract_run_evidence(hub, run_dir):
     return ev, workload
 
 
-def _check_duplicate(hub, opp, base, *, claiming=False, skipped=None):
+def _check_duplicate(opp, base, *, claiming=False, skipped=None):
+    hub = _hub()
     existing = hub._preferred_opportunities(hub.list_opportunities(base)).get(hub._opportunity_key(opp))
     if not existing:
         return False
@@ -69,7 +74,7 @@ def _check_duplicate(hub, opp, base, *, claiming=False, skipped=None):
 
 
 def create_opportunity(
-    hub,
+    
     opportunity_id,
     *,
     title,
@@ -92,6 +97,7 @@ def create_opportunity(
     skipped=None,
 ):
     """Publish one lightweight optimization opportunity carrying the original workload (no raw traces)."""
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     oid = node.sanitize_id(opportunity_id, "opportunity_id")
     if priority not in hub.OPP_PRIORITIES:
@@ -161,7 +167,7 @@ def create_opportunity(
 
 
 def publish_opportunities_batch(
-    hub,
+    
     items,
     *,
     run_dir=None,
@@ -170,6 +176,7 @@ def publish_opportunities_batch(
     skipped=None,
 ):
     """Let one Profiling Agent publish multiple opportunities carrying original workload atomically."""
+    hub = _hub()
     if not isinstance(items, list) or not items:
         raise ValueError("批量发布需要非空 JSON 列表")
     base = hub.ensure_layout(hub_root)
@@ -217,7 +224,7 @@ def publish_opportunities_batch(
 
 
 def claim_opportunity(
-    hub,
+    
     opportunity_id,
     *,
     task_id=None,
@@ -227,10 +234,10 @@ def claim_opportunity(
     author=None,
     workspace="",
     devices="",
-    lease_hours=DEFAULT_LEASE_HOURS,
     hub_root=None,
 ):
     """Claim an opportunity from the pool, creating or joining its linked task in one step."""
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     opp = hub.get_opportunity(opportunity_id, base)
     hub.check_baseline(opp)
@@ -276,7 +283,6 @@ def claim_opportunity(
         author=author,
         workspace=workspace,
         devices=devices,
-        lease_hours=lease_hours,
         hub_root=base,
     )
     opp["status"] = "claimed"
@@ -291,36 +297,8 @@ def claim_opportunity(
     return {"opportunity": opp, "task": hub.get_task(linked_tid, base), "claim": claim}
 
 
-def atomic_claim_opportunity_git(
-    hub, repo_root, opportunity_id, *, remote="origin", branch=None, hub_root=None, **kwargs
-):
-    """Atomic cross-server claim of an opportunity (converts to task + claim + lock in one CAS push)."""
-
-    def mutate(base):
-        res = hub.claim_opportunity(opportunity_id, hub_root=base, **kwargs)
-        tid = res["task"]["task_id"]
-        cid = res["claim"]["claim_id"]
-        touched = [
-            base / "opportunities" / f"{res['opportunity']['opportunity_id']}.json",
-            base / "tasks" / f"{tid}.json",
-            base / "claims" / f"{tid}__{cid}.json",
-        ]
-        lock_file = base / "locks" / f"{tid}.json"
-        if lock_file.is_file():
-            touched.append(lock_file)
-        return res, touched
-
-    return hub._git_atomic_commit_push(
-        repo_root, hub_root, mutate,
-        commit_message=lambda r: (
-            f"Claim opportunity {r['opportunity']['opportunity_id']} -> "
-            f"{r['task']['task_id']} ({r['claim']['claim_id']})"
-        ),
-        remote=remote, branch=branch,
-    )
-
-
-def dismiss_opportunity(hub, opportunity_id, *, reason, author=None, record_dead_end=False, hub_root=None):
+def dismiss_opportunity(opportunity_id, *, reason, author=None, record_dead_end=False, hub_root=None):
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     if not reason or not reason.strip():
         raise ValueError("驳回优化机会必须说明 reason")
@@ -348,7 +326,7 @@ def dismiss_opportunity(hub, opportunity_id, *, reason, author=None, record_dead
 
 
 def add_review(
-    hub,
+    
     submission_id,
     *,
     review_id,
@@ -361,6 +339,7 @@ def add_review(
     hub_root=None,
 ):
     """Record a cryptographically bound code review for a submission and refresh its report."""
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     if verdict not in hub.REVIEW_VERDICTS:
         raise ValueError(f"审查结论应为 {hub.REVIEW_VERDICTS}，实际为 {verdict!r}")
@@ -394,14 +373,13 @@ def add_review(
         "correctness_risk": correctness_risk,
         "guard_check": guard_check,
     }
-    record["review_binding_sha256"] = hub.review_binding_sha256(record)
     hub.save(path, record)
     hub.refresh_existing_report(sub["submission_id"], base)
     return record
 
 
 def add_note(
-    hub,
+    
     note_id,
     *,
     kind,
@@ -417,6 +395,7 @@ def add_note(
     hub_root=None,
     rsi=None,
 ):
+    hub = _hub()
     base = hub.ensure_layout(hub_root)
     nid = node.sanitize_id(note_id, "note_id")
     if kind not in hub.NOTE_KINDS:
@@ -449,21 +428,22 @@ def add_note(
     return record
 
 
-def board(hub, hub_root=None, *, runs_dir=None):
+def board(hub_root=None, *, runs_dir=None):
     """Situational awareness across all servers, opportunities, tasks, claims, conflicts, and Mode C queue."""
+    hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     snapshot = hub._HubSnapshot(base)
     return hub_views.build_board(
         snapshot,
         claims=hub.list_claims(hub_root=base),
-        conflicts=hub.detect_claim_conflicts(base),
         leases=hub.active_verifications(base),
         alerts=hub._region_alerts(runs_dir or base.parent / "runs", snapshot.submissions),
     )
 
 
-def explore(hub, hub_root=None, *, skill_dir=None, phase=None, target=None, query=None, runs_dir=None):
+def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=None, runs_dir=None):
     """Unified view of the shared optimization space to guide next agent actions."""
+    hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     q = query.casefold() if query else None
     t = target.casefold() if target else None
@@ -499,7 +479,6 @@ def explore(hub, hub_root=None, *, skill_dir=None, phase=None, target=None, quer
     task_ids = {x["task_id"] for x in tasks}
     sub_ids = {x["submission_id"] for x in subs}
     overview["tasks"] = [x for x in overview["tasks"] if x["task_id"] in task_ids]
-    overview["claim_conflicts"] = [x for x in overview["claim_conflicts"] if x["task_id"] in task_ids]
     opp_ids = {x["opportunity_id"] for x in opps}
     overview["open_opportunities"] = [x for x in overview["open_opportunities"] if x["opportunity_id"] in opp_ids]
     next_actions = hub_views.suggested_actions(overview, task_ids, sub_ids)
@@ -507,7 +486,6 @@ def explore(hub, hub_root=None, *, skill_dir=None, phase=None, target=None, quer
     reports = [r for r in hub.hub_reports.list_reports(base, phase=phase) if keep(r)]
     return {
         "filters": {"phase": phase, "target": target, "query": query},
-        "claim_conflicts": overview["claim_conflicts"],
         "registered": {
             "upstream": [x for x in inv if x["source"] == "upstream"],
             "local": [x for x in inv if x["source"] == "local"],

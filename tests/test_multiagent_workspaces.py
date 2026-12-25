@@ -234,7 +234,6 @@ class WorkspaceIsolation(MultiAgentFixture):
             b = node.identity(self.node_cfg, agent="other")
             task = hub.create_task("solo", title="Solo", phase="decode")
             hub.claim_task("solo", author=a, claim_id="lease")
-            lock = hub.get_task_lock("solo")
             argv = ["lab.py", "profile", "busy", "--task", "solo", "--use-task-workload", "--agent", "other"]
             with patch("sys.argv", argv), patch.object(node, "acquire_devices") as acquire:
                 with self.assertRaisesRegex(ValueError, "认领"):
@@ -255,7 +254,6 @@ class WorkspaceIsolation(MultiAgentFixture):
                     submit(agent, cid)
             with self.assertRaises(ValueError):
                 hub.update_claim("solo", "lease", status="released", author=b)
-            self.assertEqual(hub.get_task_lock("solo"), lock)
             with self.assertRaises(ValueError):
                 hub.check_task_owner(task, dict(a, node_id="srv-b"))
             plan_path = self.runs / "r/plan.json"
@@ -265,12 +263,13 @@ class WorkspaceIsolation(MultiAgentFixture):
                 submit(a["agent_id"], "lease")
             plan_path.write_text(original)
 
-            hub.transfer_claim("solo", from_claim_id="lease", to_owner=b, note="handoff")
+            hub.update_claim("solo", "lease", status="released", author=a, note="handoff")
+            hub.claim_task("solo", author=b, claim_id="lease-b")
             with self.assertRaisesRegex(ValueError, "认领"):
                 submit(a["agent_id"], None)
             hub.check_task_owner(task, b)
-            path = self.hub_root / "locks/solo.json"
-            path.write_text(json.dumps(dict(hub.get_task_lock("solo"), expires_at="2000-01-01T00:00:00+00:00")))
-            with self.assertRaisesRegex(ValueError, "排他锁"):
+            path = self.hub_root / "claims/solo__lease-b.json"
+            path.write_text(json.dumps(dict(lab.read(path), expires_at="2000-01-01T00:00:00+00:00")))
+            with self.assertRaisesRegex(ValueError, "无有效认领"):
                 submit("other", None)
             self.assertFalse(list((self.hub_root / "submissions").iterdir()))

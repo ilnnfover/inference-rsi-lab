@@ -41,7 +41,7 @@
 | 协作记录是否有效 | `rsi_lab/hub/records.py` | 负责字段、版本、摘要和一致性。禁止依赖 CLI、看板或 Git 推送 |
 | 测量如何比较，逐卡归因是否成立 | `rsi_lab/core/evidence.py`、`rsi_lab/core/alignment.py` | 测量顺序、噪声、逐臂比较、对齐和归因只在各自入口维护 |
 | 候选处于什么阶段，能否晋升 | `hub.evaluate_submission()`、`hub.promotion_evidence()` | 前者汇总证据，后者核验晋升前提。状态写入由 `hub.promote_submission()` 负责 |
-| 看板、能力统计和报告如何展示 | `rsi_lab/hub/views.py`、`rsi_lab/hub/capabilities.py`、`rsi_lab/hub/report.py` | 读取同一次查询的结果。仅报告模块可生成约定的报告，禁止回写测量值、另算胜负或推动状态 |
+| 看板和报告如何展示 | `rsi_lab/hub/views.py`、`rsi_lab/hub/report.py` | 读取同一次查询的结果。仅报告模块可生成约定的报告，禁止回写测量值、另算胜负或推动状态 |
 | 如何选择历史经验和下一步 | `rsi_lab/agent/{history,experience,progress,coding}.py` | 区分观察、建议和判定。来自历史的文本不得授予执行权限 |
 | 怎样交付或导出 | `rsi_lab/delivery/{delivery,split_batch,split_checks}.py` | 验证导出范围与来源。不得提高结论的验证等级 |
 

@@ -1,22 +1,17 @@
 """Local development pipeline. Screening never produces a submission or a formal verdict."""
 
 import argparse
-import fcntl as fcntl
 import hashlib
-import json as json
 import os
-import re as re
-import statistics as statistics
 import sys as _sys
-import tempfile as tempfile
-import time as time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from types import MethodType as _MethodType
 
 if __name__ == "__main__" and not __package__:
     # Direct script execution needs the repository root for lab and tools imports.
     _sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+_sys.modules.setdefault("tools.pipeline", _sys.modules[__name__])
 
 from rsi_lab.core import catalog
 from rsi_lab import hub
@@ -24,51 +19,47 @@ import lab
 from rsi_lab.core import node
 from rsi_lab.core.evidence import digest, evidence_files, formal_protocol, matching_graphs, validate_files
 from rsi_lab.core.evidence import positive as positive, save as save
-from rsi_lab.pipeline import operators as _operators
-from rsi_lab.pipeline import screening as _screening
+from rsi_lab.pipeline.operators import (
+    _INTEGRITY_ERROR_MARKERS as _INTEGRITY_ERROR_MARKERS,
+    _MISSING_COVERAGE_MARKERS as _MISSING_COVERAGE_MARKERS,
+    _check_replay_binding as _check_replay_binding,
+    _is_missing_coverage_error as _is_missing_coverage_error,
+    _pipeline_replay_cmd,
+    _replay_binding as _replay_binding,
+    _replay_in_workspace as _replay_in_workspace,
+    _replay_result_v1 as _replay_result_v1,
+    _resolve_entry_adapter_id as _resolve_entry_adapter_id,
+    op_artifacts as op_artifacts,
+    op_audit as op_audit,
+    op_compat as op_compat,
+    op_registry as op_registry,
+    op_selector as op_selector,
+    op_service as op_service,
+    replay as replay,
+    replay_result as replay_result,
+    run_replay as run_replay,
+)
+from rsi_lab.pipeline.screening import (
+    _attempt_lock as _attempt_lock,
+    _attempts as _attempts,
+    _register_attempt as _register_attempt,
+    _request_latency as _request_latency,
+    latest_attempt as latest_attempt,
+    load_trial,
+    measure_batch as measure_batch,
+    prepare_local as prepare_local,
+    publishing_handoff as publishing_handoff,
+    recommend as recommend,
+    recompute as recompute,
+    report,
+    screen,
+    validate_candidate as validate_candidate,
+)
 from tools.matrix import pipeline_matrix as matrix
 from tools.quick import quick_graphs, quick_submissions as quick, quick_value
 from tools.probes import startup as startup
 
-# Keep the original module attributes available to callers and test doubles.
-replay = _operators.replay
-op_artifacts = _operators.op_artifacts
-op_compat = _operators.op_compat
-op_registry = _operators.op_registry
-op_service = _operators.op_service
-op_audit = _operators.op_audit
-op_selector = _operators.op_selector
 B1 = "00-0-B1"
-
-# Resolve workspace and stage callbacks on the live facade.
-_pipeline = _sys.modules[__name__]
-_INTEGRITY_ERROR_MARKERS = _operators._INTEGRITY_ERROR_MARKERS
-_MISSING_COVERAGE_MARKERS = _operators._MISSING_COVERAGE_MARKERS
-_is_missing_coverage_error = _MethodType(_operators._is_missing_coverage_error, _pipeline)
-_resolve_entry_adapter_id = _operators._resolve_entry_adapter_id
-_replay_binding = _operators._replay_binding
-_check_replay_binding = _MethodType(_operators._check_replay_binding, _pipeline)
-run_replay = _MethodType(_operators.run_replay, _pipeline)
-_replay_result_v1 = _MethodType(_operators._replay_result_v1, _pipeline)
-replay_result = _MethodType(_operators.replay_result, _pipeline)
-_pipeline_replay_cmd = _MethodType(_operators._pipeline_replay_cmd, _pipeline)
-_replay_in_workspace = _MethodType(_operators._replay_in_workspace, _pipeline)
-
-prepare_local = _MethodType(_screening.prepare_local, _pipeline)
-validate_candidate = _MethodType(_screening.validate_candidate, _pipeline)
-measure_batch = _MethodType(_screening.measure_batch, _pipeline)
-_attempt_lock = _screening._attempt_lock
-_attempts = _screening._attempts
-_register_attempt = _MethodType(_screening._register_attempt, _pipeline)
-latest_attempt = _MethodType(_screening.latest_attempt, _pipeline)
-publishing_handoff = _MethodType(_screening.publishing_handoff, _pipeline)
-screen = _MethodType(_screening.screen, _pipeline)
-
-_request_latency = _MethodType(_screening._request_latency, _pipeline)
-recommend = _MethodType(_screening.recommend, _pipeline)
-recompute = _MethodType(_screening.recompute, _pipeline)
-load_trial = _MethodType(_screening.load_trial, _pipeline)
-report = _MethodType(_screening.report, _pipeline)
 
 
 @contextmanager
@@ -350,10 +341,9 @@ def build_parser():
     cmd.add_argument("--keep-workspace", action="store_true", help="保留复验工作区供 L4 归因")
     cmd.add_argument("--quick-batch", type=Path, action="append", help="复算本机提交预筛目录，可重复指定")
     cmd.add_argument("--audit", action="store_true", help="抽检预筛建议暂缓的提交，仍须完整复验")
-    lease = cmd.add_mutually_exclusive_group(required=True)
-    lease.add_argument("--preview", action="store_true", help="检查当前复验阶段、可选预筛证据与启动预算")
-    lease.add_argument("--claim", action="store_true", help="通过 Git 认领复验")
-    lease.add_argument("--local-only", action="store_true", help="离线复验，手动同步")
+    mode = cmd.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--preview", action="store_true", help="检查当前复验阶段、可选预筛证据与启动预算")
+    mode.add_argument("--execute", action="store_true", help="执行独立复验")
     return parser
 
 
@@ -361,15 +351,13 @@ def main(argv):
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.stage == "confirm":
-        if lab.NODE_CFG.get("local_parent") and args.claim:
-            raise ValueError("本机父工作区仅支持 --local-only")
         if args.preview:
             devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
             with workspace(args.workspace, preview=True):
                 plan = confirmation_plan(args.submission_id, args.quick_batch, devices,
                                          run_name=args.run, audit=args.audit)
             return lab._print_json(plan)
-        return lab._dispatch_hub(["verify-submission", *argv[1:]])
+        return lab._dispatch_hub(["verify-submission", *[a for a in argv[1:] if a != "--execute"]])
     if args.stage == "replay":
         return lab._print_json(_pipeline_replay_cmd(args))
     if args.stage == "analyze":
@@ -393,5 +381,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    _sys.modules.setdefault("tools.pipeline", _pipeline)
     main(_sys.argv[1:])

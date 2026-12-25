@@ -62,40 +62,7 @@ class PromotionRollback(MultiAgentFixture):
                 write.assert_not_called()
                 self.assertEqual(snapshot(), before)
 
-    def _fail_at(self, target):
-        write = hub._write_atomic
-
-        def fail(path, payload):
-            if path == target:
-                raise OSError("injected write failure")
-            write(path, payload)
-
-        with patch.object(hub, "_write_atomic", fail), self.assertRaisesRegex(OSError, "injected"):
-            hub.promote_submission("winner", reject_others=True)
-
-    def test_task_failure_restores_missing_and_existing_local(self):
-        self.local.unlink()
-        self._fail_at(self.task)
-        self.assertFalse(self.local.exists())
-        original = b'[ { "id": "prior", "flags": ["qwen35_prior"] } ]\n'
-        self.local.write_bytes(original)
-        self._fail_at(self.task)
-        self.assertEqual(self.local.read_bytes(), original)
-
-    def test_opportunity_failure_restores_local_and_task(self):
-        before = self.local.read_bytes(), self.task.read_bytes()
-        self._fail_at(self.opp)
-        self.assertEqual((self.local.read_bytes(), self.task.read_bytes()), before)
-
-    def test_rejected_failure_restores_all_files(self):
-        paths = self.local, self.task, self.opp, self.rejected
-        before = [p.read_bytes() for p in paths]
-        self._fail_at(self.rejected)
-        self.assertEqual([p.read_bytes() for p in paths], before)
-
-    def test_retry_after_rollback_is_idempotent(self):
-        self._fail_at(self.rejected)
-        self.assertEqual(catalog.read("local"), [])
+    def test_promote_is_idempotent(self):
         result = hub.promote_submission("winner", reject_others=True)
         self.assertEqual(result["rejected_others"], ["other"])
         self.assertEqual(catalog.read("local"), [result["promoted"]])
@@ -167,7 +134,6 @@ class Promotion(MultiAgentFixture):
                 bad.update(verifier=dict(v["verifier"], agent_id="other"), independent=True)
             else:
                 bad[key] = "c" * 64
-            bad["binding_sha256"] = hub.verification_binding_sha256(bad)
             hub._write_atomic(path, bad)
             with self.assertRaises(ValueError):
                 lab.attest(run, proof)
@@ -375,11 +341,10 @@ class Promotion(MultiAgentFixture):
     def test_unlocked_confirmation_rejects_invalid_overrides_before_allocating(self):
         self._use_local_lab()
         self._candidate("gdn")
-        with patch.object(hub, "verification_lease") as lease, patch.object(node, "prepare_workspace") as prepare:
+        with patch.object(node, "prepare_workspace") as prepare:
             for option, value in (("--blocks", "1"), ("--rounds", "1"), ("--devices", "0,0")):
                 with self.assertRaises(ValueError):
                     lab._dispatch_hub(["verify-submission", "gdn", "--run", "bad", option, value])
-            lease.assert_not_called()
             prepare.assert_not_called()
             self.assertFalse((self.runs / "bad").exists())
         self.assertEqual(lab._preflight_verification("gdn", blocks=2)[4]["blocks"], 2)
@@ -407,15 +372,15 @@ class Promotion(MultiAgentFixture):
         action, = hub.explore()["suggested_next_actions"]
         self.assertEqual(action["screening"]["nz"], screen)
         self.assertEqual(action["stage"], "defer")
-        with (patch.object(hub, "verification_lease") as lease, patch.object(node, "temporary_workspace") as ws,
+        with (patch.object(node, "temporary_workspace") as ws,
               patch.object(node, "acquire_devices") as devices, patch.object(lab, "_print_json") as output):
-            for mode in ("--claim", "--local-only", "--parallel"):
+            for extra in ([], ["--parallel"]):
                 with self.assertRaisesRegex(ValueError, "暂缓"):
-                    lab._main(["verify-submission", "nz", "--run", "skip", mode])
+                    lab._main(["verify-submission", "nz", "--run", "skip", *extra])
             for extra, starts in (([], 0), (["--audit"], 22)):
                 lab._main(["pipeline", "confirm", "nz", "--preview", *extra])
                 self.assertEqual(output.call_args.args[0]["planned_starts"], starts)
-            for mocked in (lease, ws, devices):
+            for mocked in (ws, devices):
                 mocked.assert_not_called()
         self.assertFalse((self.runs / "skip").exists())
 
@@ -433,15 +398,12 @@ class Promotion(MultiAgentFixture):
         self._use_local_lab()
         sub = self._candidate("gdn")
 
-        def check(stage, effective=0, evaluated=0):
+        def check(stage):
             self.assertEqual(hub.board()["tasks"][0]["stage"], stage)
             actions = hub.explore()["suggested_next_actions"]
             self.assertEqual([a["stage"] for a in actions], ["defer" if stage == "retest" else stage])
             for filters in ({"phase": "prefill"}, {"target": "moe"}, {"query": "unrelated"}):
                 self.assertFalse(hub.explore(**filters)["suggested_next_actions"])
-            row, = hub.agent_capability_profiles(agent=self.node_cfg["agent_id"])["profiles"]
-            counts = row["code_implementation"]["by_direction"]["gdn"]
-            self.assertEqual(counts, {"effective": effective, "evaluated": evaluated})
 
         check("verify")
         self._verification(sub, "noise", "within_noise")
@@ -450,9 +412,9 @@ class Promotion(MultiAgentFixture):
         check("attest")
         for name in ("faster", "again"):
             self._verification(sub, name, hit="verified_faster")
-            check("promote", 1, 1)
+            check("promote")
         self._verification(sub, "failure", "patch_tokens")
-        check("revise", 0, 1)
+        check("revise")
 
     def test_single_self_promotion_upgrade_and_late_failure(self):
         self._use_local_lab()
@@ -489,8 +451,6 @@ class Promotion(MultiAgentFixture):
             self.assertIsNone(registered["performance_verified"])
             row, = hub.compare_task("gdn")["leaderboard"]
             self.assertEqual((row["stage"], row["gain_samples"]), ("self_verified", 0))
-            profile, = hub.agent_capability_profiles(agent=self.node_cfg["agent_id"])["profiles"]
-            self.assertEqual(profile["solution_design"]["verified_faster"], 0)
             lab.combine(["gdn"], "single")
             single = self.runs / "single"
             proofs = self._proofs(single, [sub["flag"]])

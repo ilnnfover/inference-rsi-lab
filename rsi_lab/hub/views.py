@@ -71,7 +71,7 @@ def confirmation_budget(status, workload, observations=(), *, audit=False):
     }
 
 
-def build_board(snapshot, *, claims, conflicts, leases, alerts):
+def build_board(snapshot, *, claims, leases, alerts):
     opps = snapshot.opportunities
     tasks = snapshot.tasks
     subs = snapshot.submissions
@@ -195,7 +195,6 @@ def build_board(snapshot, *, claims, conflicts, leases, alerts):
             "active_claims": sum(
                 1 for c in claims if c["status"] == "active" and not is_claim_expired(c)
             ),
-            "claim_conflicts": len(conflicts),
             "submissions": len(subs),
             "verifications": len(verifs),
             "pending_independent_verification": len(pending_independent),
@@ -207,7 +206,6 @@ def build_board(snapshot, *, claims, conflicts, leases, alerts):
                                           if r["recommendation"] == "defer" and r["stage"] == "retest"),
             "notes": len(notes),
         },
-        "claim_conflicts": conflicts,
         "open_opportunities": [
             {
                 "opportunity_id": o["opportunity_id"],
@@ -242,15 +240,6 @@ def build_board(snapshot, *, claims, conflicts, leases, alerts):
 
 def suggested_actions(overview, task_ids, sub_ids):
     next_actions = []
-    if overview["claim_conflicts"]:
-        next_actions.append(
-            {
-                "mode": "CONFLICT",
-                "action": "task release --status abandoned",
-                "detail": f"检测到 {len(overview['claim_conflicts'])} 处跨服务器认领冲突，败者需先释放认领",
-                "items": [c["task_id"] for c in overview["claim_conflicts"]],
-            }
-        )
     for stage, action, detail in (
         ("verify", "pipeline confirm --preview", "先核对正式启动预算，纯代码交接建议补 Quick，已有正向证据无需重复预筛"),
         ("defer", "pipeline confirm --preview", "暂缓正式复验，先检查噪声或顺序影响，可补可比 Quick 或显式抽检"),
@@ -300,7 +289,7 @@ def suggested_actions(overview, task_ids, sub_ids):
             {
                 "mode": "A",
                 "action": "task claim",
-                "detail": f"有 {len(unclaimed)} 个任务无人认领（默认跨机原子抢锁）",
+                "detail": f"有 {len(unclaimed)} 个任务无人认领",
                 "items": [x["task_id"] for x in unclaimed],
                 "last_releases": {x["task_id"]: x["last_release"] for x in unclaimed if x["last_release"]},
             }

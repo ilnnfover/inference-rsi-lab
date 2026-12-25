@@ -174,10 +174,9 @@ class CompactVerification(MultiAgentFixture):
         self.assertEqual((status["recommendation"], status["planned_starts"]), ("reuse", 0))
         self.assertEqual(status["history"]["manifest_sha256"], row["manifest_sha256"])
         self.assertEqual(status["history"]["commit"], lab.split_batch.git(repo, "rev-parse", "HEAD"))
-        with patch.object(hub, "verification_lease") as lease, patch.object(lab, "_print_json") as out:
-            lab._main(["pipeline", "confirm", "repeat", "--claim"])
+        with patch.object(lab, "_print_json") as out:
+            lab._main(["pipeline", "confirm", "repeat", "--execute"])
             self.assertEqual(out.call_args.args[0]["recommendation"], "reuse")
-            lease.assert_not_called()
         self.assertEqual(before, lab.evidence_files(self.hub_root))
         self.assertFalse(hub.list_verifications("repeat"))
         self.launch.assert_not_called()

@@ -19,7 +19,6 @@ HUB_COMMANDS = {
     "checkout-baseline",
     "review",
     "report",
-    "capabilities",
     "note",
     "board",
     "explore",
@@ -140,7 +139,7 @@ def _add_opportunity_commands(sub):
     p_os = opp_sub.add_parser("show", help="查看优化机会详情及关联任务")
     p_os.add_argument("opportunity_id")
 
-    p_oc = opp_sub.add_parser("claim", help="认领优化机会（自动创建或加入关联任务，默认跨机原子推送）")
+    p_oc = opp_sub.add_parser("claim", help="认领优化机会（自动创建或加入关联任务）")
     p_oc.add_argument("opportunity_id")
     p_oc.add_argument("--task-id")
     p_oc.add_argument("--mode", choices=hub.TASK_MODES)
@@ -148,10 +147,6 @@ def _add_opportunity_commands(sub):
     p_oc.add_argument("--claim-id")
     p_oc.add_argument("--workspace", default="")
     p_oc.add_argument("--devices", default="")
-    p_oc.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
-    p_oc.add_argument("--local-only", action="store_true")
-    p_oc.add_argument("--remote", default="origin")
-    p_oc.add_argument("--branch")
     p_oc.add_argument("--agent")
 
     p_od = opp_sub.add_parser("dismiss", help="驳回无效/已覆盖的优化机会")
@@ -190,39 +185,13 @@ def _add_task_commands(sub):
     p_ts = task_sub.add_parser("show", help="查看任务详情、认领与提交")
     p_ts.add_argument("task_id")
 
-    p_tcl = task_sub.add_parser("claim", help="认领任务（默认跨服务器原子抢锁，离线调试可加 --local-only）")
+    p_tcl = task_sub.add_parser("claim", help="认领任务")
     p_tcl.add_argument("task_id")
     p_tcl.add_argument("--approach", default="")
     p_tcl.add_argument("--claim-id")
     p_tcl.add_argument("--workspace", default="")
     p_tcl.add_argument("--devices", default="")
-    p_tcl.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
-    p_tcl.add_argument("--atomic", action="store_true", default=True, help="默认开启：通过 fetch + commit + push 原子抢锁")
-    p_tcl.add_argument("--local-only", action="store_true", help="仅限离线单机调试：跳过远端原子推送（不防跨机竞态）")
-    p_tcl.add_argument("--remote", default="origin")
-    p_tcl.add_argument("--branch")
     p_tcl.add_argument("--agent")
-
-    p_ttr = task_sub.add_parser("transfer", help="无缝转交活跃认领给另一 Agent/服务器并保留身份交接链（默认原子推送）")
-    p_ttr.add_argument("task_id")
-    p_ttr.add_argument("--from-claim", required=True, help="当前活跃认领的 claim_id")
-    p_ttr.add_argument("--to-node", required=True, help="接手方服务器 node_id")
-    p_ttr.add_argument("--to-agent", required=True, help="接手方 Agent 标识 agent_id")
-    p_ttr.add_argument("--to-hardware", default="", help="接手方硬件标签（可选）")
-    p_ttr.add_argument("--to-claim", help="接手方新 claim_id（默认 <to-node>-<to-agent>）")
-    p_ttr.add_argument("--workspace", default="")
-    p_ttr.add_argument("--devices", default="")
-    p_ttr.add_argument("--approach", default="", help="默认继承原认领的 approach")
-    p_ttr.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
-    p_ttr.add_argument("--note", default="", help="交接说明（已定位线索、下一步建议等）")
-    p_ttr.add_argument("--local-only", action="store_true", help="仅限离线调试：跳过远端原子推送")
-    p_ttr.add_argument("--remote", default="origin")
-    p_ttr.add_argument("--branch")
-
-    p_tren = task_sub.add_parser("renew", help="为活跃且未过期的认领续期（已过期认领禁止续期）")
-    p_tren.add_argument("task_id")
-    p_tren.add_argument("--claim-id", required=True)
-    p_tren.add_argument("--lease-hours", type=float, default=hub.DEFAULT_LEASE_HOURS)
 
     p_trel = task_sub.add_parser("release", help="释放或放弃任务认领")
     p_trel.add_argument("task_id")
@@ -230,8 +199,6 @@ def _add_task_commands(sub):
     p_trel.add_argument("--agent", help="认领时使用的 Agent 标识")
     p_trel.add_argument("--status", choices=["released", "abandoned", "submitted"], default="released")
     p_trel.add_argument("--note", default="")
-
-    task_sub.add_parser("conflicts", help="检查跨服务器合并后的认领冲突及确定性胜出者")
 
     p_tcmp = task_sub.add_parser("compare", help="模式B/C：横向对比某任务的全部提交与独立验证结果")
     p_tcmp.add_argument("task_id")
@@ -300,17 +267,13 @@ def _add_submission_commands(sub):
     p_vs.add_argument("--quick-batch", type=Path, action="append", help="复算本机提交预筛目录，可重复指定")
     p_vs.add_argument("--audit", action="store_true", help="抽检暂缓候选，仍须完整复验")
     p_vs.add_argument("--recheck-reason", help="连续噪声或有效票数存疑时人工复测，说明条件变化")
-    leases = p_vs.add_mutually_exclusive_group()
-    leases.add_argument("--claim", action="store_true", help="通过 Git 认领复验（默认）")
-    leases.add_argument("--parallel", action="store_true", help="显式允许独立并行复验，手工同步结果")
-    leases.add_argument("--local-only", action="store_true", help="离线复验，手工同步结果")
-    p_vs.add_argument("--lease-hours", type=float, default=6)
+    p_vs.add_argument("--parallel", action="store_true", help="显式允许并行复验")
     _add_identity_args(p_vs)
     p_vs.add_argument("--keep-workspace", action="store_true", help="正向复验自动保留工作区，指定后其他结果也保留")
 
 
 def _add_report_commands(sub):
-    p_rev = sub.add_parser("review", help="记录与查看针对提交的结构化代码审查（纳入 Agent 能力画像）")
+    p_rev = sub.add_parser("review", help="记录与查看针对提交的结构化代码审查")
     rev_sub = p_rev.add_subparsers(dest="action", required=True)
     p_ra = rev_sub.add_parser("add", help="为指定提交添加代码审查")
     p_ra.add_argument("submission_id")
@@ -324,10 +287,6 @@ def _add_report_commands(sub):
     p_rlv = rev_sub.add_parser("list", help="列出代码审查记录")
     p_rlv.add_argument("--submission")
     p_rlv.add_argument("--task")
-
-    p_cap = sub.add_parser("capabilities", help="汇总本机实验、归因及共享研发记录，生成 Agent 能力画像")
-    p_cap.add_argument("--model", help="按真实模型名或 identity_key 筛选")
-    p_cap.add_argument("--agent", help="按各阶段贡献者的 agent_id 精确匹配")
 
     p_rep = sub.add_parser("report", help="查看、索引、刷新与核验每次提交的 Agent 研发报告")
     rep_sub = p_rep.add_subparsers(dest="action", required=True)

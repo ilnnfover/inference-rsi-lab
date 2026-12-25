@@ -16,10 +16,8 @@ def history(run, submission_id):
         raise ValueError("需要有证据绑定的开发提交")
     manifest = lab.read(run / "manifest.json")
     bound = lab.hub.collect_evidence_digests(run, manifest)
-    if "inline_sha256" in sub["evidence_digests"]:
-        documents = {name: lab.read(run / f"{name}.json") for name in lab.hub.SUBMISSION_DOCUMENTS}
-        bound["inline_sha256"] = lab.hub.canonical_sha256(documents)
-    if bound != sub["evidence_digests"]:
+    expected = {k: v for k, v in sub["evidence_digests"].items() if k != "inline_sha256"}
+    if bound != expected:
         raise ValueError("本机记录与提交的证据摘要不一致")
     plan = lab.read(run / "plan.json")
     lab._parse_tp2_devices(plan["devices"])

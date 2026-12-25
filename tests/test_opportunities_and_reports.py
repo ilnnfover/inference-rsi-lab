@@ -75,7 +75,7 @@ class OpportunitiesAndReports(HubFixture):
             path.write_text(json.dumps(dict(opp, phase="prefill")))
             with self.assertRaisesRegex(ValueError, "prefill.*decode"):
                 hub.claim_opportunity("old")
-            for folder in ("tasks", "claims", "locks"):
+            for folder in ("tasks", "claims"):
                 self.assertEqual(list((self.hub_root / folder).iterdir()), [])
 
     def test_pr1_opportunity_pool_batch_publish_filter_claim_and_dismiss(self):
@@ -203,8 +203,8 @@ class OpportunitiesAndReports(HubFixture):
                 author={"node_id": "srv-a", "agent_id": "coder-a"},
                 hub_root=self.hub_root,
             )
-            self.assertTrue((self.hub_root / f"locks/{s1['task']['task_id']}.json").is_file())
-            with self.assertRaisesRegex(ValueError, "锁已被"):
+            self.assertTrue((self.hub_root / f"claims/{s1['task']['task_id']}__{s1['claim']['claim_id']}.json").is_file())
+            with self.assertRaisesRegex(ValueError, "已被.*认领"):
                 hub.claim_opportunity(
                     "opp-gdn-pack",
                     author={"node_id": "srv-b", "agent_id": "coder-b"},
@@ -222,51 +222,6 @@ class OpportunitiesAndReports(HubFixture):
             self.assertEqual(dis["note"]["kind"], "dead_end")
             with self.assertRaisesRegex(ValueError, "已结束"):
                 hub.claim_opportunity("opp-false-pos", author={"node_id": "srv-a", "agent_id": "a"}, hub_root=self.hub_root)
-
-    def test_pr1_atomic_opportunity_claim_over_git_remote(self):
-        remote = self.root / "opp-remote.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
-        srv_a = self.root / "opp-a"
-        srv_b = self.root / "opp-b"
-        init_git_repo(srv_a, {"README.md": "init\n"})
-        with patch.object(catalog, "REGISTRY", self.registry):
-            hub.create_opportunity(
-                "opp-git-1",
-                title="Atomic Opp",
-                phase="decode",
-                target="ops/gdn.py",
-                observation="obs",
-                hypothesis="hyp",
-                falsifier="fal",
-                hub_root=srv_a / "hub",
-            )
-        subprocess.run(["git", "-C", srv_a, "add", "."], check=True)
-        subprocess.run(
-            ["git", "-C", srv_a, "-c", "user.name=A", "-c", "user.email=a@x", "commit", "-qm", "add opp"],
-            check=True,
-        )
-        subprocess.run(["git", "-C", srv_a, "remote", "add", "origin", str(remote)], check=True)
-        subprocess.run(["git", "-C", srv_a, "push", "-q", "-u", "origin", "main"], check=True)
-        subprocess.run(["git", "clone", "-q", str(remote), str(srv_b)], check=True)
-        for repo, name in ((srv_a, "A"), (srv_b, "B")):
-            subprocess.run(["git", "-C", repo, "config", "user.name", name], check=True)
-            subprocess.run(["git", "-C", repo, "config", "user.email", f"{name}@x"], check=True)
-
-        with patch.object(catalog, "REGISTRY", self.registry):
-            res = hub.atomic_claim_opportunity_git(
-                srv_a,
-                "opp-git-1",
-                author={"node_id": "srv-a", "agent_id": "coder-a"},
-                hub_root=srv_a / "hub",
-            )
-            self.assertTrue(res["atomic_pushed"])
-            with self.assertRaisesRegex(RuntimeError, "本地分支落后"):
-                hub.atomic_claim_opportunity_git(
-                    srv_b,
-                    "opp-git-1",
-                    author={"node_id": "srv-b", "agent_id": "coder-b"},
-                    hub_root=srv_b / "hub",
-                )
 
     def test_pr2_research_report_auto_generate_refresh_verify_and_tamper_detection(self):
         with (
@@ -458,17 +413,15 @@ class OpportunitiesAndReports(HubFixture):
 
             r_orig = (sub_dir / "report.json").read_text()
             r_bad = json.loads(r_orig)
-            r_bad["what_failed"]["author_attempts"] = []
+            r_bad["integrity"]["patch_sha256"] = "0" * 64
             (sub_dir / "report.json").write_text(json.dumps(r_bad))
-            with self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
+            with self.assertRaisesRegex(ValueError, "不一致"):
                 report_mod.verify_report("sub-rep-1", hub_root=self.hub_root)
             (sub_dir / "report.json").write_text(r_orig)
 
             # An independent success cannot cancel a separate numerical failure.
             good = hub.list_verifications(submission_id="sub-rep-1", hub_root=self.hub_root)[0]
             bad = dict(good, verify_id="bad", attribution_verdict="correctness_failed")
-            bad["binding_sha256"] = hub.verification_binding_sha256(bad)
-            bad["attribution_binding_sha256"] = hub.attribution_binding_sha256(bad)
             with patch.object(hub, "list_verifications", return_value=[good, bad]):
                 check_rejected()
 

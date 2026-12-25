@@ -8,7 +8,7 @@ from pathlib import Path
 
 from rsi_lab import hub
 from rsi_lab.core import node
-from rsi_lab.core.evidence import MIN_CONFIRM_BLOCKS, confirmation_signal, digest, save, validate_files
+from rsi_lab.core.evidence import MIN_CONFIRM_BLOCKS, confirmation_signal, digest, local_result, save, validate_files
 from rsi_lab.runs import measurement_started, read_record as _read, review_parent as _review_parent
 
 
@@ -423,7 +423,7 @@ def _proof(run, plan):
         return None
     if not (run / "result.json").is_file():
         return None
-    hub._local_result(run, plan)
+    local_result(run, plan)
     return f"runs/{run.name}/manifest.json#{digest(run / 'manifest.json')}"
 
 

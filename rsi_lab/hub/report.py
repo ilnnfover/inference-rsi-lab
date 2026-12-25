@@ -6,11 +6,7 @@ from rsi_lab import hub
 from rsi_lab.core import node
 from rsi_lab.hub.records import _read_json
 from rsi_lab.hub import reports
-from rsi_lab.hub.reports import (
-    live_binding_sha256,
-    render_markdown,
-    report_binding_sha256,
-)
+from rsi_lab.hub.reports import render_markdown
 
 
 def parse_patch_stats(patch_bytes):
@@ -214,13 +210,10 @@ def generate_report(
             "host_commit": submission["host_commit"],
             "patch_sha256": submission["patch_sha256"],
             "workload_sha256": submission["workload_sha256"],
-            "submission_binding_sha256": submission["binding_sha256"],
             "evidence_digests": submission.get("evidence_digests"),
         },
         "acceptance_passed": None,
     }
-    report["report_binding_sha256"] = report_binding_sha256(report)
-    report["live_binding_sha256"] = live_binding_sha256(report)
     reports.write_report(sub_dir, report)
     return report
 
@@ -245,15 +238,10 @@ def verify_report(submission_id, hub_root=None):
     if not rpath.is_file() or not md_path.is_file():
         raise ValueError(f"提交 {submission_id} 缺少完整研发报告（report.json / REPORT.md）")
     report = _read_json(rpath)
-    if report.get("report_binding_sha256") != report_binding_sha256(report):
-        raise ValueError(f"研发报告 {submission_id} 绑定签名校验失败（疑似报告正文或元信息被篡改）")
-    if report.get("schema_version", 1) >= 2 and report.get("live_binding_sha256") != live_binding_sha256(report):
-        raise ValueError(f"研发报告 {submission_id} 的验证/审查实时绑定签名校验失败")
     integ = report["integrity"]
     if (
         integ["patch_sha256"] != sub["patch_sha256"]
         or integ["workload_sha256"] != sub["workload_sha256"]
-        or integ["submission_binding_sha256"] != sub["binding_sha256"]
         or integ["base_commit"] != sub["base_commit"]
         or integ["host_commit"] != sub["host_commit"]
         or report.get("author") != sub.get("author")
@@ -278,8 +266,8 @@ def verify_report(submission_id, hub_root=None):
     return {
         "submission_id": submission_id,
         "valid": True,
-        "report_binding_sha256": report["report_binding_sha256"],
-        "live_binding_sha256": report.get("live_binding_sha256"),
+        "patch_sha256": integ["patch_sha256"],
+        "workload_sha256": integ["workload_sha256"],
         "independent_verifications": len(expected_verifs),
         "code_reviews": len(expected_reviews),
         "failed_attempts_recorded": len(report["what_failed"]["author_attempts"]),

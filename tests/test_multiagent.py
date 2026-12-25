@@ -60,20 +60,19 @@ class MultiAgentSystem(MultiAgentFixture):
             self.assertEqual(sub["submission_kind"], "verified_run")
             self.assertEqual(sub["dev_result"]["patch_sha256"], sub["patch_sha256"])
             self.assertIn("R0.jsonl", sub["evidence_digests"]["arm_jsonl"])
-            self.assertEqual(sub["binding_sha256"], hub.submission_binding_sha256(sub))
 
-            # Post-hoc tampering of submission.json dev_result verdict OR arm_jsonl digest is caught by load_submission()
+            # Core digest tampering (patch_sha256 or workload_sha256) is caught by load_submission()
             meta_path = self.hub_root / "submissions/sub-bound/submission.json"
             orig_meta = meta_path.read_text()
             tampered = json.loads(orig_meta)
-            tampered["dev_result"]["verdict"] = "fake_faster"
+            tampered["patch_sha256"] = "0" * 64
             meta_path.write_text(json.dumps(tampered))
-            with self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
+            with self.assertRaisesRegex(ValueError, "补丁 SHA256"):
                 hub.load_submission("sub-bound", self.hub_root)
             tampered2 = json.loads(orig_meta)
-            tampered2["evidence_digests"]["arm_jsonl"]["R0.jsonl"] = "0" * 64
+            tampered2["workload_sha256"] = "0" * 64
             meta_path.write_text(json.dumps(tampered2))
-            with self.assertRaisesRegex(ValueError, "绑定签名校验失败"):
+            with self.assertRaisesRegex(ValueError, "Workload 哈希校验失败"):
                 hub.load_submission("sub-bound", self.hub_root)
             meta_path.write_text(orig_meta)
 
@@ -178,7 +177,6 @@ class MultiAgentSystem(MultiAgentFixture):
             self.assertEqual(node.inspect_locks(self.locks), {})
             self.assertTrue(ver["independent"])
             self.assertEqual(ver["verdict"], "review_signal")
-            self.assertEqual(ver["binding_sha256"], hub.verification_binding_sha256(ver))
 
             # L4 attestation propagates cleanly
             vrun = self.runs / "s2-verify-modec"
@@ -205,17 +203,14 @@ class MultiAgentSystem(MultiAgentFixture):
             lab.attest(vrun, vrun / "l4.json", hub_root=self.hub_root)
             updated = hub.list_verifications(submission_id="sub-modec-1", hub_root=self.hub_root)
             self.assertEqual(updated[0]["attribution_verdict"], "verified_faster")
-            self.assertEqual(
-                updated[0]["attribution_binding_sha256"],
-                hub.attribution_binding_sha256(updated[0]),
-            )
-            # Forging attribution_verdict on disk without matching binding MUST FAIL validation!
+            self.assertTrue(updated[0]["attribution_sha256"])
+            # Attribution without attribution_sha256 MUST FAIL validation!
             vfile = next((self.hub_root / "verifications").glob("sub-modec-1__*.json"))
             v_orig = vfile.read_text()
             v_forged = json.loads(v_orig)
-            v_forged["attribution_verdict"] = "not_activated"
+            v_forged["attribution_sha256"] = None
             vfile.write_text(json.dumps(v_forged))
-            with self.assertRaisesRegex(ValueError, "L4 归因绑定校验失败"):
+            with self.assertRaisesRegex(ValueError, "attribution_sha256"):
                 hub.compare_task("task-modec", self.hub_root)
             vfile.write_text(v_orig)
 
@@ -395,13 +390,13 @@ class MultiAgentSystem(MultiAgentFixture):
             self.assertEqual(cmp["workload_sha256"], task["workload_sha256"])
             self.assertIsNotNone(cmp["cross_node_warning"])
 
-            # Tampering a verification record's gains is caught by compare_task()
+            # Tampering a verification record's patch_sha256 is caught by compare_task()
             vpath = self.hub_root / "verifications/sub-triton__indep-1.json"
             v_orig = vpath.read_text()
             v_bad = json.loads(v_orig)
-            v_bad["gains"]["tpot_s"] = 0.99
+            v_bad["patch_sha256"] = "0" * 64
             vpath.write_text(json.dumps(v_bad))
-            with self.assertRaisesRegex(ValueError, "绑定校验失败"):
+            with self.assertRaisesRegex(ValueError, "补丁哈希与提交不一致"):
                 hub.compare_task("task-moe-race", self.hub_root)
             vpath.write_text(v_orig)
 

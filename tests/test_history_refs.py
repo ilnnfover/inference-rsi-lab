@@ -166,7 +166,6 @@ class HistoryRefs(unittest.TestCase):
                                      candidate_sha256=hub.canonical_sha256(binding), primary="tpot_s",
                                      noise_floor=sub["workload"]["noise_floor"], gain_vs_R0=0.035,
                                      cases=1, fast_start=False, acceptance_passed=None)
-        sub["binding_sha256"] = hub.submission_binding_sha256(sub)
         path = self.base / "submissions" / sid / "submission.json"
         hub._write_atomic(path, sub)
         text = self.refs(task_id=sub["task_id"])["submissions/" + sid]
@@ -174,7 +173,7 @@ class HistoryRefs(unittest.TestCase):
         self.assertIn("gain_vs_R0=+3.50%", text)
         self.assertIn("noise_floor=", text)
         self.assertNotIn("noise=", text)
-        ev["quick_screening"]["gain_vs_R0"] = 0.9
+        ev["quick_screening"]["candidate_sha256"] = "0" * 64
         hub._write_atomic(path, sub)
         self.assertFalse(self.refs(task_id=sub["task_id"]))
 
@@ -202,12 +201,10 @@ class HistoryRefs(unittest.TestCase):
         path = self.base / "submissions" / sub["submission_id"] / "submission.json"
         result = sub["dev_result"]
         result["noise"] = {}
-        sub["binding_sha256"] = hub.submission_binding_sha256(sub)
         hub._write_atomic(path, sub)
         text, = self.refs(task_id=sub["task_id"]).values()
         self.assertNotIn("noise=", text)
         result.update(verdict="reject_tokens", primary=None, mismatches_count=4)
-        sub["binding_sha256"] = hub.submission_binding_sha256(sub)
         hub._write_atomic(path, sub)
         text, = self.refs(task_id=sub["task_id"]).values()
         self.assertIn("reject_tokens mismatches=4", text)
@@ -224,23 +221,23 @@ class HistoryRefs(unittest.TestCase):
         self.assertIn("L4=verified_faster", text)
         self.assertIn("gain=3.46%", text)
         own = dict(v, independent=False, verifier=sub["author"])
-        own["binding_sha256"] = hub.verification_binding_sha256(own)
         hub._write_atomic(path, own)
         self.assertIn("自验", self.refs(**query)[key])
         self.assertNotIn("独立正式复验", self.refs(**query)[key])
         v["attribution_verdict"] = "not_activated"
+        v["attribution_sha256"] = None
         hub._write_atomic(path, v)
         self.assertEqual(list(self.refs(**query)), ["submissions/" + sub["submission_id"]])
-        v["attribution_binding_sha256"] = hub.attribution_binding_sha256(v)
+        v["attribution_sha256"] = "a" * 64
         hub._write_atomic(path, v)
         failure = self.refs(**query)[key]
         self.assertIn("L4=not_activated", failure)
         self.assertNotIn("gain=", failure)
-        v["gains"]["ttft_s"] = 1
+        v["patch_sha256"] = "0" * 64
         hub._write_atomic(path, v)
         self.assertNotIn(key, self.refs(**query))
+        v["patch_sha256"] = sub["patch_sha256"]
         v["workload"]["batch"] += 1
         v["workload_sha256"] = hub.workload_sha256(v["workload"])
-        v["binding_sha256"] = hub.verification_binding_sha256(v)
         hub._write_atomic(path, v)
         self.assertNotIn(key, self.refs(**query))

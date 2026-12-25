@@ -38,7 +38,8 @@ def candidates(ids, switches):
         else:
             catalog.review(lab.ENGINE, sub["diagnosis"], sub["change"], sub["workload"]["phase"],
                            verification_patch_sha256=sub["patch_sha256"] if sub.get("patch_bytes") else None)
-        entries.append(({"submission_id": sid, "promoted": sid in promoted, "binding_sha256": sub["binding_sha256"],
+        entries.append(({"submission_id": sid, "promoted": sid in promoted,
+                         "binding_sha256": sub.get("binding_sha256") or sub["patch_sha256"],
                          "flag": sub["flag"], "patch_sha256": sub["patch_sha256"]}, path))
     upstream = {item["id"]: item for item in catalog.read("upstream")}
     for name in switches:

@@ -79,7 +79,7 @@ python lab.py check d01
 
 ## 5. 多服务器、多 Agent、多 NPU 并行协作
 
-新节点先做[本机配置与设备隔离](docs/collaboration.md#本机初始化与多-npu-隔离)。实验间可查看[能力统计](docs/collaboration.md#查看单机-agent-能力统计)和[历史决策](docs/verification.md#可选的历史决策和研发改进)。
+新节点先做[本机配置与设备隔离](docs/collaboration.md#本机初始化与多-npu-隔离)。实验间可查看[历史决策](docs/verification.md#可选的历史决策和研发改进)。
 
 ### 在下一台服务器继续研发
 

@@ -16,9 +16,15 @@ import lab
 from rsi_lab.core import node
 from tools.quick import quick_graphs, quick_submissions as quick, quick_value
 from tools.probes import startup
+import sys
 
 
-def prepare_local(pipeline, dest, entry, batch, sweep):
+def _pipeline():
+    return sys.modules['tools.pipeline']
+
+
+def prepare_local(dest, entry, batch, sweep):
+    pipeline = _pipeline()
     run = lab.RUNS / entry["run"]
     with pipeline.workspace(entry["workspace"]):
         plan, review, patch, frozen = lab.checked_candidate(run)
@@ -66,7 +72,8 @@ def prepare_local(pipeline, dest, entry, batch, sweep):
         return quick.ArmSet(dest, lab.ENGINE, work, patch)
 
 
-def validate_candidate(pipeline, entry, trial):
+def validate_candidate(entry, trial):
+    pipeline = _pipeline()
     run = lab.RUNS / entry["run"]
     pipeline.validate_files(run, {k: v for k, v in entry["binding"].items() if k != "patch_sha256"})
     if lab.progress.measurement_started(run):
@@ -76,7 +83,8 @@ def validate_candidate(pipeline, entry, trial):
     trial.check()
 
 
-def measure_batch(pipeline, folder, batch, groups):
+def measure_batch(folder, batch, groups):
+    pipeline = _pipeline()
     first = groups[0]
     shared = batch["shared_baseline"]
     devices = first.plan["devices"]
@@ -129,9 +137,10 @@ def _attempts(root):
     return records
 
 
-def _register_attempt(pipeline, root, runs):
+def _register_attempt(root, runs):
     # Record the start before any preflight that can fail. Finishing an earlier
     # screen must never make it current again.
+    pipeline = _pipeline()
     with pipeline._attempt_lock(root):
         records = pipeline._attempts(root)
         folder = Path(tempfile.mkdtemp(prefix="trial-", dir=root)).resolve()
@@ -140,7 +149,8 @@ def _register_attempt(pipeline, root, runs):
         return folder, len(records)
 
 
-def latest_attempt(pipeline, root, name, *, required=True):
+def latest_attempt(root, name, *, required=True):
+    pipeline = _pipeline()
     records = pipeline._attempts(root)
     for i in range(len(records) - 1, -1, -1):
         record = records[i]
@@ -152,7 +162,8 @@ def latest_attempt(pipeline, root, name, *, required=True):
 
 
 @contextmanager
-def publishing_handoff(pipeline, name, quick):
+def publishing_handoff(name, quick):
+    pipeline = _pipeline()
     root = lab.RUNS / ".pipeline"
     with pipeline._attempt_lock(root):
         folder, sequence = pipeline.latest_attempt(root, name)
@@ -162,7 +173,8 @@ def publishing_handoff(pipeline, name, quick):
         yield
 
 
-def screen(pipeline, batch):
+def screen(batch):
+    pipeline = _pipeline()
     root = lab.RUNS / ".pipeline"
     root.mkdir(parents=True, exist_ok=True)
     entries = batch["candidates"]
@@ -203,8 +215,9 @@ def screen(pipeline, batch):
     return folder
 
 
-def _request_latency(pipeline, folder, index):
+def _request_latency(folder, index):
     """Only called after quick.results validated the paired inputs, tokens and timing."""
+    pipeline = _pipeline()
     def mean(arm):
         with (folder / str(index) / f"{arm}.jsonl").open() as stream:
             return statistics.fmean(
@@ -215,7 +228,8 @@ def _request_latency(pipeline, folder, index):
     return {"r0_s": ref, "b1_s": candidate, "gain": 1 - candidate / ref}
 
 
-def recommend(pipeline, entry, rows, workloads, folder):
+def recommend(entry, rows, workloads, folder):
+    pipeline = _pipeline()
     selected = {w["index"]: w["case"] for w in entry["workloads"]}
     cases = [dict(row, selected_as=selected.get(i), noise_floor=workloads[i]["noise_floor"])
              for i, row in enumerate(rows)]
@@ -255,8 +269,9 @@ def recommend(pipeline, entry, rows, workloads, folder):
                 acceptance_passed=None, **extra)
 
 
-def recompute(pipeline, folder):
+def recompute(folder):
     """Read only the archived trial. No development checkout or devices are needed."""
+    pipeline = _pipeline()
     batch = lab.read(folder / "pipeline.json")
     summary = lab.read(folder / "quick.json")
     entries, workloads = batch["candidates"], batch["workloads"]
@@ -343,7 +358,8 @@ def recompute(pipeline, folder):
                 total_card_minutes=billing["card_minutes"] + replay_minutes, **options, **compact)
 
 
-def load_trial(pipeline, name, trial=None):
+def load_trial(name, trial=None):
+    pipeline = _pipeline()
     node.sanitize_id(name, "run")
     root = lab.RUNS / ".pipeline"
     if trial:
@@ -372,7 +388,8 @@ def load_trial(pipeline, name, trial=None):
     raise ValueError("指定批次没有该实验")
 
 
-def report(pipeline, name, trial=None):
+def report(name, trial=None):
+    pipeline = _pipeline()
     dest, entry, result = pipeline.load_trial(name, trial)
     # Compare old and new runs without changing the frozen report. Waiting
     # for inspection is part of frontend startup, outside the engine timer.

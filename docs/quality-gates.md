@@ -143,9 +143,9 @@ git ls-files -z -- '*.py' | xargs -0 -r ruff format --isolated --target-version 
 
 | 改动 | 静态核对 | 必须从真实入口观察的行为 |
 | --- | --- | --- |
-| 参数与分派 | `lab_cli.py` 不依赖 `lab.py` 执行入口 | 帮助可用，互斥参数在启动、写状态或占卡之前失败。见[命令测试](../tests/test_lab_cli.py) |
+| 参数与分派 | `rsi_lab/lab/cli.py` 不依赖 `lab.py` 执行入口 | 帮助可用，互斥参数在启动、写状态或占卡之前失败。见[命令测试](../tests/test_lab_cli.py) |
 | 候选与复验 | 新入口复用已有准入和证据判断 | 同一非法候选在每个计时入口都被拒绝。Quick 不得直接进入独立晋升。见[晋升测试](../tests/test_multiagent_promotion.py) |
-| 看板与能力统计 | 视图不引入写入或推送能力 | 私有查询不污染默认 Hub，查询内复用快照，下一次刷新。见[查询测试](../tests/test_hub_views.py) |
+| 看板视图 | 视图不引入写入或推送能力 | 私有查询不污染默认 Hub，查询内复用快照，下一次刷新。见[查询测试](../tests/test_hub_views.py) |
 | 采集与复用 | 检查哪些依赖写入计划、哪些变化使复用失效 | 相关配置漂移或证据损坏时停止，不复制测量结论。见[复用测试](../tests/test_profile_reuse.py) |
 | 状态变更 | 写集合、所有权、恢复入口明确 | 并发互斥、失败时无部分可消费状态、重试不重复登记。参考[认领测试](../tests/test_multiagent_claims.py) |
 
@@ -157,7 +157,7 @@ git ls-files -z -- '*.py' | xargs -0 -r ruff format --isolated --target-version 
 
 | 操作 | 最低检查 |
 | --- | --- |
-| 任务、机会、认领、锁和租约 | 身份、前置状态、版本、有效期、合法转换，互斥竞争至多一个成功 |
+| 任务、机会与认领 | 身份、前置状态、基线版本与合法转换 |
 | 提交、审查、复验、归因、反例与报告 | 关联 ID、补丁、负载、环境、基线、证据摘要与独立身份，保留失败记录 |
 | 候选补丁传输 | `hub/submissions/<id>/candidate.patch` 只作为绑定数据。限制路径与模式，应用前重新核验 |
 | 晋升 | 同次同步任务、关联机会、`registry/local.json` 及按需变更的 `registry/rejected.json`。核对恢复与幂等重试 |

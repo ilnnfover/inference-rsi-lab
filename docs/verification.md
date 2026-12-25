@@ -155,8 +155,8 @@ Quick，也可用 `--skip-replay` 跳过。已启动的回放若遇到执行、�
 预筛不会自动提交候选、认领复验或修改默认开关。提交后按协作协议同步候选包，由独立验证者运行复验。
 
 ```bash
-# 在验证节点上显式认领。离线调试时用 --local-only 取代 --claim
-python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --claim --keep-workspace
+# 在验证节点执行独立复验（完成后同步状态仓）
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --execute --keep-workspace
 # 对符合条件的复验准备逐卡 L4 证据后执行
 python lab.py attest v01 --evidence runs/v01/l4.json
 ```
@@ -209,15 +209,11 @@ python lab.py learn d01 --draft
 - 每条经验需要一份取舍与理由，重试必须说明条件变化。模型、推理档位或来源校验失败时不计入统计。
   `--timeout` 默认 1500 秒。同一轮同一阶段不覆盖，新版本可用 `design2`、`code2`。
   已开始正式计时的轮次只能预览和读报告。失败后检查外部脚本可能已写入的工作区，再决定是否重试。
-- `runs/.coding/d01/<阶段>/` 在实验清单之外，保留完整提示、引用、原答复、`answer.txt` 和带摘要的调用记录。
-  不提交这些本机文件。`capabilities` 的 `local_agent_decisions` 按调用模型统计成功调用和各来源、动作的次数。
-  这些计数与人工复核后的 `self_improvement.history_decisions` 分开，不能相加。
+- `runs/.coding/d01/<阶段>/` 在实验清单之外，保留完整提示、引用、原答复、`answer.txt` 和带摘要的调用记录，不提交这些本机文件。
 
 `agent d01 report` 只读重查各阶段之后的本机失败、Quick、测量、L4 和可见副本中的候选及复验。
 按实验编号与计划摘要关联，跨副本再检查版本、负载、补丁和复验记录。
-新提交（v5）和复验（v4）将实验编号与时间纳入绑定摘要。旧记录仍可供历史检索，
-不依据未绑定的时间将其分配到 Agent 阶段。`stages[].subsequent` 引用
-`observations` 中的记录。同类阶段有多个版本时，按候选提交时间或本机摘要时间关联当时的阶段，
+`stages[].subsequent` 引用 `observations` 中的记录。同类阶段有多个版本时，按候选提交时间或本机摘要时间关联当时的阶段，
 本机最终测量归入最后一次选题和编码。它说明同轮先后关系，无法证明具体改动由哪一条经验造成。
 `reviews` 展示已核对的逐条结论。Quick、算子回放和模型自述均不能代替原有的端到端验收。
 

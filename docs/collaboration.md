@@ -32,10 +32,9 @@ python lab.py doctor --workspace ws-decode
 
 ## 模式 A / B / C 常用命令
 
-- `solo` 任务的 `profile` 和 `submit` 要求当前节点与 Agent 持有有效认领。若认领时指定了 `--agent`，采集、提交和释放时请用同一标识。可用 `--claim-id` 核对编号。转交后先同步远端状态。无任务采集和独立复验不需要开发者的锁。
+- `solo` 任务的 `profile` 和 `submit` 要求当前节点与 Agent 持有有效认领。若认领时指定了 `--agent`，采集、提交和释放时请用同一标识。可用 `--claim-id` 核对编号。无任务采集和独立复验不需要开发者的认领。
 - 机会与任务的阶段须和原始计划一致。`both` 可适用于两个阶段，每次实验仍固定一个阶段。
 - `task promote` 默认要求独立复验的 `verified_faster`。初筛信号留在看板。出现数值失败、未命中或退化记录时先复核。旧清单仅有复验编号时，运行命中和性能状态显示为未知。
-- `capabilities` 默认按模型和工具汇总，`capabilities --agent <id>` 精确匹配各阶段的贡献者。遇到重复问题时，按[复盘流程](../AGENTS.md#5-共享经验与共同探索优化空间)改进脚本或经验规则。
 
 ```bash
 # 全局看板与共享优化空间探索（含上游、本地、死胡同、在研任务与待复验队列）
@@ -50,14 +49,10 @@ python lab.py opp claim opp-decode-gmm-epi --workspace ws-a --devices 0,1
 # 认领后在本机按机会附带的原始 Workload 自主采集与验证
 python lab.py profile s2-gmm01 --task task-opp-decode-gmm-epi --use-task-workload --workspace ws-a --devices 0,1
 
-# 模式 A：不同 Agent 互斥认领不同优化点（mode=solo，默认跨机原子抢锁）
+# 模式 A：不同 Agent 互斥认领不同优化点（mode=solo）
 python lab.py task create t-gdn-unpack --title "Decode GDN unpack 优化" --mode solo --phase decode --target ops/gdn.py
 python lab.py task claim t-gdn-unpack --workspace ws-a --devices 0,1
-# 跨 Agent 无缝转交（保留原 Agent 身份与交接链，默认原子推送）
-python lab.py task transfer t-gdn-unpack --from-claim srv-a-agent1 --to-node srv-b --to-agent agent2 --note "已完成 profiling，下一步实现 unpack 融合"
-# 未过期认领续期（已过期认领禁止续期）与冲突检查
-python lab.py task renew t-gdn-unpack --claim-id srv-b-agent2 --lease-hours 24
-python lab.py task conflicts
+python lab.py task release t-gdn-unpack --claim-id srv-a-agent1 --note "交接或释放说明"
 
 # 模式 B：多 Agent 竞争实现同一优化（mode=competitive 分别锁定初筛和正式复验参数）
 python lab.py task create t-moe-epi --title "Decode MoE Epilogue 融合" --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 --target ops/fused_moe/shared_experts.py
@@ -66,15 +61,12 @@ python lab.py profile s1-d01 --task t-moe-epi --use-task-workload --workspace ws
 # 通过数值测试后预筛，达标后交接
 python lab.py pipeline screen s1-d01
 python lab.py submit s1-d01 --task t-moe-epi --approach triton-fused --from-quick \
-  --model-provider openai --model-name gpt-5.4 --agent-harness codex \
   --failed "FP16中间累加 -> 误差超 1e-2 导致 token 分歧" \
   --takeaways "BF16 融合 epilogue 须保留 FP32 累加"
-python lab.py review add <submission_id> --verdict approve --summary "守卫完整、回退安全" \
-  --model-provider anthropic --model-name claude-opus-4 --agent-harness claude-code
+python lab.py review add <submission_id> --verdict approve --summary "守卫完整、回退安全"
 python lab.py report list
 python lab.py report show <submission_id>
 python lab.py report verify <submission_id>
-python lab.py capabilities
 python lab.py task compare t-moe-epi
 python lab.py task promote <winning_submission_id> --reject-others
 
@@ -88,7 +80,7 @@ python lab.py note add n-gmm-shape --kind bottleneck --phase decode --target ops
 python lab.py learn s1-d01 --rule "记录经复核的可迁移诊断规则" --share-note
 ```
 
-> **远端同步提醒**：`task claim` 与 `task transfer` 默认自动原子提交并推送到远端（离线单机调试可加 `--local-only`）。执行 `task create`、`task renew`、`task release`、`submit`、`attest`、`task promote` 与 `note add` 后，须立即将变更的 `hub/`、`registry/` 与 Skill 参考文件 `git commit && git push` 到远端（详见 [AGENTS.md §2 远端 Git 同步规范](../AGENTS.md)）。
+> **远端同步提醒**：所有 Hub 写入命令仅修改本地状态仓（`hub/`）；完成后在状态仓按常规 `git add && git commit && git push` 同步即可（详见 [独立状态仓指南](state-repo.md)）。
 
 ## 三台机器如何分工
 
@@ -244,14 +236,14 @@ python lab.py verify-submission sub-on-v2 --workspace review-v2 --devices 0,1
 
 ## 单 Agent 的下一步判断
 
-- 接手任务前查 `board` 的 `last_release` 或 `explore` 的 `last_releases`，确认上一次暂缓的原因是否仍成立。默认重新认领会分配新编号。续期、释放和转交请使用最新返回的 `claim_id`，显式指定已有编号会被拒绝。
+- 接手任务前查 `board` 的 `last_release` 或 `explore` 的 `last_releases`，确认上一次暂缓的原因是否仍成立。默认重新认领会分配新编号，释放请使用最新返回的 `claim_id`，显式指定已有编号会被拒绝。
 - 查看 `screening` 中同一主指标的 `gain` 和 `noise`，两者均以比例表示。若收益在噪声带内，先检查基线波动、卡组占用和同机干扰，再决定是否复验。初筛结果原样保留。
 - 此前未完成归因的一组初筛信号由 `next` 提示 `retest`。新建独立轮次，预先固定至少两组、每臂至少三轮，禁止按结果追加组数。强自复验信号在看板上标记为 `attest_self`，完成归因后可按 `promote_self` 的提示显式执行 `task promote <id> --allow-self`。独立复验入口和计分口径保持不变。
 - `attest` 与 `advance-baseline` 要求两个 rank 各自提供独立文件，路径相对于归因 JSON 所在目录，不允许目录外路径或重复引用同一文件。校验文件和摘要后仍须人工核对各卡的采集来源、调用次数与回退。
 
 ## 在本机基线上连续优化
 
-已通过 `advance-baseline` 创建本机工作区 `v1` 后，给下一轮命令加 `local v1` 前缀。使用同一 Agent 身份，默认读写独立的本机 Hub。父工作区必须保留 `baseline-source.json`、原提交和已实测的启用开关。任务、候选、报告、复验放在 `runs_dir/.local-hubs/<父工作区>/<父提交>/`，实验仍用全机唯一编号，单项实验继续纳入 `capabilities`。
+已通过 `advance-baseline` 创建本机工作区 `v1` 后，给下一轮命令加 `local v1` 前缀。使用同一 Agent 身份，默认读写独立的本机 Hub。父工作区必须保留 `baseline-source.json`、原提交和已实测的启用开关。任务、候选、报告、复验放在 `runs_dir/.local-hubs/<父工作区>/<父提交>/`，实验仍用全机唯一编号。
 
 ```bash
 python lab.py local v1 task create t2 --title "Decode MoE" --phase decode --mode solo
@@ -270,29 +262,4 @@ python lab.py local v1 combine s2 --run combined2
 python lab.py local v1 advance-baseline combined2 --workspace v2 --confirm --evidence runs/combined2/l4.json
 ```
 
-两次归因各自准备当轮绑定的双卡材料。确认推进后使用 `local v2`，`v1` 的提交、启用项和开发工作树均保留。若要从 `v1` 重新采集，先保存自己的候选修改并恢复干净工作树。用 `local v1 board` 查该轮任务，用 `next <run>` 查看恢复命令。该模式不推送认领、不使用远端复验租约、不支持共享版本发布。原始基线和已发布的共享版本继续走原流程。
-
-## 查看单机 Agent 能力统计
-
-运行 `python lab.py capabilities` 即可查看本机历史实验，无需先创建任务或执行 `submit`。用 `--agent <id>` 精确筛选 Agent，或用 `--model <名称>` 筛选模型。命令读取本机 `runs_dir`（可用 `RSI_RUNS_DIR` 指定），按实验计划保存的身份归属，旧记录可回退到运行时快照中的身份。填写了观测的诊断优先计给 `diagnosis.meta.json` 中的作者，缺少该文件时计给实验所属 Agent。
-
-`self_improvement` 只汇总当前 Hub 内已保存的研发复盘，按笔记作者归属。本机未保存的草稿和普通旧笔记不计入。
-用 `python lab.py capabilities --agent <id>` 查看单个 Agent 的记录。
-
-- `improvements_proposed` 计所有已记录的改进，每条笔记至多一项；有变更引用的实施记录计入
-  `improvements_implemented`。当前标记测试通过或待复查且有变更和测试记录的计入 `improvements_tested`。
-- 测试通过后，尚无可判定复查的计入 `pending_validation`。仅在有原始证据、同条件后续实验的
-  清单引用和具体观察时，才按复核者的结论计有效、退化或无明显效果。同一改进的多条复查只计一次，
-  结论不一致时单列 mixed。失败和撤回单列。没有样本时保留零值。
-- 保存复盘时在原机器核对实验计划和结果摘要。未结案的实验可以用带阶段和错误说明的执行失败记录，
-  或明确标记 `numerical_passed: false` 且填写了测试说明的数值失败记录作为依据。
-  只有原机器检查过的失败引用才计入统计。空白模板和旧笔记中的普通文件引用不能单独证明改进有效。
-  旧的失败复盘可在原机器复核后重新保存。其他机器按已保存的摘要引用汇总，不读取原始日志。
-- `followup_counts` 按复查次数计，证据不足记 unknown，条件不符记 incomparable。
-  `improvements` 保留每次复查和证据引用。`history_by_source` 列出各来源的决策次数、做法、
-  复盘结果和对应笔记，便于追查重复失败或误判。汇总不增加综合得分，不改变推理候选的验证或晋升。
-- `local_experiments` 按实机单项实验目录计数。`runs` 包含未完成的实验，`runs_with_errors` 统计有错误日志的实验。Token 一致率和失败率以有有效结果的 `completed` 为分母。输出分歧或性能退化计为失败，`verdicts` 列出各类判定。
-- `local_validation` 统计本机归因次数、双卡命中次数和各类归因判定。`effective_rate` 为本机 `verified_faster` 次数除以有效归因次数。
-- 两组的 `median_primary_gain` 分别取有主指标收益的实验和本机确认提速的实验的中位数，`gain_samples` 为样本数。收益 0.1 表示改善 10%。无样本的比率和中位数显示为 `null`。
-
-离线回放、组合实验和独立复验排除在单机单项统计之外。提交后同一实验仍计一次本地实验，共享提交和独立复验沿用各自的统计口径。查询核对计划、结果摘要和归因绑定，跳过无效记录并输出提示。完整原始证据校验由实验验证和归因流程执行。
+两次归因各自准备当轮绑定的双卡材料。确认推进后使用 `local v2`，`v1` 的提交、启用项和开发工作树均保留。若要从 `v1` 重新采集，先保存自己的候选修改并恢复干净工作树。用 `local v1 board` 查该轮任务，用 `next <run>` 查看恢复命令。该模式不推送认领、不支持共享版本发布。原始基线和已发布的共享版本继续走原流程。

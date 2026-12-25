@@ -486,9 +486,9 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(pending["dev_verdict"], "quick_screen")
         preflight = lab._preflight_verification("sample", agent="other")
         self.assertEqual(preflight[4]["blocks"], 3)
-        quick["gain_vs_R0"] = 1
+        quick["candidate_sha256"] = "0" * 64
         (path.parent / "submission.json").write_text(json.dumps(sub))
-        with self.assertRaisesRegex(ValueError, "绑定"):
+        with self.assertRaisesRegex(ValueError, "与 Quick 预筛不一致"):
             hub.load_submission("sample")
 
     def test_board_quarantines_invalid_screens_before_first_verification(self):
@@ -503,15 +503,11 @@ class Pipeline(unittest.TestCase):
         data = sub["evidence_digests"]
         quick = data["quick_screening"]
         incomplete = {k: v for k, v in quick.items() if k != "gain_vs_R0"}
-        for broken, rebind in ((dict(quick, gain_vs_R0=.99), False), (incomplete, False),
-                               (dict(quick, overlap_model_info=True), True),
-                               (dict(quick, fast_start=True, overlap_model_info=1), True),
-                               (incomplete, True), (dict(quick, primary="ttft_s"), True),
-                               (dict(quick, candidate_sha256="0" * 64), True)):
-            with self.subTest(broken=broken, rebind=rebind):
+        for broken in (incomplete, dict(quick, overlap_model_info=True),
+                       dict(quick, fast_start=True, overlap_model_info=1),
+                       dict(quick, primary="ttft_s"), dict(quick, candidate_sha256="0" * 64)):
+            with self.subTest(broken=broken):
                 data["quick_screening"] = broken
-                if rebind:
-                    sub["binding_sha256"] = hub.submission_binding_sha256(sub)
                 path.write_text(json.dumps(sub))
                 with self.assertRaises(ValueError):
                     hub.load_submission("one")
@@ -803,7 +799,6 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(lab._preflight_verification("compact", agent="independent")[4]["blocks"], 2)
         for bad in ([], [1, 512], [1, 2, 4, 8, 16, 24, 32, 32, 512], pipeline.quick_graphs.DEFAULT):
             quick["compact_graphs"] = bad
-            sub["binding_sha256"] = hub.submission_binding_sha256(sub)
             (path.parent / "submission.json").write_text(json.dumps(sub))
             with self.assertRaisesRegex(ValueError, "精简图档位"):
                 hub.load_submission("compact")
@@ -910,8 +905,6 @@ class Pipeline(unittest.TestCase):
         with pipeline.workspace("one"):
             lab.submit_run("one", task_id="test", submission_id="sub", pre_verify=True)
         with patch.object(lab, "_dispatch_hub") as dispatch:
-            args = ["sub", "--local-only", "--devices", "2,3", "--keep-workspace"]
-            lab._main(["pipeline", "confirm", *args])
+            args = ["sub", "--devices", "2,3", "--keep-workspace"]
+            lab._main(["pipeline", "confirm", *args, "--execute"])
             dispatch.assert_called_once_with(["verify-submission", *args])
-            with patch.dict(self.cfg, local_parent="private"), self.assertRaisesRegex(ValueError, "local-only"):
-                lab._main(["pipeline", "confirm", "sub", "--claim"])

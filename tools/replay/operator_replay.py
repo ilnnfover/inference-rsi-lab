@@ -77,7 +77,7 @@ def extract(profile, sub):
         observed.append({"logical_step": key, "scheduled": tokens, "rows": m, "calls": count})
     lab.validate_files(profile, files)
     identity = {"submission_id": sub["submission_id"]} if "submission_id" in sub else {"run": sub["run"]}
-    return {**identity, "binding_sha256": sub["binding_sha256"],
+    return {**identity, "binding_sha256": sub.get("binding_sha256") or sub["patch_sha256"],
             "workload_sha256": sub["workload_sha256"],
             "phase": plan["phase"], "profile": profile.name, "sources": files, "steps": observed}
 
@@ -116,7 +116,10 @@ def shadow(traces, subs, results):
     """Compare the sign of a call-weighted estimate with past dev signals, never gate submissions."""
     rows = []
     for trace, sub in zip(traces, subs, strict=True):
-        if any(trace[k] != sub[k] for k in ("submission_id", "workload_sha256", "binding_sha256")):
+        expected_fp = sub.get("binding_sha256") or sub.get("patch_sha256")
+        if (trace["submission_id"] != sub["submission_id"]
+                or trace["workload_sha256"] != sub["workload_sha256"]
+                or trace["binding_sha256"] != expected_fp):
             raise ValueError("历史提交与回放负载不符")
         total = {
             key: sum(step["calls"] * results[step["rows"]][key] for step in trace["steps"])

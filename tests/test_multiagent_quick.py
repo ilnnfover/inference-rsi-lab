@@ -80,54 +80,23 @@ class QuickScreening(MultiAgentFixture):
         self.assertEqual(len(list(folder.parent.glob("*/failures.jsonl"))), 1)
         self.assertEqual(node.inspect_locks(self.locks), {})
 
-    def test_quick_checks_inline_submission_evidence(self):
+    def test_quick_checks_submission_core_documents(self):
         self._use_local_lab()
         self._candidate("gdn")
         path = self.hub_root / "submissions/gdn/submission.json"
         original = lab.read(path)
-        legacy = lab.read(path)
-        del legacy["evidence_digests"]["inline_sha256"]
-        legacy["binding_sha256"] = hub.submission_binding_sha256(legacy)
-        for sub in (original, legacy):
-            path.write_text(json.dumps(sub))
-            quick_submissions.load_groups(["gdn"], False)
-            for field, key in (("change", "test"), ("diagnosis", "method"), ("review", "target")):
-                with self.subTest(legacy=sub is legacy, field=field):
-                    altered = {**sub, field: {**sub[field], key: ""}}
-                    path.write_text(json.dumps(altered))
-                    with self.assertRaisesRegex(ValueError, "提交.*校验失败"):
-                        quick_submissions.load_groups(["gdn"], False)
-        unbound = dict(original, schema_version=2)
-        del unbound["binding_sha256"]
-        path.write_text(json.dumps(unbound))
-        with self.assertRaisesRegex(ValueError, "绑定"):
-            quick_submissions.load_groups(["gdn"], False)
-
-    def test_legacy_submission_accepts_compact_json_only_with_original_hash(self):
-        self._use_local_lab()
-        self._candidate("gdn")
-        path = self.hub_root / "submissions/gdn/submission.json"
-        legacy = lab.read(path)
-        del legacy["evidence_digests"]["inline_sha256"]
-        legacy["change"]["test"] = "数值测试通过"
-        for raw in (
-            json.dumps(legacy["change"], ensure_ascii=False, separators=(",", ":")) + "\n",
-            json.dumps(legacy["change"]),
-            json.dumps(legacy["change"], indent=4) + "\n",
-        ):
-            with self.subTest(raw=raw):
-                change = self.runs / "gdn/change.json"
-                change.write_text(raw)
-                legacy["change_sha256"] = digest(change)
-                legacy["evidence_digests"]["files"]["change.json"] = digest(change)
-                legacy["binding_sha256"] = hub.submission_binding_sha256(legacy)
-                path.write_text(json.dumps(legacy))
-                quick_submissions.load_groups(["gdn"], False)
-                lab._preflight_verification("gdn")
-                altered = dict(legacy, change=dict(legacy["change"], test="替换测试说明"))
+        quick_submissions.load_groups(["gdn"], False)
+        for field in ("change", "diagnosis", "review"):
+            with self.subTest(field=field):
+                altered = {**original, field: None}
                 path.write_text(json.dumps(altered))
-                with self.assertRaisesRegex(ValueError, "change 内容校验失败"):
-                    hub.load_submission("gdn")
+                with self.assertRaisesRegex(ValueError, "文档缺失"):
+                    quick_submissions.load_groups(["gdn"], False)
+        # Legacy records carrying historical binding_sha256 / inline_sha256 remain readable.
+        legacy = dict(original, binding_sha256="a" * 64)
+        legacy["evidence_digests"] = dict(original["evidence_digests"], inline_sha256="b" * 64)
+        path.write_text(json.dumps(legacy))
+        quick_submissions.load_groups(["gdn"], False)
 
     def test_shared_quick_references_and_text_control(self):
         self._use_local_lab()

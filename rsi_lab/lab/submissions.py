@@ -14,9 +14,15 @@ from rsi_lab.core import node
 from rsi_lab.core import profile_reuse
 from rsi_lab.hub import report as report_mod
 from rsi_lab.core.evidence import check_formal_inputs
+import sys
 
 
-def _apply_patch(lab, engine_dir, patch_path, expected_sha):
+def _lab():
+    return sys.modules['lab']
+
+
+def _apply_patch(engine_dir, patch_path, expected_sha):
+    lab = _lab()
     patch_bytes = Path(patch_path).read_bytes()
     if hashlib.sha256(patch_bytes).hexdigest() != expected_sha:
         raise ValueError("提交补丁哈希校验失败")
@@ -37,7 +43,8 @@ def _apply_patch(lab, engine_dir, patch_path, expected_sha):
     return applied
 
 
-def _measure_candidate(lab, run, plan, ws_engine, patch):
+def _measure_candidate(run, plan, ws_engine, patch):
+    lab = _lab()
     if "protocol" in plan:
         check_formal_inputs(run, plan, lab.schedule(plan["blocks"], plan["protocol"]))
     frozen = {
@@ -76,7 +83,7 @@ def _measure_candidate(lab, run, plan, ws_engine, patch):
 
 
 def _verification_plan(
-    lab,
+    
     submission_id,
     *,
     run_name=None,
@@ -85,12 +92,12 @@ def _verification_plan(
     rounds=None,
     agent=None,
     hub_root=None,
-    lease_id=None,
     parallel=False,
     batches=None,
     audit=False,
 ):
     """Read the same inputs for previews, pre-lease and post-lease checks."""
+    lab = _lab()
     lab._parse_tp2_devices(devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"))
     sub, patch_path = hub.load_submission(submission_id, hub_root)
     task = hub.get_task(sub["task_id"], hub_root)
@@ -123,7 +130,7 @@ def _verification_plan(
         raise ValueError(f"本地实验目录已存在，请用 --run 指定新编号: {run}")
     hub.available_verification_path(submission_id, verify_id, verify_id, hub_root)
     status = hub.verification_status(sub, task, verifier, runs_dir=lab.RUNS, hub_root=hub_root,
-                                     lease_id=lease_id, parallel=parallel, formal_workload=wl)
+                                     parallel=parallel, formal_workload=wl)
     rows = []
     if batches is not None:
         rows = lab._pipeline().confirmation_rows(
@@ -144,7 +151,8 @@ def _confirmation_decision(lab, sub, wl, status, rows, audit):
     return dict(status, observations=rows, **budget)
 
 
-def _preflight_verification(lab, submission_id, *, recheck_reason=None, **kwargs):
+def _preflight_verification(submission_id, *, recheck_reason=None, **kwargs):
+    lab = _lab()
     inputs, status = lab._verification_plan(submission_id, **kwargs)
     # Only an inconclusive vote or repeated noise is open to a manual retest.
     if recheck_reason is not None and (not recheck_reason.strip() or not kwargs.get("run_name")):
@@ -164,7 +172,7 @@ def _preflight_verification(lab, submission_id, *, recheck_reason=None, **kwargs
 
 
 def verify_submission(
-    lab,
+    
     submission_id,
     *,
     run_name=None,
@@ -174,13 +182,13 @@ def verify_submission(
     agent=None,
     keep_workspace=False,
     hub_root=None,
-    lease_id=None,
     parallel=False,
     recheck_reason=None,
     batches=None,
     audit=False,
 ):
     """Mode C: independently verify a portable submission on this server's own NPUs and clean baseline."""
+    lab = _lab()
     sub, patch_path, task, pin, wl, verifier, verify_id, run, decision = lab._preflight_verification(
         submission_id,
         run_name=run_name,
@@ -189,7 +197,6 @@ def verify_submission(
         rounds=rounds,
         agent=agent,
         hub_root=hub_root,
-        lease_id=lease_id,
         parallel=parallel,
         recheck_reason=recheck_reason,
         batches=batches,
@@ -284,15 +291,17 @@ def verify_submission(
         return record
 
 
-def _attribution_verdict(lab, run, file, result, record, flag):
+def _attribution_verdict(run, file, result, record, flag):
+    lab = _lab()
     verdict, _ = lab.assess_attribution(
         result, record, lab.digest(run / "manifest.json"), flag, evidence_dir=file.parent, run_dir=run
     )
     return verdict
 
 
-def attest(lab, run, file, *, hub_root=None):
+def attest(run, file, *, hub_root=None):
     """Independent, post-measurement L4 attestation. Never change the original verdict."""
+    lab = _lab()
     plan = lab.read(run / "plan.json") if (run / "plan.json").exists() else {}
     env = plan.get("environment", {})
     parent = env.get("local_parent")
@@ -327,7 +336,7 @@ def attest(lab, run, file, *, hub_root=None):
 
 
 def submit_run(
-    lab,
+    
     run_name,
     *,
     task_id,
@@ -349,6 +358,7 @@ def submit_run(
     hub_root=None,
 ):
     """Publish a cryptographically bound candidate bundle + Agent Research Report."""
+    lab = _lab()
     run = lab.RUNS / run_name
     active_engine = Path(engine) if engine else lab.ENGINE
     plan = lab.read(run / "plan.json")
@@ -430,7 +440,7 @@ def submit_run(
         limitations = limitations or notes_data.get("limitations", "")
 
     _, patch_path = hub.load_submission(record["submission_id"], hub_root)
-    rep = report_mod.generate_report(
+    report_mod.generate_report(
         record,
         patch_path,
         run_dir=run,
@@ -443,7 +453,6 @@ def submit_run(
     record = dict(
         record,
         report_md=f"hub/submissions/{record['submission_id']}/REPORT.md",
-        report_binding_sha256=rep["report_binding_sha256"],
     )
     if claim_id:
         hub.update_claim(

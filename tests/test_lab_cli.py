@@ -48,7 +48,6 @@ class LabCLI(unittest.TestCase):
     def test_conflicting_routes_fail_before_execution(self):
         for argv in [
             ["submit", "r", "--task", "t", "--pre-verify", "--from-quick"],
-            ["verify-submission", "s", "--parallel", "--local-only"],
         ]:
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as result:

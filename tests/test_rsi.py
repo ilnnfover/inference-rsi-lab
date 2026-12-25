@@ -199,11 +199,6 @@ class ReviewTests(unittest.TestCase):
 
         def check(evidence=None):
             saved = lab.read(self.cli("--save-review"))
-            profile, = hub.agent_capability_profiles(agent="one")["profiles"]
-            stats = profile["self_improvement"]
-            self.assertEqual(stats["history_by_source"]["notes/n"]["outcomes"], {"pending": 1})
-            self.assertEqual(stats["improvements_effective"], int(bool(evidence)))
-            self.assertEqual(stats["pending_validation"], int(not evidence))
             self.assertNotIn("private", json.dumps(saved))
             if evidence:
                 ref = saved["rsi"]["failure_evidence"]
@@ -211,7 +206,6 @@ class ReviewTests(unittest.TestCase):
                 self.assertIn(ref, saved["evidence_refs"])
             else:
                 self.assertNotIn("failure_evidence", saved["rsi"])
-                self.assertEqual(stats["followup_counts"], {"unknown": 1})
 
         check()
         hub._write_atomic(change, {"numerical_passed": False, "test": "  "})

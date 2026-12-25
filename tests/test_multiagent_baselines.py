@@ -37,8 +37,7 @@ class PrivateBaselines(MultiAgentFixture):
             local("task", "create", "oops", "--title", "oops", "--phase", "decode", "--workspace", "another")
         local("task", "create", "second", "--title", "second", "--phase", "decode",
               "--input-len", "32", "--output-len", "2", "--decode-steps", "1", "--batch", "1", "--rounds", "3")
-        with patch.object(hub, "atomic_claim_git", side_effect=AssertionError):
-            local("task", "claim", "second")
+        local("task", "claim", "second")
         with lab.local_parent("v1"):
             self.assertEqual(catalog.switches(), lab.read(a / "arms.json")["B1"])
             pkg = lab.ENGINE / "vllm_ascend"
@@ -67,8 +66,7 @@ class PrivateBaselines(MultiAgentFixture):
         with self.assertRaisesRegex(ValueError, "本机研发基线"):
             lab.submit_run("dev2", task_id="second")
         local("submit", "dev2", "--task", "second", "--id", "moe")
-        with patch.object(hub, "verification_lease", side_effect=AssertionError):
-            local("verify-submission", "moe", "--run", "second-check")
+        local("verify-submission", "moe", "--run", "second-check")
         trial = self.runs / "second-check"
         proof = self._proofs(trial, ["qwen35_moe"])[0]
         with self.assertRaisesRegex(ValueError, "原实验"):

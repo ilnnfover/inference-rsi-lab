@@ -2,18 +2,16 @@
 
 import argparse
 import datetime as dt
-import hashlib as hashlib
 import json
 import os
 import re
-import shutil as shutil
 import subprocess
 import sys
-import tempfile as tempfile
-import time as time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from types import MethodType, ModuleType
+from types import ModuleType
+
+sys.modules.setdefault("lab", sys.modules[__name__])
 
 from rsi_lab import hub
 from rsi_lab.agent import analyst, experience, progress
@@ -37,11 +35,7 @@ from rsi_lab.core.evidence import (
     validate_files as validate_files,
 )
 from rsi_lab.delivery import split_batch as split_batch
-from rsi_lab.hub import report as _report
-from rsi_lab.lab import commands as _commands
-from rsi_lab.lab import execution as _execution
-from rsi_lab.lab import submissions as _submissions
-from rsi_lab.lab import workspace as _workspace
+from rsi_lab.hub import report as report_mod  # noqa: F401
 from rsi_lab.lab.cli import (
     HUB_COMMANDS,
     experiment_parser,
@@ -49,8 +43,57 @@ from rsi_lab.lab.cli import (
     hub_parser as hub_parser,
     workload_from_args as workload_from_args,
 )
+from rsi_lab.lab.commands import _dispatch_hub
+from rsi_lab.lab.execution import (
+    _parse_tp2_devices,
+    _plan_profile_request,
+    _profile_plan as _profile_plan,
+    _screen_pair as _screen_pair,
+    align_profile as align_profile,
+    checked_candidate as checked_candidate,
+    complete_profile,
+    device_map as device_map,
+    doctor,
+    engine_config,
+    execute as execute,
+    finish as finish,
+    handoff,
+    learn,
+    preflight,
+    proposal as proposal,
+    quick_screen,
+    reference_source as reference_source,
+    runtime_env as runtime_env,
+    snapshot as snapshot,
+    start,
+    summarize as summarize,
+    validate_result as validate_result,
+    verify,
+)
+from rsi_lab.lab.submissions import (
+    _apply_patch as _apply_patch,
+    _attribution_verdict as _attribution_verdict,
+    _measure_candidate as _measure_candidate,
+    _preflight_verification as _preflight_verification,
+    _verification_plan as _verification_plan,
+    attest,
+    submit_run as submit_run,
+    verify_submission as verify_submission,
+)
+from rsi_lab.lab.workspace import (
+    _apply_combination as _apply_combination,
+    _combination as _combination,
+    _install_layer as _install_layer,
+    _materialize as _materialize,
+    _read_version as _read_version,
+    _select_workspace,
+    _version_path as _version_path,
+    advance_baseline as advance_baseline,
+    checkout_baseline as checkout_baseline,
+    combine as combine,
+    local_parent,
+)
 
-report_mod = _report
 ROOT = Path(__file__).resolve().parent
 NODE_CFG = node.load_config()
 RUNS = Path(NODE_CFG["runs_dir"])
@@ -62,56 +105,6 @@ DEFAULT_MCP = Path(NODE_CFG["mcp_python"])
 MCP = node.resolve_mcp_python(NODE_CFG, ROOT)
 
 
-# Bind the live module so workspace changes and patched entry points apply to every call.
-_lab = sys.modules[__name__]
-device_map = _execution.device_map
-doctor = MethodType(_execution.doctor, _lab)
-snapshot = MethodType(_execution.snapshot, _lab)
-reference_source = MethodType(_execution.reference_source, _lab)
-_parse_tp2_devices = _execution._parse_tp2_devices
-runtime_env = MethodType(_execution.runtime_env, _lab)
-execute = MethodType(_execution.execute, _lab)
-align_profile = MethodType(_execution.align_profile, _lab)
-handoff = MethodType(_execution.handoff, _lab)
-engine_config = MethodType(_execution.engine_config, _lab)
-_profile_plan = MethodType(_execution._profile_plan, _lab)
-_plan_profile_request = MethodType(_execution._plan_profile_request, _lab)
-start = MethodType(_execution.start, _lab)
-complete_profile = MethodType(_execution.complete_profile, _lab)
-proposal = MethodType(_execution.proposal, _lab)
-preflight = MethodType(_execution.preflight, _lab)
-quick_screen = MethodType(_execution.quick_screen, _lab)
-checked_candidate = MethodType(_execution.checked_candidate, _lab)
-verify = MethodType(_execution.verify, _lab)
-_screen_pair = MethodType(_execution._screen_pair, _lab)
-finish = MethodType(_execution.finish, _lab)
-summarize = MethodType(_execution.summarize, _lab)
-validate_result = MethodType(_execution.validate_result, _lab)
-learn = MethodType(_execution.learn, _lab)
-
-_combination = MethodType(_workspace._combination, _lab)
-_apply_combination = MethodType(_workspace._apply_combination, _lab)
-combine = MethodType(_workspace.combine, _lab)
-advance_baseline = MethodType(_workspace.advance_baseline, _lab)
-_version_path = _workspace._version_path
-_read_version = MethodType(_workspace._read_version, _lab)
-checkout_baseline = MethodType(_workspace.checkout_baseline, _lab)
-_install_layer = MethodType(_workspace._install_layer, _lab)
-_materialize = MethodType(_workspace._materialize, _lab)
-local_parent = MethodType(_workspace.local_parent, _lab)
-_select_workspace = MethodType(_workspace._select_workspace, _lab)
-
-_apply_patch = MethodType(_submissions._apply_patch, _lab)
-_measure_candidate = MethodType(_submissions._measure_candidate, _lab)
-_verification_plan = MethodType(_submissions._verification_plan, _lab)
-_preflight_verification = MethodType(_submissions._preflight_verification, _lab)
-verify_submission = MethodType(_submissions.verify_submission, _lab)
-_attribution_verdict = MethodType(_submissions._attribution_verdict, _lab)
-attest = MethodType(_submissions.attest, _lab)
-submit_run = MethodType(_submissions.submit_run, _lab)
-_dispatch_hub = MethodType(_commands._dispatch_hub, _lab)
-
-
 def _pipeline() -> ModuleType:
     from tools import pipeline
 
@@ -119,9 +112,6 @@ def _pipeline() -> ModuleType:
 
 
 def _wire_hub_providers() -> None:
-    from rsi_lab.agent import coding
-
-    hub.register_coding_receipts(coding.receipts)
     if (RUNS / ".regions").is_dir():
         from tools.quick import region_report
 
@@ -165,7 +155,7 @@ def main():
     if argv[:1] == ["local"]:
         if len(argv) < 3 or argv[2] not in (
             "task", "submit", "verify-submission", "combine", "advance-baseline", "board", "explore",
-            "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "capabilities", "report",
+            "profile", "diagnose", "check", "verify", "attest", "inventory", "doctor", "report",
             "next", "learn", "evidence", "pipeline", "history", "agent",
         ):
             raise ValueError("用法：lab.py local <本机父工作区> <实验命令>，不支持远端操作")

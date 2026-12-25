@@ -22,7 +22,7 @@ python -m venv .msagent-venv
 python lab.py diagnose offline01
 ```
 
-[analyst.py](../analyst.py) 按 MSAGENT_BIN、本地虚拟环境、PATH 的顺序查找 msagent，调用 Profiler 角色，使用手动执行审批，保存 msagent-*/session.log、trace.jsonl 和结构化响应。仅接受正常结束且未截断的结果。已填写的 diagnosis.json 不会被覆盖。也可给 analyze 或 profile 加 `--msagent` 直接衔接。未启用时由分析者按 ask-msagent.md 填写 diagnosis.json，注明实际作者。证据不足时留空 target、填写 missing，停止研发。
+[analyst.py](../rsi_lab/agent/analyst.py) 按 MSAGENT_BIN、本地虚拟环境、PATH 的顺序查找 msagent，调用 Profiler 角色，使用手动执行审批，保存 msagent-*/session.log、trace.jsonl 和结构化响应。仅接受正常结束且未截断的结果。已填写的 diagnosis.json 不会被覆盖。也可给 analyze 或 profile 加 `--msagent` 直接衔接。未启用时由分析者按 ask-msagent.md 填写 diagnosis.json，注明实际作者。证据不足时留空 target、填写 missing，停止研发。
 
 ## msAgent 非交互分析
 
