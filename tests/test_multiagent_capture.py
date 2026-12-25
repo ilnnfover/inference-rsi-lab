@@ -36,7 +36,7 @@ class ProfileCapture(MultiAgentFixture):
         self._candidate("gdn")
         self.enterContext(patch.object(lab, "doctor", lambda **kw: {"node": node.identity(lab.NODE_CFG), "extensions": {}}))
         with patch.object(lab, "execute", self._simulate):
-            lab._dispatch_hub(["verify-submission", "gdn", "--run", "review", "--agent", "other", "--local-only"])
+            lab._dispatch_hub(["verify-submission", "gdn", "--run", "review", "--agent", "other"])
         run = self.runs / "review"
         v = lab.read(self.hub_root / "verifications/gdn__review.json")
         recorded = lab.read(run / "plan.json")

@@ -43,7 +43,7 @@ class StandaloneStateRepoTests(unittest.TestCase):
             self.assertEqual(hub.resolve_hub_root({"hub_dir": str(custom)}), custom.resolve())
             self.assertEqual(hub.resolve_hub_root({"hub_dir": ""}), hub.ROOT / "hub")
 
-    def test_atomic_claim_and_sync_operate_on_state_repo_even_when_code_repo_is_dirty(self):
+    def test_claim_and_sync_operate_on_state_repo_even_when_code_repo_is_dirty(self):
         # Dirty the code repo to verify state operations remain completely decoupled.
         (self.code_repo / "README.md").write_text("uncommitted code edit\n")
         author = {"node_id": "srv-a", "agent_id": "agent-1", "hardware_tag": "Ascend910B2"}
@@ -55,24 +55,19 @@ class StandaloneStateRepoTests(unittest.TestCase):
             author=author,
             hub_root=self.state_repo,
         )
-        lab.git(self.state_repo, "add", "tasks/t-state-1.json")
-        lab.git(self.state_repo, "commit", "-qm", "add task")
-        lab.git(self.state_repo, "push", "-q", "origin", "main")
-
-        claimed = hub.atomic_claim_git(
-            self.code_repo,
+        claimed = hub.claim_task(
             "t-state-1",
             hub_root=self.state_repo,
             author=author,
             approach="standalone",
         )
-        self.assertTrue(claimed["atomic_pushed"])
+        self.assertEqual(claimed["status"], "active")
+        lab.git(self.state_repo, "add", "tasks/t-state-1.json", f"claims/t-state-1__{claimed['claim_id']}.json")
+        lab.git(self.state_repo, "commit", "-qm", "claim task")
+        lab.git(self.state_repo, "push", "-q", "origin", "main")
         # Code repo HEAD must NOT gain any claim commit.
         code_log = lab.git(self.code_repo, "log", "--format=%s").decode().splitlines()
         self.assertEqual(code_log, ["init"])
-        # State repo HEAD must record the claim commit.
-        state_log = lab.git(self.state_repo, "log", "-1", "--format=%s").decode().strip()
-        self.assertIn("Claim task t-state-1", state_log)
 
         buf = io.StringIO()
         with (

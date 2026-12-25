@@ -7,8 +7,6 @@ from rsi_lab.core import catalog
 from rsi_lab.hub import views as hub_views
 from rsi_lab.core import node
 
-from .claims import DEFAULT_LEASE_HOURS
-
 
 def _extract_run_evidence(hub, run_dir):
     """Extract verifiable profiling evidence summary & hashes from a local run directory."""
@@ -227,7 +225,6 @@ def claim_opportunity(
     author=None,
     workspace="",
     devices="",
-    lease_hours=DEFAULT_LEASE_HOURS,
     hub_root=None,
 ):
     """Claim an opportunity from the pool, creating or joining its linked task in one step."""
@@ -276,7 +273,6 @@ def claim_opportunity(
         author=author,
         workspace=workspace,
         devices=devices,
-        lease_hours=lease_hours,
         hub_root=base,
     )
     opp["status"] = "claimed"
@@ -289,35 +285,6 @@ def claim_opportunity(
     opp["updated_at"] = node.utc_now()
     hub._write_atomic(base / "opportunities" / f"{opp['opportunity_id']}.json", opp)
     return {"opportunity": opp, "task": hub.get_task(linked_tid, base), "claim": claim}
-
-
-def atomic_claim_opportunity_git(
-    hub, repo_root, opportunity_id, *, remote="origin", branch=None, hub_root=None, **kwargs
-):
-    """Atomic cross-server claim of an opportunity (converts to task + claim + lock in one CAS push)."""
-
-    def mutate(base):
-        res = hub.claim_opportunity(opportunity_id, hub_root=base, **kwargs)
-        tid = res["task"]["task_id"]
-        cid = res["claim"]["claim_id"]
-        touched = [
-            base / "opportunities" / f"{res['opportunity']['opportunity_id']}.json",
-            base / "tasks" / f"{tid}.json",
-            base / "claims" / f"{tid}__{cid}.json",
-        ]
-        lock_file = base / "locks" / f"{tid}.json"
-        if lock_file.is_file():
-            touched.append(lock_file)
-        return res, touched
-
-    return hub._git_atomic_commit_push(
-        repo_root, hub_root, mutate,
-        commit_message=lambda r: (
-            f"Claim opportunity {r['opportunity']['opportunity_id']} -> "
-            f"{r['task']['task_id']} ({r['claim']['claim_id']})"
-        ),
-        remote=remote, branch=branch,
-    )
 
 
 def dismiss_opportunity(hub, opportunity_id, *, reason, author=None, record_dead_end=False, hub_root=None):
@@ -455,7 +422,6 @@ def board(hub, hub_root=None, *, runs_dir=None):
     return hub_views.build_board(
         snapshot,
         claims=hub.list_claims(hub_root=base),
-        conflicts=hub.detect_claim_conflicts(base),
         leases=hub.active_verifications(base),
         alerts=hub._region_alerts(runs_dir or base.parent / "runs", snapshot.submissions),
     )
@@ -498,7 +464,6 @@ def explore(hub, hub_root=None, *, skill_dir=None, phase=None, target=None, quer
     task_ids = {x["task_id"] for x in tasks}
     sub_ids = {x["submission_id"] for x in subs}
     overview["tasks"] = [x for x in overview["tasks"] if x["task_id"] in task_ids]
-    overview["claim_conflicts"] = [x for x in overview["claim_conflicts"] if x["task_id"] in task_ids]
     opp_ids = {x["opportunity_id"] for x in opps}
     overview["open_opportunities"] = [x for x in overview["open_opportunities"] if x["opportunity_id"] in opp_ids]
     next_actions = hub_views.suggested_actions(overview, task_ids, sub_ids)
@@ -506,7 +471,6 @@ def explore(hub, hub_root=None, *, skill_dir=None, phase=None, target=None, quer
     reports = [r for r in hub.hub_reports.list_reports(base, phase=phase) if keep(r)]
     return {
         "filters": {"phase": phase, "target": target, "query": query},
-        "claim_conflicts": overview["claim_conflicts"],
         "registered": {
             "upstream": [x for x in inv if x["source"] == "upstream"],
             "local": [x for x in inv if x["source"] == "local"],

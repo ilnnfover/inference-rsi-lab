@@ -350,10 +350,9 @@ def build_parser():
     cmd.add_argument("--keep-workspace", action="store_true", help="保留复验工作区供 L4 归因")
     cmd.add_argument("--quick-batch", type=Path, action="append", help="复算本机提交预筛目录，可重复指定")
     cmd.add_argument("--audit", action="store_true", help="抽检预筛建议暂缓的提交，仍须完整复验")
-    lease = cmd.add_mutually_exclusive_group(required=True)
-    lease.add_argument("--preview", action="store_true", help="检查当前复验阶段、可选预筛证据与启动预算")
-    lease.add_argument("--claim", action="store_true", help="通过 Git 认领复验")
-    lease.add_argument("--local-only", action="store_true", help="离线复验，手动同步")
+    mode = cmd.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--preview", action="store_true", help="检查当前复验阶段、可选预筛证据与启动预算")
+    mode.add_argument("--execute", action="store_true", help="执行独立复验")
     return parser
 
 
@@ -361,15 +360,13 @@ def main(argv):
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.stage == "confirm":
-        if lab.NODE_CFG.get("local_parent") and args.claim:
-            raise ValueError("本机父工作区仅支持 --local-only")
         if args.preview:
             devices = args.devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
             with workspace(args.workspace, preview=True):
                 plan = confirmation_plan(args.submission_id, args.quick_batch, devices,
                                          run_name=args.run, audit=args.audit)
             return lab._print_json(plan)
-        return lab._dispatch_hub(["verify-submission", *argv[1:]])
+        return lab._dispatch_hub(["verify-submission", *[a for a in argv[1:] if a != "--execute"]])
     if args.stage == "replay":
         return lab._print_json(_pipeline_replay_cmd(args))
     if args.stage == "analyze":

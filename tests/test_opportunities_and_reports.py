@@ -223,51 +223,6 @@ class OpportunitiesAndReports(HubFixture):
             with self.assertRaisesRegex(ValueError, "已结束"):
                 hub.claim_opportunity("opp-false-pos", author={"node_id": "srv-a", "agent_id": "a"}, hub_root=self.hub_root)
 
-    def test_pr1_atomic_opportunity_claim_over_git_remote(self):
-        remote = self.root / "opp-remote.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
-        srv_a = self.root / "opp-a"
-        srv_b = self.root / "opp-b"
-        init_git_repo(srv_a, {"README.md": "init\n"})
-        with patch.object(catalog, "REGISTRY", self.registry):
-            hub.create_opportunity(
-                "opp-git-1",
-                title="Atomic Opp",
-                phase="decode",
-                target="ops/gdn.py",
-                observation="obs",
-                hypothesis="hyp",
-                falsifier="fal",
-                hub_root=srv_a / "hub",
-            )
-        subprocess.run(["git", "-C", srv_a, "add", "."], check=True)
-        subprocess.run(
-            ["git", "-C", srv_a, "-c", "user.name=A", "-c", "user.email=a@x", "commit", "-qm", "add opp"],
-            check=True,
-        )
-        subprocess.run(["git", "-C", srv_a, "remote", "add", "origin", str(remote)], check=True)
-        subprocess.run(["git", "-C", srv_a, "push", "-q", "-u", "origin", "main"], check=True)
-        subprocess.run(["git", "clone", "-q", str(remote), str(srv_b)], check=True)
-        for repo, name in ((srv_a, "A"), (srv_b, "B")):
-            subprocess.run(["git", "-C", repo, "config", "user.name", name], check=True)
-            subprocess.run(["git", "-C", repo, "config", "user.email", f"{name}@x"], check=True)
-
-        with patch.object(catalog, "REGISTRY", self.registry):
-            res = hub.atomic_claim_opportunity_git(
-                srv_a,
-                "opp-git-1",
-                author={"node_id": "srv-a", "agent_id": "coder-a"},
-                hub_root=srv_a / "hub",
-            )
-            self.assertTrue(res["atomic_pushed"])
-            with self.assertRaisesRegex(RuntimeError, "本地分支落后"):
-                hub.atomic_claim_opportunity_git(
-                    srv_b,
-                    "opp-git-1",
-                    author={"node_id": "srv-b", "agent_id": "coder-b"},
-                    hub_root=srv_b / "hub",
-                )
-
     def test_pr2_research_report_auto_generate_refresh_verify_and_tamper_detection(self):
         with (
             patch.object(catalog, "REGISTRY", self.registry),

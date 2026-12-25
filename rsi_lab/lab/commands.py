@@ -1,7 +1,6 @@
 """Route parsed Hub commands using the current Lab workspace and node configuration."""
 
 import subprocess
-from contextlib import nullcontext
 
 from rsi_lab.agent import analyst
 from rsi_lab.core import catalog
@@ -15,11 +14,9 @@ def _local_options(args):
     if args.cmd == "evidence" and args.action not in ("lookup", "export", "check"):
         raise ValueError("本机父工作区仅支持离线证据操作")
     if args.cmd == "task" and args.action not in (
-        "create", "claim", "list", "show", "renew", "release", "compare", "promote"
+        "create", "claim", "list", "show", "release", "compare", "promote"
     ):
         raise ValueError("本机父工作区不支持该任务操作")
-    if args.cmd == "verify-submission" or (args.cmd == "task" and args.action == "claim"):
-        args.local_only = True
     if getattr(args, "share", None) or getattr(args, "merged", False):
         raise ValueError("本机私有基线不能发布共享版本或标记已合入")
 
@@ -76,20 +73,13 @@ def _claim(lab, args):
     options = dict(
         author=node.identity(lab.NODE_CFG, agent=args.agent),
         approach=args.approach, claim_id=args.claim_id,
-        workspace=args.workspace, devices=args.devices, lease_hours=args.lease_hours,
+        workspace=args.workspace, devices=args.devices,
     )
     if args.cmd == "opp":
         options.update(task_id=args.task_id, mode=args.mode)
-        key = args.opportunity_id
-        local, atomic = hub.claim_opportunity, hub.atomic_claim_opportunity_git
+        lab._print_json(hub.claim_opportunity(args.opportunity_id, **options))
     else:
-        key, local, atomic = args.task_id, hub.claim_task, hub.atomic_claim_git
-    if args.local_only:
-        lab._print_json(local(key, **options))
-    else:
-        lab._print_json(atomic(
-            hub.git_root(), key, remote=args.remote, branch=args.branch, hub_root=hub.HUB, **options
-        ))
+        lab._print_json(hub.claim_task(args.task_id, **options))
 
 
 def _discover(lab, args):
@@ -144,23 +134,6 @@ def _opportunity(lab, args):
             ))
 
 
-def _transfer(lab, args):
-    options = dict(
-        from_claim_id=args.from_claim, to_claim_id=args.to_claim,
-        to_owner={
-            "node_id": args.to_node, "agent_id": args.to_agent, "hardware_tag": args.to_hardware,
-        },
-        workspace=args.workspace, devices=args.devices, approach=args.approach,
-        lease_hours=args.lease_hours, note=args.note,
-    )
-    if args.local_only:
-        lab._print_json(hub.transfer_claim(args.task_id, **options))
-    else:
-        lab._print_json(hub.atomic_transfer_git(
-            hub.git_root(), args.task_id, remote=args.remote, branch=args.branch, hub_root=hub.HUB, **options,
-        ))
-
-
 def _task(lab, args):
     match args.action:
         case "create":
@@ -180,26 +153,17 @@ def _task(lab, args):
         case "show":
             lab._print_json({
                 "task": hub.get_task(args.task_id),
-                "lock": hub.get_task_lock(args.task_id),
                 "claims": hub.list_claims(args.task_id),
                 "submissions": hub.list_submissions(args.task_id),
                 "verifications": hub.list_verifications(task_id=args.task_id),
             })
         case "claim":
             _claim(lab, args)
-        case "transfer":
-            _transfer(lab, args)
-        case "renew":
-            lab._print_json(hub.renew_claim(
-                args.task_id, args.claim_id, lease_hours=args.lease_hours,
-            ))
         case "release":
             lab._print_json(hub.update_claim(
                 args.task_id, args.claim_id, status=args.status, note=args.note,
                 author=node.identity(lab.NODE_CFG, agent=args.agent),
             ))
-        case "conflicts":
-            lab._print_json(hub.detect_claim_conflicts())
         case "compare":
             lab._print_json(hub.compare_task(args.task_id))
         case "counterexample":
@@ -244,27 +208,13 @@ def _verify_submission(lab, args):
             cfg[key] = getattr(args, key)
     try:
         lab.NODE_CFG = cfg
-        options = dict(
+        record = lab.verify_submission(
+            args.submission_id,
             run_name=args.run_name, devices=args.devices, blocks=args.blocks, rounds=args.rounds,
             agent=args.agent, parallel=args.parallel, recheck_reason=args.recheck_reason,
             batches=args.quick_batch, audit=args.audit,
+            keep_workspace=args.keep_workspace,
         )
-        lease = nullcontext({})
-        if not (args.local_only or args.parallel):
-            decision = lab._preflight_verification(args.submission_id, **options)[-1]
-            if decision["recommendation"] == "reuse":
-                return lab._print_json(decision)
-            lease = hub.verification_lease(
-                args.submission_id, node.identity(cfg, agent=args.agent), hours=args.lease_hours,
-            )
-        # Recheck the evidence inside the lease immediately before creating the run.
-        with lease as result:
-            record = lab.verify_submission(
-                args.submission_id, **options,
-                keep_workspace=args.keep_workspace, lease_id=result.get("lease_id"),
-            )
-            if "verify_id" in record:
-                result["verify_id"] = record["verify_id"]
         lab._print_json(record)
     finally:
         lab.NODE_CFG = original
@@ -365,7 +315,6 @@ def _sync(lab, args):
     payload = {
         "git_status": status,
         "board": overview["summary"],
-        "claim_conflicts": overview["claim_conflicts"],
     }
     if separate_state:
         payload["hub_repo"] = str(hub_repo)

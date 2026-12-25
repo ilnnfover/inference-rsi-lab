@@ -905,8 +905,6 @@ class Pipeline(unittest.TestCase):
         with pipeline.workspace("one"):
             lab.submit_run("one", task_id="test", submission_id="sub", pre_verify=True)
         with patch.object(lab, "_dispatch_hub") as dispatch:
-            args = ["sub", "--local-only", "--devices", "2,3", "--keep-workspace"]
-            lab._main(["pipeline", "confirm", *args])
+            args = ["sub", "--devices", "2,3", "--keep-workspace"]
+            lab._main(["pipeline", "confirm", *args, "--execute"])
             dispatch.assert_called_once_with(["verify-submission", *args])
-            with patch.dict(self.cfg, local_parent="private"), self.assertRaisesRegex(ValueError, "local-only"):
-                lab._main(["pipeline", "confirm", "sub", "--claim"])

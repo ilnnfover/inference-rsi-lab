@@ -259,7 +259,8 @@ def promote_submission(
             rejected_added.append(other["submission_id"])
         writes[rej_path] = rej_items
 
-    hub.commit_json_writes(writes, writer=hub._write_atomic)
+    for path, payload in writes.items():
+        hub._write_atomic(path, payload)
     return {"promoted": entry, "task": task["task_id"], "rejected_others": rejected_added}
 
 
@@ -284,7 +285,7 @@ def _screening(sub):
 
 
 def verification_status(
-    hub, sub, task, verifier, *, runs_dir, hub_root=None, lease_id=None, parallel=False,
+    hub, sub, task, verifier, *, runs_dir, hub_root=None, parallel=False,
     assessment=None, formal_workload=None,
 ):
     base = Path(hub_root or hub.HUB)
@@ -296,11 +297,7 @@ def verification_status(
         )
     latest = hub.latest_submissions(hub.list_submissions(task["task_id"], base))
     current = hub.active_verifications(base).get(sid)
-    if lease_id and (not current or current.get("lease_id") != lease_id or current["owner"] != verifier):
-        raise ValueError("复验租约已失效或持有者变化")
-    # Parallel is an explicit exception for a different verifier, never a way
-    # for the holder to schedule the same interrupted run a second time.
-    leased = bool(current and not lease_id)
+    leased = bool(current)
     if leased and parallel and current.get("owner"):
         leased = all(current["owner"].get(k) == verifier[k] for k in ("node_id", "agent_id"))
     alerts = hub._region_alerts(runs_dir, [sub]).get(sid, [])

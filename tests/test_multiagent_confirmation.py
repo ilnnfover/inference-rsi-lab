@@ -31,19 +31,19 @@ class Confirmation(MultiAgentFixture):
 
     def _assert_blocked_before_resources(self, stage):
         before = lab.evidence_files(self.hub_root)
-        with (patch.object(hub, "verification_lease") as lease, patch.object(node, "temporary_workspace") as ws,
+        with (patch.object(node, "temporary_workspace") as ws,
               patch.object(node, "acquire_devices") as devices, patch.object(lab, "execute") as launch):
             row = self._next_retry()
             self.assertEqual((row["stage"], row["command"], row["needs_npu"]), (stage, None, False))
             preview = pipeline.confirmation_plan("gdn", None, "0,1", run_name="should-not-run")
             self.assertEqual((preview["stage"], preview["planned_starts"]), (stage, 0))
-            for mode in ("--claim", "--local-only", "--parallel"):
+            for extra in ([], ["--parallel"]):
                 with self.assertRaisesRegex(ValueError, stage):
                     lab._main(["verify-submission", "gdn", "--run", "should-not-run", "--agent", "other",
-                               mode, "--recheck-reason", "cannot override a veto"])
+                               *extra, "--recheck-reason", "cannot override a veto"])
             with self.assertRaisesRegex(ValueError, stage):
                 lab.verify_submission("gdn", run_name="should-not-run")
-            for mocked in (lease, ws, devices, launch):
+            for mocked in (ws, devices, launch):
                 mocked.assert_not_called()
         self.assertFalse((self.runs / "should-not-run").exists())
         self.assertEqual(before, lab.evidence_files(self.hub_root))
@@ -79,8 +79,8 @@ class Confirmation(MultiAgentFixture):
             hub.promote_submission("gdn")
         self.assertEqual(catalog.read("local"), [])
 
-    def test_post_lease_rechecks_decision_and_lease_identity(self):
-        sub = self._interrupted()
+    def test_legacy_verification_claim_blocks_duplicate_run_until_expired(self):
+        self._interrupted()
         claim = self.hub_root / "verification_claims/gdn__a.json"
         owner = node.identity(self.node_cfg)
         hub._write_atomic(claim, {"submission_id": "gdn", "expires_at": "2099-01-01T00:00:00+00:00",
@@ -88,34 +88,6 @@ class Confirmation(MultiAgentFixture):
         with self.assertRaisesRegex(ValueError, "verifying"):
             lab._preflight_verification("gdn")
         self.assertEqual(self._next_retry()["stage"], "verifying")
-        with self.assertRaisesRegex(ValueError, "租约"):
-            lab._preflight_verification("gdn", lease_id="old")
-        self.assertTrue(lab._preflight_verification("gdn", lease_id="gdn__a"))
-        self._verification(sub, "late", hit="verified_faster")
-        with self.assertRaisesRegex(ValueError, "promote"):
-            lab.verify_submission("gdn", lease_id="gdn__a", run_name="cancelled")
-        self.assertFalse((self.runs / "cancelled").exists())
-
-    def test_quick_invalidated_during_claim_stops_before_workspace(self):
-        self._confirmation_candidate()
-        batch = self._confirmation_screen(tpot=.96)
-        claim = self.hub_root / "verification_claims/gdn__a.json"
-
-        def acquire(sid, owner, **kwargs):
-            hub._write_atomic(claim, {"submission_id": sid, "expires_at": "2099-01-01T00:00:00+00:00",
-                                      "owner": owner, "lease_id": "gdn__a"})
-            Path(self.node_cfg["runtime_env"]).write_text("changed during claim")
-            return lab.nullcontext({"lease_id": "gdn__a"})
-
-        with (patch.object(hub, "verification_lease", side_effect=acquire) as lease,
-              patch.object(node, "temporary_workspace") as ws, patch.object(node, "acquire_devices") as devices,
-              self.assertRaisesRegex(ValueError, "脚本")):
-            lab._main(["pipeline", "confirm", "gdn", "--run", "cancelled", "--devices", "0,1", "--claim",
-                       "--quick-batch", str(batch), "--audit"])
-        lease.assert_called_once()
-        ws.assert_not_called()
-        devices.assert_not_called()
-        self.assertFalse((self.runs / "cancelled").exists())
 
     def test_confirmation_keeps_latest_independent_per_protocol(self):
         sub = self._interrupted()
@@ -193,7 +165,7 @@ class Confirmation(MultiAgentFixture):
         self.assertEqual(pipeline.confirmation_plan("gdn", None, "0,1", audit=True)["planned_starts"], 10)
         strong = self._confirmation_screen(tpot=.96)
         with patch.object(lab, "execute", side_effect=self._simulate) as launch, patch.object(lab, "_print_json"):
-            lab._main(["pipeline", "confirm", "gdn", "--local-only", "--devices", "0,1",
+            lab._main(["pipeline", "confirm", "gdn", "--execute", "--devices", "0,1",
                        "--run", "strong", "--quick-batch", str(strong)])
         self.assertEqual([call.args[1] for call in launch.call_args_list], schedule(2, "patch"))
         decision = lab.read(self.runs / "strong/plan.json")["confirmation_decision"]
@@ -206,7 +178,6 @@ class Confirmation(MultiAgentFixture):
         args = ["pipeline", "confirm", "gdn", "--quick-batch", str(root), "--devices", "0,1", "--run", "audit"]
         before = lab.evidence_files(self.hub_root)
         with (
-            patch.object(hub, "verification_lease") as lease,
             patch.object(node, "prepare_workspace") as prepare,
             patch.object(node, "acquire_devices") as devices,
             patch.object(lab, "_print_json") as output,
@@ -216,15 +187,14 @@ class Confirmation(MultiAgentFixture):
             self.assertEqual((plan["recommendation"], plan["planned_starts"], plan["formal_starts"]), ("defer", 0, 10))
             self.assertIsNone(plan["acceptance_passed"])
             with self.assertRaisesRegex(ValueError, "暂缓"):
-                lab._main([*args, "--claim"])
-            lease.assert_not_called()
+                lab._main([*args, "--execute"])
             prepare.assert_not_called()
             devices.assert_not_called()
         self.assertFalse((self.runs / "audit").exists())
         self.assertEqual(before, lab.evidence_files(self.hub_root))
         with (patch.object(lab, "execute", side_effect=self._simulate) as launch, patch.object(lab, "_print_json"),
               patch.object(pipeline, "confirmation_rows", wraps=pipeline.confirmation_rows) as replay):
-            lab._main([*args, "--audit", "--local-only", "--keep-workspace"])
+            lab._main([*args, "--audit", "--execute", "--keep-workspace"])
         replay.assert_called_once()
         self.assertEqual([call.args[1] for call in launch.call_args_list], schedule(2, "patch"))
         formal = lab.read(self.runs / "audit/plan.json")
@@ -245,12 +215,10 @@ class Confirmation(MultiAgentFixture):
         lease = self.hub_root / "verification_claims/gdn__remote.json"
         hub._write_atomic(lease, {"submission_id": "gdn", "expires_at": "2099-01-01T00:00:00+00:00"})
         before = lab.evidence_files(self.hub_root)
-        with patch.object(hub, "verification_lease") as lease_call, patch.object(node, "temporary_workspace") as ws:
+        with patch.object(node, "temporary_workspace") as ws:
             for extra in ([], ["--quick-batch", str(root), "--audit"]):
-                for mode in ("--claim", "--local-only"):
-                    with self.assertRaisesRegex(ValueError, "verifying"):
-                        lab._main([*args, mode, *extra])
-            lease_call.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "verifying"):
+                    lab._main([*args, "--execute", *extra])
             ws.assert_not_called()
         self.assertFalse((self.runs / "v1").exists())
         self.assertEqual(lab.evidence_files(self.hub_root), before)
@@ -314,9 +282,9 @@ class Confirmation(MultiAgentFixture):
         self.assertEqual(plan["observed_batch_starts"], 5)
         self.assertEqual(plan["observed_batch_card_minutes"], sum(r["batch_card_minutes"] for r in plan["observations"]))
         with patch.object(lab, "_dispatch_hub") as dispatch:
-            lab._main(["pipeline", "confirm", "gdn", "--quick-batch", str(weak), "--claim",
+            lab._main(["pipeline", "confirm", "gdn", "--quick-batch", str(weak), "--execute",
                        "--quick-batch", str(strong), "--run", "actual", "--devices", "0,1"])
-            dispatch.assert_called_once_with(["verify-submission", "gdn", "--quick-batch", str(weak), "--claim",
+            dispatch.assert_called_once_with(["verify-submission", "gdn", "--quick-batch", str(weak),
                                               "--quick-batch", str(strong), "--run", "actual", "--devices", "0,1"])
         copy = self.root / "copy"
         shutil.copytree(weak, copy)
@@ -350,10 +318,9 @@ class Confirmation(MultiAgentFixture):
             plan = pipeline.confirmation_plan("gdn", [root], "0,1", audit=True)
             self.assertEqual((plan["recommendation"], plan["planned_starts"]), ("blocked", 0))
             self.assertEqual(plan["observations"][0]["next"], reason)
-            with patch.object(hub, "verification_lease") as lease, self.assertRaisesRegex(ValueError, "不可比"):
-                lab._main(["pipeline", "confirm", "gdn", "--quick-batch", str(root), "--claim",
+            with self.assertRaisesRegex(ValueError, "不可比"):
+                lab._main(["pipeline", "confirm", "gdn", "--quick-batch", str(root), "--execute",
                            "--devices", "0,1", "--audit"])
-            lease.assert_not_called()
 
     def test_confirmation_rejects_wrong_submission_environment_and_edited_summary(self):
         self._confirmation_candidate()

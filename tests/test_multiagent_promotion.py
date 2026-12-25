@@ -62,40 +62,7 @@ class PromotionRollback(MultiAgentFixture):
                 write.assert_not_called()
                 self.assertEqual(snapshot(), before)
 
-    def _fail_at(self, target):
-        write = hub._write_atomic
-
-        def fail(path, payload):
-            if path == target:
-                raise OSError("injected write failure")
-            write(path, payload)
-
-        with patch.object(hub, "_write_atomic", fail), self.assertRaisesRegex(OSError, "injected"):
-            hub.promote_submission("winner", reject_others=True)
-
-    def test_task_failure_restores_missing_and_existing_local(self):
-        self.local.unlink()
-        self._fail_at(self.task)
-        self.assertFalse(self.local.exists())
-        original = b'[ { "id": "prior", "flags": ["qwen35_prior"] } ]\n'
-        self.local.write_bytes(original)
-        self._fail_at(self.task)
-        self.assertEqual(self.local.read_bytes(), original)
-
-    def test_opportunity_failure_restores_local_and_task(self):
-        before = self.local.read_bytes(), self.task.read_bytes()
-        self._fail_at(self.opp)
-        self.assertEqual((self.local.read_bytes(), self.task.read_bytes()), before)
-
-    def test_rejected_failure_restores_all_files(self):
-        paths = self.local, self.task, self.opp, self.rejected
-        before = [p.read_bytes() for p in paths]
-        self._fail_at(self.rejected)
-        self.assertEqual([p.read_bytes() for p in paths], before)
-
-    def test_retry_after_rollback_is_idempotent(self):
-        self._fail_at(self.rejected)
-        self.assertEqual(catalog.read("local"), [])
+    def test_promote_is_idempotent(self):
         result = hub.promote_submission("winner", reject_others=True)
         self.assertEqual(result["rejected_others"], ["other"])
         self.assertEqual(catalog.read("local"), [result["promoted"]])
@@ -374,11 +341,10 @@ class Promotion(MultiAgentFixture):
     def test_unlocked_confirmation_rejects_invalid_overrides_before_allocating(self):
         self._use_local_lab()
         self._candidate("gdn")
-        with patch.object(hub, "verification_lease") as lease, patch.object(node, "prepare_workspace") as prepare:
+        with patch.object(node, "prepare_workspace") as prepare:
             for option, value in (("--blocks", "1"), ("--rounds", "1"), ("--devices", "0,0")):
                 with self.assertRaises(ValueError):
                     lab._dispatch_hub(["verify-submission", "gdn", "--run", "bad", option, value])
-            lease.assert_not_called()
             prepare.assert_not_called()
             self.assertFalse((self.runs / "bad").exists())
         self.assertEqual(lab._preflight_verification("gdn", blocks=2)[4]["blocks"], 2)
@@ -406,15 +372,15 @@ class Promotion(MultiAgentFixture):
         action, = hub.explore()["suggested_next_actions"]
         self.assertEqual(action["screening"]["nz"], screen)
         self.assertEqual(action["stage"], "defer")
-        with (patch.object(hub, "verification_lease") as lease, patch.object(node, "temporary_workspace") as ws,
+        with (patch.object(node, "temporary_workspace") as ws,
               patch.object(node, "acquire_devices") as devices, patch.object(lab, "_print_json") as output):
-            for mode in ("--claim", "--local-only", "--parallel"):
+            for extra in ([], ["--parallel"]):
                 with self.assertRaisesRegex(ValueError, "暂缓"):
-                    lab._main(["verify-submission", "nz", "--run", "skip", mode])
+                    lab._main(["verify-submission", "nz", "--run", "skip", *extra])
             for extra, starts in (([], 0), (["--audit"], 22)):
                 lab._main(["pipeline", "confirm", "nz", "--preview", *extra])
                 self.assertEqual(output.call_args.args[0]["planned_starts"], starts)
-            for mocked in (lease, ws, devices):
+            for mocked in (ws, devices):
                 mocked.assert_not_called()
         self.assertFalse((self.runs / "skip").exists())
 

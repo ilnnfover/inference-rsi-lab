@@ -85,7 +85,6 @@ def _verification_plan(
     rounds=None,
     agent=None,
     hub_root=None,
-    lease_id=None,
     parallel=False,
     batches=None,
     audit=False,
@@ -123,7 +122,7 @@ def _verification_plan(
         raise ValueError(f"本地实验目录已存在，请用 --run 指定新编号: {run}")
     hub.available_verification_path(submission_id, verify_id, verify_id, hub_root)
     status = hub.verification_status(sub, task, verifier, runs_dir=lab.RUNS, hub_root=hub_root,
-                                     lease_id=lease_id, parallel=parallel, formal_workload=wl)
+                                     parallel=parallel, formal_workload=wl)
     rows = []
     if batches is not None:
         rows = lab._pipeline().confirmation_rows(
@@ -174,7 +173,6 @@ def verify_submission(
     agent=None,
     keep_workspace=False,
     hub_root=None,
-    lease_id=None,
     parallel=False,
     recheck_reason=None,
     batches=None,
@@ -189,7 +187,6 @@ def verify_submission(
         rounds=rounds,
         agent=agent,
         hub_root=hub_root,
-        lease_id=lease_id,
         parallel=parallel,
         recheck_reason=recheck_reason,
         batches=batches,

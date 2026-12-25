@@ -62,7 +62,6 @@ from rsi_lab.hub.records import (
     validate_verification_record as validate_verification_record,
     workload_sha256 as workload_sha256,
 )
-from rsi_lab.hub.tx import commit_json_writes as commit_json_writes
 from rsi_lab.hub.views import (
     _verification_decision as _verification_decision,
     confirmation_budget as confirmation_budget,
@@ -99,24 +98,14 @@ CLAIM_STATUSES = ("active", "submitted", "released", "abandoned", "transferred")
 NOTE_KINDS = ("bottleneck", "insight", "dead_end", "technique", "handoff", "decision")
 OPP_STATUSES = ("open", "claimed", "dismissed", "completed")
 REVIEW_VERDICTS = ("approve", "request_changes", "comment")
-SUBDIRS = ("opportunities", "tasks", "claims", "locks", "submissions", "verifications", "reviews", "notes")
-DEFAULT_LEASE_HOURS = _claims.DEFAULT_LEASE_HOURS
-dt = _claims.dt
+SUBDIRS = ("opportunities", "tasks", "claims", "submissions", "verifications", "reviews", "notes")
 
 # Bind the live facade so local_parent and patched readers/writers apply on every call.
 _hub = sys.modules[__name__]
 create_task = _MethodType(_claims.create_task, _hub)
-detect_claim_conflicts = _MethodType(_claims.detect_claim_conflicts, _hub)
-ensure_no_claim_conflict = _MethodType(_claims.ensure_no_claim_conflict, _hub)
 check_task_owner = _MethodType(_claims.check_task_owner, _hub)
-_git_atomic_commit_push = _claims._git_atomic_commit_push
-verification_lease = _MethodType(_claims.verification_lease, _hub)
 _new_claim_id = _MethodType(_claims._new_claim_id, _hub)
 claim_task = _MethodType(_claims.claim_task, _hub)
-atomic_claim_git = _MethodType(_claims.atomic_claim_git, _hub)
-transfer_claim = _MethodType(_claims.transfer_claim, _hub)
-atomic_transfer_git = _MethodType(_claims.atomic_transfer_git, _hub)
-renew_claim = _MethodType(_claims.renew_claim, _hub)
 update_claim = _MethodType(_claims.update_claim, _hub)
 
 publish_submission = _MethodType(_submissions.publish_submission, _hub)
@@ -143,7 +132,6 @@ _check_duplicate = _MethodType(_opportunities._check_duplicate, _hub)
 create_opportunity = _MethodType(_opportunities.create_opportunity, _hub)
 publish_opportunities_batch = _MethodType(_opportunities.publish_opportunities_batch, _hub)
 claim_opportunity = _MethodType(_opportunities.claim_opportunity, _hub)
-atomic_claim_opportunity_git = _MethodType(_opportunities.atomic_claim_opportunity_git, _hub)
 dismiss_opportunity = _MethodType(_opportunities.dismiss_opportunity, _hub)
 add_review = _MethodType(_opportunities.add_review, _hub)
 add_note = _MethodType(_opportunities.add_note, _hub)

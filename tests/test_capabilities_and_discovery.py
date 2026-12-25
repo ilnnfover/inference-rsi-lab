@@ -247,13 +247,19 @@ class CapabilitiesAndDiscovery(HubFixture):
                 hub_root=self.hub_root,
             )
 
-            # 3. Model 3 (gpt-5.4@codex) receives transferred claim and implements + verifies + submits
+            # 3. Model 3 (gpt-5.4@codex) claims after release and implements + verifies + submits
             coder_ident = node.identity(self.node_cfg)
-            hub.transfer_claim(
+            hub.update_claim(
                 tid,
-                from_claim_id=claimed["claim"]["claim_id"],
-                to_owner=coder_ident,
+                claimed["claim"]["claim_id"],
+                status="released",
+                author=designer_ident,
                 note="Design ready, please implement",
+                hub_root=self.hub_root,
+            )
+            hub.claim_task(
+                tid,
+                author=coder_ident,
                 hub_root=self.hub_root,
             )
             ws = node.prepare_workspace("ws-cap", pin, cfg=self.node_cfg, seed_repo=self.seed_engine)
@@ -309,6 +315,7 @@ class CapabilitiesAndDiscovery(HubFixture):
                 task_id=tid,
                 submission_id="sub-cap-1",
                 approach="fp32-fused",
+                contributors={"solution_design": designer_ident},
                 engine=ws,
                 failed_attempts=["FP16 accum -> token drift"],
                 hub_root=self.hub_root,
