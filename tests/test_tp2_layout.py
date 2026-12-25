@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from tools import startup_probe, tp2_cost, tp2_slices
+from tools.probes import startup_probe
+from tools.tp2 import tp2_cost, tp2_slices
 
 
 class LayoutProbe(unittest.TestCase):

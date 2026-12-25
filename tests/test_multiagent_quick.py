@@ -2,13 +2,14 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-import hub
+from rsi_lab import hub
 import lab
-import node
-from evidence import candidate, digest, save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import candidate, digest, save
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import GRAPH, MultiAgentFixture
-from tools import quick_submissions, startup
+from tools.quick import quick_submissions
+from tools.probes import startup
 
 
 def _write_quick_arm(run, arm, plan, *, drift=False):
@@ -265,7 +266,7 @@ class QuickScreening(MultiAgentFixture):
         self.assertEqual(summary["workloads"][0]["next"], "needs_full_verify")
 
     def test_compact_quick_binds_all_graphs_and_rejects_drift(self):
-        from tools import quick_value
+        from tools.quick import quick_value
 
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()
@@ -308,7 +309,7 @@ class QuickScreening(MultiAgentFixture):
 
     def test_overlapping_inspection_requires_r0_hit_and_same_metadata_for_comparison(self):
         import worker
-        from tools import quick_value
+        from tools.quick import quick_value
 
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()

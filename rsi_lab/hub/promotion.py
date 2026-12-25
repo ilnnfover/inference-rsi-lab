@@ -3,8 +3,8 @@
 import math
 from pathlib import Path
 
-import catalog
-import node
+from rsi_lab.core import catalog
+from rsi_lab.core import node
 
 
 def _measured(hub, record, primary):

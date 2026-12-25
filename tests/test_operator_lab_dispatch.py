@@ -376,7 +376,7 @@ class DemoAndDispatchTests(unittest.TestCase):
                 artifacts.save_json(mp, m)
 
             # Bind selection_sha256 & discovery_digest on forged non-fixture heldout batch so provenance check runs directly.
-            from evidence import digest as _digest
+            from rsi_lab.core.evidence import digest as _digest
             from tools.operator_lab.dispatch.audit import _collect_stage_evals as _collect
             from tools.operator_lab.dispatch.selector import select_discovery as _sel_disc
 

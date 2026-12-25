@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import startup_probe, tp2_cpu
+from tools.probes import startup_probe
+from tools.tp2 import tp2_cpu
 
 
 class TP2CpuTest(unittest.TestCase):
@@ -13,7 +14,7 @@ class TP2CpuTest(unittest.TestCase):
         variants = list(startup_probe.variants({}, 0, diagnostic="tp2-native"))
         self.assertEqual(variants, [("native", "aot", {
             "language_model_only": True, "safetensors_load_strategy": "lazy",
-            "worker_cls": "tools.tp2_native.NativeAuditWorker",
+            "worker_cls": "tools.tp2.tp2_native.NativeAuditWorker",
         })])
         with self.assertRaises(ValueError):
             list(startup_probe.variants({}, 0, shards=object(), diagnostic="tp2-native"))

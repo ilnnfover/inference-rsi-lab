@@ -7,8 +7,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-import catalog
-import node
+from rsi_lab.core import catalog
+from rsi_lab.core import node
 
 DEFAULT_LEASE_HOURS = 24.0
 

@@ -10,8 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from evidence import digest
-from tools import operator_replay as replay
+from rsi_lab.core.evidence import digest
+from tools.replay import operator_replay as replay
 from tools.operator_lab import artifacts, runner, service, sources
 from tools.operator_lab.workers import gdn_preprocess_worker as gw, mmar_lab_worker as mw
 

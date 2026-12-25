@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 import lab
-import node
-import profile_reuse
-from evidence import digest
+from rsi_lab.core import node
+from rsi_lab.core import profile_reuse
+from rsi_lab.core.evidence import digest
 
 from .artifacts import (
     check_version_header,

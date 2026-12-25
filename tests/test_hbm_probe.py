@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from tools import hbm_probe
+from tools.probes import hbm_probe
 
 # A file-backed scalar exercises real spawn, remapping, abrupt exit and locks
 # without requiring torch or making a claim about hardware IPC support.
@@ -48,7 +48,7 @@ class HBMProbe(unittest.TestCase):
             (path / "torch_npu.py").touch()
             env = dict(os.environ, PYTHONPATH=tmp, RSI_LOCKS_DIR=tmp)
             for flags in ([], ["--abort-first"]):
-                cmd = [sys.executable, "-m", "tools.hbm_probe", "--devices", "2,3", *flags]
+                cmd = [sys.executable, "-m", "tools.probes.hbm_probe", "--devices", "2,3", *flags]
                 output = subprocess.check_output(cmd, text=True, env=env, timeout=30)
                 info, first, second = map(json.loads, output.splitlines())
                 self.assertEqual(info["abort_first"], bool(flags))

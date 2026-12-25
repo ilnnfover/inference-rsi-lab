@@ -13,9 +13,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-import node
+from rsi_lab.core import node
 import worker
-from tools import matrix_report, profile_matrix, quick_graphs
+from tools.matrix import matrix_report, profile_matrix
+from tools.quick import quick_graphs
 
 
 def graph():

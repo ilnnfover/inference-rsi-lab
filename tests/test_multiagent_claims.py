@@ -4,11 +4,11 @@ import shutil
 import subprocess
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-from evidence import save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import save
 from tests.hub_fixture import init_git_repo, write_arm
 from tests.multiagent_fixture import GRAPH, MultiAgentFixture
 
@@ -269,7 +269,7 @@ class ClaimsAndLeases(MultiAgentFixture):
             return real_run(cmd, *args, **kwargs)
 
         with (
-            patch("hub.subprocess.run", side_effect=race_run),
+            patch("rsi_lab.hub.subprocess.run", side_effect=race_run),
             self.assertRaisesRegex(RuntimeError, "跨服务器原子推送竞争失败.*已自动回滚"),
         ):
             hub.atomic_claim_git(

@@ -9,12 +9,13 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-import catalog
-import experience
-import hub
+from rsi_lab.core import catalog
+from rsi_lab.agent import experience
+from rsi_lab import hub
 import lab
-import node
-from tools import quick_graphs, quick_submissions as quick, quick_value, startup
+from rsi_lab.core import node
+from tools.quick import quick_graphs, quick_submissions as quick, quick_value
+from tools.probes import startup
 
 
 def prepare_local(pipeline, dest, entry, batch, sweep):

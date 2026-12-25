@@ -4,11 +4,11 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-from evidence import save, schedule
+from rsi_lab.core import node
+from rsi_lab.core.evidence import save, schedule
 from tests.multiagent_fixture import MultiAgentFixture
 from tools import pipeline
 
@@ -134,7 +134,7 @@ class Confirmation(MultiAgentFixture):
         self.assertEqual(lab._verification_plan("gdn", audit=True)[1]["recommendation"], "blocked")
 
     def test_confirmation_requires_matching_quick_runtime(self):
-        from tools import quick_value
+        from tools.quick import quick_value
 
         sub = self._interrupted()
         self._verification(sub, "neutral", "within_noise", gain=.001)

@@ -11,8 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import lab
-from alignment import ProfileWindow, scheduler_anchor, validate_capture
-from evidence import digest
+from rsi_lab.core.alignment import ProfileWindow, scheduler_anchor, validate_capture
+from rsi_lab.core.evidence import digest
 
 
 def step(start, n=1, prompt=None, spec=0, rid="a"):
@@ -282,7 +282,7 @@ class Capture(unittest.TestCase):
             "vllm_ascend.worker.worker": SimpleNamespace(NPUWorker=Worker),
         }
         with tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, fake):
-            worker = import_module("step_worker").StepWorker()
+            worker = import_module("rsi_lab.core.step_worker").StepWorker()
             plan = {"phase": "decode", "batch": 1, "input_len": 8, "decode_steps": 2}
             (Path(root) / "plan.json").write_text(json.dumps(plan))
             worker.profiler_config = SimpleNamespace(torch_profiler_dir=str(Path(root) / "raw"))

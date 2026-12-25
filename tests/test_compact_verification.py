@@ -2,11 +2,11 @@
 
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-from evidence import candidate, positive_archive_metrics, save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import candidate, positive_archive_metrics, save
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import GRAPH, MultiAgentFixture
 from tools import pipeline
@@ -112,7 +112,7 @@ class CompactVerification(MultiAgentFixture):
         self.assertFalse((self.runs / "redundant").exists())
 
     def test_explicit_remeasurement_uses_only_its_own_l4(self):
-        from tools import l4_capture
+        from tools.matrix import l4_capture
 
         sub = self._candidate("gdn", workload={"blocks": 1})
         self.verify(sub)

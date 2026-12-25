@@ -12,7 +12,7 @@ from vllm.compilation import backends
 from vllm_ascend.compilation import compiler_interface as ascend
 from vllm_ascend_split_batch import aot_cache_guard_plugin
 
-from tools import subgraphs
+from tools.replay import subgraphs
 
 
 def region(x):

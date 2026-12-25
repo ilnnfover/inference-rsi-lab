@@ -10,7 +10,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-import hub
+from rsi_lab import hub
 import lab
 from tests.hub_fixture import init_git_repo
 

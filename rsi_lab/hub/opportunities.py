@@ -3,9 +3,9 @@
 import json
 from pathlib import Path
 
-import catalog
-import hub_views
-import node
+from rsi_lab.core import catalog
+from rsi_lab.hub import views as hub_views
+from rsi_lab.core import node
 
 from .claims import DEFAULT_LEASE_HOURS
 

@@ -7,13 +7,13 @@ import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 
-import catalog
-import experience
-import hub
-import node
-import profile_reuse
-import report as report_mod
-from evidence import check_formal_inputs
+from rsi_lab.core import catalog
+from rsi_lab.agent import experience
+from rsi_lab import hub
+from rsi_lab.core import node
+from rsi_lab.core import profile_reuse
+from rsi_lab.hub import report as report_mod
+from rsi_lab.core.evidence import check_formal_inputs
 
 
 def _apply_patch(lab, engine_dir, patch_path, expected_sha):

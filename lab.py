@@ -15,34 +15,19 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import MethodType, ModuleType
 
-import analyst
-import catalog
-import experience
-import hub
-import node
-import profile_reuse as profile_reuse
-import progress
-import report as _report
-import split_batch as split_batch
-from alignment import validate_capture as validate_capture
-from evidence import (
-    SCREEN_BLOCKS as SCREEN_BLOCKS,
-    analyze as analyze,
-    assess_attribution as assess_attribution,
-    baseline_check as baseline_check,
-    candidate as candidate,
-    compare as compare,
-    confirmation_signal as confirmation_signal,
-    digest as digest,
-    evaluate as evaluate,
-    evidence_files as evidence_files,
-    gain as gain,
-    save,
-    schedule as schedule,
-    validate_files as validate_files,
-)
-from lab_cli import HUB_COMMANDS, experiment_parser, history_parser
-from lab_cli import hub_parser as hub_parser, workload_from_args as workload_from_args
+from rsi_lab.agent import analyst
+from rsi_lab.core import catalog
+from rsi_lab.agent import experience
+from rsi_lab import hub
+from rsi_lab.core import node
+from rsi_lab.core import profile_reuse
+from rsi_lab.agent import progress
+from rsi_lab.hub import report as _report
+from rsi_lab.delivery import split_batch
+from rsi_lab.core.alignment import validate_capture as validate_capture
+from rsi_lab.core.evidence import SCREEN_BLOCKS as SCREEN_BLOCKS, analyze as analyze, assess_attribution as assess_attribution, baseline_check as baseline_check, candidate as candidate, compare as compare, confirmation_signal as confirmation_signal, digest as digest, evaluate as evaluate, evidence_files as evidence_files, gain as gain, save, schedule as schedule, validate_files as validate_files
+from rsi_lab.lab.cli import HUB_COMMANDS, experiment_parser, history_parser
+from rsi_lab.lab.cli import hub_parser as hub_parser, workload_from_args as workload_from_args
 from rsi_lab.lab import commands as _commands
 from rsi_lab.lab import execution as _execution
 from rsi_lab.lab import submissions as _submissions
@@ -167,11 +152,11 @@ def main():
 
 def _main(argv, *, capture_only=False, preview_retry=None):
     if argv[:1] == ["agent"]:
-        import coding
+        from rsi_lab.agent import coding
         _print_json(coding.command(argv[1:], RUNS, NODE_CFG, SKILL / "references"))
         return
     if argv[:1] == ["history"]:
-        import history
+        from rsi_lab.agent import history
         parser = history_parser()
         args = parser.parse_args(argv[1:])
         run = RUNS / node.sanitize_id(args.run, "run")

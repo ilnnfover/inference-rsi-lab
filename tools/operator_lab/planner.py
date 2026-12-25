@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 from typing import Any, Callable
 
-import hub
-from hub_records import canonical_sha256
-from tools import profile_matrix
+from rsi_lab import hub
+from rsi_lab.hub.records import canonical_sha256
+from tools.matrix import profile_matrix
 
 from .contracts import make_context_id
 from .sources import extract_context_signature

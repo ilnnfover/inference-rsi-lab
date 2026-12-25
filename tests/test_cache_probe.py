@@ -7,8 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-from tools import cache_audit, subgraphs
-from tools.cache_probe import cache_key, check_log, probe
+from tools.probes import cache_audit
+from tools.replay import subgraphs
+from tools.probes.cache_probe import cache_key, check_log, probe
 
 
 class CacheProbe(unittest.TestCase):
@@ -48,7 +49,7 @@ class CacheProbe(unittest.TestCase):
                 lines = [f"torch.compile took {10 if reuse else 35} s in total"]
                 if plan.get("subgraph_probe"):
                     self.assertNotIn("cache_probe", plan)
-                    self.assertEqual(plan["engine"]["worker_cls"], "tools.subgraph_worker.SubgraphWorker")
+                    self.assertEqual(plan["engine"]["worker_cls"], "tools.replay.subgraph_worker.SubgraphWorker")
                     for rank in range(2):
                         event = {"rank": rank, "range": [1, 8192], "encoder": False, "index": 0, "count": 1,
                                  "outcome": "compiled", "key": None, "key_calls": 0, "backend_s": 5 + rank}

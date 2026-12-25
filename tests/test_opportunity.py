@@ -5,11 +5,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import coding
-import hub
-import opportunity as value
-from evidence import digest, save
-from tools.fit_moe_rates import fit
+from rsi_lab.agent import coding
+from rsi_lab import hub
+from rsi_lab.agent import opportunity as value
+from rsi_lab.core.evidence import digest, save
+from tools.matrix.fit_moe_rates import fit
 
 
 class ValueTest(unittest.TestCase):

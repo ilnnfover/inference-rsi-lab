@@ -8,12 +8,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-from tools import quick_graphs, region_report, region_screen
-from tools import quick_submissions as quick
+from rsi_lab.core import node
+from tools.quick import quick_graphs, region_report, region_screen
+from tools.quick import quick_submissions as quick
 
 
 class RegionTests(unittest.TestCase):

@@ -10,9 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools import early_spawn as early
-from tools import spawn_entry as entry
-from tools import spawn_probe as probe
+from tools.probes import early_spawn as early
+from tools.probes import spawn_entry as entry
+from tools.probes import spawn_probe as probe
 
 
 def report_to_parent(conn, value):

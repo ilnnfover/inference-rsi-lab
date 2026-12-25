@@ -5,11 +5,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-import node
-from evidence import save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import save
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import MultiAgentFixture
-from tools import startup_probe
+from tools.probes import startup_probe
 
 
 class StartupProbes(MultiAgentFixture):
@@ -56,7 +56,7 @@ class StartupProbes(MultiAgentFixture):
 
     @unittest.skipUnless(hasattr(os, "memfd_create"), "requires Linux memfd")
     def test_tp2_probe_seals_shards_and_releases_them_on_error(self):
-        from tools import tp2_cache
+        from tools.tp2 import tp2_cache
 
         self._use_local_lab()
         Path(self.node_cfg["runtime_env"]).touch()
@@ -73,7 +73,7 @@ class StartupProbes(MultiAgentFixture):
             config = plan["engine"]
             calls.append(run.name)
             if run.name == "fill":
-                self.assertEqual(config["worker_cls"], "tools.tp2_export.ExportWorker")
+                self.assertEqual(config["worker_cls"], "tools.tp2.tp2_export.ExportWorker")
                 root = Path(os.environ["RSI_TP2_EXPORT_DIR"])
                 roots.append(root)
                 for rank in range(2):
@@ -133,7 +133,7 @@ class StartupProbes(MultiAgentFixture):
 
     @unittest.skipUnless(hasattr(os, "memfd_create"), "requires Linux memfd")
     def test_tp2_probe_requires_memory_and_both_ranks(self):
-        from tools import tp2_cache
+        from tools.tp2 import tp2_cache
 
         self._use_local_lab()
         engine = lab.engine_config()
@@ -167,7 +167,7 @@ class StartupProbes(MultiAgentFixture):
 
     @unittest.skipUnless(hasattr(os, "memfd_create"), "requires Linux memfd")
     def test_tp2_probe_requires_complete_rank_export_logs(self):
-        from tools import tp2_cache
+        from tools.tp2 import tp2_cache
 
         self._use_local_lab()
         log = self.root / "R0.log"
@@ -188,7 +188,7 @@ class StartupProbes(MultiAgentFixture):
 
     @unittest.skipUnless(hasattr(os, "memfd_create"), "requires Linux memfd")
     def test_tp2_writev_offsets_sizes_and_short_write(self):
-        from tools.tp2_cache import write_safetensors
+        from tools.tp2.tp2_cache import write_safetensors
 
         fd = os.memfd_create("rsi-vector-test")
         self.addCleanup(os.close, fd)

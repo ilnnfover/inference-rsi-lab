@@ -8,8 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import lab
-from tools import quick_graphs as graphs
-from tools import quick_submissions, quick_value, startup_probe
+from tools.quick import quick_graphs as graphs
+from tools.quick import quick_submissions, quick_value
+from tools.probes import startup_probe
 
 
 class CompactGraphs(unittest.TestCase):

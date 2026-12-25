@@ -1,12 +1,12 @@
 import shutil
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-import split_batch
-from evidence import candidate
+from rsi_lab.core import node
+from rsi_lab.delivery import split_batch
+from rsi_lab.core.evidence import candidate
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import MultiAgentFixture
 from tools import pipeline

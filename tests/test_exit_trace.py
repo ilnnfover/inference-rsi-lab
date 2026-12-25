@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import exit_trace as trace
-from tools import startup_probe
+from tools.probes import exit_trace as trace
+from tools.probes import startup_probe
 
 SMI = "| 5 910B2 | OK |\n| 0 | addr | 0 0 / 0 3429 / 65536 |\n| 6 910B2 | OK |\n| 0 | addr | 0 0 / 0 3426 / 65536 |\n"
 
@@ -110,7 +110,7 @@ time.sleep(0.45)
     def test_runtime_worker_is_a_single_unmodified_gc_run(self):
         arm, = startup_probe.variants({}, 0, diagnostic="shutdown-runtime")
         self.assertEqual(arm[:2], ("runtime", "aot"))
-        self.assertEqual(arm[2]["worker_cls"], "tools.exit_worker.RuntimeExitWorker")
+        self.assertEqual(arm[2]["worker_cls"], "tools.probes.exit_worker.RuntimeExitWorker")
 
     def test_runtime_exit_requires_ordered_events_on_both_ranks(self):
         path = self.root / "rank-1.jsonl"

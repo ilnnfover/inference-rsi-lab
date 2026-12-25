@@ -2,14 +2,15 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
-from evidence import candidate, save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import candidate, save
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import GRAPH, MultiAgentFixture
-from tools import pipeline, quick_submissions
+from tools import pipeline
+from tools.quick import quick_submissions
 
 
 class QuickBatches(MultiAgentFixture):
@@ -44,7 +45,7 @@ class QuickBatches(MultiAgentFixture):
         return [name for name, _, _ in targets], execute, launches, before
 
     def test_planned_quick_graph_count_matches_confirmation_on_single_batches(self):
-        from tools import quick_batches
+        from tools.quick import quick_batches
 
         self._confirmation_candidate()
         folder = self._confirmation_screen(tpot=.9, compact=False)
@@ -69,7 +70,7 @@ class QuickBatches(MultiAgentFixture):
                     self.assertEqual(preview["planned_starts"], 0)
 
     def test_planned_quick_uses_only_requested_workloads_and_replays_both_batches(self):
-        from tools import quick_batches
+        from tools.quick import quick_batches
 
         ids, execute, launches, before = self._planned_quick_fixture()
         with patch.object(lab, "execute", execute):
@@ -84,7 +85,7 @@ class QuickBatches(MultiAgentFixture):
         self.assertEqual(node.inspect_locks(self.locks), {})
 
     def test_named_quick_retry_reuses_only_whole_replayed_batches(self):
-        from tools import quick_batches
+        from tools.quick import quick_batches
 
         ids, execute, launches, before = self._planned_quick_fixture()
         root = self.runs / ".quick"
@@ -129,7 +130,7 @@ class QuickBatches(MultiAgentFixture):
         self.assertEqual(node.inspect_locks(self.locks), {})
 
     def test_named_quick_retry_is_not_a_second_confirmation_observation(self):
-        from tools import quick_batches
+        from tools.quick import quick_batches
 
         self._confirmation_candidate()
         weak = self._confirmation_screen(tpot=1.2)
@@ -147,7 +148,7 @@ class QuickBatches(MultiAgentFixture):
         self.assertEqual(pipeline.confirmation_plan("gdn", [replay, fresh], "0,1")["recommendation"], "confirm")
 
     def test_named_quick_does_not_record_a_batch_that_changed_during_replay(self):
-        from tools import quick_batches, quick_value
+        from tools.quick import quick_batches, quick_value
 
         ids, execute, launches, _ = self._planned_quick_fixture()
         replay = quick_value.load_batch
@@ -164,7 +165,7 @@ class QuickBatches(MultiAgentFixture):
         self.assertEqual(lab.read(self.runs / ".quick/requests/race/state.json")["completed"], [])
 
     def test_named_quick_rejects_drift_or_damaged_state_before_another_launch(self):
-        from tools import quick_batches
+        from tools.quick import quick_batches
 
         ids, execute, launches, _ = self._planned_quick_fixture()
         options = {"fast_start": True, "request_id": "same"}

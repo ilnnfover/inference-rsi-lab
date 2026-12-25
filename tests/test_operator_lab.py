@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import subgraph_replay_worker as replay
+from tools.replay import subgraph_replay_worker as replay
 from tools.operator_lab import artifacts, contracts, registry, stats
 from tools.operator_lab.dispatch.selector import select_discovery
 

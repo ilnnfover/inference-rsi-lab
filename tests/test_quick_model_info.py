@@ -8,8 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import worker
-from tools import startup, startup_probe
-from tools.quick_submissions import can_reuse_model_info, screen
+from tools.probes import startup, startup_probe
+from tools.quick.quick_submissions import can_reuse_model_info, screen
 
 
 class QuickModelInfo(unittest.TestCase):

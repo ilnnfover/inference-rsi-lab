@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tools import hbm_recovery as recovery
+from tools.probes import hbm_recovery as recovery
 
 
 def reference(rank):

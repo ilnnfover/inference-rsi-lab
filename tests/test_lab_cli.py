@@ -3,9 +3,9 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-import hub
+from rsi_lab import hub
 import lab
-from lab_cli import hub_parser
+from rsi_lab.lab.cli import hub_parser
 
 
 class LabCLI(unittest.TestCase):

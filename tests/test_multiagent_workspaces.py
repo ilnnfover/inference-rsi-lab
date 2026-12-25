@@ -5,10 +5,10 @@ import sys
 from contextlib import ExitStack
 from unittest.mock import patch
 
-import catalog
-import hub
+from rsi_lab.core import catalog
+from rsi_lab import hub
 import lab
-import node
+from rsi_lab.core import node
 from tests.multiagent_fixture import MultiAgentFixture
 
 

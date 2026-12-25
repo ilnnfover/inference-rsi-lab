@@ -12,13 +12,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 
-import analyst
-import catalog
-import experience
-import hub
-import node
-import profile_reuse
-import progress
+from rsi_lab.agent import analyst
+from rsi_lab.core import catalog
+from rsi_lab.agent import experience
+from rsi_lab import hub
+from rsi_lab.core import node
+from rsi_lab.core import profile_reuse
+from rsi_lab.agent import progress
 
 
 def device_map():

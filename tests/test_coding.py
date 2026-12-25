@@ -10,14 +10,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import coding
-import experience
-import history
-import hub
+from rsi_lab.agent import coding
+from rsi_lab.agent import experience
+from rsi_lab.agent import history
+from rsi_lab import hub
 import lab
-import node
-import progress
-from evidence import digest, evidence_files, save
+from rsi_lab.core import node
+from rsi_lab.agent import progress
+from rsi_lab.core.evidence import digest, evidence_files, save
 
 DATA = Path(__file__).resolve().parent / "fixtures" / "hub"
 SID = "gdn-prefill-v2-srv-a"
@@ -248,7 +248,7 @@ class CodingTest(unittest.TestCase):
         self.assertEqual(reviews, {"code1": "inconclusive", "code2": "neutral"})
 
     def test_no_history_and_unsuccessful_calls(self):
-        with patch("history.for_run", return_value=[]):
+        with patch("rsi_lab.agent.history.for_run", return_value=[]):
             self.assertEqual(self.invoke("design")["decisions"], [])
         self.assertEqual(self.stats()["local_agent_decisions"]["calls"], 1)
         for action in ("wrong", "fail", "timeout"):
@@ -331,7 +331,7 @@ class CodingTest(unittest.TestCase):
             self.invoke("report")
 
     def test_verified_candidate_on_peer_requires_plan_binding_and_later_submission(self):
-        with patch("node.utc_now", return_value="2020-01-01T00:00:00+00:00"):
+        with patch("rsi_lab.core.node.utc_now", return_value="2020-01-01T00:00:00+00:00"):
             self.invoke("design")
         shutil.copytree(DATA / "submissions" / SID, self.peer / "submissions" / SID)
         shutil.copy(DATA / "tasks" / (self.sub["task_id"] + ".json"), self.peer / "tasks")
@@ -368,7 +368,7 @@ class CodingTest(unittest.TestCase):
         progress.save_review(self.run, node.identity(lab.NODE_CFG))
         stats = self.stats()["self_improvement"]["history_by_source"]
         self.assertEqual(stats["notes/prior"]["outcomes"], {"neutral": 1})
-        with patch("node.utc_now", return_value="2030-01-01T00:00:00+00:00"):
+        with patch("rsi_lab.core.node.utc_now", return_value="2030-01-01T00:00:00+00:00"):
             self.invoke("code")
         self.assertFalse(self.invoke("report")["stages"][1]["subsequent"])
         for change in (dict(submitted_at="2031-01-01T00:00:00+00:00"), dict(source_run="other")):

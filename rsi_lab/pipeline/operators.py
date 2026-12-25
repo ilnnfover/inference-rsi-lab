@@ -6,10 +6,10 @@ import re
 import tempfile
 from pathlib import Path
 
-import hub
+from rsi_lab import hub
 import lab
-import node
-from tools import operator_replay as replay
+from rsi_lab.core import node
+from tools.replay import operator_replay as replay
 from tools.operator_lab import (
     artifacts as op_artifacts,
     compat as op_compat,

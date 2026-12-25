@@ -7,12 +7,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import analyst
-import catalog
+from rsi_lab.agent import analyst
+from rsi_lab.core import catalog
 import lab
 import worker
-from alignment import align, scheduler_anchor
-from evidence import digest, save
+from rsi_lab.core.alignment import align, scheduler_anchor
+from rsi_lab.core.evidence import digest, save
 
 
 def resolved_config():
@@ -133,7 +133,7 @@ class Pipeline(unittest.TestCase):
         diag = dict.fromkeys(analyst.FIELDS, "ok")
         diag.update(target="vllm_ascend/" + item["target"], method=item["method"])
         trial = {"flag": item["flags"][0], "review": "checked", "action": "reuse"}
-        with patch("catalog.inventory", return_value=[item]), self.assertRaises(ValueError):
+        with patch("rsi_lab.core.catalog.inventory", return_value=[item]), self.assertRaises(ValueError):
             catalog.review(self.root, diag, trial, "decode")
         with self.assertRaises(ValueError):
             catalog.review(self.root, dict(diag, target="vllm_ascend/ops/other.py"), trial, "decode")
@@ -155,8 +155,8 @@ class Pipeline(unittest.TestCase):
             return SimpleNamespace(returncode=0)
 
         with (
-            patch("analyst.binary", return_value="msagent"),
-            patch("analyst.subprocess.run", side_effect=respond),
+            patch("rsi_lab.agent.analyst.binary", return_value="msagent"),
+            patch("rsi_lab.agent.analyst.subprocess.run", side_effect=respond),
         ):
             analyst.diagnose(self.root, lab.ENGINE)
             outcome = lab.read(self.root / "diagnosis.json")

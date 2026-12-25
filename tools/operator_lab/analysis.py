@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from evidence import digest
+from rsi_lab.core.evidence import digest
 
 from .artifacts import check_version_header, load_json, load_jsonl, policy_sha256, save_json, write_manifest
 from .contracts import STATS_VERSION, gdn_trial_variants, require_finite_payload

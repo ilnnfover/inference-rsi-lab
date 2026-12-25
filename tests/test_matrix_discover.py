@@ -5,10 +5,10 @@ from pathlib import Path
 import subprocess
 from unittest.mock import Mock, patch
 
-import analyst
-import hub
+from rsi_lab.agent import analyst
+from rsi_lab import hub
 import lab
-from tools import matrix_discover as discovery, matrix_report as report
+from tools.matrix import matrix_discover as discovery, matrix_report as report
 from tests.test_matrix_report import MatrixFixture
 
 
@@ -152,7 +152,7 @@ class MatrixDiscovery(MatrixFixture):
 
     def test_all_twelve_cases_from_collection_to_local_ranking(self):
         import shutil
-        from tools import profile_matrix
+        from tools.matrix import profile_matrix
 
         def execute(run, arm, plan, **kwargs):
             lab.save(run / f"{arm}.graph.json", dict(cudagraph_mode="FULL_AND_PIECEWISE",

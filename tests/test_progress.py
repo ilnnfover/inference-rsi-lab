@@ -5,10 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import hub
+from rsi_lab import hub
 import lab
-import node
-from evidence import digest, evidence_files, save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import digest, evidence_files, save
 
 
 class LocalProgress(unittest.TestCase):

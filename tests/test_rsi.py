@@ -5,12 +5,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import analyst
-import hub
+from rsi_lab.agent import analyst
+from rsi_lab import hub
 import lab
-import node
-import progress
-from evidence import evidence_files, save, schedule
+from rsi_lab.core import node
+from rsi_lab.agent import progress
+from rsi_lab.core.evidence import evidence_files, save, schedule
 
 
 class ReviewTests(unittest.TestCase):

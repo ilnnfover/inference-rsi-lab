@@ -3,10 +3,10 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
-import hub
+from rsi_lab import hub
 import lab
-import node
-from evidence import candidate, digest, save
+from rsi_lab.core import node
+from rsi_lab.core.evidence import candidate, digest, save
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import GRAPH, MultiAgentFixture
 
@@ -30,7 +30,7 @@ class ProfileCapture(MultiAgentFixture):
             save(path / "raw" / f"anchors-{i}.json", {"1": {}})
 
     def test_post_measurement_profiles_bound_to_formal_run(self):
-        from tools import l4_capture
+        from tools.matrix import l4_capture
 
         self._use_local_lab()
         self._candidate("gdn")
@@ -89,7 +89,7 @@ class ProfileCapture(MultiAgentFixture):
         self.assertFalse((run / "attribution.json").exists())
 
     def test_l4_graph_must_match_manifest_bound_reference(self):
-        from tools import l4_capture
+        from tools.matrix import l4_capture
 
         ref = self.runs / "R0.graph.json"
         save(ref, GRAPH)
@@ -110,8 +110,8 @@ class ProfileCapture(MultiAgentFixture):
             l4_capture.check_graph(self.runs, path)
 
     def test_profile_round_and_gdn_recipe_fail_closed(self):
-        from tools import gdn_prefill_l4 as gdn
-        from tools import l4_capture
+        from tools.matrix import gdn_prefill_l4 as gdn
+        from tools.matrix import l4_capture
 
         row = dict(prompt_sha256="abc", round=0, batch=1, requests=[{"tokens": [1, 2]}])
         plan = dict(batch=1, output_len=2)
@@ -147,7 +147,7 @@ class ProfileCapture(MultiAgentFixture):
         return self.runs / "combo"
 
     def test_combination_rebuilds_isolated_source_for_two_untimed_profiles(self):
-        from tools import l4_capture
+        from tools.matrix import l4_capture
 
         run = self._single_combination()
         original, binding, _ = l4_capture.bound_measurement(run)
@@ -187,7 +187,7 @@ class ProfileCapture(MultiAgentFixture):
         temporary.assert_not_called()
 
     def test_combination_capture_requires_bound_graphs_and_actual_settings(self):
-        from tools import l4_capture
+        from tools.matrix import l4_capture
 
         run = self._single_combination()
         manifest = lab.read(run / "manifest.json")
@@ -209,7 +209,7 @@ class ProfileCapture(MultiAgentFixture):
             l4_capture.bound_measurement(run)
 
     def test_measurement_rejects_another_command_even_with_a_matching_label(self):
-        from tools import l4_capture
+        from tools.matrix import l4_capture
 
         run = self._single_combination()
         l4_capture.bound_measurement(run)
@@ -231,7 +231,7 @@ class ProfileCapture(MultiAgentFixture):
                 l4_capture.bound_measurement(run)
 
     def test_profile_from_another_arm_stops_before_export(self):
-        from tools import l4_capture
+        from tools.matrix import l4_capture
 
         run = self._single_combination()
 
@@ -254,7 +254,7 @@ class ProfileCapture(MultiAgentFixture):
         self.assertFalse(node.inspect_locks(self.locks))
 
     def test_combination_capture_rejects_stale_environment_or_different_patch(self):
-        from tools import l4_capture
+        from tools.matrix import l4_capture
 
         run = self._single_combination()
         with patch.object(lab, "doctor", return_value={"extensions": {}, "different": True}), \
@@ -268,7 +268,7 @@ class ProfileCapture(MultiAgentFixture):
             l4_capture.relocated({"verification_of": "s"}, "other")
 
     def test_only_actual_single_combinations_can_be_rebuilt(self):
-        from tools import l4_capture
+        from tools.matrix import l4_capture
 
         run = self._single_combination()
         plan = lab.read(run / "plan.json")
@@ -286,7 +286,7 @@ class ProfileCapture(MultiAgentFixture):
             execute.assert_not_called()
 
     def test_gdn_combo_requires_exact_norm_shapes_and_dtypes(self):
-        from tools import gdn_prefill_l4 as gdn
+        from tools.matrix import gdn_prefill_l4 as gdn
 
         fields = {
             "Input Shapes": "8192,16,128;8192,6144;128",
