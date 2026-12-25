@@ -1,6 +1,8 @@
 # 多机多 Agent 协作协议
 
-从本目录运行命令。每台服务器拥有独立的本机配置（`node.local.json`，已 gitignore）、隔离引擎工作区（`workspaces/`）、本地 NPU 锁（`.locks/`）与实验输出（`runs/`），通过本仓库 Git 同步 `registry/`、`hub/` 与 `.agents/skills/ascend-inference-loop/references/`。
+从本目录运行命令。每台服务器拥有独立的本机配置（`node.local.json`，已 gitignore）、隔离引擎工作区（`workspaces/`）、本地 NPU 锁（`.locks/`）与实验输出（`runs/`）。动态协作状态（`hub/`）已拆至独立状态仓 `ilnnfover/inference-rsi-state`（见 [独立状态仓指南](docs/state-repo.md)），代码仓只保存工具代码、`registry/` 与 `.agents/skills/ascend-inference-loop/references/`。
+
+> **仓库目录红线（CI 强制拦截）**：禁止在仓库根目录（仅允许 `lab.py`、`worker.py`）或 `tools/` 顶层（仅允许 `pipeline.py`、`check_msagent.py`）新增平铺 `.py` 文件；禁止把动态 `hub/` 状态提交回代码仓。新增模块按职责放入 `rsi_lab/{core,hub,lab,agent,delivery,pipeline}/` 或 `tools/{probes,quick,tp2,matrix,replay,operator_lab}/`。
 
 开始任何一轮研发前，必须先读 [Skill](.agents/skills/ascend-inference-loop/SKILL.md) 并同步全局状态：
 

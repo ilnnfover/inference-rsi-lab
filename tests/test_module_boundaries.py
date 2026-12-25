@@ -1,9 +1,12 @@
 import ast
+import subprocess
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KNOWN_CYCLES = set()
+ALLOWED_ROOT_PY = {"lab.py", "worker.py"}
+ALLOWED_TOOLS_TOP_PY = {"__init__.py", "pipeline.py", "check_msagent.py"}
 
 
 def imports(path):
@@ -45,8 +48,41 @@ class ModuleBoundaries(unittest.TestCase):
                     self.fail(f"{path.relative_to(ROOT)} imports {name}")
 
     def test_lab_cli_does_not_import_lab(self):
-        for name in imports(ROOT / "lab_cli.py"):
+        for name in imports(ROOT / "rsi_lab" / "lab" / "cli.py"):
             self.assertFalse((name + ".").startswith(("lab.", "rsi_lab.lab.")), name)
+
+    def test_root_python_files_allowlist(self):
+        """Prevent flat .py sprawl at the repository root."""
+        found = {path.name for path in ROOT.glob("*.py")}
+        unexpected = sorted(found - ALLOWED_ROOT_PY)
+        self.assertEqual(
+            unexpected,
+            [],
+            f"Do not add flat .py files to repo root; place modules under rsi_lab/: {unexpected}",
+        )
+
+    def test_tools_top_level_python_files_allowlist(self):
+        """Prevent flat .py sprawl at tools/ top level; use domain subpackages."""
+        found = {path.name for path in (ROOT / "tools").glob("*.py")}
+        unexpected = sorted(found - ALLOWED_TOOLS_TOP_PY)
+        self.assertEqual(
+            unexpected,
+            [],
+            f"Do not add flat .py files to tools/; use tools/{{probes,quick,tp2,matrix,replay,operator_lab}}/: {unexpected}",
+        )
+
+    def test_hub_state_is_not_tracked_in_code_repo(self):
+        """Collaboration state belongs in the separate state repo (inference-rsi-state), not code Git."""
+        if not (ROOT / ".git").exists():
+            return
+        tracked = subprocess.check_output(
+            ["git", "-C", str(ROOT), "ls-files", "hub"], text=True
+        ).strip()
+        self.assertEqual(
+            tracked,
+            "",
+            f"hub/ must stay untracked in the code repository; found tracked files:\n{tracked}",
+        )
 
     def test_direct_cycles(self):
         """Only direct, mutual imports between root modules, including inside functions."""
