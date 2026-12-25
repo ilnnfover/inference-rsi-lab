@@ -24,8 +24,6 @@ python lab.py node slots
 python lab.py workspace create <ws_id>
 ```
 
-- **真实模型身份**：所有参与研发的 Agent 均应在 `node.local.json`（或命令参数 `--model-provider`/`--model-name`/`--agent-harness`）中声明真实模型身份，用于 `lab.py capabilities` 生成四维能力画像（机会发现、方案设计、代码实现、代码审查与验证）。
-
 - 同一台多卡服务器上并行运行的多个 Agent 必须使用各自的 `--workspace <ws_id>` 和不同的 `--devices <d0>,<d1>`（取 `npu-smi info -m` 的 Chip Logic ID）。
 - `lab.py` 对目标逻辑设备施加**实验级可重入 `fcntl.flock` 锁**（覆盖整轮 `profile` 多档 sweep、完整的 `verify` 与 `verify-submission` 计划），轮次/arm 之间不释放，彻底消除同机中途抢卡；若遇占用，用 `python lab.py node slots` 选择空闲卡组。
 
@@ -35,17 +33,13 @@ python lab.py workspace create <ws_id>
 
 - **msAgent 自动多机会发现**：对已完成 `profile` 或 `analyze` 的采集运行 `python lab.py opp discover <run_id>`（或 `profile/analyze --discover`），自动调用 msAgent Profiler 一次发现多个去重优化机会、记录真实模型身份，并**附带原始 Workload（`workload` + `workload_sha256`）与轻量观测摘要**批量发布到 `hub/opportunities/`。也可手工 `opp add` / `opp publish-batch`。
 - **不共享原始 Profiling 大文件**：各服务器的原始 CSV/trace 仅留本机 `runs/`，Git 仓库只共享轻量机会定义、补丁、研发报告与验证结论。
-- **其他 Agent 浏览、原子认领并自主验证**：运行 `python lab.py opp list --status open` 或 `python lab.py board`，选中机会后执行 `python lab.py opp claim <opp_id>`（**默认跨机原子推送**），一步完成「机会转任务（继承原始 Workload）+ 创建认领 + 写排他锁」；随后认领 Agent 在本机执行 `python lab.py profile <run_id> --task <task_id> --use-task-workload` 自主完成基线采集、实现与 Quick 预筛。竞争型机会支持多位 Agent 以不同 `--approach` 加入同一关联任务。无效机会用 `python lab.py opp dismiss <opp_id> --reason '...' --dead-end` 驳回并沉淀死胡同。
+- **其他 Agent 浏览、认领并自主验证**：运行 `python lab.py opp list --status open` 或 `python lab.py board`，选中机会后执行 `python lab.py opp claim <opp_id>` 完成「机会转任务（继承原始 Workload）+ 创建认领」；随后认领 Agent 在本机执行 `python lab.py profile <run_id> --task <task_id> --use-task-workload` 自主完成基线采集、实现与 Quick 预筛。竞争型机会支持多位 Agent 以不同 `--approach` 加入同一关联任务。无效机会用 `python lab.py opp dismiss <opp_id> --reason '...' --dead-end` 驳回并沉淀死胡同。
 
 ### 模式 A：不同 Agent 研究不同优化点（`mode=solo`）
 
 1. 先查 `python lab.py explore --phase <prefill|decode>` 确认未与上游、已有提交或死胡同重复。
-2. 创建并认领 `solo` 任务：`python lab.py task create <task_id> --mode solo ...`、`python lab.py task claim <task_id> --workspace <ws_id> --devices 0,1`。
-3. `task claim` **默认跨服务器原子化**（`git fetch + commit + fast-forward push`），对 `solo` 任务写入单文件排他锁 `hub/locks/<task_id>.json` 并附带租约（默认 24h）；竞态失败自动回滚（仅离线单机调试允许显式 `--local-only`）。
-4. **租约与转交纪律**：
-   - 未过期的活跃认领可通过 `python lab.py task renew <task_id> --claim-id <id>` 续期；**已过期的认领严禁续期**，必须同步远端后重新原子认领。
-   - **Agent 切换交接**：使用 `python lab.py task transfer <task_id> --from-claim <old_id> --to-node <node> --to-agent <agent> --note '...'`（默认原子推送），无缝转移 `solo` 排他锁，原认领标记 `transferred` 并保留原 Agent 身份，新认领自动记录 `transferred_from` 与完整 `handoff_history`。
-   - 若发现 `claim_conflicts`，`lab.py board` / `task conflicts` 按 `(claimed_at, claim_id)` 确定胜出者并阻断败者继续 `profile`/`submit`。若放弃方向，执行 `task release` 并推送远端，同时在 `hub/notes/` 留下交接或死胡同记录。
+2. 创建并认领 `solo` 任务：`python lab.py task create <task_id> --mode solo ...`、`python lab.py task claim <task_id> --workspace <ws_id> --devices 0,1`，然后在状态仓 `hub/` 提交推送。
+3. 如需交接或放弃方向，执行 `python lab.py task release <task_id> --claim-id <id> --note '...'` 并推送状态仓，同时可在 `hub/notes/` 留下交接或死胡同记录，由接手方重新 `task claim`。
 
 ### 模式 B：多个 Agent 竞争实现同一个优化（`mode=competitive`）
 
@@ -61,43 +55,31 @@ python lab.py workspace create <ws_id>
 
 1. **开发 Agent**：在隔离工作区完成 `profile` → `diagnose` → `check` → 编码与独立数值测试（`numerical_passed: true`）。
    - **默认用 Quick 直接交接**。用 `python lab.py pipeline screen <run_id>`，只需 R0 和 B1 两次启动。若原场景要求平均整请求耗时降幅严格超过 3%，在预筛前加 `--min-e2e-gain 0.03`。服务窗口另按任务验收。仅当最近一次预筛建议为 `verify` 且达到任务约定的收益条件时，执行 `python lab.py submit <run_id> --task <task_id> --from-quick`。这里的 `verify` 表示交给独立验证者。无需再运行开发 `verify` 或重复预筛。弱信号先停，输出分歧先排查。
-   - 仅在任务明确要求开发计时或确需抽检时做开发 ABBA。弱信号或权衡抽检用 `pipeline verify <run_id> --audit`。已开始开发计时的实验，完成后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result`、校验 `arms.json` 与逐臂 JSONL，并用 `binding_sha256` 强绑定补丁、环境、证据摘要链与实测结果。
+   - 仅在任务明确要求开发计时或确需抽检时做开发 ABBA。弱信号或权衡抽检用 `pipeline verify <run_id> --audit`。已开始开发计时的实验，完成后执行 `python lab.py submit <run_id> --task <task_id>`，系统自动重算 `validate_result`、校验 `arms.json` 与逐臂 JSONL，并记录 `patch_sha256`、`workload_sha256`、`result_sha256` 与证据摘要。
    - 仅当开发机无空闲 NPU 做纯代码交接时，可显式使用 `python lab.py submit <run_id> --task <task_id> --pre-verify`（标记 `submission_kind: pre_verify_patch`，不附带 `dev_result`）。
 2. **验证 Agent**（推荐另一台服务器或另一 Agent）：执行 `python lab.py board` 查看 `mode_c_verification_queue`，先用 `python lab.py pipeline confirm <submission_id> --preview` 核对本次启动预算。纯代码交接可先预筛，已有正向 Quick 交接无需重复采集。`submission_actions` 中 `defer` 表示暂缓，先复查噪声或顺序影响，需要时带可比的 `--quick-batch` 或用 `--audit` 抽检。两者均不能覆盖 `blocked`。`paused` 表示相同条件连续两次收益在噪声内，先排查波动再决定是否手动复测。`inspect` 需先检查证据或复验冲突。`inspect_tokens` 时按 README 的区域预筛流程核对首差，不直接重跑正式实验。仅连续噪声或有效票数冲突允许说明条件变化后用新 `--run` 和 `--recheck-reason` 手动复测。独立复验命令如下。
    ```bash
    python lab.py verify-submission <submission_id> --devices 0,1
    ```
-   默认通过 Git 认领候选，先同步并保持工作树干净。租期默认六小时，可在启动时指定 `--lease-hours`。显式多机对照用 `--parallel`，离线调试用 `--local-only`，这两种模式都需手动同步结果。
+   框架自动校验 `patch_sha256` 与 `workload_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完冻结的正式顺序（两组时补丁 10 次、空补丁开关 8 次），并写入 `hub/verifications/<submission_id>__<verify_id>.json`（含 `patch_sha256`、`workload_sha256`、`manifest_sha256`、`result_sha256` 与 `independent`）。
+3. 复验完成至少两组 ABBA 并得到 `review_signal` 后（`sign_test_p` 仅作诊断，不宣称统计显著），验证 Agent 另做逐卡 L4 归因并运行 `python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json`，系统将 `attribution_verdict` 与 `attribution_sha256` 回写到对应 `hub/verifications/` 记录。
 
-   框架自动校验 `patch_sha256`、`workload_sha256` 与 `binding_sha256`、在干净基线临时工作区 `git apply`、全程持有实验级 NPU 锁跑完冻结的正式顺序（两组时补丁 10 次、空补丁开关 8 次），并写入强绑定的 `hub/verifications/<submission_id>__<verify_id>.json`（绑定 `patch_sha256`、`environment_sha256`、`workload_sha256`、`evidence_digests`、`manifest_sha256`、`result_sha256` 与 `independent`）。
-3. 复验完成至少两组 ABBA 并得到 `review_signal` 后（`sign_test_p` 仅作诊断，不宣称统计显著），验证 Agent 另做逐卡 L4 归因并运行 `python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json`，系统将 `attribution_verdict`、`attribution_sha256` 与 `attribution_binding_sha256` 一并回写到对应 `hub/verifications/` 记录。
+### Agent 研发报告与代码审查
 
-### Agent 研发报告、代码审查与四维能力画像
-
-- **全字段强绑定研发报告**：每次 `python lab.py submit` 自动生成 `report.json` 与 `REPORT.md`，显式区分并绑定**分阶段贡献者**（`opportunity_discovery`、`solution_design`、`code_implementation`），覆盖为什么优化、如何实现、失败过什么、实验结果与全部元信息（`report_binding_sha256` + `live_binding_sha256` 零遗漏绑定）。
+- **研发报告**：每次 `python lab.py submit` 自动生成 `report.json` 与 `REPORT.md`，记录为什么优化、如何实现、失败尝试、实验结果及核心摘要（`patch_sha256`、`workload_sha256`）。
 - **代码审查（Code Review）**：其他 Agent 审阅补丁与报告后执行 `python lab.py review add <sub_id> --verdict approve|request_changes|comment --summary '...' --finding '...'`，自动刷新 `REPORT.md`。
-- **能力画像**：执行 `python lab.py capabilities [--model ...]` 按真实模型身份汇总**机会发现转化率/误报率、方案设计通过率/中位增益、代码实现 token 精确率/关闭路径无偏移率、代码审查缺陷拦截与独立复验数**。
 
-## 2. 远端 Git 同步规范（哪些状态必须推送到远端）
+## 2. 远端 Git 同步规范
 
-多服务器协作以远端 `origin/main` 为唯一共享事实源。以下每项状态变更都必须按表同步，否则其他服务器看到的看板与锁状态将失真：
+多服务器协作以状态仓 `ilnnfover/inference-rsi-state` 的 `origin/main` 为唯一共享事实源。所有 Hub 命令均只写本地 `hub/`（状态仓），操作完成后按常规 `git add && git commit && git push` 同步；推送前若远端已更新，先执行 `python lab.py sync --pull`。原始大文件（`runs/`、`workspaces/`、`engine/`、`node.local.json`、`.locks/`）严禁推送。
 
-| 生命周期操作 | 必须同步到远端的共享状态文件 | 仅留本机（严禁推送） | 同步方式与时机 |
-|---|---|---|---|
-| 自动发现/发布/驳回机会 `opp discover` / `add` / `publish-batch` / `dismiss` | `hub/opportunities/<opp_id>.json`（附带原始 Workload，及可选 `hub/notes/dismiss-*.json`） | `runs/<run>/`（全部原始 CSV/trace/db） | **完成后立即 `commit` + `push`**，供其他服务器认领并按 Workload 自主采集验证 |
-| 认领优化机会 `opp claim` | `hub/opportunities/<opp_id>.json`、`hub/tasks/<task_id>.json`、`hub/claims/*.json`、`hub/locks/<task_id>.json`（solo） | — | **默认原子化自动 commit & push**（竞态失败自动回滚） |
-| 创建任务 `task create` | `hub/tasks/<task_id>.json` | — | **立即 `git add` + `commit` + `push`** |
-| 认领任务 `task claim` | `hub/claims/<task_id>__<claim_id>.json`、`hub/tasks/<task_id>.json`、`hub/locks/<task_id>.json`（solo） | — | **默认原子化自动 commit & push**（竞态失败自动回滚） |
-| 转交认领 `task transfer` | 原/新 `hub/claims/*.json`、`hub/locks/<task_id>.json`（solo） | 原 Agent 的 `workspaces/`、`runs/` | **默认原子化自动 commit & push**（无缝移交锁与身份链） |
-| 认领续期 `task renew` | 更新后的 `hub/claims/<task_id>__<claim_id>.json`、`hub/locks/<task_id>.json`（solo） | — | **续期后立即 `commit` + `push`**，否则其他服务器仍按旧 `expires_at` 判定过期 |
-| 释放/放弃 `task release` | 更新后的 `hub/claims/<task_id>__<claim_id>.json`、删除 `hub/locks/<task_id>.json`（solo） | `workspaces/`、`runs/` | **释放后立即 `commit` + `push`**，否则其他服务器无法接管该任务 |
-| 提交候选 `submit` | `hub/submissions/<sub_id>/{submission.json, candidate.patch, report.json, REPORT.md}`、更新后的 `hub/claims/*.json`、删除 `hub/locks/<task_id>.json` | `runs/<run>/`、`workspaces/`、`engine/` | **提交后立即 `commit` + `push`**，同步代码包与研发报告 |
-| 代码审查 `review add` | `hub/reviews/<sub_id>__<review_id>.json`、自动刷新的 `hub/submissions/<sub_id>/{report.json, REPORT.md}` | — | **审查后立即 `commit` + `push`**，纳入研发报告与能力画像 |
-| 独立验证 `verify-submission` / 归因 `attest` / `report refresh` | `hub/verifications/<sub_id>__<verify_id>.json`、自动刷新的 `hub/submissions/<sub_id>/{report.json, REPORT.md}` | `runs/<verify_run>/`（大日志、trace、JSONL） | 默认认领模式在释放时自动提交并推送复验结果和报告。并行、离线模式与后续 `attest`、`report refresh` 需手工推送 |
-| 晋升 `task promote` | `registry/local.json`、`hub/tasks/<task_id>.json`、关联 `hub/opportunities/*.json`、可选 `registry/rejected.json` | — | **晋升后立即 `commit` + `push`**，使全集群查重立即生效 |
-| 经验复盘 `note add` / `learn --share-note` | `hub/notes/<note_id>.json`、`.agents/skills/ascend-inference-loop/references/<run>.md` | `runs/<run>/`、`node.local.json`、`.locks/` | **复盘后 `commit` + `push`**，共享死胡同与瓶颈线索 |
-
-> 推送前若远端已更新，先执行 `python lab.py sync --pull`（`git pull --rebase`）并检查 `claim_conflicts` 为空，再执行 `git push`。
+| 生命周期操作 | 同步到状态仓/代码仓的轻量文件 |
+|---|---|
+| 机会发现 / 驳回 `opp discover` / `add` / `dismiss` | `hub/opportunities/*.json`（及可选 `hub/notes/dismiss-*.json`） |
+| 任务创建 / 认领 / 释放 `task create` / `claim` / `release` / `opp claim` | `hub/tasks/*.json`、`hub/claims/*.json`、`hub/opportunities/*.json` |
+| 提交候选 / 代码审查 `submit` / `review add` | `hub/submissions/<sub_id>/{submission.json, candidate.patch, report.json, REPORT.md}`、`hub/reviews/*.json` |
+| 独立验证 / 归因 `verify-submission` / `attest` / `report refresh` | `hub/verifications/*.json`、刷新的 `report.json` 与 `REPORT.md` |
+| 晋升与复盘 `task promote` / `note add` / `learn --share-note` | `registry/local.json`（及可选 `registry/rejected.json`）、`hub/notes/*.json`、`.agents/skills/ascend-inference-loop/references/*.md` |
 
 共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合或已晋升单项的独立复验原件创建，提交并推送 `hub/baselines/<version>.json`。请保留一个干净的只读基准工作区供 `verify-submission`、`combine` 与 `--from-workspace` 使用；每个具体开发任务先执行 `checkout-baseline <version> --workspace <ws-task>` 建出独立开发工作区后再认领和改代码。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
 

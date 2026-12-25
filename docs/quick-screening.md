@@ -4,11 +4,10 @@
 
 从[研发补丁到独立复验](verification.md#从研发补丁到独立复验)了解预筛和提交顺序。这里的 `$submission_id` 是待复验的提交编号。按需选择[单步算子回放](#单步算子回放)、[多负载预筛](#同一补丁的多负载预筛)或[成本分析](#核算-quick-的成本和漏检风险)。
 
-## 在认领前检查复验状态和启动预算
+## 在复验前检查状态和启动预算
 
-`pipeline confirm` 在申请租约、创建复验目录或占卡前检查当前提交、验证者身份及 Hub 记录。
-先同步最新状态，再用 `--preview` 查看建议。预览只读本机快照，不保留租约或修改原工作区。
-执行时重新检查，远端并发认领仍由 `--claim` 的 Git 推送仲裁。
+`pipeline confirm` 在创建复验目录或占卡前检查当前提交、验证者身份及 Hub 记录。
+先同步最新状态，再用 `--preview` 查看建议。预览只读本机快照，不修改原工作区；执行时用 `--execute`。
 
 ```bash
 python lab.py sync --pull
@@ -17,14 +16,13 @@ python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --previe
 # batch 为提交预筛打印的完整批次目录，共享批次也传顶层目录
 python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --quick-batch "$batch" --preview
 # 执行时会重新核对证据。若建议暂缓，可显式加 --audit 抽检
-python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --claim --run v01
+python lab.py pipeline confirm "$submission_id" --devices 0,1 --quick-batch "$batch" --execute --run v01
 ```
 
 `stage` 显示任务当前阶段，`independent` 表示当前验证者能否提供独立结果。是否安排本轮看 `recommendation` 和 `planned_starts`。
 已有自验正向信号时，其他验证者仍可独立复验。被替代的独占任务提交、已关闭任务、正在复验、
 等待独立结果归因、等待晋升、已独立晋升或需排查的提交会列出 `blocked_by` 并将本次预算置零。
-多方案竞争任务分别判断每个提交。看板、`next`、预览和直接复验使用同一份提交状态。认领时在申请租约前、
-实际创建实验目录前各核对一次。离线与显式并行模式无需认领，只在创建前核对一次。已经进入归因或晋升的独立结果不再重复计时，自验可由其他验证者补足独立证据。
+多方案竞争任务分别判断每个提交。看板、`next`、预览和直接复验使用同一份提交状态。已经进入归因或晋升的独立结果不再重复计时，自验可由其他验证者补足独立证据。
 `paused` 或有效复验票数冲突的 `inspect` 经排查后，可用 `verify-submission` 配合新 `--run` 和
 `--recheck-reason '条件变化及依据'` 做人工复测，原因写入正式计划。该选项不能覆盖数值异常、损坏的证据、
 失败记录、已关闭或被替代的提交。显式 `--parallel` 只允许不同验证者并行，仍检查提交状态。
@@ -341,46 +339,4 @@ python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info \
 
 - 仅从本次干净 R0 取出宿主 `Qwen3_5MoeForConditionalGeneration` 的一份 JSON，保存为 `R0.modelinfo.json` 并校验 SHA256。额外的默认配置对照始终独立启动。候选和 R1 各用新的缓存目录，互不回写。编译图、权重、KV 和 Triton 缓存均不随这份文件传递。
 - 候选的环境开关必须与基线完全一致，变更范围限于 `tests/`、`vllm_ascend/ascend_config.py` 和 `vllm_ascend/ops/` 下除 `__init__.py` 外的 Python 文件。超出范围的候选保留冷启动。缺少目标记录时按原流程检查模型类。vLLM 自行校验源码哈希和结构，过期时重新检查。请只对确认不改变模型类属性的补丁使用此选项。
-- `quick.json` 中的 `model_info_eligible` 只列出允许复用的组。运行 `python -m tools.startup <目录>` 查看每个进程的 `model_info_hit` 与 `registry_inspect_s`。命中以宿主日志为准，缺日志为 `null`。该耗时已计入引擎初始化。若共享模式的 R0 未命中、R1 命中，按每组单独运行时各付一次冷启动估算，`estimated_avoided_init_s` 为 (G−1) × R0 初始化时间 − R1 初始化时间。负值表示多启动一次末尾基线的额外成本。正式复验保持原有隔离方式。
-
-## 单独测量跨进程导入的并行空间
-
-运行 `python -m tools.import_probe --devices 0,1`。工具在双卡锁内使用固定的无补丁源码，每臂使用独立的 vLLM 缓存和 4 个全新 spawn 进程。顺序为串行、并行、并行、串行。串行模式按 Frontend、EngineCore、两个 TP Worker 的依赖逐级启动，两个 Worker 同时运行。并行模式同时启动 4 个进程，提前导入各自入口模块。Ascend 平台插件可能随模块导入激活。两种模式都等待上一层就绪后才显式注册通用插件，TP 进程再导入 Ascend Worker。每个进程就绪时检查源码路径、NPU 和分布式初始化状态。
-
-结果写到 `runs/.import-probe/trial-*/`。逐臂 JSON 的时间戳相对本臂起点，`imported` 表示完成入口导入，`released` 表示父级已就绪且本进程收到放行消息，`plugins` 表示显式插件调用结束。`summary.json` 的 `ready_s` 从开始创建进程计到全部就绪，`wall_s` 还包括读取内存和等待退出。CPU 秒为四个子进程到就绪时的合计，PSS 为全部就绪时读取的内存占用。`cost.json` 单列整轮占锁成本，包括失败耗时。
-
-这里用消息模拟父子依赖，不传递真实引擎配置，不加载权重或运行请求。导入阶段的差值不能直接推算整机加速。该工具独立于 Quick 和正式验证。
-
-## 在真实 TP2 引擎中验证提前导入
-
-在 Linux CPython 3.12、同一组空闲双卡上运行以下独立实验。换机时可直接使用仓库中已登记的 Prefill 和 Decode 任务。工具校验任务基线和负载哈希，只读取负载，不认领任务或加载候选补丁。
-
-```bash
-python -m tools.spawn_probe --devices 0,1 \
-  --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
-```
-
-也可以用本机两份 live 采集计划提供负载，顺序为 Prefill、Decode。两种方式都用同一份干净基线按纯文本 Quick 配置启动四次完整引擎。选择一种方式运行即可。
-
-```bash
-python -m tools.spawn_probe --devices 0,1 runs/p02 runs/s01-kv1024
-```
-
-| 顺序 | 启动方式 | 模型描述 |
-|---|---|---|
-| 0 | 常规 spawn，记录各级创建子进程时的环境变化 | 冷启动 |
-| 1 | 提前导入 | 冷启动 |
-| 2 | 提前导入 | 复用第 0 轮模型描述 |
-| 3 | 常规 spawn | 复用第 0 轮模型描述 |
-
-每轮使用独立的 vLLM 缓存。第 0 轮记录 EngineCore 和两个 Worker 的实际入口以及白名单内的环境差异。固定版本的 Ascend 插件即使未开启 DyntraLB 也会包装 EngineCore，工具按第 0 轮记录预导入对应模块。仅接受上游入口、该 Ascend 包装入口和指定的 Worker 入口。记录中出现未知入口时终止实验。含本机路径的 `*.env.json` 只留在本机。
-
-提前导入使用全新的解释器，在父级实际调用 `start()` 时交接配置、管道和资源跟踪器。交接前进程退出、超时、入口、环境或 CPU 亲和性变化时，回到正常 spawn。开始交接后发生异常则终止本轮，避免同一个任务执行两次。此路径依赖 CPython 的内部接口，限定在该工具的子进程内，不修改正式验证或默认 Quick。
-
-查看 `runs/.spawn-probe/trial-*/summary.json` 的 `process_saved_s`，分别比较两次模型描述未命中和两次命中的整进程时间。如果有回退、缺少交接、缓存命中情况不符或首尾主指标漂移超出负载噪声阈值，节省时间留空。逐请求 token 不一致立即终止，保留失败日志和 `cost.json`。每种缓存状态只有一对观测，不能据此决定默认启用。
-
-## 验证双卡权重常驻的故障恢复
-
-[权重与回收检查](../tools/hbm_probe.md)提供独立的双卡实验。在 Ascend 环境用 `python -m tools.hbm_recovery --devices 0,1 --fault-rank 0` 检查异常退出后的重建。
-加 `--projection` 可对一个真实 BF16 投影做独立加载、共享绑定和输出一致性检查。正常时两轮读取复用同一份权重。若任一读取进程崩溃，整组旧权重作废，设备回收后才允许重建。
-此路径仅用于诊断，不接管 Quick、正式验证或在线引擎。
+- `quick.json` 中的 `model_info_eligible` 只列出允许复用的组。运行 `python -m tools.probes.startup <目录>` 查看每个进程的 `model_info_hit` 与 `registry_inspect_s`。命中以宿主日志为准，缺日志为 `null`。该耗时已计入引擎初始化。若共享模式的 R0 未命中、R1 命中，按每组单独运行时各付一次冷启动估算，`estimated_avoided_init_s` 为 (G−1) × R0 初始化时间 − R1 初始化时间。负值表示多启动一次末尾基线的额外成本。正式复验保持原有隔离方式。

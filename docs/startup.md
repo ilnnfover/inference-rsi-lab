@@ -77,35 +77,3 @@ python -m tools.startup_probe runs/.quick/shared/trial-XXXX/baseline --devices 0
 导出器只处理当前模型的连续 BF16 和 FP32 张量，在小端机器上用 `writev` 将 Safetensors 头和各张量直接写入分片，避免额外创建整块字节副本。原生读取器会复查每个分片的结构、张量名、类型与尺寸。写入不完整、任一卡导出记录与文件数量不符或复用时缺少分片加载器日志都会停止探测。
 
 查看 `fill` 的 `shards.bytes` 和 `shards.parts` 估算内存成本，`shards.export_s` 记录两张卡各自的导出耗时。按首尾对照 `process_s` 的均值估算一次正常启动的耗时。导出额外成本为 `fill` 耗时减去对照均值，每次复用节省为对照均值减去两次复用的均值。只有当节省超过首尾波动时才适合估算回本次数。另用 `load_model_s` 检查加载阶段的变化。
-
-**可选的 NFS4 与本地 NVMe 对照**。复制前先检查目标目录。新目录的父目录应已存在，也可指定已暂存完整模型的目录。未指定采集目录时使用本机模型配置。此步骤不创建文件、不读取权重内容、不占卡。
-
-```bash
-python -m tools.storage_probe --preflight /mnt/nvme/qwen-copy
-```
-
-检查项包括分片索引、所需字节、实际挂载点、写权限和可用空间。已有副本还检查清单、文件大小和分片是否跨挂载，但完整 SHA256 校验留到实机对照。遇到问题时输出 `issues` 并返回非零状态。`pcie_nvme` 需要从 Linux 设备信息确认所有底层盘都是 PCIe NVMe。若容器隐藏了设备拓扑，请在宿主机核对。目录名或父目录挂载点不能证明实际存储类型。
-
-已有只读副本也可参与测试。源目录必须是 NFS4，目标必须能确认所有底层设备都是 PCIe NVMe。仅允许副本额外包含普通文件 `.checkpoint-receipt.json` 作为暂存回执，不能用它代替分片校验。若需要新副本，手动复制同一版本模型到新目录，展开软链接，记录耗时。保持源目录只读。用当前版本采集的 TP2 实机计划运行下例，替换路径和复制秒数。需要工作区时加 `--workspace`。
-
-```bash
-python -m tools.storage_probe runs/d01 /mnt/nvme/qwen-copy --copy-s 80 --copy-occupied no --pairs 3
-```
-
-已有副本且复制耗时未知时，用 `--existing-copy` 替换 `--copy-s 80 --copy-occupied no`。此时复制耗时、复制卡分钟和回本次数均为 `null`，仍记录校验和实测成本。
-
-跨节点时可直接使用 Hub 上已登记的负载。下面的命令使用本机身份、模型、设备和当前基线创建独立计划，只继承任务中经摘要校验的负载。第一条命令只预检，第二条命令占卡执行三对启动。
-
-```bash
-storage_args=(--task task-opp-prefill-comm-overlap --devices 0,1 /mnt/nvme/qwen-copy)
-python -m tools.storage_probe --preflight "${storage_args[@]}"
-python -m tools.storage_probe --existing-copy --pairs 3 --page-cache "${storage_args[@]}"
-```
-
-先在锁卡前核对配置、索引、分片大小和 SHA256，再用同一份干净代码交替次序跑三对 R0
-（默认共六次启动），逐请求比对 token。日志和结果在 `runs/.storage/<编号>-*/`。
-校验会预热页缓存，首次仅指校验后第一次启动。可选的 `--page-cache` 在校验前后和六次启动结束后用 `fincore` 估计两地权重页的驻留比例，记录在 `storage.json` 的 `page_cache`。采样在设备锁外，耗时单列为 `sample_s`。缺少工具、计数异常或测量失败时 `fraction` 为 `null`。不要清空整机缓存。
-`storage.json` 单列首次差值，后续按两组进程耗时的中位数之差估算摊平复制和校验所需启动次数。
-null 表示按该估算无法回本。`storage_check` 记录挂载信息，`stage_stats` 分别统计权重读取、模型加载、进程墙钟和进程卡分钟的样本数、中位数及范围。模型加载包含权重读取。手动复制时若占用双卡，用 `--copy-occupied yes`，未占用传 `no`，省略时复制卡时留空。`cost.json` 单列复制成本和整轮持锁卡分钟，后者包含进程间检查及持锁期间的失败开销。
-只有重复对照稳定节省时，才考虑在**新的**采集前设置 `RSI_MODEL_PATH` 指向副本。
-模型更新后重新校验，取消环境变量可恢复原路径。不要在一次 A/B 内切换模型目录。

@@ -5,9 +5,9 @@
 | 变更内容 | 代码入口 | 回归测试 |
 | --- | --- | --- |
 | 新增参数、帮助文本或互斥选项 | [rsi_lab/lab/cli.py](rsi_lab/lab/cli.py) 定义参数，[lab.py](lab.py) 分派命令、选择工作区并运行实验 | [命令解析和分派](tests/test_lab_cli.py) |
-| 修改任务协作、认领或交接 | [rsi_lab/hub/__init__.py](rsi_lab/hub/__init__.py) 管理状态变更和 Git 同步，[rsi_lab/core/node.py](rsi_lab/core/node.py) 管理本机工作区和锁 | [跨机认领及租约](tests/test_multiagent_claims.py)、[工作区隔离](tests/test_multiagent_workspaces.py)、[独立状态仓](tests/test_state_repo.py) |
-| 检查提交、负载和证据 | [rsi_lab/hub/records.py](rsi_lab/hub/records.py) 定义记录格式和一致性检查，[rsi_lab/core/evidence.py](rsi_lab/core/evidence.py) 处理逐臂结果 | [提交、复验和晋升](tests/test_multiagent.py) |
-| 调整看板或统计 | [rsi_lab/hub/views.py](rsi_lab/hub/views.py) 生成任务看板和后续建议，[rsi_lab/hub/capabilities.py](rsi_lab/hub/capabilities.py) 按身份汇总贡献 | [查询隔离](tests/test_hub_views.py)、[能力统计](tests/test_capabilities_and_discovery.py) |
+| 修改任务协作或认领 | [rsi_lab/hub/__init__.py](rsi_lab/hub/__init__.py) 与 [rsi_lab/hub/claims.py](rsi_lab/hub/claims.py) 管理任务和认领，[rsi_lab/core/node.py](rsi_lab/core/node.py) 管理本机工作区和设备锁 | [认领与复验工作区](tests/test_multiagent_claims.py)、[工作区隔离](tests/test_multiagent_workspaces.py)、[独立状态仓](tests/test_state_repo.py) |
+| 检查提交、负载和证据 | [rsi_lab/hub/records.py](rsi_lab/hub/records.py) 定义记录格式和核心摘要校验，[rsi_lab/core/evidence.py](rsi_lab/core/evidence.py) 处理逐臂结果 | [提交、复验和晋升](tests/test_multiagent.py) |
+| 调整看板视图 | [rsi_lab/hub/views.py](rsi_lab/hub/views.py) 生成任务看板和后续建议 | [查询隔离](tests/test_hub_views.py) |
 | 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[rsi_lab/delivery/delivery.py](rsi_lab/delivery/delivery.py) 和 [rsi_lab/delivery/split_batch.py](rsi_lab/delivery/split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
 
 ## 目录与子包结构
@@ -17,7 +17,7 @@
 | 目录 | 职责 |
 | --- | --- |
 | `rsi_lab/core/` | 节点隔离、基线注册表、证据校验、对齐、复用与动态负载 |
-| `rsi_lab/hub/` | 协作门面、记录校验、认领租约、提交复验、晋升、机会池、看板与能力统计 |
+| `rsi_lab/hub/` | 协作入口、核心摘要校验、轻量任务认领、提交复验、晋升、机会池与看板 |
 | `rsi_lab/lab/` | CLI 参数定义、命令分派、工作区与基线管理、实验执行 |
 | `rsi_lab/agent/` | msAgent 分析、Astra 编码交互、历史引用、经验与进度提示 |
 | `rsi_lab/delivery/` | Split-Batch 与宿主交付校验 |
@@ -41,8 +41,8 @@
 | `lab.py` | `rsi_lab/lab/` | 命令分派、工作区选择与实验执行 |
 | `tools/pipeline.py` | `rsi_lab/pipeline/` | 编排预筛和复验步骤 |
 
-`hub.py` 保留公开接口和共享查询，调用时使用当前 Hub 路径与读写函数。
-在 [rsi_lab/hub/](rsi_lab/hub/) 中，`claims.py` 管理任务、认领和租约，`submissions.py` 处理提交、复验、归因与比较，
+`rsi_lab/hub/__init__.py` 直接导出子包函数（无 `MethodType` 包装），调用时使用当前 Hub 路径与读写函数。
+在 [rsi_lab/hub/](rsi_lab/hub/) 中，`claims.py` 管理任务与轻量认领，`submissions.py` 处理提交、复验、归因与比较，
 `promotion.py` 评估证据并执行晋升，`opportunities.py` 负责机会、评审、笔记与看板。
 
 `lab.py` 保留 CLI 和原有 Python 接口，调用时传入当前配置和工作区上下文。
@@ -64,7 +64,7 @@
 
 调用方通过 `hub` 访问协作数据。默认根目录为 `hub/`，显式传入的 `hub_root` 优先。使用 `lab.py local` 时，`lab.local_parent` 在一次调用内切换引擎、节点配置、登记表和 Hub，并在退出时恢复。新模块不要在导入时保存当前 Hub 路径。
 
-看板与能力统计各自在查询时加载任务、提交和复验记录。一次报告内使用同一组复验记录，下一次查询重新读取。展示层复用 Hub 的证据判断，晋升仍由 Hub 校验。数据共享范围见[协作协议](AGENTS.md)。
+看板在查询时加载任务、提交和复验记录。展示层复用 Hub 的证据判断，晋升仍由 Hub 校验。数据共享范围见[协作协议](AGENTS.md)。
 
 ## 离线检查
 

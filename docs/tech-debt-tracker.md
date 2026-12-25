@@ -6,7 +6,7 @@
 | --- | --- |
 | 三套测试重复搭建 Git 仓库、节点环境和模拟测量数据 | 复用 [HubFixture](../tests/hub_fixture.py)。每个用例仍有独立临时目录，身份、模型配置和采集样例由对应场景指定。 |
 | 多种协作场景集中在同一测试类 | 88 个用例按场景分到 11 个文件。用 `python -m unittest discover -s tests -p 'test_multiagent*.py'` 运行整组。 |
-| 命令行参数和执行逻辑混在一起 | [lab_cli.py](../lab_cli.py) 集中定义参数，任务和机会共用负载选项。[命令行测试](../tests/test_lab_cli.py) 覆盖帮助、分派、缺省值和互斥选项。 |
+| 命令行参数和执行逻辑混在一起 | [cli.py](../rsi_lab/lab/cli.py) 集中定义参数，任务和机会共用负载选项。[命令行测试](../tests/test_lab_cli.py) 覆盖帮助、分派、缺省值和互斥选项。 |
 | 看板、统计、记录校验与状态更新耦合 | 按[模块职责](../ARCHITECTURE.md)拆分，保留原有 Hub 调用方式。[查询测试](../tests/test_hub_views.py) 检查私有状态隔离及复验记录的读取和刷新。 |
 | 首页过长，登记项数量和章节引用已过期 | [首页](../README.md) 按任务链接到六份指南，上游路径以当前清单为准。再移动章节时检查相对路径、章节锚点和协作协议中的引用。 |
 
@@ -32,14 +32,20 @@
 - **彻底清零 `hub/` 剩余 2 处延迟反向依赖**：`rsi_lab/hub/capabilities.py` 改用 `rsi_lab.runs.review_parent` 与注册回调替代 `agent.{coding,progress}`，`rsi_lab/hub/__init__.py` 改用 `register_region_alerts` 回调替代延迟导入 `tools.quick.region_report`，并在 `tests/test_module_boundaries.py` 取消 `hub/` 层的全部豁免。
 - **清零生产代码运行时 `assert`**：将 `tools/matrix/gdn_prefill_l4.py` 全部 83 处 `assert` 替换为显式 `_require()` / `ValueError` 校验，使其在 `python -O` 下依然完整生效，并在 `tests/test_module_boundaries.py` 新增全仓生产代码禁止 `assert` 的 CI 护栏。
 
+### 已完成清理（第三批：架构轻量化瘦身）
+- **移除四维 Agent 能力画像**：删除 `rsi_lab/hub/capabilities.py`、`capabilities` 命令与 `tests/test_rsi_stats.py`，将复用的 `local_result`/`local_attribution` 下沉至 `rsi_lab/core/evidence.py`。
+- **简化嵌套 SHA256 绑定链**：删除 `submission`/`verification`/`attribution`/`review`/`report`/`live_binding_sha256` 及旧格式暴力哈希还原，仅保留核心 `patch_sha256`、`workload_sha256`、`result_sha256`、`manifest_sha256` 与 `attribution_sha256` 校验，同时保持对既有 `inference-rsi-state` 历史记录的读兼容。
+- **简化 Git 分布式锁与本地回滚**：删除 `rsi_lab/hub/tx.py`、Git CAS 抢锁推送、`verification_lease`、转交链、续期与冲突仲裁，回归轻量本地 `claims/` 写入 + 常规状态仓 `git commit && push`。
+- **拆除全部 89 处 `MethodType` 门面绑定**：`lab.py`、`rsi_lab/hub/__init__.py`、`tools/pipeline.py` 改为直接导入子包函数并清理冗余标准库重导出，在 `tests/test_module_boundaries.py` 新增全仓禁止 `MethodType` 门面绑定的 CI 护栏。
+- **精简文档与测试夹具**：删除 `docs/quick-screening.md` 与 `docs/startup.md` 中已删除历史探针的残留章节，更新协议与操作指南，并清理 `tests/fixtures/hub/submissions/*/` 下未被任何测试读取的 10 份生成报告文件（-137 KB）。
+
 ### 登记待决策 / 增量治理技术债（按优先级）
-- **P2 · 过度抽象的 `MethodType` 门面绑定**（`lab.py`、`rsi_lab/hub/__init__.py`、`tools/pipeline.py` 合计 97 处 `MethodType` 绑定，削弱 IDE 跳转与静态类型检查，建议随测试重构逐步改为直接上下文参数或轻量对象）。
-- **P2 · 规模与风格旧债**：12 个源文件超过 500 行（最高 `split_batch.py` 796 行）、57 个函数 >= 70 行（最高 `evaluate_case_variant` 240 行）、998 行超过 100 字符、公开函数类型标注覆盖率 13.7%、88 处 `.read_text()`/`.write_text()` 未显式声明 `encoding="utf-8"`，按 `CODING_STANDARDS.md` 增量规则在触及对应模块时收口。
+- **P2 · 规模与风格旧债**：部分源文件超过 500 行、部分函数 >= 70 行、公开函数类型标注覆盖率偏低、部分 `.read_text()`/`.write_text()` 未显式声明 `encoding="utf-8"`，按 `CODING_STANDARDS.md` 增量规则在触及对应模块时收口。
 
 ## 后续复查
 
 本轮按有效行计（排除签名、首部文档字符串、空行和纯注释），`select_discovery` 从 160 增至 161 行，`evaluate_submission` 从 59 增至 61 行，`recompute` 从 79 增至 82 行。下次修改各自逻辑时，按职责简化对应函数，并补齐改动涉及的公开接口类型标注。
 
-改动协作或实验编排流程时，重点复查跨机竞态、私有基线与回滚路径。相关用例见[代码导航](../ARCHITECTURE.md)。
+改动协作或实验编排流程时，重点复查私有基线与证据校验路径。相关用例见[代码导航](../ARCHITECTURE.md)。
 
-静态扫描应排除本机引擎、工作区和实验原始数据。对临时目录变量和 [analyst.py](../analyst.py) 提示词中的示例路径先核对上下文，避免把示例和变量名计为待修复问题。
+静态扫描应排除本机引擎、工作区和实验原始数据。对临时目录变量和 [analyst.py](../rsi_lab/agent/analyst.py) 提示词中的示例路径先核对上下文，避免把示例和变量名计为待修复问题。
