@@ -133,3 +133,11 @@ class ScheduleReport(unittest.TestCase):
         self.assertEqual((primary["steps"], primary["preview_steps"]), (4, 2))
         self.assertIsNone(deep["preview"])
         self.assertEqual(deep["preview_steps"], 0)
+
+    def test_deep_first_step_does_not_hide_the_most_frequent_preview(self):
+        self.record(row(kv_min=1199, kv_max=1200), row(),
+                    row(prompt_min=1100, prompt_max=1100, kv_min=1100, kv_max=1101),
+                    row(prompt_min=1100, prompt_max=1100, kv_min=1102, kv_max=1103))
+        rec, = json.loads(self.cli().stdout)["recommendations"]
+        self.assertEqual((rec["steps"], rec["preview_steps"], rec["example"]["step"]), (4, 2, 3))
+        self.assertIn("--kv-lens 1100", rec["preview"])

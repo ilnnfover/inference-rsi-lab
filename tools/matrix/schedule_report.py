@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import lab
@@ -69,7 +69,7 @@ def summarize(path: Path, *, start_ns=0, end_ns=None, top_k=3) -> dict:
     """Rank by nonempty step count in [start_ns, end_ns), including unknowns in the denominator."""
     if top_k < 1 or start_ns < 0 or (end_ns is not None and end_ns <= start_ns):
         raise ValueError("需要正整数 top-k 和有效的时间窗口")
-    counts, preview_counts, examples = Counter(), Counter(), {}
+    counts, preview_counts, examples = Counter(), defaultdict(Counter), {}
     total = unknown = 0
     engine = lab.engine_config()
     for r in _rows(path):
@@ -83,9 +83,9 @@ def summarize(path: Path, *, start_ns=0, end_ns=None, top_k=3) -> dict:
         counts[key] += 1
         # A single KV bucket can contain both early and deep Decode steps.
         preview, reason = _preview(r, engine)
-        example = examples.setdefault(key, (r, preview, reason))
-        if preview and preview == example[1]:
-            preview_counts[key] += 1
+        examples.setdefault((key, preview), (r, reason))
+        if preview:
+            preview_counts[key][preview] += 1
     if not total:
         raise ValueError("窗口内没有非空调度步")
     distribution, recommendations, seen = [], [], set()
@@ -96,7 +96,10 @@ def summarize(path: Path, *, start_ns=0, end_ns=None, top_k=3) -> dict:
         distribution.append(group)
         if len(recommendations) == top_k:
             continue
-        r, preview, reason = examples[key]
+        # Among viable shapes prefer the most frequent, breaking ties by first observation.
+        best = preview_counts[key].most_common(1)
+        preview, preview_steps = best[0] if best else (None, 0)
+        r, reason = examples[key, preview]
         case = None
         if preview:
             if preview in seen:
@@ -105,7 +108,7 @@ def summarize(path: Path, *, start_ns=0, end_ns=None, top_k=3) -> dict:
             case = next((name for name, shape in FIXED.items()
                          if name[0].lower() == phase[0] and shape == (batch, r["prompt_min"])), None)
         example = {k: r[k] for k in ("step", "prompt_min", "prompt_max", "kv_min", "kv_max", "graph")}
-        recommendations.append(dict(group, example=example, preview=preview, preview_steps=preview_counts[key],
+        recommendations.append(dict(group, example=example, preview=preview, preview_steps=preview_steps,
                                     reason=reason, matrix_case=case))
     return dict(steps=total, unknown_steps=unknown, kv_bucket_size=BUCKET, distribution=distribution,
                 recommendations=recommendations, acceptance_passed=None)

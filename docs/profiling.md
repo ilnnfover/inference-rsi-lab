@@ -101,7 +101,7 @@ python -m tools.matrix.schedule_report runs/b0-4k.jsonl \
 
 - [汇总脚本](../tools/matrix/schedule_report.py)只向标准输出打印 JSON。空窗口、截断行、步序中断或格式错误时非零退出。只读完整运行的日志，整行丢失的尾部无法凭日志自身识别。
 - `distribution` 按阶段、实际 Batch、调度 token、KV 最小和最大值所在的 1024-token 桶计数。`kv_bucket` 给出覆盖两端桶的左闭右开范围。`share` 的分母是全部非空测量步，含单列的 `unknown_steps`。未知步不参与推荐。
-- `recommendations` 默认按步数降序取前三，同频按工况键升序，重复命令仅保留首项。每组引用首个实测步。`preview_steps` 仅统计组内满足同一预览条件的步数，避免把同桶的深 KV 也算作可近似。`matrix_case` 只匹配 P/D 的阶段、Batch 和原始输入长度，null 表示没有可用匹配。占比不代表耗时或预期收益。
+- `recommendations` 默认按步数降序取前三，同频按工况键升序，重复命令仅保留首项。每组优先选出现次数最多的可预览工况，同频取最早出现的，引用该工况的首个实测步。整组均无法近似时引用首步并说明原因。`preview_steps` 仅统计组内满足同一预览条件的步数，避免把同桶的深 KV 也算作可近似。`matrix_case` 只匹配 P/D 的阶段、Batch 和原始输入长度，null 表示没有可用匹配。占比不代表耗时或预期收益。
 - `preview` 仅供手动预览。完整等长 Prefill 或等长 prompt 的起始 32 步普通 Decode 可近似，必要时补 `--workspace` 和 `--devices` 并换新编号。分块、异长、深 KV、混合阶段及超容量保留原因，不强行转换。复核采集后的 [逐步热点](#只用-csv-复算双卡逐步热点) 和实际形状，诊断结果不进入服务验收。
 
 ## 按场景采集双卡性能
