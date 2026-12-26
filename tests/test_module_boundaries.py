@@ -1,4 +1,5 @@
 import ast
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -82,6 +83,46 @@ class ModuleBoundaries(unittest.TestCase):
             text = (ROOT / name).read_text(encoding="utf-8")
             self.assertNotIn("](../", text, f"{name} contains an out-of-repo '../' link")
             self.assertNotIn("`../", text, f"{name} references an out-of-repo '../' path")
+
+    def test_markdown_relative_links_stay_in_repo_and_resolve(self):
+        """All tracked Markdown docs (root, docs/, .agents/) must have valid in-repo relative links."""
+        root_resolved = ROOT.resolve()
+        md_files = [ROOT / "README.md", ROOT / "AGENTS.md"]
+        for folder in ("docs", ".agents"):
+            base = ROOT / folder
+            if base.exists():
+                md_files.extend(sorted(base.rglob("*.md")))
+
+        link_re = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+        issues = []
+        for path in md_files:
+            if not path.exists():
+                continue
+            in_fence = False
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith(("```", "~~~")):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    continue
+                for raw_target in link_re.findall(line):
+                    target = raw_target.strip()
+                    if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+                        continue
+                    rel_part = target.split("#", 1)[0].strip()
+                    if not rel_part:
+                        continue
+                    resolved = (path.parent / rel_part).resolve()
+                    rel_doc = path.relative_to(ROOT).as_posix()
+                    try:
+                        resolved.relative_to(root_resolved)
+                    except ValueError:
+                        issues.append(f"{rel_doc}:{lineno}: out-of-repo link {target!r}")
+                        continue
+                    if not resolved.exists():
+                        issues.append(f"{rel_doc}:{lineno}: broken link {target!r}")
+        self.assertEqual(issues, [], "Broken or out-of-repo Markdown links:\n" + "\n".join(issues))
 
     def test_hub_state_is_not_tracked_in_code_repo(self):
         """Collaboration state belongs in the separate state repo (inference-rsi-state), not code Git."""

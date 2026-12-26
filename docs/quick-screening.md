@@ -1,6 +1,6 @@
 # 算子回放与 Quick 预筛
 
-[返回实验室首页](../README.md) · 研发提交流程见 [验证与复盘](verification.md#从研发补丁到独立复验) · 完整算子实验台见 [Operator Lab](operator_lab/README.md)。
+[返回实验室首页](../README.md) · 独立复验与 Serving Smoke 见 [验证与复盘](verification.md#从研发补丁到独立复验) · 编译缓存对照见 [编译缓存探针](probes/cache_probe.md) · 完整算子实验台见 [Operator Lab](operator_lab/README.md)。
 
 > 所有算子回放与 Quick 预筛结果均仅用于排错与排序（`acceptance_passed: null`），不参与晋升投票，不替代独立复验或正式服务验收。
 
@@ -55,7 +55,7 @@ python -m tools.quick.quick_submissions --devices 0,1 [--fast-start] [--compact-
   - `--shared-baseline`：G 组不同补丁共享首尾干净基线 R0/R1（共 G+2 次启动，3 组以上省卡）；基线漂移超 `noise_floor` 标 `unstable_reference`，图/顺序不匹配标 `incomparable_graph` / `incomparable_order`。
   - `python -m tools.quick.quick_batches --pending` 与 `--run --devices 0,1 [--request-id <id>] <sub_ids...>`：自动按负载顺序分组避免顺序冲突，支持 `--request-id` 断点续跑。
 - **加速选项（仅限固定文本 Quick）**：
-  - `--fast-start` 等价于 `--text-only --reuse-model-info --lazy-weights --no-compile-cache`（首次可用 `--check-text-only` / `--check-compile-cache` 做基线对照）。
+  - `--fast-start` 等价于 `--text-only --reuse-model-info --lazy-weights --no-compile-cache`（首次可用 `--check-text-only` / `--check-compile-cache` 做基线对照；编译缓存复用排查见 [编译缓存探针](probes/cache_probe.md)）。
   - `--compact-graphs` 仅捕获批内负载所需图档位；`--overlap-model-info` 并行检查 R0 模型类。
   - 同补丁双负载的只读 CPU 权重分片复用（`--tp2-reference`）与原生校准见 [TP2 启动交接](probes/startup_handoff.md#同一补丁的两次-quick-启动) 与 [直接从原始权重生成 CPU 分片](probes/startup_handoff.md#直接从原始权重生成-cpu-分片)。
 
