@@ -170,6 +170,16 @@ def _hotspot_rows(group):
                 op: [ops[op]["calls"], round(ops[op]["duration_us"], 3),
                      row["kernels"][op]["lines"][0]] for op in top
             }
+            if label != "p50":
+                only_current = [
+                    op for op in metrics.get("unpaired_types", []) if op in row["kernels"]
+                ]
+                if only_current:
+                    extra = sorted(only_current, key=lambda op: -row["kernels"][op]["duration_us"])[:2]
+                    values["only_in_step"] = {
+                        op: [row["kernels"][op]["calls"], round(row["kernels"][op]["duration_us"], 3),
+                             row["kernels"][op]["lines"][0]] for op in extra
+                    }
             yield (f"{label} {key} rank{rank} step={row['step']} "
                    + json.dumps(values, ensure_ascii=False))
 
@@ -184,7 +194,7 @@ def _hotspot_prompt(run):
         "CSV 逐步热点（μs）。负载按阶段、batch、token、图配置和可选推测 token 分组。",
         "累计列为 [总耗时,覆盖步数,同卡 Stage 相关系数,不可用原因]。"
         "p50 为典型步实测，worst 和 p95 均为相对 p50 的差值，Kernel 列为 "
-        "[次数,耗时,kernel_details.csv 当前步首个对应行号]。仅对比两步共有类型。",
+        "[次数,耗时,kernel_details.csv 当前步首个对应行号]。仅对比两步共有类型，only_in_step 为该步独有算子（未与 p50 作差）。",
         "宏观指标与 Kernel 时间有重叠，禁止相加。相关性不能证明因果或收益。"
         "通信变慢原因和源码命中仍需验证，证据缺口 " + json.dumps(report["gaps"], ensure_ascii=False),
     ]

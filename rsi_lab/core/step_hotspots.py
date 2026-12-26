@@ -65,7 +65,10 @@ def _sources(run, saved, files, gaps):
     if files is None:
         gaps.append("无采集清单，Kernel CSV 仅按当前文件复算")
         if not raw.is_symlink() and not raw.exists() and profile.get("raw"):
-            raw = Path(profile["raw"]).absolute()
+            ext = Path(profile["raw"])
+            if ext.is_symlink():
+                raise ValueError("无效的原始 CSV 目录")
+            raw = ext.resolve()
             source = raw
     if raw.resolve() != raw or (raw.exists() and not raw.is_dir()):
         raise ValueError("无效的原始 CSV 目录")
@@ -102,7 +105,7 @@ def _sources(run, saved, files, gaps):
     else:
         # Portable offline copies may contain only the embedded alignment anchors.
         gaps.append("仅使用 alignment.json 内嵌锚点")
-        meta = dict(evidence="alignment", clock_aligned=saved["clock_aligned"], ranks={
+        meta = dict(evidence="alignment", clock_aligned=saved.get("clock_aligned", False), ranks={
             r: {p["ranks"][r]["step"]: p["ranks"][r]["anchor"] for p in saved["pairs"]}
             for r in RANKS
         })
@@ -111,8 +114,8 @@ def _sources(run, saved, files, gaps):
             replay = alignment.align(Path(folder), steps)
     if not replay["pairs"] or any(
         saved.get(field) != replay[field]
-        for field in ("status", "pairs", "groups", "matched_steps", "duration_source", "clock_aligned")
-    ):
+        for field in ("status", "pairs", "groups", "matched_steps", "duration_source")
+    ) or saved.get("clock_aligned", False) != replay["clock_aligned"]:
         raise ValueError("逐步 CSV 或调度锚点与双卡对齐记录冲突")
     if replay["excluded"] or any(replay["unmatched"].values()):
         gaps.append("仅统计已配对的逻辑步，存在未配对或被排除的步")
@@ -184,7 +187,10 @@ def _statistics(rows: list[dict]) -> dict:
         elif min(times) == max(times) or min(stages) == max(stages):
             stats["reason"] = "算子或 Stage 耗时无方差"
         else:
-            stats["stage_pearson"] = statistics.correlation(times, stages)
+            try:
+                stats["stage_pearson"] = statistics.correlation(times, stages)
+            except statistics.StatisticsError:
+                stats["reason"] = "算子或 Stage 耗时无方差"
         result[op] = stats
     return result
 

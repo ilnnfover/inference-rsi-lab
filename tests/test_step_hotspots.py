@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -247,3 +248,45 @@ class StepHotspotsTests(unittest.TestCase):
         path.write_text(json.dumps(manifest))
         with self.assertRaisesRegex(ValueError, "清单不匹配 kernel_details.csv"):
             build_report(self.run)
+
+    def test_hotspot_prompt_surfaces_tail_only_unpaired_kernel(self):
+        path = self.raw / "rank0/kernel_details.csv"
+        path.write_text(path.read_text() + "\n67,FallbackSlowOp,42")
+        prompt = analyst._hotspot_prompt(self.run)
+        self.assertIn("only_in_step", prompt)
+        self.assertIn("FallbackSlowOp", prompt)
+
+    def test_external_raw_under_symlinked_parent_resolves_while_direct_symlink_fails(self):
+        ext_root = self.root / "real_storage"
+        ext_raw = ext_root / "raw_copy"
+        shutil.copytree(self.raw, ext_raw)
+        parent_link = self.root / "linked_mount"
+        parent_link.symlink_to(ext_root)
+        other = self.root / "ext_run"
+        other.mkdir()
+        evidence.analyze(ext_raw, other, None)
+        profile_path = other / "profile.json"
+        profile = json.loads(profile_path.read_text())
+        profile["raw"] = str(parent_link / "raw_copy")
+        evidence.save(profile_path, profile)
+        report = build_report(other)
+        self.assertEqual(report["groups"][0]["worst_step"], "L67")
+
+        direct_link = self.root / "direct_raw_link"
+        direct_link.symlink_to(ext_raw)
+        profile["raw"] = str(direct_link)
+        evidence.save(profile_path, profile)
+        with self.assertRaisesRegex(ValueError, "无效"):
+            build_report(other)
+
+    def test_missing_clock_aligned_and_statistics_error_degrade_cleanly(self):
+        (self.raw / "step_map.json").unlink()
+        align_path = self.run / "alignment.json"
+        saved = json.loads(align_path.read_text())
+        saved.pop("clock_aligned", None)
+        evidence.save(align_path, saved)
+        with patch("rsi_lab.core.step_hotspots.statistics.correlation", side_effect=statistics.StatisticsError("constant")):
+            report = build_report(self.run)
+        stats = report["groups"][0]["statistics"]["0"]["GroupedMatmul"]
+        self.assertIsNone(stats["stage_pearson"])
+        self.assertIn("无方差", stats["reason"])
