@@ -10,6 +10,8 @@
     "gdn-split-ba": "gdn_split_ba",
     "gdn-merge-inproj": "gdn_merge_inproj",
     "gdn-conv-pack": "gdn_conv_pack",
-    "moe-epilogue": "moe_epilogue"
+    "moe-epilogue": "moe_epilogue",
+    "gdn-prefill-fused": "gdn_prefill_fused",
+    "moe-decode-dispatch": "moe_decode_dispatch"
   }
 }
