@@ -25,15 +25,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Configure git identity for offline tests
         run: |
           git config --global user.name "ci-test"
           git config --global user.email "ci-test@example.com"
+      - name: Install pinned dev tooling
+        run: pip install --quiet -e ".[dev]"
       - name: Run offline unit tests & layout guardrails
-        run: |
-          pip install --quiet pytest pytest-xdist
-          pytest -n auto tests -q
+        run: pytest -n auto tests -q
       - name: Check Python lint rules (ruff)
-        run: |
-          pip install --quiet ruff
-          ruff check rsi_lab tools tests lab.py worker.py
+        run: ruff check rsi_lab tools tests lab.py worker.py

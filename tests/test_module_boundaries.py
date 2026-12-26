@@ -79,15 +79,15 @@ class ModuleBoundaries(unittest.TestCase):
 
     def test_root_docs_have_no_out_of_repo_parent_links(self):
         """Root documentation must not link outside the repository via '../'."""
-        for name in ("README.md", "AGENTS.md"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            self.assertNotIn("](../", text, f"{name} contains an out-of-repo '../' link")
-            self.assertNotIn("`../", text, f"{name} references an out-of-repo '../' path")
+        for path in sorted(ROOT.glob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("](../", text, f"{path.name} contains an out-of-repo '../' link")
+            self.assertNotIn("`../", text, f"{path.name} references an out-of-repo '../' path")
 
     def test_markdown_relative_links_stay_in_repo_and_resolve(self):
         """All tracked Markdown docs (root, docs/, .agents/) must have valid in-repo relative links."""
         root_resolved = ROOT.resolve()
-        md_files = [ROOT / "README.md", ROOT / "AGENTS.md"]
+        md_files = sorted(ROOT.glob("*.md"))
         for folder in ("docs", ".agents"):
             base = ROOT / folder
             if base.exists():
