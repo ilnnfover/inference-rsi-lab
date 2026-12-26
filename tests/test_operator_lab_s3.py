@@ -251,7 +251,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
 
     def test_pr126_p1_pipeline_replay_cli_gdn_mmar_and_reuse_checks(self):
         from types import SimpleNamespace
-        from test_operator_lab_s2 import _make_profile
+        from tests.test_operator_lab_s2 import _make_profile
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -321,7 +321,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
 
     def test_pr126_p1_run_replay_isolates_trial_engine_and_patch(self):
         from types import SimpleNamespace
-        from test_operator_lab_s2 import _make_profile
+        from tests.test_operator_lab_s2 import _make_profile
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -365,7 +365,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
             self.assertEqual(captured["plan"]["pipeline_binding"]["patch_sha256"], patch1_sha)
 
     def test_pr126_p1_numerical_failure_blocks_recommend_submission(self):
-        from test_operator_lab_s2 import _FAKE_WORKER_SRC, _make_profile
+        from tests.test_operator_lab_s2 import _FAKE_WORKER_SRC, _make_profile
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -415,7 +415,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
 
     def test_pr126_p2_tampered_kernel_details_csv_raises_never_skips(self):
         from types import SimpleNamespace
-        from test_operator_lab_s2 import _make_profile
+        from tests.test_operator_lab_s2 import _make_profile
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -452,7 +452,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
 
 class ReplayBindingTests(unittest.TestCase):
     def setUp(self):
-        from test_operator_lab_s2 import _make_profile
+        from tests.test_operator_lab_s2 import _make_profile
 
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.run_dir = _make_profile(self.root, "gdn")
