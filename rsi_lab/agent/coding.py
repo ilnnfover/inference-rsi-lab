@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from rsi_lab.agent import experience
@@ -24,6 +25,8 @@ EFFORT = "max"
 STAGE = re.compile(r"(?:design|code)[0-9]{0,4}")
 ACTIONS = ("adopted", "modified", "ignored", "retried")
 FILES = ("prompt.md", "history_refs.json", "reply.json", "answer.txt")
+MAX_LOOP_ITERS = 10
+FEEDBACK_OUTPUT_LIMIT = 3000
 
 
 def _object(**fields):
@@ -528,6 +531,348 @@ def _assessment(run, plan, args):
     return opportunity.assess(run, plan, case, args.baseline, list(_prior_forecasts(run, plan, case)))
 
 
+def _iter_stages(base_stage, max_iters):
+    """Build sequential STAGE-compatible names (e.g. code -> code1..codeN, code2 -> code2..)."""
+    if max_iters == 1:
+        return [base_stage]
+    suffix = base_stage.removeprefix("code")
+    start = int(suffix) if suffix else 1
+    stages = [f"code{start + i}" for i in range(max_iters)]
+    if any(not STAGE.fullmatch(s) for s in stages):
+        raise ValueError("迭代阶段编号超出支持范围")
+    return stages
+
+
+def _resolve_workspace_engine(plan, cfg, workspace_name):
+    selected = workspace_name or plan.get("workspace")
+    if selected:
+        return node.workspace_engine(selected, cfg)
+    env_src = os.environ.get("ASCEND_QWEN_SOURCE", "").strip()
+    if env_src:
+        return Path(env_src).resolve()
+    return (hub.ROOT / "engine").resolve()
+
+
+def _truncate_output(text, limit=FEEDBACK_OUTPUT_LIMIT):
+    cleaned = (text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return "... (truncated) ...\n" + cleaned[-limit:]
+
+
+def _run_test_cmd(test_cmd, cwd, timeout):
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(
+            ["bash", "-lc", test_cmd],
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        elapsed = time.monotonic() - start
+        return {
+            "passed": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "timed_out": False,
+            "elapsed_s": round(elapsed, 3),
+            "output_tail": _truncate_output(proc.stdout),
+        }
+    except subprocess.TimeoutExpired as exc:
+        elapsed = time.monotonic() - start
+        out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return {
+            "passed": False,
+            "returncode": None,
+            "timed_out": True,
+            "elapsed_s": round(elapsed, 3),
+            "output_tail": _truncate_output(out),
+        }
+
+
+def _extract_workspace_patch(engine_dir, patch_path):
+    if not (engine_dir / ".git").exists():
+        return None
+    diff = subprocess.check_output(["git", "-C", str(engine_dir), "diff", "--binary", "HEAD"])
+    if not diff.strip():
+        return None
+    patch_path.parent.mkdir(parents=True, exist_ok=True)
+    patch_path.write_bytes(diff)
+    return patch_path
+
+
+def _resolve_oplab_adapter(run, plan, args):
+    from tools.operator_lab import registry as op_registry
+
+    if args.op_lab_op:
+        spec = op_registry.get_adapter(args.op_lab_op)
+        return spec.adapter_id, None
+
+    review = json.loads((run / "review.json").read_bytes()) if (run / "review.json").is_file() else {}
+    diagnosis = json.loads((run / "diagnosis.json").read_bytes()) if (run / "diagnosis.json").is_file() else {}
+    selection = args.selection or {}
+    req = {
+        "target": selection.get("target") or review.get("target") or diagnosis.get("target"),
+        "method": selection.get("method") or review.get("method"),
+        "flag": selection.get("flag") or review.get("flag"),
+        "phase": plan.get("phase"),
+        "required_capabilities": ["pipeline_replay"],
+    }
+    res = op_registry.resolve(req)
+    if res.status != "resolved" or not res.adapter_id:
+        return None, list(res.reason_codes)
+    return res.adapter_id, None
+
+
+def _summarize_oplab_discovery(oplab_dir):
+    from tools.operator_lab import artifacts as op_artifacts
+    from tools.operator_lab.dispatch import audit as op_audit
+
+    plan = op_artifacts.load_json(oplab_dir / "plan.json")
+    workloads = op_artifacts.load_jsonl(oplab_dir / "workloads.jsonl")
+    wl_map = {w["case_id"]: w for w in workloads}
+    disc_evals, _, _, _ = op_audit._collect_stage_evals(plan, workloads, oplab_dir, "discovery")
+
+    cases = []
+    has_incorrect = False
+    has_slower = False
+    has_faster = False
+    for (cid, vid), ev in sorted(disc_evals.items()):
+        w = wl_map.get(cid, {})
+        m = ev.get("metrics") or {}
+        st = ev.get("status", "unknown")
+        if st == "incorrect":
+            has_incorrect = True
+        elif st == "slower":
+            has_slower = True
+        elif st == "faster":
+            has_faster = True
+        cases.append(
+            {
+                "case_id": cid,
+                "variant_id": vid,
+                "op_rows": w.get("op_rows"),
+                "status": st,
+                "median_gain": m.get("median_gain"),
+                "delta": m.get("delta"),
+                "abs_saved_us": m.get("abs_saved_us"),
+                "reason_codes": ev.get("reason_codes") or [],
+            }
+        )
+
+    if has_incorrect:
+        verdict, passed = "numerical_failed", False
+    elif has_slower:
+        verdict, passed = "regression", False
+    elif has_faster:
+        verdict, passed = "faster", True
+    else:
+        verdict, passed = "no_signal", False
+    return verdict, passed, cases
+
+
+def _run_operator_lab(run, plan, args, workspace_engine, iter_dir):
+    from tools.operator_lab import service as op_service
+
+    adapter_id, unsupported_reasons = _resolve_oplab_adapter(run, plan, args)
+    if not adapter_id:
+        return {
+            "status": "unsupported",
+            "passed": True,
+            "adapter_id": None,
+            "reason_codes": unsupported_reasons or ["no_matching_adapter"],
+            "cases": [],
+        }
+
+    devices = args.devices or plan.get("devices") or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
+    oplab_dir = iter_dir / "oplab"
+    patch_file = _extract_workspace_patch(workspace_engine, iter_dir / "candidate.patch")
+    try:
+        op_service.build_experiment(
+            op=adapter_id,
+            profiles=[run],
+            out_root=oplab_dir,
+            devices=devices,
+            allow_derived_layout=True,
+            patch_path=patch_file,
+        )
+    except ValueError as exc:
+        return {
+            "status": "skipped",
+            "passed": True,
+            "adapter_id": adapter_id,
+            "reason": str(exc),
+            "cases": [],
+        }
+
+    op_service.run_experiment(
+        oplab_dir,
+        devices=devices,
+        stage="discovery",
+        execute=True,
+        timeout_s=float(args.iter_timeout),
+        engine_override=workspace_engine,
+    )
+    fit_res = op_service.fit_experiment(oplab_dir)
+    if fit_res.get("status") == "replay_only":
+        return {
+            "status": "replay_only",
+            "passed": True,
+            "adapter_id": adapter_id,
+            "cases": [],
+        }
+    verdict, passed, cases = _summarize_oplab_discovery(oplab_dir)
+    return {
+        "status": verdict,
+        "passed": passed,
+        "adapter_id": adapter_id,
+        "oplab_dir": str(oplab_dir),
+        "cases": cases,
+    }
+
+
+def _format_feedback(iter_idx, test_res, oplab_res):
+    lines = [f"\n\n[自动反馈 - 第 {iter_idx} 轮未通过，请据此定点修复后再交付]"]
+    if test_res is not None and not test_res["passed"]:
+        status = "超时" if test_res["timed_out"] else f"退出码 {test_res['returncode']}"
+        lines.append(f"- 单元/数值测试失败（{status}，耗时 {test_res['elapsed_s']}s）。")
+        lines.append("- 请优先修复数值精度、边界形状与开关关闭路径一致性问题，不要削弱断言。")
+        if test_res["output_tail"]:
+            lines.append("```text\n" + test_res["output_tail"] + "\n```")
+    if oplab_res is not None and not oplab_res["passed"]:
+        lines.append(
+            f"- Operator Lab 微基准（adapter=`{oplab_res.get('adapter_id')}`）未达标："
+            f"verdict=`{oplab_res['status']}`。"
+        )
+        lines.append("| case_id | op_rows | status | median_gain | noise_delta | saved_us | reasons |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for c in oplab_res.get("cases", []):
+            gain = f"{c['median_gain'] * 100:+.2f}%" if isinstance(c.get("median_gain"), (int, float)) else "N/A"
+            delta = f"{c['delta'] * 100:.2f}%" if isinstance(c.get("delta"), (int, float)) else "N/A"
+            saved = f"{c['abs_saved_us']:.2f}" if isinstance(c.get("abs_saved_us"), (int, float)) else "N/A"
+            reasons = ",".join(c.get("reason_codes") or []) or "-"
+            lines.append(
+                f"| {c['case_id']} | {c.get('op_rows')} | {c['status']} | {gain} | {delta} | {saved} | {reasons} |"
+            )
+        lines.append("- 请针对慢/未命中/误差失败的 shape 调整内核实现或守卫条件（例如对小 shape 回退基线）。")
+    return "\n".join(lines)
+
+
+def _record_loop_exhaustion(run, cfg, iterations, last_status):
+    category = "numerical_error" if "numerical" in last_status else "coding_loop_exhausted"
+    summary = f"coding loop exhausted after {len(iterations)} iterations (last={last_status})"
+    if not (run / "manifest.json").exists():
+        with (run / "failures.jsonl").open("a", encoding="utf-8") as out:
+            print(
+                json.dumps(
+                    {
+                        "time": node.utc_now(),
+                        "stage": "coding-loop",
+                        "error": summary,
+                        "status": "invalid_experiment",
+                        "category": category,
+                    },
+                    ensure_ascii=False,
+                ),
+                file=out,
+            )
+        experience.remember(
+            run,
+            failure=("coding-loop", category, RuntimeError(summary)),
+            parent=cfg.get("local_parent"),
+        )
+
+
+def _run_feedback_loop(run, cfg, args, plan, plan_sha, base_task, refs):
+    if measurement_started(run):
+        raise ValueError("已进入计时阶段，只能预览或查阅记录")
+    stages = _iter_stages(args.stage, args.max_iters)
+    root = _root(run)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    workspace_engine = _resolve_workspace_engine(plan, cfg, args.workspace)
+
+    with node._workspace_lock(root, exclusive=True):
+        if _select(run, plan, args.choice) != args.selection:
+            raise ValueError("选题已变化，请重新核对编码方案")
+        for st in stages:
+            dest = root / st
+            if dest.exists() or dest.is_symlink():
+                raise ValueError(f"阶段 {st} 已有记录，请使用新的阶段编号")
+
+        iterations = []
+        current_task = base_task
+        final_status = "budget_exhausted"
+        ready_for_quick = False
+        last_exec = None
+
+        for idx, iter_stage in enumerate(stages, 1):
+            iter_args = argparse.Namespace(**vars(args))
+            iter_args.stage = iter_stage
+            iter_prompt = _prompt(iter_stage, current_task, plan, refs, args.selection, args.assessment)
+            exec_res = _execute(run, root, cfg, iter_args, plan_sha, iter_prompt, refs)
+            last_exec = exec_res
+            iter_dir = root / iter_stage
+
+            test_res = None
+            oplab_res = None
+            iter_status = "passed"
+
+            if args.test_cmd:
+                test_res = _run_test_cmd(args.test_cmd, workspace_engine, args.iter_timeout)
+                if not test_res["passed"]:
+                    iter_status = "test_failed"
+
+            if iter_status == "passed" and args.op_lab:
+                oplab_res = _run_operator_lab(run, plan, args, workspace_engine, iter_dir)
+                if not oplab_res["passed"]:
+                    iter_status = f"oplab_{oplab_res['status']}"
+
+            entry = {
+                "iteration": idx,
+                "stage": iter_stage,
+                "status": iter_status,
+                "answer": exec_res["answer"],
+                "test": test_res,
+                "op_lab": oplab_res,
+            }
+            iterations.append(entry)
+
+            if iter_status == "passed":
+                final_status = "ready_for_quick"
+                ready_for_quick = True
+                break
+
+            if idx < len(stages):
+                current_task = base_task + _format_feedback(idx, test_res, oplab_res)
+
+        loop_record = {
+            "schema_version": 1,
+            "run": run.name,
+            "status": final_status,
+            "ready_for_quick": ready_for_quick,
+            "max_iters": args.max_iters,
+            "completed_iters": len(iterations),
+            "workspace": str(workspace_engine),
+            "test_cmd": args.test_cmd,
+            "op_lab": bool(args.op_lab),
+            "op_lab_op": args.op_lab_op,
+            "iterations": iterations,
+            "completed_at": node.utc_now(),
+        }
+        tmp = root / "loop.json.tmp"
+        tmp.write_text(json.dumps(loop_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(root / "loop.json")
+
+        if not ready_for_quick:
+            _record_loop_exhaustion(run, cfg, iterations, iterations[-1]["status"])
+
+        result = dict(last_exec)
+        result["loop"] = loop_record
+        return result
+
+
 def command(argv, runs, cfg, rules):
     parser = argparse.ArgumentParser(description="为 Astra 选题或编码注入历史，并记录逐项取舍")
     parser.add_argument("run")
@@ -539,7 +884,29 @@ def command(argv, runs, cfg, rules):
     parser.add_argument("--study", type=Path, help="可信的本地 study MCP 脚本，按阶段控制可读写范围")
     parser.add_argument("--preview", action="store_true", help="只显示实际提示，不调用模型")
     parser.add_argument("--timeout", type=int, default=1500)
+    parser.add_argument("--max-iters", type=int, default=1, help="编码自动修复最大迭代轮数（默认 1，上限 10）")
+    parser.add_argument("--test-cmd", help="每轮编码后在候选工作区执行的单元/数值测试命令")
+    parser.add_argument("--op-lab", action="store_true", help="测试通过后自动触发 Operator Lab 微基准反馈")
+    parser.add_argument("--op-lab-op", help="显式指定 Operator Lab 适配器 ID（默认按选题自动解析）")
+    parser.add_argument("--workspace", help="候选引擎隔离工作区名（默认沿用 plan.json 或当前引擎）")
+    parser.add_argument("--devices", help="Operator Lab 微基准使用的 TP2 设备编号")
+    parser.add_argument("--iter-timeout", type=int, default=300, help="单轮测试/微基准超时时间（秒，默认 300）")
     args = parser.parse_args(argv)
+    loop_requested = (
+        args.max_iters != 1
+        or bool(args.test_cmd)
+        or bool(args.op_lab)
+        or bool(args.op_lab_op)
+        or bool(args.workspace)
+        or bool(args.devices)
+        or args.iter_timeout != 300
+    )
+    if args.op_lab_op and not args.op_lab:
+        parser.error("--op-lab-op 需要同时启用 --op-lab")
+    if not 1 <= args.max_iters <= MAX_LOOP_ITERS:
+        parser.error(f"--max-iters 必须在 1..{MAX_LOOP_ITERS} 之间")
+    if args.iter_timeout < 1:
+        parser.error("--iter-timeout 必须为正整数")
     run = runs / node.sanitize_id(args.run, "run")
     plan_sha = digest(run / "plan.json")
     plan = json.loads((run / "plan.json").read_bytes())
@@ -547,6 +914,8 @@ def command(argv, runs, cfg, rules):
         raise ValueError("请在原采集的父工作区调用 Agent")
     if (args.choice or args.baseline or args.case) and not (args.stage.startswith("code") or args.stage == "assess"):
         parser.error("--choice、--case 和 --baseline 仅支持 assess 或编码阶段")
+    if loop_requested and not args.stage.startswith("code"):
+        parser.error("--max-iters/--test-cmd/--op-lab 等迭代反馈选项仅支持 code 阶段")
     if args.stage == "assess":
         if args.prompt or args.study or args.preview:
             parser.error("assess 只读，不调用模型")
@@ -570,9 +939,23 @@ def command(argv, runs, cfg, rules):
         args.assessment = _assessment(run, plan, args)
     prompt = _prompt(args.stage, task, plan, refs, args.selection, args.assessment)
     if args.preview:
-        return {"prompt": prompt, "history_refs": refs, "selection": args.selection, "assessment": args.assessment}
+        out = {"prompt": prompt, "history_refs": refs, "selection": args.selection, "assessment": args.assessment}
+        if loop_requested:
+            out["loop_config"] = {
+                "stages": _iter_stages(args.stage, args.max_iters),
+                "max_iters": args.max_iters,
+                "test_cmd": args.test_cmd,
+                "op_lab": bool(args.op_lab),
+                "op_lab_op": args.op_lab_op,
+                "workspace": args.workspace or plan.get("workspace"),
+                "devices": args.devices or plan.get("devices"),
+                "iter_timeout": args.iter_timeout,
+            }
+        return out
     if plan["mode"] != "live" or "verification_of" in plan or "combination" in plan:
         raise ValueError("只能对开发轮次调用 Agent")
     if args.assessment and args.assessment["decision"] == "reject":
         return {"stage": args.stage, "dispatched": False, "assessment": args.assessment}
+    if args.max_iters > 1 or args.test_cmd or args.op_lab:
+        return _run_feedback_loop(run, cfg, args, plan, plan_sha, task, refs)
     return _dispatch(run, cfg, args, plan_sha, prompt, refs)
