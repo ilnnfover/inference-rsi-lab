@@ -89,7 +89,41 @@ def _validate_claim_after_rebase(task_id, claim_id, author, approach):
             raise ValueError(f"模式 B 任务 {task_id} 已有相同思路 {approach!r}，请区分实现方案")
 
 
+def _validate_promote_after_rebase(submission_id, task_id, flag, patch_sha256):
+    task = hub.get_task(task_id)
+    if task.get("status") != "promoted" or task.get("promoted_submission") != submission_id:
+        raise ValueError(f"任务 {task_id} 晋升结果在同步后发生冲突（当前为 {task.get('promoted_submission')}）")
+    owners = [item for item in catalog.read("local") if flag in item.get("flags", [])]
+    if len(owners) != 1 or owners[0].get("patch_sha256") != patch_sha256:
+        raise ValueError(f"开关 {flag} 在动态晋升台账中存在并发冲突")
+    owner = owners[0]
+    by_phase = owner.get("by_phase")
+    matched = (
+        owner.get("submission_id") == submission_id
+        or (isinstance(by_phase, dict) and any(p.get("submission_id") == submission_id for p in by_phase.values()))
+    )
+    if not matched:
+        raise ValueError(f"开关 {flag} 已由其他提交占领，撤销本次晋升")
+
+
+def _report_paths(submission_id):
+    return [f"submissions/{submission_id}/report.json", f"submissions/{submission_id}/REPORT.md"]
+
+
+def _maybe_push(args, *, message, paths, validate_after_rebase=None):
+    if not getattr(args, "push", False):
+        return None
+    return hub.sync_state(
+        push=True,
+        message=message,
+        paths=paths,
+        validate_after_rebase=validate_after_rebase,
+    )
+
+
 def _claim(lab, args):
+    if getattr(args, "push", False):
+        hub.require_clean_state_repo()
     author = node.identity(lab.NODE_CFG, agent=args.agent)
     options = dict(
         author=author,
@@ -100,15 +134,18 @@ def _claim(lab, args):
         options.update(task_id=args.task_id, mode=args.mode)
         res = hub.claim_opportunity(args.opportunity_id, **options)
         tid, cid, approach = res["task"]["task_id"], res["claim"]["claim_id"], res["claim"]["approach"]
+        paths = [f"opportunities/{args.opportunity_id}.json", f"tasks/{tid}.json", f"claims/{tid}__{cid}.json"]
     else:
         res = hub.claim_task(args.task_id, **options)
         tid, cid, approach = res["task_id"], res["claim_id"], res["approach"]
-    if getattr(args, "push", False):
-        sync_res = hub.sync_state(
-            push=True,
-            message=f"claim({tid}): {author['node_id']}/{author['agent_id']} ({cid})",
-            validate_after_rebase=lambda: _validate_claim_after_rebase(tid, cid, author, approach),
-        )
+        paths = [f"tasks/{tid}.json", f"claims/{tid}__{cid}.json"]
+    sync_res = _maybe_push(
+        args,
+        message=f"claim({tid}): {author['node_id']}/{author['agent_id']} ({cid})",
+        paths=paths,
+        validate_after_rebase=lambda: _validate_claim_after_rebase(tid, cid, author, approach),
+    )
+    if sync_res is not None:
         res = dict(res, sync=sync_res)
     lab._print_json(res)
 
@@ -191,29 +228,49 @@ def _task(lab, args):
         case "claim":
             _claim(lab, args)
         case "release":
-            lab._print_json(hub.update_claim(
+            if getattr(args, "push", False):
+                hub.require_clean_state_repo()
+            res = hub.update_claim(
                 args.task_id, args.claim_id, status=args.status, note=args.note,
                 author=node.identity(lab.NODE_CFG, agent=args.agent),
-            ))
+            )
+            sync_res = _maybe_push(
+                args,
+                message=f"release({res['task_id']}): {res['claim_id']} -> {res['status']}",
+                paths=[f"claims/{res['task_id']}__{res['claim_id']}.json"],
+            )
+            if sync_res is not None:
+                res = dict(res, sync=sync_res)
+            lab._print_json(res)
         case "compare":
             lab._print_json(hub.compare_task(args.task_id))
         case "counterexample":
             lab._print_json(hub.record_counterexample(args.submission_id, args.note))
         case "promote":
+            if getattr(args, "push", False):
+                hub.require_clean_state_repo()
             res = hub.promote_submission(
                 args.submission_id, allow_self=args.allow_self, require_smoke=args.require_smoke,
                 runs_dir=lab.RUNS, guard=args.guard, reject_others=args.reject_others,
                 reason=args.reason, merged=args.merged,
             )
-            if getattr(args, "push", False):
-                res["sync"] = hub.sync_state(
-                    push=True,
-                    message=f"promote({args.submission_id}): task {res['task']}",
-                )
+            promoted = res["promoted"]
+            sync_res = _maybe_push(
+                args,
+                message=f"promote({args.submission_id}): task {res['task']}",
+                paths=res["written_paths"],
+                validate_after_rebase=lambda: _validate_promote_after_rebase(
+                    args.submission_id, res["task"], promoted["flags"][0], promoted["patch_sha256"]
+                ),
+            )
+            if sync_res is not None:
+                res = dict(res, sync=sync_res)
             lab._print_json(res)
 
 
 def _submit(lab, args):
+    if getattr(args, "push", False):
+        hub.require_clean_state_repo()
     engine = node.workspace_engine(args.workspace, lab.NODE_CFG) if args.workspace else lab.ENGINE
     failed = list(args.failed or [])
     if args.failed_file:
@@ -226,17 +283,27 @@ def _submit(lab, args):
             model_provider=args.designer_provider or "", model_name=args.designer_model or "",
             agent_harness=args.designer_harness or "",
         )
-    lab._print_json(lab.submit_run(
+    res = lab.submit_run(
         args.run_name, task_id=args.task, submission_id=args.submission_id, approach=args.approach,
         claim_id=args.claim_id, agent=args.agent, model_provider=args.model_provider,
         model_name=args.model_name, agent_harness=args.agent_harness, contributors=contribs or None,
         engine=engine, pre_verify=args.pre_verify, from_quick=args.from_quick,
         failed_attempts=failed,
         design_notes=args.design_notes, takeaways=args.takeaways, limitations=args.limitations,
-    ))
+    )
+    sync_res = _maybe_push(
+        args,
+        message=f"submit({res['submission_id']}): task {res['task_id']}",
+        paths=[f"submissions/{res['submission_id']}"],
+    )
+    if sync_res is not None:
+        res = dict(res, sync=sync_res)
+    lab._print_json(res)
 
 
 def _verify_submission(lab, args):
+    if getattr(args, "push", False):
+        hub.require_clean_state_repo()
     original = lab.NODE_CFG
     cfg = dict(original)
     if args.agent:
@@ -253,6 +320,17 @@ def _verify_submission(lab, args):
             batches=args.quick_batch, audit=args.audit,
             keep_workspace=args.keep_workspace,
         )
+        if getattr(args, "push", False) and record.get("verify_id") and record.get("submission_id"):
+            sync_res = _maybe_push(
+                args,
+                message=f"verify({record['submission_id']}): {record['verify_id']} ({record.get('verdict', '')})",
+                paths=[
+                    f"verifications/{record['submission_id']}__{record['verify_id']}.json",
+                    *_report_paths(record["submission_id"]),
+                ],
+            )
+            if sync_res is not None:
+                record = dict(record, sync=sync_res)
         lab._print_json(record)
     finally:
         lab.NODE_CFG = original
@@ -267,13 +345,23 @@ def _advance(lab, args):
 
 def _review(lab, args):
     if args.action == "add":
+        if getattr(args, "push", False):
+            hub.require_clean_state_repo()
         author = lab._ident_from_args(args)
         rid = args.review_id or f"{author['node_id']}-{author['agent_id']}"
-        lab._print_json(hub.add_review(
+        res = hub.add_review(
             args.submission_id, review_id=rid, verdict=args.verdict, summary=args.summary,
             findings=args.finding, correctness_risk=args.risk, guard_check=args.guard_check,
             reviewer=author,
-        ))
+        )
+        sync_res = _maybe_push(
+            args,
+            message=f"review({res['submission_id']}): {res['review_id']} ({res['verdict']})",
+            paths=[f"reviews/{res['submission_id']}__{res['review_id']}.json", *_report_paths(res["submission_id"])],
+        )
+        if sync_res is not None:
+            res = dict(res, sync=sync_res)
+        lab._print_json(res)
     elif args.action == "list":
         lab._print_json(hub.list_reviews(submission_id=args.submission, task_id=args.task))
 
@@ -298,11 +386,21 @@ def _report(lab, args):
 
 def _note(lab, args):
     if args.action == "add":
-        lab._print_json(hub.add_note(
+        if getattr(args, "push", False):
+            hub.require_clean_state_repo()
+        res = hub.add_note(
             args.note_id, kind=args.kind, title=args.title, body=args.body, phase=args.phase,
             target=args.target, task_id=args.task, run_id=args.run, tags=args.tags,
             evidence_refs=args.evidence, author=node.identity(lab.NODE_CFG, agent=args.agent),
-        ))
+        )
+        sync_res = _maybe_push(
+            args,
+            message=f"note({res['note_id']}): {res['kind']}",
+            paths=[f"notes/{res['note_id']}.json"],
+        )
+        if sync_res is not None:
+            res = dict(res, sync=sync_res)
+        lab._print_json(res)
     elif args.action == "list":
         lab._print_json(hub.list_notes(
             kind=args.kind, phase=args.phase, target=args.target, query=args.query,
