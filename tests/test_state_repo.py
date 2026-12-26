@@ -17,7 +17,7 @@ from tests.hub_fixture import init_git_repo
 
 
 def _clone_state(remote: Path, dest: Path) -> Path:
-    subprocess.run(["git", "clone", "-q", str(remote), str(dest)], check=True)
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(remote), str(dest)], check=True)
     subprocess.run(["git", "-C", str(dest), "config", "user.name", "Test"], check=True)
     subprocess.run(["git", "-C", str(dest), "config", "user.email", "test@example.com"], check=True)
     return dest
@@ -30,7 +30,7 @@ class StandaloneStateRepoTests(unittest.TestCase):
         init_git_repo(self.code_repo, {"README.md": "code\n"})
 
         self.state_remote = self.tmp / "state-remote.git"
-        subprocess.run(["git", "init", "--bare", "-q", str(self.state_remote)], check=True)
+        subprocess.run(["git", "init", "--bare", "-b", "main", "-q", str(self.state_remote)], check=True)
         self.state_repo = self.code_repo / "hub"
         init_git_repo(self.state_repo, {"README.md": "state\n"})
         hub.ensure_layout(self.state_repo)
