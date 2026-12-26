@@ -328,6 +328,9 @@ def register_region_alerts(provider) -> None:
 
 
 def _region_alerts(runs_dir, subs):
-    if not (Path(runs_dir) / ".regions").is_dir() or _REGION_ALERTS_PROVIDER is None:
-        return {}
-    return _REGION_ALERTS_PROVIDER(runs_dir, subs)
+    if _REGION_ALERTS_PROVIDER is not None:
+        return _REGION_ALERTS_PROVIDER(runs_dir, subs)
+    runs = Path(runs_dir or node.load_config()["runs_dir"])
+    if subs and (runs / ".regions").is_dir():
+        raise ValueError("区域预筛记录存在，请通过 Lab 入口查询或先注册区域告警读取函数")
+    return {}

@@ -432,11 +432,13 @@ def board(hub_root=None, *, runs_dir=None):
     hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     snapshot = hub._HubSnapshot(base)
+    if runs_dir is None and hub_root is not None:
+        runs_dir = base.parent / "runs"
     return hub_views.build_board(
         snapshot,
         claims=hub.list_claims(hub_root=base),
         leases=hub.active_verifications(base),
-        alerts=hub._region_alerts(runs_dir or base.parent / "runs", snapshot.submissions),
+        alerts=hub._region_alerts(runs_dir, snapshot.submissions),
     )
 
 
@@ -473,7 +475,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
                 ref["source"] = "local"
             refs.append(ref)
 
-    overview = hub.board(base, runs_dir=runs_dir)
+    overview = hub.board(hub_root, runs_dir=runs_dir)
     task_stages = {x["task_id"]: x["stage"] for x in overview["tasks"]}
     task_ids = {x["task_id"] for x in tasks}
     sub_ids = {x["submission_id"] for x in subs}

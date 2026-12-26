@@ -447,7 +447,6 @@ def _split_batch(lab, args):
 
 
 def _sync(lab, args):
-    lab._wire_hub_providers()
     sync_res = hub.sync_state(
         fetch=not args.no_fetch,
         pull=args.pull,
@@ -485,10 +484,7 @@ _COMMANDS = {
     "review": _review,
     "report": _report,
     "note": _note,
-    "board": lambda lab, a: (
-        lab._wire_hub_providers(),
-        lab._print_json(hub.board(runs_dir=lab.RUNS)),
-    ),
+    "board": lambda lab, a: lab._print_json(hub.board(runs_dir=lab.RUNS)),
     "explore": _explore,
     "evidence": _split_batch,
     "host": _split_batch,
