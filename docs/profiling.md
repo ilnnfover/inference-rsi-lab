@@ -78,6 +78,32 @@ python lab.py profile d03 --phase decode --kv-lens 1024 --reuse-profile d01
 - `--preview` 只读本机快照，不锁卡、不启引擎；`auto` 仅匹配本机 `runs/` 下具备完整 `inputs.json` 且引擎/宿主提交、模型、运行环境、继承开关指纹、设备映射、实测图与负载完全一致的原始采集。
 - 复用仅共享诊断证据（不计为新的独立观测、Quick、正式计时或 L4 归因）；请保留来源目录不被移动或改写。
 
+## 从真实 B0 调度分布推荐采集工况
+
+在单机 TP2 的 **B0 诊断压测** 中观察实际 Batch、调度 token 和 KV 范围。正式服务计时和 Quick / ABBA 保持原启动方式。每个场景使用新文件，只在诊断服务启动时指定 [ScheduleWorker](../rsi_lab/core/step_worker.py)。它与硬件 Profiler 互斥。
+
+在仓库根目录激活原 B0 环境，保留原引擎、设备锁、服务参数与请求客户端。下例中 `B0_ARGS` 是已有的 Bash 参数数组，含模型和 TP2 服务参数。不要同时指定其他 Worker。
+
+```bash
+mkdir -p runs
+PYTHONPATH="$PWD:${PYTHONPATH:-}" RSI_SCHEDULE_LOG="$PWD/runs/b0-4k.jsonl" \
+  vllm serve "${B0_ARGS[@]}" --worker-cls rsi_lab.core.step_worker.ScheduleWorker
+```
+
+Rank 0 独占新建 JSONL，缓冲写入，正常关服时关闭。每行记录从 1 起的 `step`、同机 `time.perf_counter_ns()` 时间戳 `time_ns`、`phase`、`batch`、`tokens`、`kv_min/max`、`prompt_min/max`（单位 token，缺失为 null）及配置的 `graph`。不记录请求 ID、原文或 token 序列。配置图模式不能证明实际回放档位。
+
+同机客户端在预热排空后、正式发起前记录 `START_NS`，本场景排空后记录 `END_NS`，均用 `time.perf_counter_ns()`。关服后按左闭右开区间汇总。仅当日志中只有目标流量时才省略时间范围。
+
+```bash
+python -m tools.matrix.schedule_report runs/b0-4k.jsonl \
+  --start-ns "$START_NS" --end-ns "$END_NS" --top-k 3
+```
+
+- [汇总脚本](../tools/matrix/schedule_report.py)只向标准输出打印 JSON。空窗口、截断行、步序中断或格式错误时非零退出。只读完整运行的日志，整行丢失的尾部无法凭日志自身识别。
+- `distribution` 按阶段、实际 Batch、调度 token、KV 最小和最大值所在的 1024-token 桶计数。`kv_bucket` 给出覆盖两端桶的左闭右开范围。`share` 的分母是全部非空测量步，含单列的 `unknown_steps`。未知步不参与推荐。
+- `recommendations` 默认按步数降序取前三，同频按工况键升序，重复命令仅保留首项。每组引用首个实测步。`preview_steps` 仅统计组内满足同一预览条件的步数，避免把同桶的深 KV 也算作可近似。`matrix_case` 只匹配 P/D 的阶段、Batch 和原始输入长度，null 表示没有可用匹配。占比不代表耗时或预期收益。
+- `preview` 仅供手动预览。完整等长 Prefill 或等长 prompt 的起始 32 步普通 Decode 可近似，必要时补 `--workspace` 和 `--devices` 并换新编号。分块、异长、深 KV、混合阶段及超容量保留原因，不强行转换。复核采集后的 [逐步热点](#只用-csv-复算双卡逐步热点) 和实际形状，诊断结果不进入服务验收。
+
 ## 按场景采集双卡性能
 
 使用 [profile_matrix.py](../tools/matrix/profile_matrix.py) 批量采集固定/动态矩阵，再离线生成跨场景报告与机会发现：
