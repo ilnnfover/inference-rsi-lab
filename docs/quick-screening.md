@@ -248,7 +248,7 @@ python -m tools.quick.quick_value --compare runs/.quick/submissions/trial-BEFORE
 
 `--compare` 只接受两个完整的、未共享基线的双臂批次。它从原始记录重新验证两轮的环境、提交、负载、请求和 token，按 R0 对 R0、候选对候选核对各自的主指标，任何输入或输出分歧都会终止比较。预筛不产生正式验收结论。
 
-已有可信的本机 `tp2-native` 校准时，上述同补丁双负载还可显式加 `--tp2-reference <校准目录>`。只对完成布局审查的补丁版本复用一次只读 CPU 权重分片，最后一个进程两卡加载结束后立即回收。需要额外主机内存。详见 [TP2 权重复用条件与回退](../tools/probes/startup_handoff.md#同一补丁的两次-quick-启动)。
+已有可信的本机 `tp2-native` 校准时，上述同补丁双负载还可显式加 `--tp2-reference <校准目录>`。只对完成布局审查的补丁版本复用一次只读 CPU 权重分片，最后一个进程两卡加载结束后立即回收。需要额外主机内存。详见 [TP2 权重复用条件与回退](probes/startup_handoff.md#同一补丁的两次-quick-启动)。
 
 ### 为固定负载精简 Quick 图捕获
 
@@ -305,7 +305,7 @@ python -m tools.quick.quick_submissions --devices 0,1 --fast-start --compact-gra
 
 每次 R0 重新生成模型描述。子进程使用固定宿主的注册表接口，退出后仅将校验过的 JSON 复制到本轮空缓存，vLLM 再按模块摘要检查。子进程失败、输出无效或未命中时在启动候选前中止。去掉 `--overlap-model-info` 恢复串行检查。更新宿主或插件后先重跑对照。
 
-升级时注意 `worker.py` 属于环境指纹。继续已开始的计时实验时请使用原脚本版本。若要在新版使用独立的 `--tp2-reference` 路径，需重新做 [本机原生校准](../tools/probes/startup_handoff.md#直接从原始权重生成-cpu-分片)。
+升级时注意 `worker.py` 属于环境指纹。继续已开始的计时实验时请使用原脚本版本。若要在新版使用独立的 `--tp2-reference` 路径，需重新做 [本机原生校准](probes/startup_handoff.md#直接从原始权重生成-cpu-分片)。
 
 探测会核对两组模型描述的 SHA256、图配置、输入和输出。在 `summary.json` 比较 `frontend_to_ready_s`，它包含前端导入、等待子进程结束和引擎初始化。单看 `engine_init_s` 会漏掉前两项。`model_info_wait_s` 是前端导入后剩余的等待时间，已计入 `before_engine_s`。整进程开销看 `process_s`。用 `tools.quick.quick_value --compare` 比较两次单补丁预筛时，涉及该选项的两组 R0 均须保存与日志一致的相同模型描述，并使用相同图配置。
 

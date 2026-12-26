@@ -71,6 +71,18 @@ class ModuleBoundaries(unittest.TestCase):
             f"Do not add flat .py files to tools/; use tools/{{probes,quick,tp2,matrix,replay,operator_lab}}/: {unexpected}",
         )
 
+    def test_tools_has_no_markdown_docs(self):
+        """Keep Markdown documentation under docs/ rather than scattered inside tools/."""
+        found = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tools").rglob("*.md"))
+        self.assertEqual(found, [], f"Move Markdown docs out of tools/ into docs/: {found}")
+
+    def test_root_docs_have_no_out_of_repo_parent_links(self):
+        """Root documentation must not link outside the repository via '../'."""
+        for name in ("README.md", "AGENTS.md"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertNotIn("](../", text, f"{name} contains an out-of-repo '../' link")
+            self.assertNotIn("`../", text, f"{name} references an out-of-repo '../' path")
+
     def test_hub_state_is_not_tracked_in_code_repo(self):
         """Collaboration state belongs in the separate state repo (inference-rsi-state), not code Git."""
         if not (ROOT / ".git").exists():
