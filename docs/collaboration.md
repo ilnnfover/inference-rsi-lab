@@ -32,7 +32,7 @@ python lab.py doctor --workspace ws-decode
 
 ## 模式 A / B / C 常用命令
 
-- `solo` 任务的 `profile` 和 `submit` 要求当前节点与 Agent 持有有效认领。若认领时指定了 `--agent`，采集、提交和释放时请用同一标识。可用 `--claim-id` 核对编号。无任务采集和独立复验不需要开发者的认领。
+- `solo` 任务的 `profile` 和 `submit` 要求当前节点与 Agent 持有唯一有效认领。共享任务认领后，先在状态仓提交并推送，再运行 `python lab.py sync --pull`。若出现冲突，由放弃任务的一方释放自己的认领并推送，双方同步后再继续。若认领时指定了 `--agent`，采集、提交和释放时请用同一标识。可用 `--claim-id` 核对编号。无任务采集和独立复验不需要开发者的认领。
 - 机会与任务的阶段须和原始计划一致。`both` 可适用于两个阶段，每次实验仍固定一个阶段。
 - `task promote` 默认要求独立复验的 `verified_faster`。初筛信号留在看板。出现数值失败、未命中或退化记录时先复核。旧清单仅有复验编号时，运行命中和性能状态显示为未知。
 
@@ -139,10 +139,9 @@ python lab.py task create t-gdn --title "GDN" --mode competitive --phase decode 
 python lab.py verify-submission sub-gdn --run verify-gdn-b --devices 0,1
 ```
 
-- 默认在干净、已同步的 Git 分支上认领复验。成功推送后才准备工作区并申请设备。`board` 将候选标为 `verifying`，其他机器不会再收到该复验建议。完成时一起推送复验记录、报告和释放操作。异常退出会尝试释放，断电或网络故障时等租约过期后接手。默认租期六小时，预计时间较长时提前指定 `--lease-hours`。
-- 特意做多机对照用 `--parallel`，离线用 `--local-only`。这两种方式跳过 Git 认领和推送，需自行同步记录。每次都新建唯一工作区，默认仅保留正向复验的工作区，`--keep-workspace` 可保留其他结果和失败现场。归因后仍需推送更新。确认无需再用且没有额外改动后，可按 `plan.json` 的 `workspace` 字段执行 `python lab.py workspace remove <工作区名> --force` 清理含复验补丁的副本。
-- `task compare`、看板、画像和晋升共用判定。主指标中位数 `median_independent_gain` 与样本数 `gain_samples` 覆盖同一场景所有有效独立复验，包括噪声内、方向不一致和退化的结果。另列正向信号与 L4 确认次数。正确性失败、路径未命中或退化仍阻止晋升。
-- 晋升需要超过半数的有效复验得到 `review_signal`，其中至少一次通过双卡归因。已有确认但正向信号没有过半时，标记 `inspect`，先核对环境与各次测量。自复验单独判断，有有效独立测量时以独立结果为准。重复复验不会增加画像的有效方案数。
+- 复验前同步状态仓，约定一台机器执行。复验不会自动抢锁或推送，完成后手动提交并推送复验记录和报告。每次都新建唯一工作区，默认仅保留正向复验的工作区，`--keep-workspace` 可保留其他结果和失败现场。归因后仍需推送更新。确认无需再用且没有额外改动后，可按 `plan.json` 的 `workspace` 字段执行 `python lab.py workspace remove <工作区名> --force` 清理含复验补丁的副本。
+- `task compare`、看板和晋升共用判定。主指标中位数 `median_independent_gain` 与样本数 `gain_samples` 覆盖同一场景所有有效独立复验，包括噪声内、方向不一致和退化的结果。另列正向信号与 L4 确认次数。正确性失败、路径未命中或退化仍阻止晋升。
+- 晋升需要超过半数的有效复验得到 `review_signal`，其中至少一次通过双卡归因。已有确认但正向信号没有过半时，标记 `inspect`，先核对环境与各次测量。自复验单独判断，有有效独立测量时以独立结果为准。
 - `board` 和 `explore` 优先列出有初筛信号的候选，其次是未测候选，最后是噪声内等弱信号。最近两次有效复验在同一节点、卡组、硬件、运行时版本和测量参数下均为 `within_noise` 时显示 `paused`，不再推荐自动复测。改变条件后仍可用新编号显式执行 `verify-submission`。
 - `next` 为中断复验保留设备、组数、轮数和 Agent 标识，组合重试保留设备。核实本次分配的卡组，必要时改命令里的 `--devices`。
 - `attest` 回写时必须唯一匹配复验记录，并核对补丁、清单、结果摘要和原验证者。如果同步或报告刷新失败，保留本机文件，修复后用同一归因文件重试。不同归因不能覆盖旧结论。
@@ -171,10 +170,10 @@ python lab.py advance-baseline verify-gdn-b --workspace next01 --confirm
 由原组合实验者在原节点执行。仅支持原始基线上已独立晋升的单开关。GDN 首块的形状要求见[归因与复盘](verification.md#归因与复盘)。
 
 ```bash
-python -m tools.l4_capture single01
+python -m tools.matrix.l4_capture single01
 # 后两条归因生成命令只适用于 GDN Prefill 首块
-python -m tools.gdn_prefill_l4 single01
-python -m tools.gdn_prefill_l4 single01 --write
+python -m tools.matrix.gdn_prefill_l4 single01
+python -m tools.matrix.gdn_prefill_l4 single01 --write
 # 人工核对两卡原件后执行
 python lab.py advance-baseline single01 --workspace next01 --confirm --evidence runs/single01/l4.json
 ```
@@ -187,7 +186,7 @@ python lab.py advance-baseline single01 --workspace next01 --confirm --evidence 
 单 Agent 可以用同一身份执行正式复验，逐卡归因达标后用 `--allow-self` 晋升。登记的 `verification_level` 为 `self`，`task compare` 显示 `self_verified`，独立复验成绩只取独立证据。单个候选可以在自复验所在节点推进本机基线。
 
 ```bash
-python lab.py verify-submission sub-gdn --run own01 --local-only
+python lab.py verify-submission sub-gdn --run own01
 python lab.py attest own01 --evidence runs/own01/l4.json
 python lab.py task promote sub-gdn --allow-self
 python lab.py combine sub-gdn --run single01 --devices 0,1

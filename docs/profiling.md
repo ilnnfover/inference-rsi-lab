@@ -141,12 +141,12 @@ python lab.py profile d04 --phase decode --kv-lens 128 1024 4096 --reuse-profile
 
 ## 按场景采集双卡性能
 
-用 [profile_matrix](../tools/profile_matrix.py) 比较同一引擎在不同批量、上下文和到达方式下的行为。只给前缀时打印全部计划，不创建目录、不占卡。正式运行沿用上文的环境、设备映射和干净基线要求。新建矩阵时使用新前缀，恢复时沿用原前缀。
+用 [profile_matrix](../tools/matrix/profile_matrix.py) 比较同一引擎在不同批量、上下文和到达方式下的行为。只给前缀时打印全部计划，不创建目录、不占卡。正式运行沿用上文的环境、设备映射和干净基线要求。新建矩阵时使用新前缀，恢复时沿用原前缀。
 
 ```bash
-python -m tools.profile_matrix preview
-python -m tools.profile_matrix fixed01 --cases P1 D3 D6 --devices 0,1 --execute
-python -m tools.profile_matrix dynamic01 --cases M1 M2 --devices 0,1 --csv --execute
+python -m tools.matrix.profile_matrix preview
+python -m tools.matrix.profile_matrix fixed01 --cases P1 D3 D6 --devices 0,1 --execute
+python -m tools.matrix.profile_matrix dynamic01 --cases M1 M2 --devices 0,1 --csv --execute
 ```
 
 | 编号 | 目标批量或并发上限 | 每请求输入 token | 每请求输出 token | 采集方式 |
@@ -163,17 +163,17 @@ python -m tools.profile_matrix dynamic01 --cases M1 M2 --devices 0,1 --csv --exe
 用 `--resume` 预览剩余启动次数，确认后加 `--execute` 才会归档未完成的目录并继续。未共享 R0 时，M1、M2 在采集阶段一起保存独立 R0，已完成的场景无需再启动。若运行环境脚本、插件配置或继承的开关变化，请先恢复原环境，或用新前缀重新规划。
 
 ```bash
-python -m tools.profile_matrix next01 --cases P1 P2 D1 --reuse-profile --reuse-r0 --devices 0,1 --csv
+python -m tools.matrix.profile_matrix next01 --cases P1 P2 D1 --reuse-profile --reuse-r0 --devices 0,1 --csv
 ```
 
 默认每项独立启动采集和无插桩 R0 计时，全部 12 项需要 24 次引擎启动。加 `--reuse-r0` 后，先独立采集各项，再用一个新的干净 R0 进程按原顺序计时，完整矩阵共 13 次启动。每项使用独立的请求编号和预热，切换时检查 KV 是否释放。要求关闭前缀缓存，各项的设备、基线、环境和实际图配置必须一致。跨场景仍可能受缓存和执行顺序影响。此选项仅用于诊断，正式验证保持独立进程。
 
 ```bash
-python -m tools.profile_matrix shared01 --reuse-r0 --devices 0,1 --csv --execute
+python -m tools.matrix.profile_matrix shared01 --reuse-r0 --devices 0,1 --csv --execute
 # 中断后先核对原计划，再恢复
-python -m tools.profile_matrix shared01 --resume
-python -m tools.profile_matrix shared01 --resume --execute
-python -m tools.matrix_report shared01
+python -m tools.matrix.profile_matrix shared01 --resume
+python -m tools.matrix.profile_matrix shared01 --resume --execute
+python -m tools.matrix.matrix_report shared01
 ```
 
 - 可选 `--workspace <id>` 选择独立工作区，`--csv` 跳过 MCP。先检查高并发场景的显存与 KV 容量。请求无法进入目标 Decode 窗口时不缩批或减少步数。
@@ -193,11 +193,11 @@ M 系列在矩阵目录下单独归档，使用固定种子的合成输入、不
 先用小矩阵验证流程。以下命令中的 `sweep01` 是同一次采集的前缀。首次执行采集后，后续命令可单独运行，无需重复占卡。
 
 ```bash
-python -m tools.profile_matrix sweep01 --cases D3 D7 M1 --devices 0,1 --csv --execute
-python -m tools.matrix_report sweep01
-python -m tools.matrix_discover sweep01
+python -m tools.matrix.profile_matrix sweep01 --cases D3 D7 M1 --devices 0,1 --csv --execute
+python -m tools.matrix.matrix_report sweep01
+python -m tools.matrix.matrix_discover sweep01
 # 确认所选模型服务可处理本机采集摘要、代码索引及历史记录后再执行
-python -m tools.matrix_discover sweep01 --per-case 3 --max 5 --execute
+python -m tools.matrix.matrix_discover sweep01 --per-case 3 --max 5 --execute
 ```
 
 **计时口径。** 每个场景都独立启动 profiler 和干净源码的无插桩 R0，跳过预热。配置、设备、引擎提交和实际图档位须一致。P、D 的 R0 在 `runs/.matrix/<前缀>/baseline/<实验编号>/`，独立于原实验的 `check`、`verify`。固定请求默认测 7 轮，按请求等权汇总 TTFT、TPOT、E2E，吞吐用总 token 数除以各批计时窗口之和。多请求固定批次从恢复调度开始计时，排除预先入队时间。仅比对采集与计时共有的输入轮次，差异编号为从 0 开始的 [轮次, 批内序号]。M 系列仍按一轮动态到达计时，差异编号为请求 ID。时延及吞吐均取自 R0。

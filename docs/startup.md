@@ -4,9 +4,9 @@
 
 先用已有日志区分编译、权重加载和进程退出耗时。需要对照实测时，按下文固定设备和工况，并保留首尾基线。
 
-双卡实验的设备检查、标准负载、退出诊断、子图编译记录和 TP2 分片读取顺序对照见 [TP2 启动实验交接](../tools/startup_handoff.md)。在同一干净引擎上比较 CPU 分片准备与启动重叠，见[逐张量校验和串并行对照](../tools/startup_handoff.md#直接从原始权重生成-cpu-分片)。
+双卡实验的设备检查、标准负载、退出诊断、子图编译记录和 TP2 分片读取顺序对照见 [TP2 启动实验交接](../tools/probes/startup_handoff.md)。在同一干净引擎上比较 CPU 分片准备与启动重叠，见[逐张量校验和串并行对照](../tools/probes/startup_handoff.md#直接从原始权重生成-cpu-分片)。
 
-在仓库根目录用 `python -m tools.startup runs/d01 runs/d02` 只读分析已有对照日志。
+在仓库根目录用 `python -m tools.probes.startup runs/d01 runs/d02` 只读分析已有对照日志。
 不启动引擎，不需要 NPU。按计划顺序逐臂列出数据，排除 profile、export。双 rank 的相同
 阶段取最大值，广播告警只标记。统计仅含完整臂，失败和早停仍计入已知的进程双卡分钟。
 `gap_s` 是相邻命令的间隔，未计入进程时长。锁卡还包含校验和命令之间的时间。
@@ -19,9 +19,9 @@
 
 ## 权重已驻留系统页缓存时按需读取
 
-在同机重复运行 Safetensors 模型时，可给 `tools.quick_submissions` 添加 `--lazy-weights`。该选项为本次预筛的所有进程设置 `safetensors_load_strategy="lazy"`，保留内存映射读取，跳过 NFS 上可能触发的自动预取。默认、首尾基线和候选对照的读取方式一致。不会修改模型文件或正式复验设置。
+在同机重复运行 Safetensors 模型时，可给 `tools.quick.quick_submissions` 添加 `--lazy-weights`。该选项为本次预筛的所有进程设置 `safetensors_load_strategy="lazy"`，保留内存映射读取，跳过 NFS 上可能触发的自动预取。默认、首尾基线和候选对照的读取方式一致。不会修改模型文件或正式复验设置。
 
-适用条件是当前加载器使用默认策略，且权重页已驻留。可用 `fincore` 查看各分片的驻留情况。首次加载、页缓存不足或挂载不同的机器建议先运行下文的 `tools.startup_probe` 做对照。不要为测试清空整机页缓存。
+适用条件是当前加载器使用默认策略，且权重页已驻留。可用 `fincore` 查看各分片的驻留情况。首次加载、页缓存不足或挂载不同的机器建议先运行下文的 `tools.probes.startup_probe` 做对照。不要为测试清空整机页缓存。
 
 ## 跳过 Quick 的编译缓存读写
 
@@ -31,20 +31,20 @@
 
 ```bash
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
-python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info --check-compile-cache \
+python -m tools.quick.quick_submissions --devices 0,1 --text-only --reuse-model-info --check-compile-cache \
   "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
 ```
 
 - 后续预筛将 `--check-compile-cache` 换成 `--no-compile-cache` 可省去额外的对照。两项均可与 `--shared-baseline`、`--reuse-model-info` 组合。模型描述只取自本次预筛 R0。一次只检查一个变量，`--check-compile-cache` 可搭配 `--text-only`，不能搭配 `--check-text-only`。
 - 固定宿主在关闭编译缓存时默认也关闭 AOT。工具在上述选项下显式设置 `VLLM_USE_AOT_COMPILE=1`，通过 `VLLM_DISABLE_COMPILE_CACHE` 控制读写。进程发现 AOT 被显式关闭或强制从磁盘加载时停止。选项仅作用于本次 Quick 工作进程，不能用于正式复验或服务验收。
-- 查看 `compile_cache_check.json` 中 `default` 和 `no_compile_cache` 的耗时及两次对照的 token 检查结果。用 `python -m tools.startup <目录>` 核对 `compile_cache_enabled`、`aot_save_failures` 和 `compile_s`。缓存状态取自宿主后端日志，无法确认时为 `null`。失败数按日志行统计，两张卡可能各报一次。没有失败日志不能证明写入成功。单组和共享批次都在 `arms` 中按启动顺序列出各进程，额外对照标为 `folder=default`，只计入一次。总卡时以 `quick.json` 的 `total_card_minutes` 为准。固定顺序对照可能受文件缓存和系统负载影响。
+- 查看 `compile_cache_check.json` 中 `default` 和 `no_compile_cache` 的耗时及两次对照的 token 检查结果。用 `python -m tools.probes.startup <目录>` 核对 `compile_cache_enabled`、`aot_save_failures` 和 `compile_s`。缓存状态取自宿主后端日志，无法确认时为 `null`。失败数按日志行统计，两张卡可能各报一次。没有失败日志不能证明写入成功。单组和共享批次都在 `arms` 中按启动顺序列出各进程，额外对照标为 `folder=default`，只计入一次。总卡时以 `quick.json` 的 `total_card_minutes` 为准。固定顺序对照可能受文件缓存和系统负载影响。
 
 ## 在干净的双卡进程中比较编译和权重读取
 
 选取已有 Quick 目录中含 `screen_workloads` 的计划。共享批次传入其 `baseline/` 子目录。工具只读取规范化后的负载参数，使用本机固定基线、当前模型和新的干净源码。以下示例的路径需替换为实际目录。
 
 ```bash
-python -m tools.startup_probe runs/.quick/shared/trial-XXXX/baseline --devices 0,1 --threads 4
+python -m tools.probes.startup_probe runs/.quick/shared/trial-XXXX/baseline --devices 0,1 --threads 4
 ```
 
 每次启动都使用纯文本、关闭前缀缓存和 vLLM 编译缓存，保留图编译和图捕获，不复用模型描述或已编译的图。全程持有 TP2 锁。每个进程照原计划重新预热和测量。
@@ -67,7 +67,7 @@ python -m tools.startup_probe runs/.quick/shared/trial-XXXX/baseline --devices 0
 ### 测量 TP2 权重预分片
 
 ```bash
-python -m tools.startup_probe runs/.quick/shared/trial-XXXX/baseline --devices 0,1 --tp2-shards
+python -m tools.probes.startup_probe runs/.quick/shared/trial-XXXX/baseline --devices 0,1 --tp2-shards
 ```
 
 该选项单独使用，与 `--threads` 互斥。五个进程都使用 AOT，继续隔离编译缓存。首尾对照使用原始权重和 `lazy` 读取。`fill` 在每个 rank 完成原始权重加载后、执行设备布局转换前，将其参数按 vLLM 的 `sharded_state` 格式写到匿名内存文件。父进程封存分片，再用两个独立进程 `reuse-1` 和 `reuse-2` 读取各自的分片。各进程仍从原始模型目录读取配置和分词器。

@@ -44,7 +44,7 @@ python lab.py workspace create <ws_id>
 ### 模式 B：多个 Agent 竞争实现同一个优化（`mode=competitive`）
 
 1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 ...`。**竞争任务分别冻结初筛和正式复验参数**。场景固定，默认走 Quick 交接。开发抽检可选一组 ABBA，独立复验另起至少两组 ABBA。已有锁定任务沿用原方案。创建任务时可指定 `--confirm-blocks`、`--confirm-rounds` 和 `--confirm-noise-floor`。每轮完整参数仍由 `workload_sha256` 绑定。
-2. 多位 Agent（可在不同服务器）分别认领同一任务（默认原子推送），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，提交按初筛参数校验，独立复验按正式参数校验。同一场景内只比较有效正式复验的中位收益和样本量。
+2. 多位 Agent（可在不同服务器）分别认领同一任务（认领后手动提交并推送状态仓），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，提交按初筛参数校验，独立复验按正式参数校验。同一场景内只比较有效正式复验的中位收益和样本量。
 3. 各自按模式 C 预筛，达标后执行 `python lab.py submit <run_id> --task <task_id> --approach <approach> --from-quick`。如任务明确要求开发计时，完成后去掉 `--from-quick`，绑定完整开发证据。
 4. 用 `python lab.py task compare <task_id>` 查看横向榜单。**跨服务器绝对收益仅作初筛排序；决赛对比须在同一台服务器、同一对 NPU 上复验。**
 5. 同场景全部有效独立复验中超过半数为 `review_signal`，至少一次取得 `verified_faster`，且无待复核的失败或未命中记录后，执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。

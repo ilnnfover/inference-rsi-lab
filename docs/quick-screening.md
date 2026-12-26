@@ -12,7 +12,7 @@
 ```bash
 python lab.py sync --pull
 python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --preview
-# 如果验证节点已有 tools.quick_submissions 生成的批次，再加 --quick-batch 复算
+# 如果验证节点已有 tools.quick.quick_submissions 生成的批次，再加 --quick-batch 复算
 # batch 为提交预筛打印的完整批次目录，共享批次也传顶层目录
 python lab.py pipeline confirm "$submission_id" --devices 0,1 --run v01 --quick-batch "$batch" --preview
 # 执行时会重新核对证据。若建议暂缓，可显式加 --audit 抽检
@@ -52,12 +52,12 @@ Quick 批次还须提供匹配的插件配置与继承开关摘要。缺少这�
 
 ## 单步算子回放
 
-`tools.subgraph_replay` 从固定 BF16 TP2 采集提取一个双卡对齐步，默认只读。用 `--step` 指定从 1 开始的步序号，省略 `--op` 时要求五项均有完整证据。缺少逐请求分块的旧 Prefill 采集、推测解码、无法核对的形状或缺失的算子调用都会停止回放。
+`tools.replay.subgraph_replay` 从固定 BF16 TP2 采集提取一个双卡对齐步，默认只读。用 `--step` 指定从 1 开始的步序号，省略 `--op` 时要求五项均有完整证据。缺少逐请求分块的旧 Prefill 采集、推测解码、无法核对的形状或缺失的算子调用都会停止回放。
 
 ```bash
-python -m tools.subgraph_replay runs/fixed01-D3 --op gdn attention --step 1
-python -m tools.subgraph_replay runs/fixed01-P1 --op gdn moe_router rmsnorm rope attention --execute
-python -m tools.subgraph_replay runs/fixed01-D3 --op rmsnorm --candidate ./candidate.py --execute
+python -m tools.replay.subgraph_replay runs/fixed01-D3 --op gdn attention --step 1
+python -m tools.replay.subgraph_replay runs/fixed01-P1 --op gdn moe_router rmsnorm rope attention --execute
+python -m tools.replay.subgraph_replay runs/fixed01-D3 --op rmsnorm --candidate ./candidate.py --execute
 ```
 
 | 选项 | 回放内容和限制 |
@@ -70,7 +70,7 @@ python -m tools.subgraph_replay runs/fixed01-D3 --op rmsnorm --candidate ./candi
 
 双卡执行需要采集时的干净引擎和宿主提交、相同模型配置及可用设备锁。两个 rank 分别用固定种子生成连续合成张量，无需加载模型权重。原始形状、类型、格式和可用的 stride 保存在 `replay.json`，缺失的 stride 记为 `null`。未重建实际权重、张量值、缓存布局、通信和整图调度。
 
-只执行基线时检查输出有限且可重复。可选的 `--candidate` 会在本机执行 Python 代码，仅使用可信文件。按 [参考实现](../tools/subgraph_replay_worker.py) 的参数和返回元组实现 `run(case, inputs)`。例如下列同实现对照可验证 RMSNorm 接口。
+只执行基线时检查输出有限且可重复。可选的 `--candidate` 会在本机执行 Python 代码，仅使用可信文件。按 [参考实现](../tools/replay/subgraph_replay_worker.py) 的参数和返回元组实现 `run(case, inputs)`。例如下列同实现对照可验证 RMSNorm 接口。
 
 ```python
 import torch_npu
@@ -89,7 +89,7 @@ Prefill 回放按逻辑步核对两卡的调度内容，允许本地步号和时
 
 ```bash
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
-python -m tools.operator_replay --devices 0,1 \
+python -m tools.replay.operator_replay --devices 0,1 \
   --case "$prefix-prefill-comm-01" runs/p02 \
   --case "$prefix-decode-mmar-01" runs/s01-kv1024
 ```
@@ -115,7 +115,7 @@ token 不一致会提前停止，此时增益为空。单对结果只能帮助�
 
 ```bash
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
-python -m tools.quick_history \
+python -m tools.quick.quick_history \
   --case "$prefix-gdn-prefill-01" runs/r-gdn-prefill-01 \
   --case "$prefix-prefill-comm-01" runs/r-prefill-comm-01 \
   --case "$prefix-decode-mmar-01" runs/r-decode-mmar-01 \
@@ -131,8 +131,8 @@ python -m tools.quick_history \
 已提交的同一补丁如果需要在多个负载上预筛，可以让每个进程顺序完成整组负载。以两个阶段为例，分别预筛要启动四次，合并后只启动两次。先查看本地看板的待复验分组，再按希望的执行顺序指定同一组里的提交编号。
 
 ```bash
-python -m tools.quick_submissions --list
-python -m tools.quick_submissions --devices 0,1 \
+python -m tools.quick.quick_submissions --list
+python -m tools.quick.quick_submissions --devices 0,1 \
   coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-pre-01 \
   coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-dec-02
 ```
@@ -140,17 +140,17 @@ python -m tools.quick_submissions --devices 0,1 \
 - 工具复核提交绑定、基线、开关、补丁 SHA256 和数值测试声明。新提交同时绑定内嵌的诊断、变更和评审内容。旧提交按原有写入格式及常见的紧凑、单行和缩进 JSON 格式尝试还原文件字节，仍须精确匹配原始 SHA256。缺少绑定或无法还原摘要时拒绝预筛，需从原始实验文件重新提交。只接受同一基线、相同开关和完全相同的补丁。使用隔离工作区，全程持有本机 TP2 锁。不会认领共享复验任务或写入 Hub。
 - 干净 R0 和开启补丁的 B1 各自只创建一次引擎，两者的进程和编译缓存独立。进程内复用权重、编译结果和图，不在运行中切换开关。每个负载保留原批量、长度和轮次，单独预热、记录请求和计时。关闭前缀缓存，转换负载前要求 KV 块可释放，失败即停止。
 - 输出目录为 `runs/.quick/submissions/trial-*/`。按参数顺序从 `0/` 开始分存逐轮 JSONL，`quick.json` 按负载分别报告主指标和逐请求 token 分歧。有分歧的负载提前结束且增益为空。重复使用引擎可能引入顺序效应，单对结果仅供排错与排序。正式独立复验仍需对每份提交分别执行完整 `verify-submission`。
-- 对输出目录运行 `python -m tools.startup <目录>`。完整两臂的 `estimated_avoided_init_s` 按两次实测引擎初始化耗时之和乘以负载数减一估算，假定分开启动的初始化成本相同。该估算不含导入、退出和额外的默认配置对照。使用 `--check-text-only` 时，启动报告会将默认对照计入进程数和进程卡分钟一次。含对照和臂间检查的实际双卡占用见 `quick.json` 的 `total_card_minutes`。任一进程中断、计划或实测轮数缺失、轮数不符时均不估算。
+- 对输出目录运行 `python -m tools.probes.startup <目录>`。完整两臂的 `estimated_avoided_init_s` 按两次实测引擎初始化耗时之和乘以负载数减一估算，假定分开启动的初始化成本相同。该估算不含导入、退出和额外的默认配置对照。使用 `--check-text-only` 时，启动报告会将默认对照计入进程数和进程卡分钟一次。含对照和臂间检查的实际双卡占用见 `quick.json` 的 `total_card_minutes`。任一进程中断、计划或实测轮数缺失、轮数不符时均不估算。
 
 ## 按固定场景复测已有优化
 
 确定下一轮研发基线值得在哪些负载复验时，可给同一组已提交补丁或上游开关安排相同顺序的 Prefill 和 Decode。先预览启动次数与完整形状，核对后在同一条命令末尾加 `--execute`。同一补丁和开关只选一个提交编号。上游优化用 `--switch gdn-output-norm` 等登记编号，取第一个开关。无开关的原生分派和诊断项不参与。
 
 ```bash
-python -m tools.region_screen --devices 0,1 --cases P2 P1 P3 D1 D4 \
+python -m tools.quick.region_screen --devices 0,1 --cases P2 P1 P3 D1 D4 \
   --submission gdn-prefill-v2-srv-a \
   --submission coder-user-hust-lss-auto-88767b8df-nljjg-r-prefill-comm-01
-python -m tools.region_report runs/.regions/trial-实际编号
+python -m tools.quick.region_report runs/.regions/trial-实际编号
 ```
 
 - 每个候选只开启自己的开关，在独立工作区启动一次，首尾各启动一次干净基线。两个候选五个场景共四次启动。全程持有 TP2 锁，默认保留完整图配置，各进程的编译缓存隔离。每个场景单独预热，再测七轮。各场景之间重置 KV 缓存，保留进程顺序影响。
@@ -169,29 +169,29 @@ python -m tools.region_report runs/.regions/trial-实际编号
 仅解除对应批次、清单和开关的待核状态，其他批次及 Hub 已确认反例继续生效。
 
 ```bash
-python -m tools.region_report "$trial"
-python -m tools.region_report "$trial" --resolve "$flag" --reason "$review_evidence"
+python -m tools.quick.region_report "$trial"
+python -m tools.quick.region_report "$trial" --resolve "$flag" --reason "$review_evidence"
 python lab.py pipeline confirm "$submission_id" --devices 0,1 --preview
 ```
 - 这些标记仅用于安排下一次实验，不插值、不自动启用。结果只保存在本机，不能用来提交、晋升或推进基线。进入滚动研发基线仍须通过原场景正式复验、晋升、组合验证与逐卡归因。服务验收另行执行。
 
 ## 为多个补丁安排可比的 Quick 批次
 
-当不同补丁覆盖的负载不同时，先用 `tools.quick_batches` 预览。预览不启动引擎。`--pending` 只读取待复验队列，执行时用 `--run`、`--devices` 和明确选定的提交编号。
+当不同补丁覆盖的负载不同时，先用 `tools.quick.quick_batches` 预览。预览不启动引擎。`--pending` 只读取待复验队列，执行时用 `--run`、`--devices` 和明确选定的提交编号。
 
 ```bash
-python -m tools.quick_batches --pending
+python -m tools.quick.quick_batches --pending
 
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
 ids=("$prefix-prefill-comm-01" "$prefix-hccl-aiv-dec-02" opt01-d4-gdn-preprocess \
      "$prefix-bf16-nz-01" "$prefix-decode-mmar-01")
-python -m tools.quick_batches --fast-start --compact-graphs "${ids[@]}"
-python -m tools.quick_batches --run --devices 0,1 --fast-start --compact-graphs "${ids[@]}"
+python -m tools.quick.quick_batches --fast-start --compact-graphs "${ids[@]}"
+python -m tools.quick.quick_batches --run --devices 0,1 --fast-start --compact-graphs "${ids[@]}"
 ```
 
 预览中 `as_given_shared.order_conflicts` 列出按原顺序直接共享基线会失去可比性的提交。上例逐份预筛需启动 10 次，按补丁合并需 8 次，直接全共享需 6 次但有 3 份顺序不符。排批后共 7 次。第一批先测输出 64 个 token 的 Decode，再测 Prefill，三个补丁共享首尾基线。输出 128 个 token 的 Decode 在第二批独立测量。基线合计仍为 35 轮。
 
-工具按完整负载摘要排列顺序，每个候选都从共享基线的第一项开始，且无需增加候选负载。同一补丁组不拆分。含重复负载的组独立执行，保留原顺序。工具优先最小化启动次数，次数相同时最小化基线测量轮数。长短负载每轮耗时不同，预览里的启动数和轮数不能直接换算为节省的卡分钟。需要固定顺序时继续使用 `tools.quick_submissions`。
+工具按完整负载摘要排列顺序，每个候选都从共享基线的第一项开始，且无需增加候选负载。同一补丁组不拆分。含重复负载的组独立执行，保留原顺序。工具优先最小化启动次数，次数相同时最小化基线测量轮数。长短负载每轮耗时不同，预览里的启动数和轮数不能直接换算为节省的卡分钟。需要固定顺序时继续使用 `tools.quick.quick_submissions`。
 
 每批复用原有预筛、设备锁和证据复算流程。图差异、输出分歧及首尾基线漂移仍可能导致结果不可比。执行结束时，`time_to_first_batch_s` 和 `time_to_result_s` 分别为首批与整组反馈耗时。`card_minutes_per_comparable` 用全部批次实测卡分钟除以可比提交数，没有可比结果时为空。预筛不自动启动正式复验，也不改变晋升条件。
 
@@ -200,7 +200,7 @@ python -m tools.quick_batches --run --devices 0,1 --fast-start --compact-graphs 
 第一次执行时给这组实验指定本机唯一的 `--request-id`。重试时原样执行同一条命令。要获取新的独立观测，请换编号或省略该参数。
 
 ```bash
-python -m tools.quick_batches --run --request-id decode-round-01 \
+python -m tools.quick.quick_batches --run --request-id decode-round-01 \
   --devices 0,1 --fast-start --compact-graphs "${ids[@]}"
 ```
 
@@ -212,11 +212,11 @@ python -m tools.quick_batches --run --request-id decode-round-01 \
 
 `--shared-baseline` 按补丁、开关和基线把指定的提交分组，每组有独立工作区、进程和编译缓存。所有组在同一对卡上依次执行。干净基线在开头和末尾各启动一次，用完整的负载 SHA256 去重并配对。每份候选只测自己的负载。G 组共启动 G+2 次，分组单独预筛要 2G 次。三组以上才会减少启动次数。
 
-先运行 `python -m tools.quick_submissions --list`，审阅代码后显式列出要运行的提交。下面的例子选了四组共六份提交，按首次出现的顺序执行各组和基线负载。相同补丁的多个负载建议沿用同一阶段顺序。
+先运行 `python -m tools.quick.quick_submissions --list`，审阅代码后显式列出要运行的提交。下面的例子选了四组共六份提交，按首次出现的顺序执行各组和基线负载。相同补丁的多个负载建议沿用同一阶段顺序。
 
 ```bash
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
-python -m tools.quick_submissions --devices 0,1 --shared-baseline --check-text-only \
+python -m tools.quick.quick_submissions --devices 0,1 --shared-baseline --check-text-only \
   "$prefix-hccl-aiv-pre-01" "$prefix-hccl-aiv-dec-02" \
   "$prefix-prefill-comm-01" "$prefix-decode-mmar-01" \
   "$prefix-gdn-prefill-01" "$prefix-bf16-nz-01"
@@ -225,9 +225,9 @@ python -m tools.quick_submissions --devices 0,1 --shared-baseline --check-text-o
 - 默认保持原引擎配置。`--text-only` 仅对 Quick 的 token ID 输入启用 `language_model_only=True`，两侧使用相同设置。禁用多模态输入会改变引擎配置和内存布局，结果仅适用于本次文本预筛。不要用于含图片或视频的请求。
 - 新环境或新模型可先用 `--check-text-only`。它先额外启动一次默认配置的干净引擎，再启动纯文本 R0。两者使用相同负载和提示，逐请求比对 token，发现分歧即停止，不启动候选。结果见 `text_check.json`。这是一次按固定顺序执行的启动对照，可能受文件缓存和系统负载影响。后续同环境可单用 `--text-only` 省去这次对照。
 - 共享批次写到 `runs/.quick/shared/trial-*/`。在 `batch.json` 查看组顺序，在 `candidate-*/plan.json` 查看提交和负载。每组按 SHA256 取得对应的 R0 副本。首尾基线的输入必须一致。逐请求 token 不同，或主指标的逐轮 R1/R0 比值中位数与 1 的差值绝对值超过该负载的 `noise_floor` 时，该负载标为 `unstable_reference`，增益留空。候选的 token 分歧也单独保留。其余结果仍只作初筛，正式复验必须重新独立运行。
-- 共享预筛和 `tools.quick_value` 复算逐组比对基线 R0、R1 与候选 B1 实际解析的图模式、档位和上限。图配置不同或旧记录缺少配置时，`graph_matched=false`，保留 token 比对，增益留空。没有基线漂移或 token 分歧时标为 `incomparable_graph`。新批次在 `quick.json` 保存 `graph_sha256`，复算时拒绝已改写的图配置。
+- 共享预筛和 `tools.quick.quick_value` 复算逐组比对基线 R0、R1 与候选 B1 实际解析的图模式、档位和上限。图配置不同或旧记录缺少配置时，`graph_matched=false`，保留 token 比对，增益留空。没有基线漂移或 token 分歧时标为 `incomparable_graph`。新批次在 `quick.json` 保存 `graph_sha256`，复算时拒绝已改写的图配置。
 - 比较耗时要求当前负载和所有前置负载顺序一致，且前置负载均跑满计划轮数。否则 `order_matched=false`，保留 token 比对并将增益留空。如果没有基线漂移或 token 分歧，`next` 标为 `incomparable_order`。例如上例的 BF16 NZ 只测 Decode，而基线先测 Prefill 再测 Decode。要查看该项增益，可将它与其他只测 Decode 的补丁分批运行，或单独预筛。
-- 把批次目录传给 `python -m tools.startup <目录>` 可按启动顺序查看成本。共享模式下 `quick.json` 的 `pair_wall_s` 覆盖首个预筛基线 R0 到末尾 R1 的测量与校验，`total_wall_s` 和 `total_card_minutes` 还计入可选的默认配置对照。启动数 `engine_starts` 包含额外对照。默认情况下，`estimated_avoided_init_s` 用两次干净基线的平均初始化耗时乘以 G−2，仅在全部进程完整时估算。它不包含纯文本设置带来的变化，也不代表实测墙钟差。
+- 把批次目录传给 `python -m tools.probes.startup <目录>` 可按启动顺序查看成本。共享模式下 `quick.json` 的 `pair_wall_s` 覆盖首个预筛基线 R0 到末尾 R1 的测量与校验，`total_wall_s` 和 `total_card_minutes` 还计入可选的默认配置对照。启动数 `engine_starts` 包含额外对照。默认情况下，`estimated_avoided_init_s` 用两次干净基线的平均初始化耗时乘以 G−2，仅在全部进程完整时估算。它不包含纯文本设置带来的变化，也不代表实测墙钟差。
 
 ## 缩短一轮文本 Quick 的等待时间
 
@@ -238,37 +238,37 @@ python -m tools.quick_submissions --devices 0,1 --shared-baseline --check-text-o
 ```bash
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
 targets=("$prefix-prefill-comm-01" "$prefix-decode-mmar-01")
-python -m tools.quick_submissions --devices 0,1 "${targets[@]}"
-python -m tools.quick_submissions --devices 0,1 --fast-start "${targets[@]}"
+python -m tools.quick.quick_submissions --devices 0,1 "${targets[@]}"
+python -m tools.quick.quick_submissions --devices 0,1 --fast-start "${targets[@]}"
 # 替换为以上两条命令各自输出的目录
-python -m tools.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/.quick/submissions/trial-AFTER
+python -m tools.quick.quick_value --compare runs/.quick/submissions/trial-BEFORE runs/.quick/submissions/trial-AFTER
 ```
 
 `quick.json` 中 `time_to_result_s` 从进入预筛函数到汇总结束，包含准备工作区、等待卡、实际运行、比对和清理。它不含 Python 启动和最终汇总文件写入。`total_wall_s` 只计设备锁内的时间，`total_card_minutes` 为双卡实际占用。两次时间差只代表当次观察。更换配置后，要检查同一臂的主指标变化和补丁相对基线的方向。若波动超过噪声阈值，先用原配置复核。
 
 `--compare` 只接受两个完整的、未共享基线的双臂批次。它从原始记录重新验证两轮的环境、提交、负载、请求和 token，按 R0 对 R0、候选对候选核对各自的主指标，任何输入或输出分歧都会终止比较。预筛不产生正式验收结论。
 
-已有可信的本机 `tp2-native` 校准时，上述同补丁双负载还可显式加 `--tp2-reference <校准目录>`。只对完成布局审查的补丁版本复用一次只读 CPU 权重分片，最后一个进程两卡加载结束后立即回收。需要额外主机内存。详见 [TP2 权重复用条件与回退](../tools/startup_handoff.md#同一补丁的两次-quick-启动)。
+已有可信的本机 `tp2-native` 校准时，上述同补丁双负载还可显式加 `--tp2-reference <校准目录>`。只对完成布局审查的补丁版本复用一次只读 CPU 权重分片，最后一个进程两卡加载结束后立即回收。需要额外主机内存。详见 [TP2 权重复用条件与回退](../tools/probes/startup_handoff.md#同一补丁的两次-quick-启动)。
 
 ### 为固定负载精简 Quick 图捕获
 
 开发预筛和已提交补丁的预筛均支持 `--fast-start --compact-graphs`。所有候选和首尾基线使用同一份档位。
-`tools.quick_submissions` 可配合 `--shared-baseline`，不能同时指定 `--tp2-reference`。
-跨场景预筛可用 `tools.region_screen --compact-text`，沿用相同的档位推算和调度检查。
+`tools.quick.quick_submissions` 可配合 `--shared-baseline`，不能同时指定 `--tp2-reference`。
+跨场景预筛可用 `tools.quick.region_screen --compact-text`，沿用相同的档位推算和调度检查。
 常规采集、正式验证和 L4 均保持引擎默认档位。
 
 ```bash
 # 首次评估可先在干净基线上对照默认和精简档位，共两次独立启动
-python -m tools.startup_probe --devices 0,1 --diagnostic compact-graphs \
+python -m tools.probes.startup_probe --devices 0,1 --diagnostic compact-graphs \
   --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
 
 # 单独比较旧版精简档位与当前版本。两次启动均在干净基线上完成
-python -m tools.startup_probe --devices 0,1 --diagnostic compact-graphs --dense-control \
+python -m tools.probes.startup_probe --devices 0,1 --diagnostic compact-graphs --dense-control \
   --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
 
 # 用同一补丁的两个提交进行预筛
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
-python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs \
+python -m tools.quick.quick_submissions --devices 0,1 --fast-start --compact-graphs \
   "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
 ```
 
@@ -285,7 +285,7 @@ python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs \
 各 Worker 在每个调度步按原始 51 档检查补齐目标，包括中间跳过的档位。如果需要已省略的档位，
 整批终止，去掉 `--compact-graphs` 后重新预筛。每个进程的实测图配置都须符合计划。
 `quick.json` 的 `compact_graphs` 列出档位，`graph_sha256` 绑定各臂记录。
-`tools.quick_value` 根据计划内的脚本摘要复算旧版档位，`--compare` 仍要求两次实测图配置相同。
+`tools.quick.quick_value` 根据计划内的脚本摘要复算旧版档位，`--compare` 仍要求两次实测图配置相同。
 
 跨档位的启动成本看探测目录 `summary.json` 的 `arms`。两次均按需读权重、保留 AOT、关闭编译缓存，逐请求核对输入和输出。比较 `engine_init_s`、`capture_s` 和 `process_s`，同时检查各负载的主指标 `ratio` 距 1 的偏差。单次固定顺序对照只供诊断，主指标偏移超出负载噪声下限时应回到默认档位复核。
 
@@ -295,19 +295,19 @@ python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs \
 
 ```bash
 # 对照两次干净 R0，两组都使用精简图档位，分别串行和并行检查
-python -m tools.startup_probe --devices 0,1 --diagnostic overlap-model-info \
+python -m tools.probes.startup_probe --devices 0,1 --diagnostic overlap-model-info \
   --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
 
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
-python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs --overlap-model-info \
+python -m tools.quick.quick_submissions --devices 0,1 --fast-start --compact-graphs --overlap-model-info \
   "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
 ```
 
 每次 R0 重新生成模型描述。子进程使用固定宿主的注册表接口，退出后仅将校验过的 JSON 复制到本轮空缓存，vLLM 再按模块摘要检查。子进程失败、输出无效或未命中时在启动候选前中止。去掉 `--overlap-model-info` 恢复串行检查。更新宿主或插件后先重跑对照。
 
-升级时注意 `worker.py` 属于环境指纹。继续已开始的计时实验时请使用原脚本版本。若要在新版使用独立的 `--tp2-reference` 路径，需重新做 [本机原生校准](../tools/startup_handoff.md#直接从原始权重生成-cpu-分片)。
+升级时注意 `worker.py` 属于环境指纹。继续已开始的计时实验时请使用原脚本版本。若要在新版使用独立的 `--tp2-reference` 路径，需重新做 [本机原生校准](../tools/probes/startup_handoff.md#直接从原始权重生成-cpu-分片)。
 
-探测会核对两组模型描述的 SHA256、图配置、输入和输出。在 `summary.json` 比较 `frontend_to_ready_s`，它包含前端导入、等待子进程结束和引擎初始化。单看 `engine_init_s` 会漏掉前两项。`model_info_wait_s` 是前端导入后剩余的等待时间，已计入 `before_engine_s`。整进程开销看 `process_s`。用 `tools.quick_value --compare` 比较两次单补丁预筛时，涉及该选项的两组 R0 均须保存与日志一致的相同模型描述，并使用相同图配置。
+探测会核对两组模型描述的 SHA256、图配置、输入和输出。在 `summary.json` 比较 `frontend_to_ready_s`，它包含前端导入、等待子进程结束和引擎初始化。单看 `engine_init_s` 会漏掉前两项。`model_info_wait_s` 是前端导入后剩余的等待时间，已计入 `before_engine_s`。整进程开销看 `process_s`。用 `tools.quick.quick_value --compare` 比较两次单补丁预筛时，涉及该选项的两组 R0 均须保存与日志一致的相同模型描述，并使用相同图配置。
 
 需检查顺序影响时，把上面的诊断参数改为 `--diagnostic overlap-model-info-reverse`，先并行再串行。每组的 `ratio` 都以该组首次启动为分母。跨组比较时请按相同方向重新配对原始请求。若主指标变化超过负载的噪声下限，保留串行检查进行复核。
 
@@ -315,11 +315,11 @@ python -m tools.quick_submissions --devices 0,1 --fast-start --compact-graphs --
 
 新实验在本机 `plan.json` 的 `environment.registry_files` 保存 registry 原文。离线复算先校验摘要。旧记录只有摘要且与当前清单不同时，工具从本地 Git 历史寻找完全匹配的版本。找不到时停止，尤其是未提交的私有工作区清单。正式执行和提交仍按当前工作区校验。
 
-在完成预筛的机器上，可用 `tools.quick_value` 只读复算一批或多批结果。参数是 `tools.quick_submissions` 生成的批次目录。对单负载 `lab.py verify --quick` 的结果，用 `--pair 目录 后续提交编号` 绑定同一补丁、开关和负载。命令只读取本地文件和仓库证据。
+在完成预筛的机器上，可用 `tools.quick.quick_value` 只读复算一批或多批结果。参数是 `tools.quick.quick_submissions` 生成的批次目录。对单负载 `lab.py verify --quick` 的结果，用 `--pair 目录 后续提交编号` 绑定同一补丁、开关和负载。命令只读取本地文件和仓库证据。
 
 ```bash
-python -m tools.quick_value runs/.quick/shared/trial-o5r9u6j7
-python -m tools.quick_value runs/.quick/shared/trial-o5r9u6j7 --audit-count 1
+python -m tools.quick.quick_value runs/.quick/shared/trial-o5r9u6j7
+python -m tools.quick.quick_value runs/.quick/shared/trial-o5r9u6j7 --audit-count 1
 ```
 
 - `screen_card_minutes` 按整个批次持锁时间计费，包含额外配置对照。多批重复实测分别收费，同一份提交最多计一次潜在节省。旧版双臂记录只有 `pair_card_minutes` 时使用该值。不要重复传入同一份记录的副本。只统计提供的完整批次，失败重跑、额外采集等开销需另计。
@@ -329,11 +329,11 @@ python -m tools.quick_value runs/.quick/shared/trial-o5r9u6j7 --audit-count 1
 
 ## 在同一批 Quick 预筛中复用模型描述
 
-给 `tools.quick_submissions` 添加 `--reuse-model-info`，可以省去后续进程为检查模型类而启动的 Python 子进程。可单独使用，也可与 `--shared-baseline`、`--text-only` 或 `--check-text-only` 组合。下面两份提交共用同一补丁。
+给 `tools.quick.quick_submissions` 添加 `--reuse-model-info`，可以省去后续进程为检查模型类而启动的 Python 子进程。可单独使用，也可与 `--shared-baseline`、`--text-only` 或 `--check-text-only` 组合。下面两份提交共用同一补丁。
 
 ```bash
 prefix=coder-user-hust-lss-auto-88767b8df-nljjg-r
-python -m tools.quick_submissions --devices 0,1 --text-only --reuse-model-info \
+python -m tools.quick.quick_submissions --devices 0,1 --text-only --reuse-model-info \
   "$prefix-prefill-comm-01" "$prefix-decode-mmar-01"
 ```
 

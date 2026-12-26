@@ -9,6 +9,27 @@ from tests.multiagent_fixture import GRAPH, MultiAgentFixture
 
 
 class ClaimsAndLeases(MultiAgentFixture):
+    def test_solo_conflict_after_sync_blocks_both_owners(self):
+        self._use_local_lab()
+        task = hub.create_task("solo", title="test", phase="decode")
+        first = hub.claim_task("solo", claim_id="a")
+        second = dict(first, claim_id="b", owner=dict(first["owner"], node_id="other"))
+        hub._write_atomic(self.hub_root / "claims/solo__b.json", second)
+        for claim in (first, second):
+            for cid in (None, claim["claim_id"]):
+                with self.assertRaisesRegex(ValueError, "冲突"):
+                    hub.check_task_owner(task, claim["owner"], claim_id=cid)
+        hub.update_claim("solo", "b", status="released", author=second["owner"])
+        hub.check_task_owner(task, first["owner"])
+
+    def test_stale_unversioned_task_rejected_before_claim(self):
+        self._use_local_lab()
+        task = hub.create_task("old", title="test", phase="decode")
+        hub._write_atomic(self.hub_root / "tasks/old.json", dict(task, baseline_commit="0" * 40))
+        with self.assertRaisesRegex(ValueError, "基线"):
+            hub.claim_task("old")
+        self.assertFalse(hub.list_claims("old"))
+
     def test_neutral_verification_workspace_cleanup_and_override(self):
         self._use_local_lab()
         self._candidate("gdn", workload={"blocks": 2})
