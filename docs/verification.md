@@ -106,6 +106,12 @@ python lab.py learn <复验编号> --rule '经复核的可迁移诊断规则'
 - `l4_capture` 在实验锁内以开启 Profiler 的 B0/B1 复用原补丁、开关与工作区，校验图配置与 R0 首轮输出一致，落盘至 `runs/.l4/<复验编号>/`（不追加计时样本）。
 - `attest` 仅在 ≥2 组 ABBA、`review_signal`、双卡命中且数值通过时标记 `verified_faster`；未命中记 `not_activated`，数值失败记 `correctness_failed`。单开关组合重测的 L4 见 [协作手册](collaboration.md#单开关组合实测后的双卡归因)。
 
+## 启用前核对单行 MoE 的范围
+
+`VLLM_HUST_MOE_DECODE_DISPATCH` 可能在 Decode 和单行 Prefill 尾块重放同一张 FULL 图。
+按[单行 MoE 路由核对](moe-scope.md)在独立进程采集 B0、B1 和重启关闭后的路由。
+诊断结果只供人工复核，预筛、正式计时和冒烟均保持原 worker。
+
 ## 晋升前混合负载与确定性 QA 冒烟（Serving Smoke）
 
 在 `verify-submission` 通过与 `task promote` 之间，执行轻量双臂混合负载冒烟（12 条 128–4096 混长交错请求 + 4 条确定性文本 QA，共 2 次引擎启动）提前拦截混批 TTFT/TPOT 回退或确定性 token 分歧：
