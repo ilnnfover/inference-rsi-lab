@@ -14,6 +14,23 @@ from rsi_lab.paths import ROOT
 
 REGISTRY = ROOT / "registry"
 NEW_FLAG_RE = re.compile(r"VLLM_HUST_[A-Z0-9_]+")
+DYNAMIC_NAMES = ("local", "rejected")
+_STATE_REGISTRY_PROVIDER = None
+
+
+def register_state_registry(provider) -> None:
+    """Register a dynamic state-repo registry resolver without adding a core -> hub import."""
+    global _STATE_REGISTRY_PROVIDER
+    _STATE_REGISTRY_PROVIDER = provider
+
+
+def _state_registry_dir() -> Path | None:
+    if _STATE_REGISTRY_PROVIDER is None:
+        return None
+    if REGISTRY.resolve() != (ROOT / "registry").resolve():
+        return None
+    path = _STATE_REGISTRY_PROVIDER()
+    return Path(path) if path is not None else None
 
 
 def _env_var_entries(text: str, flag: str) -> list[ast.AST]:
@@ -119,11 +136,22 @@ def require_default_off_env_switch(
 def read(name, registry=None):
     if registry is not None:
         return json.loads(registry[name + ".json"])
+    if name in DYNAMIC_NAMES:
+        state_dir = _state_registry_dir()
+        if state_dir is not None and (state_dir / f"{name}.json").is_file():
+            return json.loads((state_dir / f"{name}.json").read_text())
     return json.loads((REGISTRY / (name + ".json")).read_text())
 
 
 def registry_snapshot():
-    return {p.name: p.read_bytes().decode("utf-8") for p in REGISTRY.glob("*.json")}
+    files = {p.name: p.read_bytes().decode("utf-8") for p in REGISTRY.glob("*.json")}
+    state_dir = _state_registry_dir()
+    if state_dir is not None:
+        for name in DYNAMIC_NAMES:
+            candidate = state_dir / f"{name}.json"
+            if candidate.is_file():
+                files[f"{name}.json"] = candidate.read_bytes().decode("utf-8")
+    return files
 
 
 def fingerprint(files=None):

@@ -207,10 +207,17 @@ def promote_submission(
     reason="",
     merged=False,
 ):
-    """Promote a verified submission into registry/local.json and mark the task promoted."""
+    """Promote a verified submission into local registry (state repo when decoupled) and mark task promoted."""
     hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
-    reg = Path(registry_dir) if registry_dir else catalog.REGISTRY
+    default_reg = catalog.REGISTRY
+    state_reg = hub.state_registry_dir(base)
+    use_state_reg = (
+        registry_dir is None
+        and state_reg is not None
+        and default_reg.resolve() == (catalog.ROOT / "registry").resolve()
+    )
+    reg = Path(registry_dir) if registry_dir else (state_reg if use_state_reg else default_reg)
     sub, task, passing, _ = hub.promotion_evidence(
         submission_id, base, allow_self=allow_self, require_l4=require_l4,
         require_smoke=require_smoke, runs_dir=runs_dir,
@@ -219,7 +226,12 @@ def promote_submission(
     independent = any(v["independent"] for v in hits)
     level = "independent" if independent else "self" if hits else "screen"
     local_path = reg / "local.json"
-    local_items = hub._read_json(local_path) if local_path.is_file() else []
+    if local_path.is_file():
+        local_items = hub._read_json(local_path)
+    elif use_state_reg and (default_reg / "local.json").is_file():
+        local_items = hub._read_json(default_reg / "local.json")
+    else:
+        local_items = []
     item_id = sub["submission_id"]
     if task.get("promoted_submission") not in (None, item_id):
         raise ValueError("该任务已晋升其他提交")
@@ -267,7 +279,12 @@ def promote_submission(
     rejected_added = []
     if reject_others:
         rej_path = reg / "rejected.json"
-        rej_items = hub._read_json(rej_path) if rej_path.is_file() else []
+        if rej_path.is_file():
+            rej_items = hub._read_json(rej_path)
+        elif use_state_reg and (default_reg / "rejected.json").is_file():
+            rej_items = hub._read_json(default_reg / "rejected.json")
+        else:
+            rej_items = []
         for other in hub.list_submissions(sub["task_id"], base):
             if other["submission_id"] == sub["submission_id"]:
                 continue
@@ -289,7 +306,12 @@ def promote_submission(
 
     for path, payload in writes.items():
         hub._write_atomic(path, payload)
-    return {"promoted": entry, "task": task["task_id"], "rejected_others": rejected_added}
+    return {
+        "promoted": entry,
+        "task": task["task_id"],
+        "rejected_others": rejected_added,
+        "registry_dir": str(reg),
+    }
 
 
 def _screening(sub):
