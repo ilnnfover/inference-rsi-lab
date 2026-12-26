@@ -53,6 +53,99 @@ class OpportunitiesAndReports(HubFixture):
             },
         )
 
+    def _race(self):
+        self.enterContext(patch.object(hub, "HUB", self.hub_root))
+        hub.create_opportunity(
+            "race", title="test", phase="decode", target="ops/gdn.py", observation="obs",
+            hypothesis="hyp", falsifier="fail", recommended_mode="competitive",
+        )
+        return self.hub_root / "opportunities/race.json"
+
+    def test_missing_approach_leaves_no_orphan_and_can_retry(self):
+        path = self._race()
+        original = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "--approach"):
+            hub.claim_opportunity("race", approach="  ")
+        self.assertEqual(hub.list_tasks(), [])
+        self.assertEqual(hub.list_claims(), [])
+        self.assertEqual(path.read_bytes(), original)
+        result = hub.claim_opportunity("race", approach="fuse")
+        self.assertEqual(result["task"]["status"], "active")
+        self.assertEqual(result["opportunity"]["linked_task_id"], "task-race")
+
+    def test_opportunity_claim_rolls_back_only_new_files_on_write_failure(self):
+        path = self._race()
+        hub.create_task("existing", title="other", phase="decode")
+        original = lab.evidence_files(self.hub_root)
+        with self.assertRaisesRegex(ValueError, "任务已存在"):
+            hub.claim_opportunity("race", task_id="existing", approach="fuse")
+        self.assertEqual(lab.evidence_files(self.hub_root), original)
+        write = hub._write_atomic
+        for target in (self.hub_root / "tasks/task-race.json", path):
+            def fail_write(dest, data, target=target):
+                if dest == target:
+                    raise OSError("simulated write failure")
+                write(dest, data)
+
+            with self.subTest(target=target), patch.object(hub, "_write_atomic", fail_write):
+                with self.assertRaisesRegex(OSError, "simulated"):
+                    hub.claim_opportunity("race", claim_id="a", approach="fuse")
+                self.assertEqual(lab.evidence_files(self.hub_root), original)
+        hub.claim_opportunity("race", claim_id="a", approach="fuse")
+        self.assertEqual(len(hub.list_claims("task-race")), 1)
+
+    def test_first_claim_preserves_concurrent_dismissal(self):
+        self._race()
+        claim = hub.claim_task
+
+        def dismiss_after_claim(*args, **kwargs):
+            result = claim(*args, **kwargs)
+            hub.dismiss_opportunity("race", reason="duplicate")
+            return result
+
+        with patch.object(hub, "claim_task", dismiss_after_claim):
+            with self.assertRaisesRegex(ValueError, "机会在认领时发生变化"):
+                hub.claim_opportunity("race", approach="fuse")
+        self.assertEqual(hub.get_opportunity("race")["status"], "dismissed")
+        self.assertEqual(hub.list_claims(), [])
+        self.assertEqual(hub.list_tasks(), [])
+
+    def test_opportunity_rollback_preserves_concurrent_claim_and_task(self):
+        path = self._race()
+        write = hub._write_atomic
+
+        def claim_before_failure(dest, data):
+            if dest == path:
+                hub.claim_task(
+                    "task-race", approach="other", claim_id="b",
+                    author={"node_id": "server", "agent_id": "second"},
+                )
+                raise OSError("link failed")
+            write(dest, data)
+
+        with patch.object(hub, "_write_atomic", claim_before_failure):
+            with self.assertRaisesRegex(OSError, "link failed"):
+                hub.claim_opportunity("race", claim_id="a", approach="fuse")
+        self.assertEqual(hub.get_task("task-race")["status"], "active")
+        self.assertEqual([c["claim_id"] for c in hub.list_claims("task-race")], ["b"])
+
+    def test_join_and_release_do_not_rewrite_opportunity(self):
+        path = self._race()
+        self.assertNotIn("claimed_by", lab.read(path))
+        hub.claim_opportunity("race", approach="one", claim_id="a")
+        self.assertNotIn("claimed_by", lab.read(path))
+        hub._write_atomic(path, dict(lab.read(path), claimed_by={"claim_id": "old"}))
+        original = path.read_bytes()
+        author = {"node_id": "server", "agent_id": "other"}
+        hub.claim_opportunity("race", approach="two", claim_id="b", author=author)
+        self.assertEqual(len(hub.list_claims("task-race", active_only=True)), 2)
+        hub.update_claim("task-race", "b", status="released", author=author)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertNotIn("claimed_by", hub.get_opportunity("race"))
+        self.assertNotIn("claimed_by", hub.list_opportunities()[0])
+        active, = hub.list_claims("task-race", active_only=True)
+        self.assertEqual(active["claim_id"], "a")
+
     def test_workload_phase_checked_before_claim(self):
         with patch.object(hub, "HUB", self.hub_root):
             for declared, actual in [("decode", "prefill"), ("prefill", "decode")]:

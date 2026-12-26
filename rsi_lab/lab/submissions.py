@@ -449,20 +449,9 @@ def submit_run(
         record,
         report_md=f"hub/submissions/{record['submission_id']}/REPORT.md",
     )
-    if claim_id:
+    if record.get("claim_id"):
         hub.update_claim(
-            task_id, claim_id, status="submitted", author=author,
+            task_id, record["claim_id"], status="submitted", author=author,
             note=f"submission={record['submission_id']}", hub_root=hub_root,
         )
-    else:
-        for c in hub.list_claims(task_id, hub_root, active_only=True):
-            if (c["owner"]["node_id"], c["owner"]["agent_id"]) == (author["node_id"], author["agent_id"]):
-                hub.update_claim(
-                    task_id,
-                    c["claim_id"],
-                    status="submitted",
-                    author=author,
-                    note=f"submission={record['submission_id']}",
-                    hub_root=hub_root,
-                )
     return record

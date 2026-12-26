@@ -24,6 +24,6 @@ python lab.py node init --hub-dir /data/inference-rsi-state
   - `python lab.py task promote` 只写入状态仓（`hub/tasks/`、`hub/opportunities/`、`hub/registry/local/<id>.json`、`hub/registry/rejected/<id>.json`），多机并发晋升不同任务零文本冲突。
 - **自动识别与轻量 CAS 推送**：当 `hub/`（或 `RSI_HUB_DIR`）本身是一个 Git 仓库时：
   - `python lab.py sync --pull` 自动拉取状态仓（即使代码仓处于功能分支或有未提交改动也不受阻塞）。
-  - `python lab.py sync --push [-m "..."]` 提交并以严格 fast-forward（最多 2 次 `fetch → rebase → push`，绝不 `--force`）推送独立状态仓；拒绝向代码仓执行 `--push`。
-  - 全部高频写入口均支持 `--push`：`task claim`、`opp claim`、`task release`、`task promote`、`submit`、`verify-submission`、`attest`、`review add`、`note add`。
-    - 写入口带 `--push` 时，写前先校验状态仓无无关未提交改动、仅精确暂存本次写入路径；若遇并发冲突或 `rebase` 后校验失败（如 `solo` 抢占、`competitive` 同思路重复、同任务并发晋升），**仅回滚本次创建的单个 commit（`pre_head`）**，绝不误删无关文件或前序未推送提交。
+  - `python lab.py sync --push [-m "..."]` 提交并以严格 fast-forward（失败后最多重试 2 次，绝不 `--force`）推送独立状态仓；拒绝向代码仓执行 `--push`。
+  - [常用协作命令](collaboration.md#模式-a--b--c-常用命令)支持单次写入后推送。例如在干净的状态仓中，先运行 `task create … --push`，再运行 `task claim … --push`。
+    - 写入口带 `--push` 时，写前先校验状态仓干净、仅精确暂存本次写入路径；若遇并发冲突或 `rebase` 后校验失败（如 `solo` 抢占、`competitive` 同思路重复、同任务并发晋升），**仅回滚本次创建的单个 commit（`pre_head`）**，绝不误删无关文件或前序未推送提交。

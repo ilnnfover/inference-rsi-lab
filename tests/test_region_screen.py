@@ -235,6 +235,7 @@ class RegionTests(unittest.TestCase):
         subs = [sub, dict(sub, submission_id="other", flag=b["flag"])]
         before = lab.evidence_files(root)
         alerts = region_report.pending(self.root, subs)
+        self.assertEqual(hub._region_alerts(self.root, subs), alerts)
         self.assertEqual(list(alerts), ["target"])
         alert, = alerts["target"]
         self.assertEqual(alert["manifest_sha256"], result["manifest_sha256"])
@@ -245,6 +246,7 @@ class RegionTests(unittest.TestCase):
             region_report.resolve(root, b["flag"], "no difference")
         region_report.resolve(root, a["flag"], "same prompt diverged in the B0 control")
         self.assertEqual(region_report.pending(self.root, subs), {})
+        self.assertEqual(hub._region_alerts(self.root, subs), {})
         self.assertEqual(lab.evidence_files(root), before)
         review = region_report._review_path(root, alert)
         original = review.read_text()

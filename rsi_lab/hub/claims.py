@@ -77,24 +77,33 @@ def create_task(
     return record
 
 
-def check_task_owner(task, author, hub_root=None, *, claim_id=None):
-    """Verify the active claim belongs to the current node and agent."""
+def check_task_owner(task, author, hub_root=None, *, claim_id=None, approach=None) -> dict | None:
+    """Return the owned claim. Submissions pass an approach (possibly empty) to resolve a race."""
     hub = _hub()
     tid = task["task_id"]
     base = Path(hub_root) if hub_root else hub.HUB
     active = hub.list_claims(tid, base, active_only=True)
+    selected = (approach or "").strip().casefold()
+    mine = [c for c in active if all(c["owner"][k] == author[k] for k in ("node_id", "agent_id"))]
     if task["mode"] == "solo":
         if len(active) > 1:
             raise ValueError(f"任务 {tid} 的独占认领冲突，请释放多余认领并同步状态仓")
         if not active:
             raise ValueError(f"任务 {tid} 无有效认领，请先执行 task claim")
         if claim_id is None:
-            mine = [c for c in active if all(c["owner"][k] == author[k] for k in ("node_id", "agent_id"))]
             if not mine:
                 raise ValueError(f"任务 {tid} 的活跃认领不属于当前节点和 Agent")
             claim_id = mine[0]["claim_id"]
     elif claim_id is None:
-        return
+        if approach is None or not mine:
+            if selected:
+                check_competing_approach(tid, active, author, selected)
+            return None
+        if selected:
+            mine = [c for c in mine if c["approach"].strip().casefold() == selected]
+        if len(mine) != 1:
+            raise ValueError(f"任务 {tid} 无法唯一确定认领，请指定 --claim-id 或匹配的 --approach")
+        claim_id = mine[0]["claim_id"]
     cid = node.sanitize_id(claim_id, "claim_id")
     path = base / "claims" / f"{tid}__{cid}.json"
     claim = hub._read_json(path) if path.is_file() else {}
@@ -106,6 +115,23 @@ def check_task_owner(task, author, hub_root=None, *, claim_id=None):
         or any(claim["owner"][k] != author[k] for k in ("node_id", "agent_id"))
     ):
         raise ValueError(f"任务 {tid} 的认领 {cid} 已失效或不属于当前节点和 Agent")
+    if task["mode"] == "competitive" and approach is not None:
+        if selected and claim["approach"].strip().casefold() != selected:
+            raise ValueError(f"任务 {tid} 的认领 {cid} 与 --approach 不一致")
+        check_competing_approach(tid, active, author, claim["approach"])
+    return claim
+
+
+def check_competing_approach(task_id: str, active: list[dict], author: dict, approach: str) -> None:
+    """Check a competitive approach before claiming and after synchronizing its owner."""
+    if not approach or not approach.strip():
+        raise ValueError("模式 B（competitive）认领必须填写 --approach 说明实现思路差异")
+    if any(
+        c["approach"].strip().casefold() == approach.strip().casefold()
+        and (c["owner"]["node_id"], c["owner"]["agent_id"]) != (author["node_id"], author["agent_id"])
+        for c in active
+    ):
+        raise ValueError(f"模式 B 任务 {task_id} 已有相同思路 {approach!r}，请区分实现方案")
 
 
 def _new_claim_id(base, tid, requested, default):
@@ -158,16 +184,7 @@ def claim_task(
                 f"模式 A 任务 {task_id} 已被 {who} 认领；如需并行竞争实现，请新建 competitive 任务或等待释放"
             )
     elif task["mode"] == "competitive":
-        if not approach or not approach.strip():
-            raise ValueError("模式 B（competitive）认领必须填写 --approach 说明实现思路差异")
-        dup = [
-            c
-            for c in active
-            if c["approach"].strip().casefold() == approach.strip().casefold()
-            and (c["owner"]["node_id"], c["owner"]["agent_id"]) != (author["node_id"], author["agent_id"])
-        ]
-        if dup:
-            raise ValueError(f"模式 B 任务 {task_id} 已有相同思路 {approach!r}，请区分实现方案")
+        check_competing_approach(task_id, active, author, approach)
 
     if not claim_id and any(
         (c["owner"]["node_id"], c["owner"]["agent_id"]) == (author["node_id"], author["agent_id"])
@@ -194,7 +211,12 @@ def claim_task(
     hub._write_atomic(path, record)
     if task["status"] == "open":
         task["status"] = "active"
-        hub._write_atomic(base / "tasks" / f"{task['task_id']}.json", task)
+        try:
+            hub._write_atomic(base / "tasks" / f"{task['task_id']}.json", task)
+        except Exception:
+            if path.is_file() and hub._read_json(path) == record:
+                path.unlink()
+            raise
     return record
 
 

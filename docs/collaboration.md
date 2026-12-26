@@ -23,23 +23,41 @@ python lab.py doctor --workspace ws-decode
 
 ## 模式 A / B / C 常用命令
 
+单机共用一份 Hub 时，可先在本地完成创建和认领。同一份状态仓的写入与同步请依次执行，实验仍可在不同工作区和卡组并行。跨机协作时，先用 `sync --pull` 取回最新记录，再从干净的状态仓执行各写命令的 `--push`。如果上一步只写了本地文件，请先核对 `git -C hub status --short`，确认全部变更都需要共享后再用 `sync --push` 批量推送。使用外部 Hub 时请替换目录。
+
+### 从已有机会或新采集开始
+
+`opp claim` 会自动创建或加入关联任务。竞争认领需要填写 `--approach`。参数有误时修正后可直接重试。用 `opp show` 的 `active_claims` 查看所有有效认领，旧机会的 `claimed_by` 不再参与显示或写入。
+
 ```bash
-# 同步状态仓、看看板与查重
 python lab.py sync --pull
 python lab.py board
 python lab.py explore --phase decode
 
-# 优化机会池（共享机会与原始 Workload，不推原始 trace）
+# 本地发现新机会，已有机会可跳过发现
 python lab.py opp discover s1-kv1024 --max 5
 python lab.py opp list --status open --phase decode
-python lab.py opp claim <opp_id> --workspace ws-a --devices 0,1 --push
+python lab.py opp claim <opp_id> --workspace ws-a --devices 0,1 --approach fuse
+python lab.py opp show <opp_id>
 python lab.py profile d01 --task <task_id> --use-task-workload --workspace ws-a --devices 0,1
+```
 
-# 模式 A（solo 互斥）与模式 B（competitive 竞争锁定 Workload）
-python lab.py task create <task_id> --title "..." --mode solo --phase decode --target ops/gdn.py
-python lab.py task claim <task_id> --workspace ws-a --devices 0,1 --push
-python lab.py task release <task_id> --claim-id <claim_id> --note "释放原因" --push
+### 直接创建共享任务
 
+没有关联机会时可以单独创建任务。以下示例从干净的独立状态仓开始。创建和认领分别推送，另一台服务器也可在同步后加入竞争。
+
+```bash
+python lab.py task create <task_id> --title "GDN" --mode competitive --phase decode --target ops/gdn.py --push
+python lab.py task claim <task_id> --workspace ws-a --devices 0,1 --approach fuse --claim-id a --push
+```
+
+同一 Agent 可用不同的认领编号尝试多种方案。提交时可用 `--claim-id` 或唯一匹配的 `--approach` 选择一项，只有一项时可省略。两者同时传入时必须指向同一方案。提交不会结束其他认领。释放或放弃请用 `task release <task_id> --claim-id <id> --status released` 或 `--status abandoned`，只有实际提交才会将认领标为 `submitted`。
+
+### 预筛、交接和晋升
+
+以下示例假设任务和认领都已同步。只在本机探索时，去掉各命令的 `--push`，待核对变更后再批量同步。
+
+```bash
 # 模式 C（开发 Quick 交接 → 独立复验 → 归因 → 审查 → 晋升）
 python lab.py pipeline screen d01
 python lab.py submit d01 --task <task_id> --from-quick --failed "失败尝试说明" --push
@@ -55,7 +73,8 @@ python lab.py note add <note_id> --kind dead_end --phase decode --target ops/...
 python lab.py sync --push -m "sync: state updates"
 ```
 
-- **多机并发防撞车**：9 个高频写入口（`opp claim`、`task claim`、`task release`、`submit`、`verify-submission`、`attest`、`review add`、`task promote`、`note add`）均支持 `--push`，写前校验状态仓干净、仅精确暂存本次写入路径，并以 fast-forward CAS 推送；若遇 `solo` 抢占、同思路冲突或并发晋升失败，仅回滚本次单个 commit 并报错，零 NPU 卡时浪费且不误删无关改动。
+- **多机并发防撞车**：高频写入口（`opp claim`、`task create`、`task claim`、`task release`、`submit`、`verify-submission`、`attest`、`review add`、`task promote`、`note add`）均支持 `--push`，写前校验状态仓干净、仅精确暂存本次写入路径，并以 fast-forward CAS 推送；若遇 `solo` 抢占、同思路冲突或并发晋升失败，仅回滚本次单个 commit 并报错，保留前序未推送提交。
+- **区域预筛异常**。同一实验目录中，`board`、`explore`、复验和晋升都会检查匹配候选的区域预筛记录。遇到 `inspect_tokens` 先核对 token 首差，遇到 `inspect` 先复查证据。阻断期间，复验预览的 `planned_starts` 为 0。
 - **单仓原子晋升**：独立状态仓模式下，`task promote` 只写状态仓 `hub/tasks/`、`hub/opportunities/` 与单实体台账 `hub/registry/{local,rejected}/<id>.json`，不改代码仓。
 - **数值反例拦截**：复验后发现数值错误，先 `note add --kind dead_end --evidence patch_sha256=<完整摘要> <证据>`，再运行 `python lab.py task counterexample <submission_id> --note <note_id>`；同补丁改名重提仍会被晋升与交付拦截。
 

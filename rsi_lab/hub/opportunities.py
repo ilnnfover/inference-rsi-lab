@@ -156,7 +156,6 @@ def create_opportunity(
         "created_at": now_iso,
         "updated_at": now_iso,
         "linked_task_id": None,
-        "claimed_by": None,
         "dismiss_reason": "",
     }
     if hub._check_duplicate(record, base, skipped=skipped):
@@ -222,8 +221,21 @@ def publish_opportunities_batch(
     return created
 
 
+def _rollback_opportunity_claim(base: Path, task: dict, claim: dict | None) -> None:
+    """Remove only new, unchanged records. A parallel claim still needs its task."""
+    hub = _hub()
+    tid = task["task_id"]
+    if claim is not None:
+        path = base / "claims" / f"{tid}__{claim['claim_id']}.json"
+        if path.is_file() and hub._read_json(path) == claim:
+            path.unlink()
+    path = base / "tasks" / f"{tid}.json"
+    if path.is_file() and hub._read_json(path) in (task, dict(task, status="active")):
+        if not hub.list_claims(tid, base):
+            path.unlink()
+
+
 def claim_opportunity(
-    
     opportunity_id,
     *,
     task_id=None,
@@ -246,13 +258,16 @@ def claim_opportunity(
     author = author or node.identity()
     linked_tid = opp.get("linked_task_id")
 
-    if not linked_tid:
+    creating = not linked_tid
+    if creating:
         hub._check_duplicate(opp, base, claiming=True)
         chosen_mode = mode or opp.get("recommended_mode", "solo")
         chosen_phase = opp["phase"]
         if chosen_mode == "competitive" and chosen_phase == "both":
             chosen_phase = opp["workload"]["phase"]
         tid = node.sanitize_id(task_id or f"task-{opp['opportunity_id']}"[:64], "task_id")
+        if chosen_mode == "competitive":
+            hub.check_competing_approach(tid, [], author, approach)
         task = hub.create_task(
             tid,
             title=opp["title"],
@@ -275,24 +290,26 @@ def claim_opportunity(
         if mode and mode != task["mode"]:
             raise ValueError(f"机会已关联任务 {linked_tid}（模式 {task['mode']}），不可改为 {mode}")
 
-    claim = hub.claim_task(
-        linked_tid,
-        approach=approach or (opp.get("method") if task["mode"] == "solo" else ""),
-        claim_id=claim_id,
-        author=author,
-        workspace=workspace,
-        devices=devices,
-        hub_root=base,
-    )
-    opp["status"] = "claimed"
-    opp["linked_task_id"] = linked_tid
-    opp["claimed_by"] = {
-        "claim_id": claim["claim_id"],
-        "owner": claim["owner"],
-        "claimed_at": claim["claimed_at"],
-    }
-    opp["updated_at"] = node.utc_now()
-    hub._write_atomic(base / "opportunities" / f"{opp['opportunity_id']}.json", opp)
+    claim = None
+    try:
+        claim = hub.claim_task(
+            linked_tid,
+            approach=approach or (opp.get("method") if task["mode"] == "solo" else ""),
+            claim_id=claim_id,
+            author=author,
+            workspace=workspace,
+            devices=devices,
+            hub_root=base,
+        )
+        if creating:
+            if hub.get_opportunity(opportunity_id, base) != opp:
+                raise ValueError("机会在认领时发生变化，请重新检查")
+            opp.update(status="claimed", linked_task_id=linked_tid, updated_at=node.utc_now())
+            hub._write_atomic(base / "opportunities" / f"{opp['opportunity_id']}.json", opp)
+    except Exception:
+        if creating:
+            _rollback_opportunity_claim(base, task, claim)
+        raise
     return {"opportunity": opp, "task": hub.get_task(linked_tid, base), "claim": claim}
 
 
@@ -432,11 +449,13 @@ def board(hub_root=None, *, runs_dir=None):
     hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
     snapshot = hub._HubSnapshot(base)
+    if runs_dir is None and hub_root is not None:
+        runs_dir = base.parent / "runs"
     return hub_views.build_board(
         snapshot,
         claims=hub.list_claims(hub_root=base),
         leases=hub.active_verifications(base),
-        alerts=hub._region_alerts(runs_dir or base.parent / "runs", snapshot.submissions),
+        alerts=hub._region_alerts(runs_dir, snapshot.submissions),
     )
 
 
@@ -473,7 +492,7 @@ def explore(hub_root=None, *, skill_dir=None, phase=None, target=None, query=Non
                 ref["source"] = "local"
             refs.append(ref)
 
-    overview = hub.board(base, runs_dir=runs_dir)
+    overview = hub.board(hub_root, runs_dir=runs_dir)
     task_stages = {x["task_id"]: x["stage"] for x in overview["tasks"]}
     task_ids = {x["task_id"] for x in tasks}
     sub_ids = {x["submission_id"] for x in subs}

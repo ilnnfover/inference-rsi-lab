@@ -11,6 +11,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType
 
+# Tools importing lab must see the selected workspace and local Hub.
 sys.modules.setdefault("lab", sys.modules[__name__])
 
 from rsi_lab import hub
@@ -107,11 +108,17 @@ def _pipeline() -> ModuleType:
     return pipeline
 
 
-def _wire_hub_providers() -> None:
-    if (RUNS / ".regions").is_dir():
-        from tools.quick import region_report
+def _region_alerts(runs_dir: Path | None, submissions: list[dict]) -> dict:
+    # Quick queue callers use the current Lab workspace, even with an external Hub.
+    runs = Path(runs_dir) if runs_dir is not None else RUNS
+    if not (runs / ".regions").is_dir():
+        return {}
+    from tools.quick.region_report import pending
 
-        hub.register_region_alerts(region_report.pending)
+    return pending(runs, submissions)
+
+
+hub.register_region_alerts(_region_alerts)
 
 
 def read(path):
@@ -442,6 +449,4 @@ def record_failure(run, stage, errors=None):
 
 
 if __name__ == "__main__":
-    # Tools importing lab must see the selected workspace and local Hub.
-    sys.modules.setdefault("lab", sys.modules[__name__])
     main()
