@@ -7,9 +7,9 @@ import warnings
 from datetime import datetime
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
+from rsi_lab.core import catalog
 from tools.quick import quick_graphs, quick_value, region_screen
 from tools.quick import quick_submissions as quick
 

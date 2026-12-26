@@ -1,18 +1,18 @@
 """Recompute a local TP2 matrix report from manifest-bound profile and R0 evidence."""
 import argparse
-from collections import defaultdict
 import csv
-from pathlib import Path
 import re
 import statistics
 import tempfile
+from collections import defaultdict
+from pathlib import Path
 
-from rsi_lab.core import alignment
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
+from rsi_lab.core import alignment
 from rsi_lab.core.evidence import digest, matching_graphs, save, validate_files
-from tools.replay import operator_replay
 from tools.matrix import profile_matrix as matrix
+from tools.replay import operator_replay
 
 # These are observations on different workloads, never speedups of a patch.
 CONTRASTS = [

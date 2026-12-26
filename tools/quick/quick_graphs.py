@@ -1,12 +1,10 @@
 """Opt-in capture sizes for fixed text Quick on the pinned Ascend TP2 engine."""
 
-from rsi_lab.core.graphs import (
-    DEFAULT as DEFAULT,
-    _last_prompt_step as _last_prompt_step,
-    check_resolved as check_resolved,
-    check_step as check_step,
-    compact_sizes as compact_sizes,
-)
+from rsi_lab.core.graphs import DEFAULT as DEFAULT
+from rsi_lab.core.graphs import _last_prompt_step as _last_prompt_step
+from rsi_lab.core.graphs import check_resolved as check_resolved
+from rsi_lab.core.graphs import check_step as check_step
+from rsi_lab.core.graphs import compact_sizes as compact_sizes
 
 WORKER = "tools.quick.quick_graph_worker.CompactGraphWorker"
 

@@ -12,7 +12,11 @@ from rsi_lab.hub.records import canonical_sha256
 from ..artifacts import check_version_header, load_json, load_jsonl, policy_sha256, verify_manifest
 from ..batches import verify_batch_inputs
 from ..contracts import BASELINE_VARIANT_ID, require_finite_payload
-from ..stats import evaluate_case_variant, evaluate_fallback_samples, load_and_validate_batch_samples
+from ..stats import (
+    evaluate_case_variant,
+    evaluate_fallback_samples,
+    load_and_validate_batch_samples,
+)
 from .render import build_table_source
 from .selector import select_discovery, verify_heldout
 

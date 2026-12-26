@@ -9,10 +9,10 @@ import statistics as stats
 import subprocess
 from pathlib import Path
 
-from rsi_lab.paths import ROOT
-
 from rsi_lab.core.alignment import align, percentile
-from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS as SCREEN_BLOCKS, digest
+from rsi_lab.paths import ROOT
+from rsi_lab.runs import MIN_CONFIRM_BLOCKS, digest
+from rsi_lab.runs import SCREEN_BLOCKS as SCREEN_BLOCKS
 
 
 def evidence_files(root):
@@ -251,7 +251,7 @@ def compare(a, b, plan):
                 ):
                     raise ValueError("输出 token 无效")
         arms.append(rows)
-    pairs = list(zip(*arms))
+    pairs = list(zip(*arms, strict=True))
     mismatches = []
     for i, (left, right) in enumerate(pairs):
         if plan["mode"] == "live" and (

@@ -4,8 +4,8 @@ import argparse
 from pathlib import Path
 
 from rsi_lab import hub
-from rsi_lab.delivery import split_batch
 from rsi_lab.core.evidence import SCREEN_BLOCKS
+from rsi_lab.delivery import split_batch
 
 HUB_COMMANDS = {
     "node",

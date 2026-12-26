@@ -4,19 +4,19 @@ import fcntl
 import hashlib
 import json
 import statistics
+import sys
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab.agent import experience
-from rsi_lab import hub
 import lab
-from rsi_lab.core import node
-from tools.quick import quick_graphs, quick_submissions as quick, quick_value
+from rsi_lab import hub
+from rsi_lab.agent import experience
+from rsi_lab.core import catalog, node
 from tools.probes import startup
-import sys
+from tools.quick import quick_graphs, quick_value
+from tools.quick import quick_submissions as quick
 
 
 def _pipeline():

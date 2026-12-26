@@ -2,12 +2,11 @@
 
 import sys
 
-from rsi_lab.agent import analyst
-from rsi_lab.core import catalog
 from rsi_lab import hub
-from rsi_lab.core import node
-from rsi_lab.hub import report as report_mod
+from rsi_lab.agent import analyst
+from rsi_lab.core import catalog, node
 from rsi_lab.delivery import split_batch
+from rsi_lab.hub import report as report_mod
 
 
 def _lab():

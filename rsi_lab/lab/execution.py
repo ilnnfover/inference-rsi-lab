@@ -5,19 +5,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from rsi_lab.agent import analyst
-from rsi_lab.core import catalog
-from rsi_lab.agent import experience
 from rsi_lab import hub
-from rsi_lab.core import node
-from rsi_lab.core import profile_reuse
-from rsi_lab.agent import progress
-import sys
+from rsi_lab.agent import analyst, experience, progress
+from rsi_lab.core import catalog, node, profile_reuse
 
 
 def _lab():

@@ -2,11 +2,10 @@
 
 import hashlib
 import statistics
+import sys
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab.core import node
-import sys
+from rsi_lab.core import catalog, node
 
 
 def _hub():

@@ -8,7 +8,6 @@ from unittest.mock import patch
 import lab
 from tools.quick import quick_value as value
 
-
 GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 16],
              max_cudagraph_capture_size=16)
 

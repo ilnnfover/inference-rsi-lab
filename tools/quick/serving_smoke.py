@@ -9,10 +9,10 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import lab
 from rsi_lab import hub
 from rsi_lab.core import catalog, node
 from rsi_lab.core.dynamic_workload import evaluate_serving_smoke, requests_for
-import lab
 
 
 def _portable_summary(trial_name, evaluation, *, patch_sha256, smoke_sha256, manifest_sha256, devices, flag):

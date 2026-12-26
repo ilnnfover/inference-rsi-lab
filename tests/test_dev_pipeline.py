@@ -2,21 +2,20 @@
 
 import json
 import os
+import tempfile
+import unittest
 from contextlib import nullcontext
 from pathlib import Path
-import tempfile
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 import lab
+import worker
 from rsi_lab import hub
 from rsi_lab.core import node
-import worker
 from rsi_lab.core.evidence import candidate, digest, evidence_files, save
-from tools.replay import operator_replay as replay
 from tools import pipeline
-
+from tools.replay import operator_replay as replay
 
 GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 4],
              max_cudagraph_capture_size=4)

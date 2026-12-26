@@ -123,7 +123,7 @@ class StartupProbes(MultiAgentFixture):
                 "parts": 2, "bytes": 2, "export_s": {"0": 2.0, "1": 2.33},
             })
             self.assertIsNone(summary["acceptance_passed"])
-            for tamper, reason in [("link", "TP2 分片发生变化"), ("loader", "缺少 sharded_state")]:
+            for _tamper, reason in [("link", "TP2 分片发生变化"), ("loader", "缺少 sharded_state")]:
                 calls.clear()
                 with self.assertRaisesRegex(ValueError, reason):
                     startup_probe.probe(self.runs, "0,1", tp2_shards=True)

@@ -11,8 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
 from tools.probes import cache_audit
 from tools.replay import subgraphs
 

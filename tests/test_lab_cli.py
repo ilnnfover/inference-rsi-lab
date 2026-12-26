@@ -3,8 +3,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
 from rsi_lab.lab.cli import hub_parser
 
 

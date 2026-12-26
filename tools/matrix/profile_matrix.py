@@ -1,18 +1,22 @@
 """Plan or collect independent Qwen TP2 diagnostics. Preview by default."""
 
 import argparse
-from collections import Counter
 import json
 import math
 import re
 import statistics
+from collections import Counter
 
-from rsi_lab.core import alignment
-from rsi_lab.core import dynamic_workload
 import lab
-from rsi_lab.core import node
-from rsi_lab.core.evidence import batch_timing, digest, positive, save, validate_files, validate_timing_format
-
+from rsi_lab.core import alignment, dynamic_workload, node
+from rsi_lab.core.evidence import (
+    batch_timing,
+    digest,
+    positive,
+    save,
+    validate_files,
+    validate_timing_format,
+)
 
 # (batch, prompt tokens); no automatic down-sizing when a device cannot fit the workload.
 FIXED = {

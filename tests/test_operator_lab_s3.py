@@ -11,16 +11,14 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from rsi_lab.agent import experience
-from rsi_lab.agent import history
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
+from rsi_lab.agent import experience, history
 from rsi_lab.core.evidence import digest, save
-from tools.replay import operator_replay as replay
 from tools import pipeline
 from tools.matrix import pipeline_matrix as matrix
 from tools.operator_lab import artifacts, registry, runner, service
-
+from tools.replay import operator_replay as replay
 
 EMPTY_PATCH = hashlib.sha256(b"").hexdigest()
 
@@ -251,6 +249,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
 
     def test_pr126_p1_pipeline_replay_cli_gdn_mmar_and_reuse_checks(self):
         from types import SimpleNamespace
+
         from tests.test_operator_lab_s2 import _make_profile
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -321,6 +320,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
 
     def test_pr126_p1_run_replay_isolates_trial_engine_and_patch(self):
         from types import SimpleNamespace
+
         from tests.test_operator_lab_s2 import _make_profile
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -415,6 +415,7 @@ class S3PipelineIntegrationTests(unittest.TestCase):
 
     def test_pr126_p2_tampered_kernel_details_csv_raises_never_skips(self):
         from types import SimpleNamespace
+
         from tests.test_operator_lab_s2 import _make_profile
 
         with tempfile.TemporaryDirectory() as tmp:

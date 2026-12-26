@@ -18,81 +18,77 @@ from rsi_lab.agent import analyst, experience, progress
 from rsi_lab.core import catalog, node
 from rsi_lab.core import profile_reuse as profile_reuse
 from rsi_lab.core.alignment import validate_capture as validate_capture
-from rsi_lab.core.evidence import (
-    SCREEN_BLOCKS as SCREEN_BLOCKS,
-    analyze as analyze,
-    assess_attribution as assess_attribution,
-    baseline_check as baseline_check,
-    candidate as candidate,
-    compare as compare,
-    confirmation_signal as confirmation_signal,
-    digest as digest,
-    evaluate as evaluate,
-    evidence_files as evidence_files,
-    gain as gain,
-    save,
-    schedule as schedule,
-    validate_files as validate_files,
-)
+from rsi_lab.core.evidence import SCREEN_BLOCKS as SCREEN_BLOCKS
+from rsi_lab.core.evidence import analyze as analyze
+from rsi_lab.core.evidence import assess_attribution as assess_attribution
+from rsi_lab.core.evidence import baseline_check as baseline_check
+from rsi_lab.core.evidence import candidate as candidate
+from rsi_lab.core.evidence import compare as compare
+from rsi_lab.core.evidence import confirmation_signal as confirmation_signal
+from rsi_lab.core.evidence import digest as digest
+from rsi_lab.core.evidence import evaluate as evaluate
+from rsi_lab.core.evidence import evidence_files as evidence_files
+from rsi_lab.core.evidence import gain as gain
+from rsi_lab.core.evidence import save
+from rsi_lab.core.evidence import schedule as schedule
+from rsi_lab.core.evidence import validate_files as validate_files
 from rsi_lab.delivery import split_batch as split_batch
 from rsi_lab.hub import report as report_mod  # noqa: F401
 from rsi_lab.lab.cli import (
     HUB_COMMANDS,
     experiment_parser,
     history_parser,
-    hub_parser as hub_parser,
-    workload_from_args as workload_from_args,
 )
+from rsi_lab.lab.cli import hub_parser as hub_parser
+from rsi_lab.lab.cli import workload_from_args as workload_from_args
 from rsi_lab.lab.commands import _dispatch_hub
 from rsi_lab.lab.execution import (
     _parse_tp2_devices,
     _plan_profile_request,
-    _profile_plan as _profile_plan,
-    _screen_pair as _screen_pair,
-    align_profile as align_profile,
-    checked_candidate as checked_candidate,
     complete_profile,
-    device_map as device_map,
     doctor,
     engine_config,
-    execute as execute,
-    finish as finish,
     handoff,
     learn,
     preflight,
-    proposal as proposal,
     quick_screen,
-    reference_source as reference_source,
-    runtime_env as runtime_env,
-    snapshot as snapshot,
     start,
-    summarize as summarize,
-    validate_result as validate_result,
     verify,
 )
-from rsi_lab.lab.submissions import (
-    _apply_patch as _apply_patch,
-    _attribution_verdict as _attribution_verdict,
-    _measure_candidate as _measure_candidate,
-    _preflight_verification as _preflight_verification,
-    _verification_plan as _verification_plan,
-    attest,
-    submit_run as submit_run,
-    verify_submission as verify_submission,
-)
+from rsi_lab.lab.execution import _profile_plan as _profile_plan
+from rsi_lab.lab.execution import _screen_pair as _screen_pair
+from rsi_lab.lab.execution import align_profile as align_profile
+from rsi_lab.lab.execution import checked_candidate as checked_candidate
+from rsi_lab.lab.execution import device_map as device_map
+from rsi_lab.lab.execution import execute as execute
+from rsi_lab.lab.execution import finish as finish
+from rsi_lab.lab.execution import proposal as proposal
+from rsi_lab.lab.execution import reference_source as reference_source
+from rsi_lab.lab.execution import runtime_env as runtime_env
+from rsi_lab.lab.execution import snapshot as snapshot
+from rsi_lab.lab.execution import summarize as summarize
+from rsi_lab.lab.execution import validate_result as validate_result
+from rsi_lab.lab.submissions import _apply_patch as _apply_patch
+from rsi_lab.lab.submissions import _attribution_verdict as _attribution_verdict
+from rsi_lab.lab.submissions import _measure_candidate as _measure_candidate
+from rsi_lab.lab.submissions import _preflight_verification as _preflight_verification
+from rsi_lab.lab.submissions import _verification_plan as _verification_plan
+from rsi_lab.lab.submissions import attest
+from rsi_lab.lab.submissions import submit_run as submit_run
+from rsi_lab.lab.submissions import verify_submission as verify_submission
+from rsi_lab.lab.workspace import _apply_combination as _apply_combination
+from rsi_lab.lab.workspace import _combination as _combination
+from rsi_lab.lab.workspace import _install_layer as _install_layer
+from rsi_lab.lab.workspace import _materialize as _materialize
+from rsi_lab.lab.workspace import _read_version as _read_version
 from rsi_lab.lab.workspace import (
-    _apply_combination as _apply_combination,
-    _combination as _combination,
-    _install_layer as _install_layer,
-    _materialize as _materialize,
-    _read_version as _read_version,
     _select_workspace,
-    _version_path as _version_path,
-    advance_baseline as advance_baseline,
-    checkout_baseline as checkout_baseline,
-    combine as combine,
     local_parent,
 )
+from rsi_lab.lab.workspace import _version_path as _version_path
+from rsi_lab.lab.workspace import advance_baseline as advance_baseline
+from rsi_lab.lab.workspace import checkout_baseline as checkout_baseline
+from rsi_lab.lab.workspace import combine as combine
 
 ROOT = Path(__file__).resolve().parent
 NODE_CFG = node.load_config()
@@ -123,7 +119,7 @@ def read(path):
 
 
 def now():
-    return dt.datetime.now(dt.timezone.utc).isoformat()
+    return dt.datetime.now(dt.UTC).isoformat()
 
 
 def git(repo, *args):

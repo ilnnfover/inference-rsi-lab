@@ -10,8 +10,8 @@ from pathlib import Path
 import lab
 import worker
 from rsi_lab.core.evidence import positive
-from tools.quick import quick_graphs
 from tools.probes import startup
+from tools.quick import quick_graphs
 from tools.quick import quick_submissions as quick
 
 # Archived Quick plans recorded the planner digest before sparse padding targets

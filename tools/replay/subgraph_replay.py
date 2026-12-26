@@ -59,7 +59,7 @@ def workload(op, anchor, sizes, records):
     lengths = [1] * anchor["batch"] if decode else [x[1] for x in anchor["prefill_chunks"]]
     kv = anchor["kv_lengths"]
     if (sum(lengths) != actual or len(kv) != len(lengths) or anchor["spec_tokens"]
-            or any(not 0 <= a < a + b <= 8192 for a, b in zip(kv, lengths))):
+            or any(not 0 <= a < a + b <= 8192 for a, b in zip(kv, lengths, strict=True))):
         raise ValueError("仅支持无推测 token 的有效固定负载")
     case = dict(op=op, phase=anchor["phase"], rows=n, lengths=lengths, kv_lengths=kv, kernel=name)
     if op == "gdn":
@@ -94,7 +94,7 @@ def workload(op, anchor, sizes, records):
                 case.update(paged=False)
             elif (len(shapes) > 14 and len(shapes[1]) == 3 and shapes[1][1:] == [128, 256]
                   and shapes[14] == [len(kv), 64]):
-                blocks = sum(math.ceil((a + b) / 128) for a, b in zip(kv, lengths))
+                blocks = sum(math.ceil((a + b) / 128) for a, b in zip(kv, lengths, strict=True))
                 if blocks > shapes[1][0]:
                     raise ValueError("KV 块数不足")
                 case.update(paged=True, compact_blocks=blocks)

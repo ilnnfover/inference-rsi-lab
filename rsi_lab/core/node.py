@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rsi_lab.paths import ROOT
+
 LOCAL_CONFIG = ROOT / "node.local.json"
 DEFAULT_PLUGINS = (
     "ascend,ascend_kv_connector,ascend_model,ascend_model_loader,"
@@ -67,7 +68,7 @@ _HELD_LOCKS = {}
 
 
 def utc_now():
-    return dt.datetime.now(dt.timezone.utc).isoformat()
+    return dt.datetime.now(dt.UTC).isoformat()
 
 
 def sanitize_id(value, label="标识符"):

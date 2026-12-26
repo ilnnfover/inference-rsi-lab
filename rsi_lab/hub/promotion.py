@@ -4,8 +4,7 @@ import math
 import sys
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab.core import node
+from rsi_lab.core import catalog, node
 from rsi_lab.core.evidence import _above_noise
 
 

@@ -3,21 +3,20 @@
 import hashlib
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
 from rsi_lab.core import node
+from tools.operator_lab import artifacts as op_artifacts
+from tools.operator_lab import compat as op_compat
+from tools.operator_lab import registry as op_registry
+from tools.operator_lab import service as op_service
+from tools.operator_lab.dispatch import audit as op_audit
+from tools.operator_lab.dispatch import selector as op_selector
 from tools.replay import operator_replay as replay
-from tools.operator_lab import (
-    artifacts as op_artifacts,
-    compat as op_compat,
-    registry as op_registry,
-    service as op_service,
-)
-from tools.operator_lab.dispatch import audit as op_audit, selector as op_selector
-import sys
 
 
 def _pipeline():

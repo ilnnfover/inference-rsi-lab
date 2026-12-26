@@ -2,14 +2,12 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-from rsi_lab.core import catalog
-from rsi_lab import hub
 import lab
-from rsi_lab.core import node
+from rsi_lab import hub
+from rsi_lab.core import catalog, node
 from rsi_lab.core.evidence import candidate, digest, save, schedule
 from tests.hub_fixture import HubFixture, register_env_switch, write_arm
 from tools.quick import quick_submissions
-
 
 GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 16],
              max_cudagraph_capture_size=16)

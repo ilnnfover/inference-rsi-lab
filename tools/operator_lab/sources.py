@@ -7,9 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rsi_lab.core import alignment
 import lab
-from rsi_lab.core import profile_reuse
+from rsi_lab.core import alignment, profile_reuse
 from rsi_lab.core.evidence import digest, validate_files
 from rsi_lab.hub.records import canonical_sha256
 

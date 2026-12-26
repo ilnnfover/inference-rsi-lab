@@ -33,7 +33,7 @@ jobs:
         run: |
           pip install --quiet pytest pytest-xdist
           pytest -n auto tests -q
-      - name: Check Python fatal & unused-import lint errors (ruff)
+      - name: Check Python lint rules (ruff)
         run: |
           pip install --quiet ruff
-          ruff check --select E9,F63,F7,F82,F401 rsi_lab tools lab.py worker.py
+          ruff check rsi_lab tools tests lab.py worker.py

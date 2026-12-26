@@ -8,13 +8,13 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
+from rsi_lab.core import catalog
 from tools.matrix import profile_matrix
+from tools.matrix.pipeline_matrix import workloads
 from tools.quick import quick_graphs
 from tools.quick import quick_submissions as quick
-from tools.matrix.pipeline_matrix import workloads
 
 
 def candidates(ids, switches):

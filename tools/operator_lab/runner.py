@@ -11,13 +11,13 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import lab
-from rsi_lab.core import node
-from rsi_lab.core import profile_reuse
+from rsi_lab.core import node, profile_reuse
 from rsi_lab.core.evidence import digest
 
 from .artifacts import (

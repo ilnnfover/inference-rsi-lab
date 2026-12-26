@@ -9,14 +9,19 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab.delivery import delivery
 from rsi_lab import hub
-from rsi_lab.core import node
-from rsi_lab.delivery import split_checks
-from rsi_lab.core.evidence import assess_attribution, digest, positive_archive_metrics, rank_hit, save, schedule
-
+from rsi_lab.core import catalog, node
+from rsi_lab.core.evidence import (
+    assess_attribution,
+    digest,
+    positive_archive_metrics,
+    rank_hit,
+    save,
+    schedule,
+)
+from rsi_lab.delivery import delivery, split_checks
 from rsi_lab.paths import ROOT
+
 CONFIG = json.loads((ROOT / "registry/evidence.json").read_text())
 UPSTREAM = json.loads((ROOT / "registry/upstream.json").read_text())
 REPO = CONFIG["repository"]

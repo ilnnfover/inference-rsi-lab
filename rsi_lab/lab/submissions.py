@@ -3,17 +3,15 @@
 import hashlib
 import os
 import subprocess
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab.agent import experience
 from rsi_lab import hub
-from rsi_lab.core import node
-from rsi_lab.core import profile_reuse
-from rsi_lab.hub import report as report_mod
+from rsi_lab.agent import experience
+from rsi_lab.core import catalog, node, profile_reuse
 from rsi_lab.core.evidence import check_formal_inputs
-import sys
+from rsi_lab.hub import report as report_mod
 
 
 def _lab():

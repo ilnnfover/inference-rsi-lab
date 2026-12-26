@@ -6,9 +6,10 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import NamedTuple
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -246,8 +247,8 @@ def _check_trial_rows(wl, allocate, eager, params, supported):
 def _prepare_case(torch, wl, *, use_graph, trial, fallback, diagnostic, checked):
     from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
     from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
+    from vllm_ascend.ops.triton.gdn_decode_preprocess import fused_gdn_decode_preprocess as fused
     from vllm_ascend.ops.triton.gdn_decode_preprocess import (
-        fused_gdn_decode_preprocess as fused,
         fused_gdn_decode_preprocess_supported as supported,
     )
 

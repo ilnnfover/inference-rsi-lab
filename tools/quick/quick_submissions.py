@@ -11,8 +11,8 @@ from pathlib import Path
 
 import lab
 from rsi_lab.core.evidence import matching_graphs
-from tools.quick import quick_graphs
 from tools.probes import startup
+from tools.quick import quick_graphs
 
 
 def group_key(sub):

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,9 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from rsi_lab.core.evidence import digest
-from tools.replay import operator_replay as replay
 from tools.operator_lab import artifacts, runner, service, sources
-from tools.operator_lab.workers import gdn_preprocess_worker as gw, mmar_lab_worker as mw
+from tools.operator_lab.workers import gdn_preprocess_worker as gw
+from tools.operator_lab.workers import mmar_lab_worker as mw
+from tools.replay import operator_replay as replay
 
 
 def _write_csv(path: Path, rows: list[dict]) -> None:
@@ -366,8 +366,10 @@ class S2Tests(unittest.TestCase):
 
 
     def test_pr125_r2_p1_patched_checkout_with_new_file_and_cleanup(self):
-        import hashlib, subprocess
+        import hashlib
+        import subprocess
         from unittest import mock
+
         import lab
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -418,7 +420,7 @@ class S2Tests(unittest.TestCase):
                 # Bad patch must also clean up the temp workspace.
                 (exp / "candidate.patch").write_bytes(b"not a valid patch\n")
                 plan_bad = dict(plan, candidate_patch={"file": "candidate.patch", "sha256": hashlib.sha256(b"not a valid patch\n").hexdigest()})
-                with self.assertRaises(Exception):
+                with self.assertRaises((subprocess.CalledProcessError, ValueError)):
                     with runner._prepare_patched_checkout(exp, plan_bad):
                         pass
                 self.assertEqual(list((root / "workspaces").glob("oplab-patch-*")), [])

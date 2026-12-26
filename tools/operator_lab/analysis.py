@@ -7,7 +7,14 @@ from typing import Any
 
 from rsi_lab.core.evidence import digest
 
-from .artifacts import check_version_header, load_json, load_jsonl, policy_sha256, save_json, write_manifest
+from .artifacts import (
+    check_version_header,
+    load_json,
+    load_jsonl,
+    policy_sha256,
+    save_json,
+    write_manifest,
+)
 from .contracts import STATS_VERSION, gdn_trial_variants, require_finite_payload
 from .dispatch.audit import (
     _collect_stage_evals,

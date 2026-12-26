@@ -9,13 +9,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rsi_lab.agent import analyst
-from rsi_lab.agent import experience
-from rsi_lab.agent import history
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
+from rsi_lab.agent import analyst, experience, history, progress
 from rsi_lab.core import node
-from rsi_lab.agent import progress
 from rsi_lab.core.evidence import digest, evidence_files, save
 
 DATA = Path(__file__).resolve().parent / "fixtures" / "hub"

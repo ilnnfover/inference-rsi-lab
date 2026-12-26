@@ -8,8 +8,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from rsi_lab.core import catalog
 from rsi_lab import hub
+from rsi_lab.core import catalog
 
 HOST = "vLLM-HUST/vllm-ascend-hust"
 BASE = "based/split-batch-baseline"

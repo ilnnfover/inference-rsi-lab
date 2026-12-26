@@ -113,11 +113,11 @@ def main(folder: Path, rank: int) -> None:
                 if list(x.stride()) != [2048, 1] or list(w.stride()) != [2048, 1]:
                     raise ValueError("MM-AllReduce 输入或权重步长不是 [2048, 1]")
 
-                def reference():
-                    return reduce_sum(F.linear(x, w))
+                def reference(_x=x, _w=w):
+                    return reduce_sum(F.linear(_x, _w))
 
-                def candidate():
-                    return layer(x)
+                def candidate(_layer=layer, _x=x):
+                    return _layer(_x)
 
                 expected = reference()
                 if mode == "candidate":

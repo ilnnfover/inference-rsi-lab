@@ -9,14 +9,11 @@ from collections import Counter, defaultdict
 from decimal import Decimal as D
 from pathlib import Path
 
-from rsi_lab.core import alignment
-from rsi_lab.core import evidence
 import lab
-from rsi_lab.core import node
 import worker
+from rsi_lab.core import alignment, evidence, node
 from rsi_lab.core.evidence import digest, table
 from tools.matrix import l4_capture
-
 
 F = "VLLM_HUST_GDN_PREFILL_FUSED"
 FLAGS = {"VLLM_HUST_GDN_PREFILL_FUSED", "qwen35_gdn_prefill_fused"}
