@@ -1,4 +1,4 @@
-"""Opt-in CPU exercise for the pinned vLLM and Ascend stack. See tools/cache_probe.md."""
+"""Opt-in CPU exercise for the pinned vLLM and Ascend stack. See docs/probes/cache_probe.md."""
 
 import json
 import unittest
