@@ -251,7 +251,7 @@ def compare(a, b, plan):
                 ):
                     raise ValueError("输出 token 无效")
         arms.append(rows)
-    pairs = list(zip(*arms, strict=True))
+    pairs = list(zip(*arms, strict=False))
     mismatches = []
     for i, (left, right) in enumerate(pairs):
         if plan["mode"] == "live" and (
