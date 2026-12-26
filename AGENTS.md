@@ -83,6 +83,13 @@ python lab.py workspace create <ws_id>
 
 共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合或已晋升单项的独立复验原件创建，提交并推送 `hub/baselines/<version>.json`。请保留一个干净的只读基准工作区供 `verify-submission`、`combine` 与 `--from-workspace` 使用；每个具体开发任务先执行 `checkout-baseline <version> --workspace <ws-task>` 建出独立开发工作区后再认领和改代码。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
 
+### 代码仓 PR 合并前防回归守卫（多 Agent 并发必查）
+
+由于仓库未开启 GitHub 原生 Merge Queue，并发合入时**严禁直接合并基于旧主干的陈旧绿灯 PR**。执行 gh pr merge 前必须依次确认：
+
+1. 拉取并比对 origin/main 最新提交 SHA（gh api repos/ilnnfover/inference-rsi-lab/git/ref/heads/main --jq .object.sha）与当前 PR 的 aseRefOid / head 祖先关系。
+2. 若 PR 落后于最新 main，先执行 gh pr update-branch <PR号>（或本地 git rebase origin/main && git push --force-with-lease），再等待新 headRefOid 对应的 CI offline-tests（含分支新鲜度校验）全部通过后再合并。
+
 ## 3. 单轮研发纪律（所有模式共用）
 
 - [Operator Lab 的 GDN 试验](docs/operator_lab/README.md#21-gdn-增量试验)使用 `profile --gdn-meta`、`build --gdn-trial --patch` 和只读 `compare`，算子回放仅供诊断。开工前按该节用 `assess` 评估投入，估算局部提速能省下的每步时间。
