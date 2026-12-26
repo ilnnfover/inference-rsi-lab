@@ -24,7 +24,7 @@ class QuickBatches(MultiAgentFixture):
             hub.create_task(name, title=name, phase=changes.get("phase", "decode"))
             hub.claim_task(name, author=node.identity(self.node_cfg))
             ws = node.prepare_workspace(name, catalog.read("baseline"), cfg=self.node_cfg, seed_repo=self.seed_engine)
-            self._make_dev_run(name, ws, f"qwen35_{flag}", "ops/gdn.py", name, f"# {flag}\n", workload=changes)
+            self._make_dev_run(name, ws, f"VLLM_HUST_{flag.upper()}", "ops/gdn.py", name, f"# {flag}\n", workload=changes)
             lab.submit_run(name, task_id=name, submission_id=name, engine=ws, pre_verify=True)
         launches = []
         before = lab.evidence_files(self.hub_root)

@@ -107,7 +107,7 @@ class QuickScreening(MultiAgentFixture):
         # share one B1 and the Decode reference is measured only once.
         hub.create_task("prefill", title="prefill", phase="prefill")
         hub.claim_task("prefill", author=node.identity(self.node_cfg))
-        self._make_dev_run("prefill", self.seed_engine, "qwen35_gdn", "ops/gdn.py", "prefill", "# qwen35_gdn\n",
+        self._make_dev_run("prefill", self.seed_engine, "VLLM_HUST_GDN", "ops/gdn.py", "prefill", "# VLLM_HUST_GDN\n",
                            workload={"phase": "prefill", "primary": "ttft_s", "output_len": 1, "decode_steps": None})
         lab.submit_run("prefill", task_id="prefill", submission_id="prefill", pre_verify=True)
         before = lab.evidence_files(self.hub_root)

@@ -7,7 +7,7 @@ from rsi_lab import hub
 import lab
 from rsi_lab.core import node
 from rsi_lab.core.evidence import candidate, digest, save, schedule
-from tests.hub_fixture import HubFixture, write_arm
+from tests.hub_fixture import HubFixture, register_env_switch, write_arm
 from tools.quick import quick_submissions
 
 
@@ -83,8 +83,7 @@ class MultiAgentFixture(HubFixture):
         save(run / "diagnosis.json", diag)
         save(run / "change.json", change)
         save(run / "review.json", review)
-        cfg_file = ws_engine / "vllm_ascend/ascend_config.py"
-        cfg_file.write_text(cfg_file.read_text() + f"    {flag}: bool = False\n")
+        register_env_switch(ws_engine / "vllm_ascend/envs.py", flag)
         (ws_engine / "vllm_ascend" / target_rel).write_text(new_body)
         if extra_file:
             rel, content = extra_file
@@ -117,7 +116,7 @@ class MultiAgentFixture(HubFixture):
         hub.create_task(name, title=name, phase="decode", mode="solo", target=target)
         hub.claim_task(name, author=node.identity(self.node_cfg))
         ws = node.prepare_workspace(name, catalog.read("baseline"), cfg=self.node_cfg, seed_repo=self.seed_engine)
-        flag = f"qwen35_{name}"
+        flag = f"VLLM_HUST_{name.upper()}"
         self._make_dev_run(name, ws, flag, target, name, f"# {flag}\n", workload=workload)
         return lab.submit_run(name, task_id=name, submission_id=name, engine=ws, pre_verify=True)
 

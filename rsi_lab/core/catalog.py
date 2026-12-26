@@ -1,5 +1,6 @@
 """Pinned upstream inventory, candidate review and single-variable arm construction."""
 
+import ast
 import hashlib
 import io
 import json
@@ -12,6 +13,107 @@ from pathlib import Path
 from rsi_lab.paths import ROOT
 
 REGISTRY = ROOT / "registry"
+NEW_FLAG_RE = re.compile(r"VLLM_HUST_[A-Z0-9_]+")
+
+
+def _env_var_entries(text: str, flag: str) -> list[ast.AST]:
+    """Return AST value nodes for `flag` in `env_variables` inside vllm_ascend/envs.py."""
+    if not text.strip():
+        return []
+    tree = ast.parse(text)
+    entries = []
+    for node in tree.body:
+        target = None
+        value = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target, value = node.target.id, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target, value = node.targets[0].id, node.value
+        if target != "env_variables" or not isinstance(value, ast.Dict):
+            continue
+        for key, val in zip(value.keys, value.values):
+            if isinstance(key, ast.Constant) and key.value == flag:
+                entries.append(val)
+    return entries
+
+
+def _is_env_lookup(node: ast.AST, flag: str) -> bool:
+    """Match os.getenv(flag, '0'|''|None) or os.environ.get(flag, '0'|''|None)."""
+    if not isinstance(node, ast.Call) or node.keywords:
+        return False
+    func = node.func
+    is_getenv = (
+        isinstance(func, ast.Attribute)
+        and func.attr == "getenv"
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "os"
+    )
+    is_environ_get = (
+        isinstance(func, ast.Attribute)
+        and func.attr == "get"
+        and isinstance(func.value, ast.Attribute)
+        and func.value.attr == "environ"
+        and isinstance(func.value.value, ast.Name)
+        and func.value.value.id == "os"
+    )
+    if not (is_getenv or is_environ_get) or not (1 <= len(node.args) <= 2):
+        return False
+    first = node.args[0]
+    if not (isinstance(first, ast.Constant) and first.value == flag):
+        return False
+    if len(node.args) == 2:
+        default = node.args[1]
+        if not (isinstance(default, ast.Constant) and default.value in ("0", "", None)):
+            return False
+    return True
+
+
+def env_switch_defined(text: str, flag: str) -> bool:
+    try:
+        return bool(_env_var_entries(text, flag))
+    except SyntaxError:
+        return False
+
+
+def is_default_off_env_switch(text: str, flag: str) -> bool:
+    """Verify `flag` is registered once in `vllm_ascend/envs.py` as default-off (`== '1'`)."""
+    try:
+        entries = _env_var_entries(text, flag)
+    except SyntaxError:
+        return False
+    if len(entries) != 1 or not isinstance(entries[0], ast.Lambda):
+        return False
+    fn = entries[0]
+    args = fn.args
+    if args.posonlyargs or args.args or args.kwonlyargs or args.vararg or args.kwarg:
+        return False
+    body = fn.body
+    if (
+        not isinstance(body, ast.Compare)
+        or len(body.ops) != 1
+        or not isinstance(body.ops[0], ast.Eq)
+        or len(body.comparators) != 1
+    ):
+        return False
+    left, right = body.left, body.comparators[0]
+    is_one = lambda n: isinstance(n, ast.Constant) and n.value == "1"
+    return (_is_env_lookup(left, flag) and is_one(right)) or (is_one(left) and _is_env_lookup(right, flag))
+
+
+def require_default_off_env_switch(
+    engine_or_text,
+    flag: str,
+    message: str = "要求在 vllm_ascend/envs.py 中定义默认关闭的 VLLM_HUST_* 开关",
+) -> None:
+    if isinstance(engine_or_text, Path):
+        envs_path = engine_or_text / "vllm_ascend/envs.py"
+        if not envs_path.is_file():
+            raise ValueError(message)
+        text = envs_path.read_text()
+    else:
+        text = engine_or_text
+    if not is_default_off_env_switch(text, flag):
+        raise ValueError(message)
 
 
 def read(name, registry=None):
@@ -178,17 +280,17 @@ def review(engine, diagnosis, change, phase, *, verification_patch_sha256=None):
         raise ValueError("增强需匹配原有实现")
     if matches and (not isinstance(change.get("review"), str) or not change["review"].strip()):
         raise ValueError("需要说明已有实现的命中、回退或差异")
-    if not exact and not re.fullmatch(r"qwen35_\w+", flag):
-        raise ValueError("新增开关必须是 qwen35_* 布尔配置，环境变量仅允许已登记项")
+    if not exact and not NEW_FLAG_RE.fullmatch(flag):
+        raise ValueError("新增开关必须是 VLLM_HUST_* 大写环境变量（在 vllm_ascend/envs.py 默认关闭注册）")
     if exact and exact[0]["id"] in pin["enabled"]:
         raise ValueError("候选已在冻结基线开启，需先独立制定消融实验")
-    config = engine / "vllm_ascend/ascend_config.py"
-    if not exact and config.exists():
+    envs_file = engine / "vllm_ascend/envs.py"
+    if not exact and envs_file.exists():
         base = subprocess.check_output(
-            ["git", "-C", engine, "show", "HEAD:vllm_ascend/ascend_config.py"], text=True
+            ["git", "-C", engine, "show", "HEAD:vllm_ascend/envs.py"], text=True
         )
-        if re.search(rf"^\s*{re.escape(flag)}\s*:", base, re.MULTILINE):
-            raise ValueError("该配置已在基线定义，先补充登记再复用")
+        if env_switch_defined(base, flag):
+            raise ValueError("该开关已在基线 envs.py 定义，先补充登记再复用")
     return {
         "action": action,
         "flag": flag,
@@ -217,10 +319,7 @@ def switches(flag=None, active=False, *, registry=None):
             else:
                 config[key] = on
     for extra_flag in sorted(flags - config.keys() - env.keys()):
-        if not re.fullmatch(r"qwen35_\w+", extra_flag):
+        if not NEW_FLAG_RE.fullmatch(extra_flag):
             raise ValueError("未登记的开关")
-        config[extra_flag] = active
-    # AscendConfig uses setdefault for Prefill. An explicit False masks the env alias.
-    if env.get("VLLM_HUST_GDN_PREFILL_FUSED") == "1" and not config.get("qwen35_gdn_prefill_fused"):
-        config.pop("qwen35_gdn_prefill_fused", None)
+        env[extra_flag] = "1" if active else "0"
     return {"additional_config": config, "env": env}

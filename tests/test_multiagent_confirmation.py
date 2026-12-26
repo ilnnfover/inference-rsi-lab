@@ -134,7 +134,7 @@ class Confirmation(MultiAgentFixture):
             hub.claim_task("gdn", author=node.identity(self.node_cfg))
             engine = node.prepare_workspace("other", catalog.read("baseline"), cfg=self.node_cfg,
                                             seed_repo=self.seed_engine)
-            self._make_dev_run("other", engine, "qwen35_gdn", "ops/gdn.py", "gdn", "# other patch\n",
+            self._make_dev_run("other", engine, "VLLM_HUST_GDN", "ops/gdn.py", "gdn", "# other patch\n",
                                workload={"blocks": 1, "input_len": 1024})
             lab.submit_run("other", task_id="gdn", submission_id="gdn", engine=engine, pre_verify=True)
             alt, _ = hub.load_submission("gdn")
@@ -263,7 +263,7 @@ class Confirmation(MultiAgentFixture):
         recipe = {"version": "v1", "development": self.base_commit, "switches_sha256": hub.canonical_sha256(catalog.switches())}
         hub._write_atomic(self.hub_root / "baselines/v1.json", dict(recipe, sha256=hub.canonical_sha256(recipe)))
         hub._write_atomic(self.registry / "local.json", [
-            {"id": "new", "base_commit": self.base_commit, "patch_only": True, "flags": ["qwen35_new"]}])
+            {"id": "new", "base_commit": self.base_commit, "patch_only": True, "flags": ["VLLM_HUST_NEW"]}])
         before = lab.evidence_files(overlay), lab.evidence_files(self.hub_root)
         with patch.object(lab, "_print_json") as output:
             lab._main(["pipeline", "confirm", "gdn", "--workspace", "gdn", "--devices", "0,1", "--preview"])
@@ -295,7 +295,7 @@ class Confirmation(MultiAgentFixture):
         self._confirmation_candidate()
         hub.create_task("prefill", title="prefill", phase="prefill")
         hub.claim_task("prefill", author=node.identity(self.node_cfg))
-        self._make_dev_run("prefill", self.seed_engine, "qwen35_gdn", "ops/gdn.py", "prefill", "# qwen35_gdn\n",
+        self._make_dev_run("prefill", self.seed_engine, "VLLM_HUST_GDN", "ops/gdn.py", "prefill", "# VLLM_HUST_GDN\n",
                            workload={"phase": "prefill", "primary": "ttft_s", "output_len": 1, "decode_steps": None})
         lab.submit_run("prefill", task_id="prefill", submission_id="prefill", pre_verify=True)
         root = self._confirmation_screen(ids=("prefill", "gdn"), compact=False)

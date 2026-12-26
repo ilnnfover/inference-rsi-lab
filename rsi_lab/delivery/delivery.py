@@ -97,24 +97,13 @@ def code_tree(engine, base, patch, flag, target):
             files[name] = git("show", ":" + name).decode()
         tree = git("write-tree").decode().strip()
 
-    config = ast.parse(files.get("vllm_ascend/ascend_config.py", ""))
-    fields = [
-        field
-        for cls in config.body
-        if isinstance(cls, ast.ClassDef) and cls.name == "AscendConfig"
-        for field in cls.body
-        if isinstance(field, ast.AnnAssign) and isinstance(field.target, ast.Name) and field.target.id == flag
-    ]
     target_code = ast.parse(files.get("vllm_ascend/" + target, ""))
     reads_flag = any(
         isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and n.attr == flag
         for n in ast.walk(target_code)
     )
     if (
-        len(fields) != 1
-        or ast.unparse(fields[0].annotation) != "bool"
-        or not isinstance(fields[0].value, ast.Constant)
-        or fields[0].value.value is not False
+        not catalog.is_default_off_env_switch(files.get("vllm_ascend/envs.py", ""), flag)
         or not reads_flag
     ):
         raise ValueError("缺少默认关闭的宿主开关或目标调用点")
@@ -146,7 +135,7 @@ def prepare(engine, run, record):
         or task.get("promoted_submission") != sid
         or item.get("patch_only") is not True
         or item.get("flags") != [flag]
-        or not re.fullmatch(r"qwen35_[a-zA-Z0-9_]+", flag)
+        or not catalog.NEW_FLAG_RE.fullmatch(flag)
         or any(item.get(k) != sub[k] for k in keys)
         or level != item.get("verification_level")
         or level != task.get("verification_level")
@@ -181,7 +170,7 @@ def prepare(engine, run, record):
             f"### What this PR does / why we need it?\nOpt-in {sub['phase']} candidate. "
             f"Patch SHA256 `{sha}`.\n\n"
             f"### Does this PR introduce _any_ user-facing change?\n"
-            f"Set `additional_config.{flag}` to enable. Default off.\n\n"
+            f"Set `{flag}=1` to enable. Default off.\n\n"
             f"### How was this patch tested?\nIn-process ABBA ({level}), token comparison "
             f"and per-rank attribution. Manifest SHA256 `{record['manifest_sha256']}`. "
             "Service and MOD acceptance remain unassessed."

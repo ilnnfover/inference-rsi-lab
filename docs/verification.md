@@ -4,7 +4,7 @@
 
 默认先做 Quick 预筛，达标后直接交接独立复验。多负载筛选和算子回放见 [Quick 预筛](quick-screening.md)。已有实验可直接查看[恢复与复盘](#在本机恢复实验和复盘)。
 
-GDN Prefill 优先用 `qwen35_gdn_prefill_fused`。选择环境变量别名 `VLLM_HUST_GDN_PREFILL_FUSED` 时，B1 省略会覆盖它的显式关闭值。旧版按该别名取得的结果需重新确认命中。QKV Norm 实验由 `VLLM_HUST_GDN_QKV_NORM` 控制，启动脚本会清除优先级更高的同名 Ascend 开关。开启时若 `USE_DEFAULT_FLA_NORM` 非零，启动前报错。已开始的实验请用原版本收尾，避免混用不同启动脚本。
+GDN Prefill（`VLLM_HUST_GDN_PREFILL_FUSED`）、GDN Decode 预处理（`VLLM_HUST_GDN_DECODE_PREPROCESS`）与 D1 稀疏 MoE 路由（`VLLM_HUST_MOE_DECODE_DISPATCH`）已统一收敛为 `vllm_ascend/envs.py` 中默认关闭的 `VLLM_HUST_*` 环境变量（仅 `"1"` 开启）。QKV Norm 实验由 `VLLM_HUST_GDN_QKV_NORM` 控制，启动脚本会清除优先级更高的同名 Ascend 开关。开启时若 `USE_DEFAULT_FLA_NORM` 非零，启动前报错。已开始的实验请用原版本收尾，避免混用不同启动脚本。
 
 ## 先查宿主证据
 
@@ -371,7 +371,7 @@ GDN 示例限 CANN 9.1.0、Qwen3.5-35B-A3B、TP2 BF16、无前缀缓存、32 个
 
 [单开关组合重新采集](collaboration.md#单开关组合实测后的双卡归因)时，GDN 输出归一化核须直接记录三个 BF16 输入 `[8192,16,128]`、`[8192,6144]`、`[128]` 和 BF16 输出 `[8192,2048]`。原独立复验的这四个形状与类型字段仍要求全为 `N/A`，并核对相邻拷贝和投影核。两类材料不能互换。
 
-`qwen35_gdn_prefill_fused` 的逐卡文件须提供原始 JSON 内容。首次归因、组合推进和导出复核会比对实际运行、
+`VLLM_HUST_GDN_PREFILL_FUSED`（及历史 `qwen35_gdn_prefill_fused`）的逐卡文件须提供原始 JSON 内容。首次归因、组合推进和导出复核会比对实际运行、
 提交、rank 和物理卡、开关、清单、结果、模型配置、补丁与负载摘要，并核对文件内的形状、时长、逐步命中计数及数值对照。
 两卡及 B0、B1 的步数与每步预期层数必须一致。每步命中数不能超过预期层数，B1 每步的命中与回退之和必须等于预期层数。
 逐卡数值记录必须与正式 R0 首轮的输入摘要和按请求顺序计算的输出 token 摘要一致。

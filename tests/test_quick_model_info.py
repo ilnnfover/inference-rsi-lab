@@ -81,9 +81,20 @@ class QuickModelInfo(unittest.TestCase):
     def test_patch_scope_and_environment(self):
         settings = {"env": {"VLLM_HUST_TEST": "0"}}
         self.assertFalse(can_reuse_model_info(self.root, settings, {"env": {"VLLM_HUST_TEST": "1"}}))
-        files = b"vllm_ascend/ops/linear.py\0tests/test_op.py\0vllm_ascend/ascend_config.py\0"
+        files = b"vllm_ascend/ops/linear.py\0tests/test_op.py\0vllm_ascend/envs.py\0"
         with patch("lab.git", return_value=files):
             self.assertTrue(can_reuse_model_info(self.root, settings, settings))
+            envs_file = self.root / "vllm_ascend/envs.py"
+            envs_file.parent.mkdir(parents=True, exist_ok=True)
+            envs_file.write_text(
+                'import os\nenv_variables = {\n    "VLLM_HUST_NEW": lambda: os.getenv("VLLM_HUST_NEW", "0") == "1",\n}\n'
+            )
+            added = {"env": {"VLLM_HUST_TEST": "0", "VLLM_HUST_NEW": "1"}}
+            self.assertTrue(can_reuse_model_info(self.root, settings, added))
+            envs_file.write_text(
+                'import os\nenv_variables = {\n    "VLLM_HUST_NEW": lambda: os.getenv("VLLM_HUST_NEW", "1") == "1",\n}\n'
+            )
+            self.assertFalse(can_reuse_model_info(self.root, settings, added))
         for path in (b"models/qwen.py", b"platform.py", b"ops/__init__.py", b"ops/plugin.so"):
             with patch("lab.git", return_value=files + b"vllm_ascend/" + path + b"\0"):
                 self.assertFalse(can_reuse_model_info(self.root, settings, settings))

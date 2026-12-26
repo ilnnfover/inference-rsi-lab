@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import re
 import shutil
 import tempfile
 import time
@@ -81,12 +80,24 @@ class ArmSet:
 
 
 def can_reuse_model_info(engine, baseline, candidate):
-    """Limit reuse to operator/config patches with identical process switches."""
-    if candidate["env"] != baseline["env"]:
-        return False
+    """Limit reuse to operator/config patches whose switches cannot alter model inspection."""
+    base_env = baseline["env"]
+    cand_env = candidate["env"]
+    if cand_env != base_env:
+        added = [k for k in cand_env if k not in base_env]
+        envs_path = engine / "vllm_ascend/envs.py"
+        if (
+            len(added) != 1
+            or any(cand_env.get(k) != v for k, v in base_env.items())
+            or not lab.catalog.NEW_FLAG_RE.fullmatch(added[0])
+            or cand_env[added[0]] not in ("0", "1")
+            or not envs_path.is_file()
+            or not lab.catalog.is_default_off_env_switch(envs_path.read_text(), added[0])
+        ):
+            return False
     paths = lab.git(engine, "diff", "--name-only", "--no-renames", "-z", "HEAD").split(b"\0")
     return all(
-        p.startswith(b"tests/") or p == b"vllm_ascend/ascend_config.py"
+        p.startswith(b"tests/") or p in (b"vllm_ascend/ascend_config.py", b"vllm_ascend/envs.py")
         or (p.startswith(b"vllm_ascend/ops/") and p.endswith(b".py") and not p.endswith(b"/__init__.py"))
         for p in paths if p
     )
@@ -117,10 +128,10 @@ def candidate_arm(folder, common, engine, workloads, flag, path, patch_sha256, s
     )
     plan["environment"] = lab.snapshot(plan, engine=engine)
     patch = lab._apply_patch(engine, path, plan["patch_sha256"])
-    if flag.startswith("qwen35_"):
-        config = (engine / "vllm_ascend/ascend_config.py").read_text()
-        if not re.search(rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE):
-            raise ValueError("补丁未定义默认关闭的开关")
+    if patch:
+        lab.catalog.require_default_off_env_switch(
+            engine, flag, "补丁未在 vllm_ascend/envs.py 定义默认关闭的 VLLM_HUST_* 开关"
+        )
     switches = lab.catalog.switches(flag, True)
     if plan.get("reuse_model_info"):
         plan["reuse_model_info"] = can_reuse_model_info(engine, plan["baseline"], switches)

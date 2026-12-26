@@ -57,8 +57,8 @@ python lab.py inventory
 python lab.py check d01
 ```
 
-- reuse 复用已有开关，要求阶段、方法和路径匹配，保留空补丁。例如 Decode 的 `vllm_ascend/ops/gdn.py`、`pack-norm-gates` 可选 `qwen35_gdn_decode_preprocess` 或 `VLLM_HUST_GDN_DECODE_PREPROCESS` 之一。这两个入口指向同一实现。
-- extend 增强已有路径，说明差异和回退条件。new 新增候选，禁止重复既有开关或同路径同方法。两者均需实际补丁和 ascend_config.py 中独立的 `qwen35_*` 布尔配置，默认 False。新增文件用 `git -C engine add -N 文件路径` 纳入 diff。
+- reuse 复用已有开关，要求阶段、方法和路径匹配，保留空补丁。例如 Decode 的 `vllm_ascend/ops/gdn.py`、`pack-norm-gates` 可直接复用 `VLLM_HUST_GDN_DECODE_PREPROCESS`。
+- extend 增强已有路径，说明差异和回退条件。new 新增候选，禁止重复既有开关或同路径同方法。两者均需实际补丁并在 `vllm_ascend/envs.py` 中注册独立的默认关闭 `VLLM_HUST_*` 大写环境变量（仅 `"1"` 开启）。新增文件用 `git -C engine add -N 文件路径` 纳入 diff。
 - check 冻结 review.json 和诊断摘要。随后完成实现、数值和边界测试，补写 change、test 及 numerical_passed。保留未提交补丁。只有 numerical_passed 为 true 才进入计时。这是研发者对独立数值测试的确认，命令、容差与结果应可复核。
 
 ### 给 Astra 的选题和编码提示注入经验

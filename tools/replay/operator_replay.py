@@ -17,7 +17,8 @@ from tools.quick import quick_submissions as quick
 from tools.operator_lab import runner as _lab_runner, sources as _lab_sources
 
 WORKER = Path(__file__).with_name("mmar_worker.py")
-FLAG = "qwen35_mm_allreduce_fused"
+FLAG = "VLLM_HUST_MM_ALLREDUCE_FUSED"
+FLAGS = {"VLLM_HUST_MM_ALLREDUCE_FUSED", "qwen35_mm_allreduce_fused"}
 # The pinned Qwen3.5-35B-A3B trace has one matching projection per text layer.
 PROJECTIONS_PER_STEP = 40
 
@@ -197,8 +198,8 @@ def run(cases, devices, *, extract_only=False):
     profiles = {sid: Path(p).resolve() for sid, p in cases}
     groups, pin = quick.load_groups([sid for sid, _ in cases], shared=False)
     (subs, path), = groups
-    if any(s["flag"] != FLAG or s["target"] != "ops/linear.py" for s in subs):
-        raise ValueError("仅支持 qwen35_mm_allreduce_fused，同一补丁其他路径请转整机验证")
+    if any(s["flag"] not in FLAGS or s["target"] != "ops/linear.py" for s in subs):
+        raise ValueError("仅支持 VLLM_HUST_MM_ALLREDUCE_FUSED（及历史 qwen35_mm_allreduce_fused），同一补丁其他路径请转整机验证")
     root = lab.RUNS / ".operator-replay"
     root.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="trial-", dir=root)).resolve()

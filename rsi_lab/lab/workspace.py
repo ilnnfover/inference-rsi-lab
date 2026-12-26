@@ -2,7 +2,6 @@
 
 import hashlib
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -60,19 +59,16 @@ def _combination(ids, hub_root, *, local_only=False):
 
 def _apply_combination(engine, parts, patches):
     lab = _lab()
+    patched_flags = []
     for part, path in zip(parts, patches):
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != part["patch_sha256"]:
             raise ValueError("组合补丁已变化")
         if data:
             subprocess.run(["git", "-C", engine, "apply", "--index", "-"], input=data, check=True)
-    config = (engine / "vllm_ascend/ascend_config.py").read_text()
-    for part in parts:
-        flag = part["flag"]
-        if flag.startswith("qwen35_") and not re.search(
-            rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE
-        ):
-            raise ValueError(f"缺少默认关闭的开关 {flag}")
+            patched_flags.append(part["flag"])
+    for flag in patched_flags:
+        catalog.require_default_off_env_switch(engine, flag, f"缺少默认关闭的开关 {flag}")
     return lab.git(engine, "diff", "--binary", "HEAD")
 
 

@@ -25,7 +25,7 @@ class PromotionRollback(MultiAgentFixture):
             hub.claim_opportunity("gdn", task_id="race", approach=name, author=owner)
             ws = node.prepare_workspace(name, catalog.read("baseline"), cfg=self.node_cfg,
                                         seed_repo=self.seed_engine)
-            flag = f"qwen35_{name}"
+            flag = f"VLLM_HUST_{name.upper()}"
             self._make_dev_run(name, ws, flag, "ops/gdn.py", name, f"# {flag}",
                                workload=opp["workload"])
             sub = lab.submit_run(name, task_id="race", submission_id=name, approach=name,
@@ -97,7 +97,7 @@ class Promotion(MultiAgentFixture):
                                hypothesis="fuse", falsifier="no improvement", workload=workload,
                                recommended_mode="competitive")
         task = hub.claim_opportunity("a", approach="fuse", author=node.identity(self.node_cfg))["task"]
-        self._make_dev_run("screen", self.seed_engine, "qwen35_test", "ops/gdn.py", "fuse", "# qwen35_test",
+        self._make_dev_run("screen", self.seed_engine, "VLLM_HUST_TEST", "ops/gdn.py", "fuse", "# VLLM_HUST_TEST",
                            workload=workload)
         sub = lab.submit_run("screen", task_id=task["task_id"], submission_id="candidate",
                              approach="fuse", engine=self.seed_engine, pre_verify=True)
@@ -249,7 +249,7 @@ class Promotion(MultiAgentFixture):
             "phase": "decode",
             "target": "ops/gdn.py",
             "method": "v2-only-method",
-            "flags": ["qwen35_v2_only"],
+            "flags": ["VLLM_HUST_V2_ONLY"],
             "patch_only": True,
             "runtime_verified": True,
             "performance_verified": True,
@@ -270,13 +270,13 @@ class Promotion(MultiAgentFixture):
             "method": "v2-only-method",
         }
         decision = catalog.review(
-            self.seed_engine, diag, {"flag": "qwen35_v1_fresh", "action": "new", "review": ""}, "decode"
+            self.seed_engine, diag, {"flag": "VLLM_HUST_V1_FRESH", "action": "new", "review": ""}, "decode"
         )
         self.assertEqual(decision["matches"], [])
-        # Reusing the exact same qwen35_* flag across baselines is still blocked to keep registry flags unique.
+        # Reusing the exact same VLLM_HUST_* flag across baselines is still blocked to keep registry flags unique.
         with self.assertRaisesRegex(ValueError, "已有相同候选 sub-on-v2"):
             catalog.review(
-                self.seed_engine, diag, {"flag": "qwen35_v2_only", "action": "new", "review": "dup"}, "decode"
+                self.seed_engine, diag, {"flag": "VLLM_HUST_V2_ONLY", "action": "new", "review": "dup"}, "decode"
             )
 
     def test_rank_uses_all_valid_measurements_and_failure_veto(self):
@@ -334,7 +334,7 @@ class Promotion(MultiAgentFixture):
             hub.create_task(name, title=name, phase="decode", target="ops/gdn.py")
             hub.claim_task(name, author=node.identity(self.node_cfg))
             ws = node.prepare_workspace(name, catalog.read("baseline"), cfg=self.node_cfg, seed_repo=self.seed_engine)
-            self._make_dev_run(name, ws, f"qwen35_{name}", "ops/gdn.py", "fuse", f"# {name}",
+            self._make_dev_run(name, ws, f"VLLM_HUST_{name.upper()}", "ops/gdn.py", "fuse", f"# {name}",
                                with_verified_result=True, tpot_b1=tpot)
             lab.submit_run(name, task_id=name, submission_id=name, engine=ws)
         rows = hub.board()["mode_c_verification_queue"]
@@ -348,10 +348,10 @@ class Promotion(MultiAgentFixture):
         self._use_local_lab()
         task = hub.create_task("test", title="test", phase="decode")
         self.assertEqual(task["workload"]["blocks"], 1)
-        run = self._make_dev_run("dev", self.seed_engine, "qwen35_test", "ops/gdn.py", "fuse",
-                                 "# qwen35_test", workload={"blocks": 1}, with_verified_result=True)
+        run = self._make_dev_run("dev", self.seed_engine, "VLLM_HUST_TEST", "ops/gdn.py", "fuse",
+                                 "# VLLM_HUST_TEST", workload={"blocks": 1}, with_verified_result=True)
         self.assertEqual(lab.validate_result(run)["verdict"], "review_signal")
-        lab.attest(run, self._proofs(run, ["qwen35_test"])[0])
+        lab.attest(run, self._proofs(run, ["VLLM_HUST_TEST"])[0])
         self.assertEqual(lab.read(run / "attribution.json")["verdict"], "needs_retest")
 
     def test_unlocked_confirmation_rejects_invalid_overrides_before_allocating(self):
@@ -371,7 +371,7 @@ class Promotion(MultiAgentFixture):
         self._use_local_lab()
         hub.create_task("noise", title="noise", phase="decode", target="ops/gdn.py")
         hub.claim_task("noise", author=node.identity(self.node_cfg))
-        self._make_dev_run("noise", lab.ENGINE, "qwen35_noise", "ops/gdn.py", "fuse", "# noise",
+        self._make_dev_run("noise", lab.ENGINE, "VLLM_HUST_NOISE", "ops/gdn.py", "fuse", "# noise",
                            with_verified_result=True, tpot_b1=0.995)
         lab.submit_run("noise", task_id="noise", submission_id="nz")
         board = hub.board()

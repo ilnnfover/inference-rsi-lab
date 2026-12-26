@@ -38,6 +38,13 @@ def write_arm(path, rate=0.5, ttft=1.0, tpot=1.0, tokens=(1, 2), n=3, prompt="ab
             print(json.dumps(row), file=f)
 
 
+def register_env_switch(path, flag, default="0"):
+    text = path.read_text()
+    entry = f'    "{flag}": lambda: os.getenv("{flag}", "{default}") == "1",\n'
+    pos = text.rindex("}")
+    path.write_text(text[:pos] + entry + text[pos:])
+
+
 class HubFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -58,6 +65,7 @@ class HubFixture(unittest.TestCase):
                 ".gitignore": "*.so\n_version.py\n",
                 "vllm_ascend/__init__.py": "",
                 "vllm_ascend/ascend_config.py": "class AscendConfig:\n    base_opt: bool = False\n",
+                "vllm_ascend/envs.py": "import os\n\nenv_variables = {\n}\n",
                 "vllm_ascend/ops/gdn.py": "def gdn_step():\n    return 1\n",
                 "vllm_ascend/ops/moe.py": "def moe_step():\n    return 1\n",
             },

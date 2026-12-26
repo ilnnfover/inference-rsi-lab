@@ -18,7 +18,8 @@ from rsi_lab.core.evidence import digest, table
 from tools.matrix import l4_capture
 
 
-F = "qwen35_gdn_prefill_fused"
+F = "VLLM_HUST_GDN_PREFILL_FUSED"
+FLAGS = {"VLLM_HUST_GDN_PREFILL_FUSED", "qwen35_gdn_prefill_fused"}
 ARMS = ("B0", "B1")
 RANKS = ("0", "1")
 PRE = "_gdn_prefill_preprocess_kernel"
@@ -69,7 +70,7 @@ def _formal_inputs(run):
     _require(rec["acceptance_passed"] is result["acceptance_passed"] is None, 'rec["acceptance_passed"] is result["acceptance_passed"] is None')
     _require(rec["requests"] == result["requests"] == 896 and not result["mismatches"] and p["blocks"] == 2, 'rec["requests"] == result["requests"] == 896 and not result["mismatches"] and p["blocks...')
     change = rec if "combination" in p else read(run / "change.json")
-    if change["numerical_passed"] is not True or rec["flag"] != F or change["flag"] != F:
+    if change["numerical_passed"] is not True or rec["flag"] not in FLAGS or change["flag"] != rec["flag"]:
         raise ValueError("缺少本轮 GDN 首块开关或数值检查")
     _require(p["phase"] == "prefill" and p["order"] == evidence.schedule(2, p.get("protocol", "legacy")), 'p["phase"] == "prefill" and p["order"] == evidence.schedule(2, p.get("protocol", "legac...')
     _require((p["batch"], p["input_len"], p["output_len"], p["rounds"], p["blocks"]) == (32, 1024, 1, 7, 2), '(p["batch"], p["input_len"], p["output_len"], p["rounds"], p["blocks"]) == (32, 1024, 1...')
@@ -95,11 +96,18 @@ def original(run):
     _require(layers.count("linear_attention") == 30 and layers.count("full_attention") == 10, 'layers.count("linear_attention") == 30 and layers.count("full_attention") == 10')
     _require(cfg["linear_num_key_heads"] == 16 and cfg["linear_num_value_heads"] == 32, 'cfg["linear_num_key_heads"] == 16 and cfg["linear_num_value_heads"] == 32')
     _require(cfg["linear_key_head_dim"] == cfg["linear_value_head_dim"] == 128, 'cfg["linear_key_head_dim"] == cfg["linear_value_head_dim"] == 128')
+    flag = rec["flag"]
     _require(all(v is False for v in arms["reference"]["additional_config"].values()), 'all(v is False for v in arms["reference"]["additional_config"].values())')
-    for arm in ARMS:
-        _require(arms[arm]["env"] == arms["reference"]["env"], 'arms[arm]["env"] == arms["reference"]["env"]')
-        _require(arms[arm]["additional_config"] == {**arms["reference"]["additional_config"], F: arm == "B1"}, 'arms[arm]["additional_config"] == {**arms["reference"]["additional_config"], F: arm == ...')
-    _require(not any(int(v) for v in arms["B1"]["env"].values()), 'not any(int(v) for v in arms["B1"]["env"].values())')
+    if flag.startswith("VLLM_HUST_"):
+        for arm in ARMS:
+            _require(arms[arm]["additional_config"] == arms["reference"]["additional_config"], 'arms[arm]["additional_config"] == arms["reference"]["additional_config"]')
+            _require(arms[arm]["env"] == {**arms["reference"]["env"], flag: "1" if arm == "B1" else "0"}, 'arms[arm]["env"] == {**arms["reference"]["env"], flag: "1" if arm == "B1" else "0"}')
+        _require(not any(int(v) for k, v in arms["B1"]["env"].items() if k != flag), 'not any(int(v) for k, v in arms["B1"]["env"].items() if k != flag)')
+    else:
+        for arm in ARMS:
+            _require(arms[arm]["env"] == arms["reference"]["env"], 'arms[arm]["env"] == arms["reference"]["env"]')
+            _require(arms[arm]["additional_config"] == {**arms["reference"]["additional_config"], flag: arm == "B1"}, 'arms[arm]["additional_config"] == {**arms["reference"]["additional_config"], flag: arm == ...')
+        _require(not any(int(v) for v in arms["B1"]["env"].values()), 'not any(int(v) for v in arms["B1"]["env"].values())')
     prompts = [array_hash(worker.prompts(p, i)) for i in range(p["rounds"])]
     ref = None
     for label in p["order"]:
@@ -545,7 +553,8 @@ def build(run):
         and not any(mismatches.values())
     )
     _require(passed, 'passed')
-    record = {"manifest_sha256": rec["manifest_sha256"], "flag": F, "numerical_passed": passed, "ranks": {}}
+    flag = rec["flag"]
+    record = {"manifest_sha256": rec["manifest_sha256"], "flag": flag, "numerical_passed": passed, "ranks": {}}
     files = {}
     for rank in RANKS:
         final = {
@@ -553,7 +562,7 @@ def build(run):
             "submission_id": rec["submission_id"],
             "rank": int(rank),
             "physical_device": p["environment"]["runtime"]["logical_to_physical"][p["devices"].split(",")[int(rank)]],
-            "flag": F,
+            "flag": flag,
             "manifest_sha256": rec["manifest_sha256"],
             "result_sha256": rec["result_sha256"],
             "patch_sha256": rec["patch_sha256"],
@@ -625,7 +634,7 @@ def main():
     for name, payload in files.items():
         with (run / name).open("xb") as out:
             out.write(payload)
-    verdict, hit = evidence.assess_attribution(result, record, rec["manifest_sha256"], F, evidence_dir=run)
+    verdict, hit = evidence.assess_attribution(result, record, rec["manifest_sha256"], rec["flag"], evidence_dir=run)
     print("Local check", verdict, hit, "Review each rank before attestation or baseline advancement.")
 
 

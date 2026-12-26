@@ -19,7 +19,7 @@ class RankOriginals(unittest.TestCase):
         self.run, self.proof = root / "formal", root / "proof"
         self.run.mkdir()
         self.proof.mkdir()
-        self.flag = "qwen35_gdn_prefill_fused"
+        self.flag = "VLLM_HUST_GDN_PREFILL_FUSED"
         self.result = {
             "mode": "live",
             "mismatches": [],

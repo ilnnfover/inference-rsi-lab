@@ -647,7 +647,7 @@ def assess_attribution(result, record, manifest_sha256, flag, *, evidence_dir=No
         raise ValueError("需要两卡证据")
     hit = True
     files = set()
-    gdn = evidence_dir is not None and flag == "qwen35_gdn_prefill_fused"
+    gdn = evidence_dir is not None and flag in {"VLLM_HUST_GDN_PREFILL_FUSED", "qwen35_gdn_prefill_fused"}
     gdn_layout = None
     if gdn:
         try:

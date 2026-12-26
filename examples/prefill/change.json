@@ -1,5 +1,5 @@
 {
-  "flag": "qwen35_example",
+  "flag": "VLLM_HUST_EXAMPLE",
   "change": "离线回放占位，无引擎代码改动。",
   "test": "合成 3 轮各 2 个请求，其中 1 个输出分歧，预期拒绝性能判定。"
 }
