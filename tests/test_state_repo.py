@@ -479,5 +479,7 @@ class StandaloneStateRepoTests(unittest.TestCase):
             _validate_promote_after_rebase("sub-dec", "t-bp", "VLLM_HUST_DUAL_PHASE", "2" * 64, "decode")
             with self.assertRaisesRegex(ValueError, "补丁摘要"):
                 _validate_promote_after_rebase("sub-dec", "t-bp", "VLLM_HUST_DUAL_PHASE", "3" * 64, "decode")
+            owner["by_phase"]["decode"]["submission_id"] = "sub-other"
+            hub._write_atomic(self.state_repo / "registry" / "local" / "sub-pre.json", owner)
             with self.assertRaisesRegex(ValueError, "已由其他提交占领"):
-                _validate_promote_after_rebase("sub-other", "t-bp", "VLLM_HUST_DUAL_PHASE", "2" * 64, "decode")
+                _validate_promote_after_rebase("sub-dec", "t-bp", "VLLM_HUST_DUAL_PHASE", "2" * 64, "decode")
