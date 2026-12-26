@@ -237,7 +237,7 @@ class CodingTest(unittest.TestCase):
         self.assertEqual(reviews, {"code1": "inconclusive", "code2": "neutral"})
 
     def test_no_history_and_unsuccessful_calls(self):
-        with patch("rsi_lab.agent.history.for_run", return_value=[]):
+        with patch("rsi_lab.agent.history.for_run", return_value=([], [])):
             self.assertEqual(self.invoke("design")["decisions"], [])
         self.assertEqual(len(list(coding.receipts(self.run))), 1)
         for action in ("wrong", "fail", "timeout"):
@@ -359,3 +359,47 @@ class CodingTest(unittest.TestCase):
         hub._write_atomic(meta, sub)
         hub._write_atomic(verification, dict(v, patch_sha256="0" * 64))
         self.assertNotIn(key, self.invoke("report")["observations"])
+
+    def test_failure_analysis_only_uses_captured_candidates_and_bound_attempt(self):
+        for key in ("one", "two", "three"):
+            hub.add_note(key, kind="insight", phase="prefill", title=key, body="gdn")
+        self.invoke("design")
+        with patch.dict(os.environ, ACTION="adopted"):
+            self.invoke("code")
+        record = self.records / "code/record.json"
+        self.assertEqual(len(lab.read(record)["candidate_sources"]), 4)
+        self.assertEqual(len(json.loads(lab.read(self.echo)[0].splitlines()[-1])), 3)
+        shutil.rmtree(self.base / "notes")
+        before = evidence_files(self.run)
+        design, code = self.invoke("report")["stages"]
+        self.assertEqual(before, evidence_files(self.run))
+        self.assertCountEqual([r["category"] for r in design["failure_analysis"]],
+                              ["ignored"] * 3 + ["omitted"])
+        self.assertCountEqual([r["category"] for r in code["failure_analysis"]],
+                              ["insufficient"] * 3 + ["omitted"])
+        self.assertEqual(design["policy_sha256"], code["policy_sha256"])
+        (self.run / "candidate.patch").write_text("patch")
+        save(self.run / "result.json", dict(mode="live", verdict="reject_tokens", mismatches=["x"]))
+        for binding, expected in [(design["record_sha256"], "insufficient"),
+                                  (digest(record), "adopted_failed")]:
+            hub._write_atomic(self.run / "change.json", {"agent_record_sha256": binding})
+            hub._write_atomic(self.run / "manifest.json", {k: v for k, v in evidence_files(self.run).items()
+                                                         if k != "manifest.json"})
+            reported = self.invoke("report")["stages"][-1]["failure_analysis"]
+            self.assertCountEqual([r["category"] for r in reported], [expected] * 3 + ["omitted"])
+        hub._write_atomic(record, dict(lab.read(record), candidate_sources=[]))
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            self.invoke("report")
+
+    def test_no_invented_omissions_from_legacy_receipt_or_conflicting_snapshot(self):
+        self.invoke("code")
+        path = self.records / "code/record.json"
+        row = lab.read(path)
+        row.pop("binding_sha256")
+        row.pop("candidate_sources", None)
+        row.pop("policy_sha256", None)
+        hub.add_note("future", kind="insight", phase="prefill", title="new", body="later")
+        for data, expected in [(row, "ignored"), (dict(row, candidate_sources=["notes/future"]), "insufficient")]:
+            hub._write_atomic(path, dict(data, binding_sha256=hub.canonical_sha256(data)))
+            self.assertEqual(self.invoke("report")["stages"][0]["failure_analysis"],
+                             [{"source": "notes/prior", "category": expected}])

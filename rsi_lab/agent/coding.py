@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from rsi_lab import hub
-from rsi_lab.agent import experience, feedback_loop, history, opportunity
+from rsi_lab.agent import experience, feedback_loop, history, opportunity, proposals
 from rsi_lab.core import node
 from rsi_lab.core.evidence import digest, local_attribution, local_result, save, validate_files
 from rsi_lab.runs import measurement_started, review_parent
@@ -238,6 +238,8 @@ def _execute(run, root, cfg, args, plan_sha, prompt, refs):
             stage=args.stage,
             identity=identity,
             effort=EFFORT,
+            candidate_sources=args.candidate_sources,
+            policy_sha256=args.policy_sha256,
             plan_sha256=plan_sha,
             completed_at=node.utc_now(),
             files={name: digest(folder / name) for name in FILES},
@@ -287,10 +289,16 @@ def receipts(run):
         yield dict(record, record_sha256=digest(path), decisions=reply["decisions"])
 
 
-def choices(run):
+def analyzed_receipts(run, plan):
+    """Reconstruct local decisions from bound records, without consulting today's Hub."""
+    records = sorted(receipts(run), key=lambda r: _time(r["completed_at"]))
+    return proposals.analyze(run, plan, records)
+
+
+def choices(records):
     return [
         dict(row, stage=r["stage"], record_sha256=r["record_sha256"], outcome="")
-        for r in receipts(run)
+        for r in records
         for row in r["decisions"]
     ]
 
@@ -401,7 +409,7 @@ def _observations(run, plan, plan_sha):
 
 def report(run, plan):
     """Each observation belongs to the run. No inference of causal impact or acceptance."""
-    records = sorted(receipts(run), key=lambda r: _time(r["completed_at"]))
+    records = analyzed_receipts(run, plan)
     observations = {}
     if records:
         for obs in _observations(run, plan, records[0]["plan_sha256"]):
@@ -617,7 +625,10 @@ def command(argv, runs, cfg, rules):
     if not task.strip():
         raise ValueError("任务不能为空")
     args.selection = _select(run, plan, args.choice) if args.stage.startswith("code") else None
-    refs = history.for_run(run, plan, rules, exclude_self=True, selection=args.selection)
+    refs, args.candidate_sources = history.for_run(
+        run, plan, rules, exclude_self=True, selection=args.selection,
+        with_candidates=True,
+    )
     args.assessment = None
     if args.case or args.baseline or (args.selection and plan["primary"] in ("tpot_s", "ttft_s")):
         args.assessment = _assessment(run, plan, args)
@@ -640,6 +651,11 @@ def command(argv, runs, cfg, rules):
         raise ValueError("只能对开发轮次调用 Agent")
     if args.assessment and args.assessment["decision"] == "reject":
         return {"stage": args.stage, "dispatched": False, "assessment": args.assessment}
+    args.policy_sha256 = hub.canonical_sha256([
+        MODEL, EFFORT, digest(args.study) if args.study else None,
+        *(digest(Path(file)) for file in (__file__, history.__file__, feedback_loop.__file__,
+                                         experience.__file__, opportunity.__file__)),
+    ])
     if args.max_iters > 1 or args.test_cmd or args.op_lab:
         return _run_feedback_loop(run, cfg, args, plan, plan_sha, task, refs)
     return _dispatch(run, cfg, args, plan_sha, prompt, refs)

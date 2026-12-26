@@ -78,6 +78,20 @@ python lab.py agent d01 assess [--baseline runs/confirmed] [--choice backup] [--
 
 - `learn d01 --draft` 汇总 `history_refs` 与 `agent_decisions`；人工补充每条决策的 `outcome`（`supported` / `neutral` / `misleading` / `inconclusive`）以及至多一项 `improvement`（`tool` / `workflow` / `rule`），复核脱敏后运行 `python lab.py learn d01 --save-review` 写入 Hub `decision` 笔记（不修改原实验结论，共享诊断规则仍用 `learn --rule`）。
 
+### 从重复失败生成本地草稿
+
+`agent d01 report` 的每个阶段新增 `failure_analysis`。对每条来源分别报告 `omitted`（合法候选未进入提示）、`ignored`（明确忽略）、`adopted_failed`（采纳后该尝试仍失败）或 `insufficient`（证据不足）。这些是观察，不能据此判定失败原因。回执的可选字段 `candidate_sources` 保存当时检索去重后的来源编号列表，`policy_sha256` 标识模型、推理强度、工具脚本和策略代码。旧回执仍可核对已送达的取舍，缺少候选记录时不倒推遗漏。
+
+如已人工确认某个编码阶段对应本轮实际补丁，**在计时前**可把该阶段的 `record_sha256` 写入本轮 `change.json` 的可选字段 `agent_record_sha256`。例如下列命令输出可粘贴进对象的字段。无法确认时省略，严禁修改已冻结的记录。
+
+```bash
+python lab.py agent d01 report | python -c 'import json, sys
+stage = next(s for s in json.load(sys.stdin)["stages"] if s["stage"] == "code1")
+print(json.dumps({"agent_record_sha256": stage["record_sha256"]}))'
+```
+
+首版仅对最后一轮编码回执、计划、变更、非空补丁和 token 分歧结果均有清单绑定的开发任务生成建议。同一父工作区、策略、工况和来源下，两个任务编号及补丁摘要均不同且重复同类失败，`learn d01 --draft` 才会填入一项 `improvement`。条件改变的重试不计。草稿的 `proposal_evidence` 和 `proposal_key` 仅供本地复核与去重，请保留原稿及已否决或撤回的记录。重跑保留人工编辑。复核后可填 `change_ref`、`test` 与 `followups`，仍需显式执行 `--save-review` 才会共享已核对的复盘字段。
+
 ## 配对协议、判定与证据完整性
 
 | 协议 | 顺序（n ≥ 2 组） | 启动次数 | 关闭路径检查 |

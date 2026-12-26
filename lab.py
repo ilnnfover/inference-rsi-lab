@@ -208,7 +208,7 @@ def _main(argv, *, capture_only=False, preview_retry=None):
     if args.draft:
         if args.cmd != "learn" or args.save_review or args.share_note or args.rule or not args.name:
             parser.error("本机复盘草稿仅使用 learn <编号> --draft")
-        print(progress.draft_lesson(RUNS / node.sanitize_id(args.name, "run")))
+        print(progress.draft_lesson(RUNS / node.sanitize_id(args.name, "run"), NODE_CFG.get("local_parent")))
         return
     if args.save_review:
         if args.cmd != "learn" or args.share_note or args.rule or not args.name:

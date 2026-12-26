@@ -372,20 +372,24 @@ def run_query(run, plan):
     return query
 
 
-def for_run(run, plan, rules, *, limit=3, exclude_self=False, selection=None):
+def for_run(run, plan, rules, *, limit=3, exclude_self=False, selection=None,
+            with_candidates=False):
     """Use the current diagnosis and candidate for both inspection and dispatch."""
     query = run_query(run, plan)
     if selection:
         query.update({k: selection[k] for k in ("target", "method", "ops", "flag") if k in selection})
     profile = run / "profile.json"
     return references(query, json.loads(profile.read_text()) if profile.is_file() else {}, hub.HUB, rules,
-                      limit=limit, current_run=run.name if exclude_self else None)
+                      limit=limit, current_run=run.name if exclude_self else None,
+                      with_candidates=with_candidates)
 
 
-def references(plan, profile, hub_root, rules, *, limit=3, current_run=None):
+def references(plan, profile, hub_root, rules, *, limit=3, current_run=None,
+               with_candidates=False):
+    """Optionally return (displayed references, eligible source IDs) from the same snapshot."""
     phase = plan.get("phase")
     if not phase:
-        return []
+        return ([], []) if with_candidates else []
     base = Path(hub_root) if hub_root else hub.HUB
     matches = []
     builds = {}
@@ -424,6 +428,7 @@ def references(plan, profile, hub_root, rules, *, limit=3, current_run=None):
         selected[src] = text
         if family:
             families.add(family)
-        if len(selected) == limit:
+        if len(selected) == limit and not with_candidates:
             break
-    return [{"source": src, "excerpt": text} for src, text in selected.items()]
+    refs = [{"source": src, "excerpt": selected[src]} for src in list(selected)[:limit]]
+    return (refs, list(selected)) if with_candidates else refs
