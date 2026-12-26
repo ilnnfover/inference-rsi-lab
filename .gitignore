@@ -6,6 +6,7 @@
 /node.local.json
 __pycache__/
 *.pyc
+*.egg-info/
 
 .ruff_cache/
 

@@ -1,3 +1,8 @@
+# Source-tree experiment harness: run directly via `python lab.py` from repo root
+# (or install dev tooling with `pip install -e ".[dev]"`). Non-editable wheel installs
+# are intentionally not exposed as a global CLI because runtime paths resolve repo-local
+# `registry/`, `runs/`, and `workspaces/`.
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
@@ -12,13 +17,10 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=8",
-  "pytest-xdist>=3.5",
-  "ruff>=0.8",
+  "pytest>=8,<10",
+  "pytest-xdist>=3.5,<4",
+  "ruff>=0.17,<0.18",
 ]
-
-[project.scripts]
-rsi-lab = "lab:main"
 
 [tool.setuptools]
 py-modules = ["lab", "worker"]
