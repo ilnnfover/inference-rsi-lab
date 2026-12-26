@@ -42,15 +42,27 @@ class Pipeline(unittest.TestCase):
             else:
                 self.assertIn("USE_DEFAULT_FLA_NORM", result.stderr)
 
-    def test_prefill_alias_resolves_like_explicit_config(self):
-        key = "qwen35_gdn_prefill_fused"
-        alias = "VLLM_HUST_GDN_PREFILL_FUSED"
-        for flag in (alias, key, [alias, "qwen35_moe_decode_dispatch"]):
+    def test_unified_hust_env_switches(self):
+        for flag in (
+            "VLLM_HUST_GDN_DECODE_PREPROCESS",
+            "VLLM_HUST_GDN_PREFILL_FUSED",
+            "VLLM_HUST_MOE_DECODE_DISPATCH",
+            ["VLLM_HUST_GDN_PREFILL_FUSED", "VLLM_HUST_MOE_DECODE_DISPATCH"],
+        ):
+            keys = [flag] if isinstance(flag, str) else flag
             for active in (False, True):
                 settings = catalog.switches(flag, active)
-                config = settings["additional_config"]
-                self.assertIs(config.get(key, settings["env"][alias] == "1"), active)
-                self.assertFalse(config["qwen35_gdn_decode_preprocess"])
+                self.assertFalse(any(k.startswith("qwen35_") for k in settings["additional_config"]))
+                for k in keys:
+                    self.assertEqual(settings["env"][k], "1" if active else "0")
+        with self.assertRaises(ValueError):
+            catalog.switches("qwen35_gdn_prefill_fused", True)
+        good_envs = 'import os\nenv_variables = {\n    "VLLM_HUST_FOO": lambda: os.getenv("VLLM_HUST_FOO", "0") == "1",\n}\n'
+        self.assertTrue(catalog.is_default_off_env_switch(good_envs, "VLLM_HUST_FOO"))
+        bad_on = 'import os\nenv_variables = {\n    "VLLM_HUST_FOO": lambda: os.getenv("VLLM_HUST_FOO", "1") == "1",\n}\n'
+        self.assertFalse(catalog.is_default_off_env_switch(bad_on, "VLLM_HUST_FOO"))
+        bad_name = 'import os\nenv_variables = {\n    "VLLM_HUST_FOO": lambda: os.getenv("VLLM_HUST_BAR", "0") == "1",\n}\n'
+        self.assertFalse(catalog.is_default_off_env_switch(bad_name, "VLLM_HUST_FOO"))
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -144,7 +156,7 @@ class Pipeline(unittest.TestCase):
                 catalog.review(self.root, diag, trial, "prefill")
             with self.assertRaises(ValueError):
                 catalog.review(
-                    self.root, diag, dict(trial, action="new", flag="qwen35_duplicate"), "decode"
+                    self.root, diag, dict(trial, action="new", flag="VLLM_HUST_DUPLICATE"), "decode"
                 )
             off, on = catalog.switches(flag), catalog.switches(flag, True)
             delta = [k for key in on for k, v in on[key].items() if off[key][k] != v]
@@ -443,7 +455,7 @@ class Pipeline(unittest.TestCase):
 
     def test_reference_does_not_receive_candidate_flag(self):
         settings = catalog.switches()
-        save(self.root / "arms.json", {"B0": catalog.switches("qwen35_trial")})
+        save(self.root / "arms.json", {"B0": catalog.switches("VLLM_HUST_TRIAL")})
         plan = {"devices": "0,1", "baseline": settings}
         with patch("lab.subprocess.run") as proc, patch("lab.Path.exists", return_value=True):
             proc.return_value.returncode = 0
@@ -451,16 +463,16 @@ class Pipeline(unittest.TestCase):
                 lab.execute(self.root, "R0", plan)
             lab.execute(self.root, "R0", plan, source=self.root / "clean")
             self.assertEqual(proc.call_args.kwargs["env"]["ASCEND_QWEN_SOURCE"], str(self.root / "clean"))
-            self.assertNotIn("qwen35_trial", lab.read(self.root / "R0.settings.json")["additional_config"])
+            self.assertNotIn("VLLM_HUST_TRIAL", lab.read(self.root / "R0.settings.json")["env"])
             lab.execute(self.root, "AA0", plan)
-            self.assertFalse(lab.read(self.root / "AA0.settings.json")["additional_config"]["qwen35_trial"])
+            self.assertEqual(lab.read(self.root / "AA0.settings.json")["env"]["VLLM_HUST_TRIAL"], "0")
 
     def test_attribution(self):
         save(self.root / "manifest.json", {})
-        save(self.root / "change.json", {"flag": "qwen35_test"})
+        save(self.root / "change.json", {"flag": "VLLM_HUST_TEST"})
         evidence = {
             "manifest_sha256": digest(self.root / "manifest.json"),
-            "flag": "qwen35_test",
+            "flag": "VLLM_HUST_TEST",
             "numerical_passed": True,
             "ranks": {
                 r: {

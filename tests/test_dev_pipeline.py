@@ -64,10 +64,12 @@ class Pipeline(unittest.TestCase):
         run = self.root / name
         run.mkdir()
         engine = node.workspace_engine(name, self.cfg)
-        flag = flag or f"qwen35_{name}"
-        config = engine / "vllm_ascend/ascend_config.py"
-        config.parent.mkdir(parents=True)
-        config.write_text(f"{flag}: bool = False\n")
+        flag = flag or f"VLLM_HUST_{name.upper()}"
+        envs_file = engine / "vllm_ascend/envs.py"
+        envs_file.parent.mkdir(parents=True)
+        envs_file.write_text(
+            f'import os\nenv_variables = {{\n    "{flag}": lambda: os.getenv("{flag}", "0") == "1",\n}}\n'
+        )
         self.patches[engine] = f"patch-{name}".encode()
         prefill = phase == "prefill"
         plan = dict(mode="live", phase=phase, workspace=name, devices="0,1", engine=lab.engine_config(),
@@ -611,9 +613,11 @@ class Pipeline(unittest.TestCase):
 
         def apply(engine, path, sha):
             self.assertEqual(digest(path), sha)
-            config = engine / "vllm_ascend/ascend_config.py"
-            config.parent.mkdir(parents=True)
-            config.write_text("qwen35_one: bool = False\n")
+            envs_file = engine / "vllm_ascend/envs.py"
+            envs_file.parent.mkdir(parents=True)
+            envs_file.write_text(
+                'import os\nenv_variables = {\n    "VLLM_HUST_ONE": lambda: os.getenv("VLLM_HUST_ONE", "0") == "1",\n}\n'
+            )
             self.patches[engine] = path.read_bytes()
             return self.patches[engine]
 

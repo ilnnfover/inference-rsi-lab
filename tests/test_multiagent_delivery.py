@@ -20,12 +20,12 @@ class HostDelivery(MultiAgentFixture):
         hub.create_task("fusion", title="fusion", phase="decode")
         hub.claim_task("fusion", author=node.identity(self.node_cfg))
         ws = node.prepare_workspace("dev", catalog.read("baseline"), cfg=self.node_cfg, seed_repo=self.seed_engine)
-        self._make_dev_run("dev", ws, "qwen35_test", "ops/gdn.py", "fuse",
-                           "def step(cfg):\n    return cfg.qwen35_test\n")
+        self._make_dev_run("dev", ws, "VLLM_HUST_TEST", "ops/gdn.py", "fuse",
+                           "def step(envs):\n    return envs.VLLM_HUST_TEST\n")
         lab.submit_run("dev", task_id="fusion", submission_id="fusion", engine=ws, pre_verify=True)
         lab.verify_submission("fusion", run_name="private", agent="other" if independent else None)
         run = self.runs / "private"
-        lab.attest(run, self._proofs(run, ["qwen35_test"])[0])
+        lab.attest(run, self._proofs(run, ["VLLM_HUST_TEST"])[0])
         pin = dict(catalog.read("baseline"), repository=f"https://github.com/{delivery.HOST}.git",
                    branch=delivery.BASE)
         hub._write_atomic(self.registry / "baseline.json", pin)
@@ -127,7 +127,7 @@ class HostDelivery(MultiAgentFixture):
             self.assertTrue(api.call_args.kwargs["draft"])
             self.assertEqual(api.call_args.kwargs["base"], delivery.BASE)
             self.assertEqual({f["path"] for f in api.call_args_list[1].kwargs["tree"]},
-                             {"vllm_ascend/ascend_config.py", "vllm_ascend/ops/gdn.py"})
+                             {"vllm_ascend/envs.py", "vllm_ascend/ops/gdn.py"})
         Path(info["preview"]).write_text("edited")
         with self.assertRaisesRegex(ValueError, "预览"):
             host("check")
@@ -144,23 +144,28 @@ class HostDelivery(MultiAgentFixture):
         with patch.object(delivery, "host_api", side_effect=replies) as api:
             with self.assertRaisesRegex(ValueError, "签署身份"):
                 delivery.draft(api, delivery.HOST, "work/x", delivery.BASE, "base", {}, "title", "body",
-                               commit_message=delivery.host_message("qwen35_demo", "3+tester"))
+                               commit_message=delivery.host_message("VLLM_HUST_DEMO", "3+tester"))
 
     def test_delivery_rejects_default_on_and_unrelated_files(self):
-        config = self.seed_engine / "vllm_ascend/ascend_config.py"
+        envs_file = self.seed_engine / "vllm_ascend/envs.py"
         target = self.seed_engine / "vllm_ascend/ops/gdn.py"
-        target.write_text("def step(cfg):\n    return cfg.qwen35_test\n")
-        original = config.read_text()
+        target.write_text("def step(envs):\n    return envs.VLLM_HUST_TEST\n")
+        original = envs_file.read_text()
 
         def build():
             data = lab.git(self.seed_engine, "diff", "--binary", "HEAD")
-            delivery.code_tree(self.seed_engine, self.base_commit, data, "qwen35_test", "ops/gdn.py")
+            delivery.code_tree(self.seed_engine, self.base_commit, data, "VLLM_HUST_TEST", "ops/gdn.py")
 
-        config.write_text(original + "    qwen35_test: bool = True\n")
+        pos = original.rindex("}")
+        envs_file.write_text(
+            original[:pos] + '    "VLLM_HUST_TEST": lambda: os.getenv("VLLM_HUST_TEST", "1") == "1",\n' + original[pos:]
+        )
         with self.assertRaisesRegex(ValueError, "默认关闭"):
             build()
-        config.write_text(original + "    qwen35_test: bool = False\n")
-        target.write_text("# cfg.qwen35_test\n")
+        envs_file.write_text(
+            original[:pos] + '    "VLLM_HUST_TEST": lambda: os.getenv("VLLM_HUST_TEST", "0") == "1",\n' + original[pos:]
+        )
+        target.write_text("# envs.VLLM_HUST_TEST\n")
         with self.assertRaisesRegex(ValueError, "调用点"):
             build()
         (self.seed_engine / ".gitignore").write_text("private")
@@ -242,7 +247,7 @@ class HostDelivery(MultiAgentFixture):
             result = archive()
             public = json.loads(Path(result["preview"]).read_bytes())
             self.assertEqual(public["host_pr"]["head"], "a" * 40)
-            self.assertEqual(public["host_pr"]["flag"], "qwen35_test")
+            self.assertEqual(public["host_pr"]["flag"], "VLLM_HUST_TEST")
             self.assertEqual(public["host_commits"]["vllm-ascend"], self.base_commit)
             self.assertIsNone(public["acceptance_passed"])
             self.assertNotIn("private", str(public))
@@ -250,6 +255,6 @@ class HostDelivery(MultiAgentFixture):
             with patch.object(delivery, "host_api", side_effect=[pr, dict(commit, **changed)]):
                 with self.assertRaisesRegex(ValueError, "宿主 PR"):
                     archive()
-        (run / "qwen35_test-1.csv").write_text("tampered")
+        (run / "VLLM_HUST_TEST-1.csv").write_text("tampered")
         with self.assertRaisesRegex(ValueError, "无效归因"):
             archive()

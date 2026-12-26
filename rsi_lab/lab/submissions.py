@@ -2,7 +2,6 @@
 
 import hashlib
 import os
-import re
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
@@ -257,10 +256,10 @@ def verify_submission(
 
         patch = lab._apply_patch(ws_engine, patch_path, sub["patch_sha256"])
         flag = sub["flag"]
-        if flag.startswith("qwen35_"):
-            config = (ws_engine / "vllm_ascend/ascend_config.py").read_text()
-            if not re.search(rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE):
-                raise ValueError("应用补丁后未找到默认关闭的 qwen35_* 开关")
+        if sub["change"]["action"] != "reuse":
+            catalog.require_default_off_env_switch(
+                ws_engine, flag, "应用补丁后未在 vllm_ascend/envs.py 找到默认关闭的 VLLM_HUST_* 开关"
+            )
         (run / "candidate.patch").write_bytes(patch)
         arms = {
             "reference": plan["baseline"],
@@ -397,10 +396,8 @@ def submit_run(
         publication = pipeline.publishing_handoff(run_name, quick_screening)
     elif pre_verify:
         flag = change["flag"]
-        if flag.startswith("qwen35_"):
-            config = (active_engine / "vllm_ascend/ascend_config.py").read_text()
-            if not re.search(rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE):
-                raise ValueError("要求单个默认关闭的 Qwen 开关")
+        if change["action"] != "reuse":
+            catalog.require_default_off_env_switch(active_engine, flag)
         if lab.git(active_engine, "ls-files", "--others", "--exclude-standard").strip():
             raise ValueError("请先用 git add -N 标记引擎新增文件，使其进入补丁")
         patch_bytes = lab.git(active_engine, "diff", "--binary", "HEAD")

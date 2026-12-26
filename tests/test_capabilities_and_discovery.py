@@ -13,7 +13,7 @@ import lab
 from rsi_lab.core import node
 from rsi_lab.hub import report as report_mod
 from rsi_lab.core.evidence import candidate, digest, save, schedule
-from tests.hub_fixture import HubFixture, write_arm
+from tests.hub_fixture import HubFixture, register_env_switch, write_arm
 
 
 class CapabilitiesAndDiscovery(HubFixture):
@@ -283,7 +283,7 @@ class CapabilitiesAndDiscovery(HubFixture):
                 "missing": "",
             }
             change = {
-                "flag": "qwen35_cap_moe",
+                "flag": "VLLM_HUST_CAP_MOE",
                 "action": "new",
                 "review": "Checked upstream",
                 "change": "Fuse epilogue with FP32 acc",
@@ -294,16 +294,15 @@ class CapabilitiesAndDiscovery(HubFixture):
             save(run / "diagnosis.json", diag)
             save(run / "change.json", change)
             save(run / "review.json", catalog.review(ws, diag, change, "decode"))
-            cfg_file = ws / "vllm_ascend/ascend_config.py"
-            cfg_file.write_text(cfg_file.read_text() + "    qwen35_cap_moe: bool = False\n")
+            register_env_switch(ws / "vllm_ascend/envs.py", "VLLM_HUST_CAP_MOE")
             (ws / "vllm_ascend/ops/moe.py").write_text("def moe_step():\n    return 77\n")
             (run / "candidate.patch").write_bytes(subprocess.check_output(["git", "-C", ws, "diff", "--binary", "HEAD"]))
             save(
                 run / "arms.json",
                 {
                     "reference": catalog.switches(),
-                    "B0": catalog.switches("qwen35_cap_moe", False),
-                    "B1": catalog.switches("qwen35_cap_moe", True),
+                    "B0": catalog.switches("VLLM_HUST_CAP_MOE", False),
+                    "B1": catalog.switches("VLLM_HUST_CAP_MOE", True),
                 },
             )
             for label in schedule(plan["blocks"]):

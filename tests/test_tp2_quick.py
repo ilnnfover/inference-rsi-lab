@@ -113,7 +113,7 @@ class QuickShardsTest(unittest.TestCase):
         self.assertFalse(tp2_quick.compatible(sub, baseline, dict(candidate, env={"other": "1"})))
         self.assertFalse(tp2_quick.compatible(sub, baseline, dict(candidate, additional_config={flag: True})))
         common = {"baseline": baseline, "engine": {}}
-        sub["flag"] = "qwen35_bf16_weight_nz"
+        sub["flag"] = "VLLM_HUST_BF16_WEIGHT_NZ"
         self.assertIsNone(tp2_quick.select(self.root, common, [sub]))
         self.assertNotIn("worker_cls", common["engine"])
         self.assertEqual(common["tp2_shards"]["fallback"], "unreviewed_patch_or_switch")

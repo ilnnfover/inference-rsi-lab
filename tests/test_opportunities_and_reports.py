@@ -8,7 +8,7 @@ import lab
 from rsi_lab.core import node
 from rsi_lab.hub import report as report_mod
 from rsi_lab.core.evidence import candidate, save, schedule
-from tests.hub_fixture import HubFixture, init_git_repo, write_arm
+from tests.hub_fixture import HubFixture, init_git_repo, register_env_switch, write_arm
 
 
 class OpportunitiesAndReports(HubFixture):
@@ -287,7 +287,7 @@ class OpportunitiesAndReports(HubFixture):
                 "missing": "",
             }
             change = {
-                "flag": "qwen35_moe_epi_rep",
+                "flag": "VLLM_HUST_MOE_EPI_REP",
                 "action": "new",
                 "review": "No overlapping upstream implementation for this fused path",
                 "change": "Fuse gate+mul in FP32 with BF16 cast at output",
@@ -303,8 +303,7 @@ class OpportunitiesAndReports(HubFixture):
             (run / "profile.json").write_text((self.prof_run / "profile.json").read_text())
             (run / "alignment.json").write_text((self.prof_run / "alignment.json").read_text())
 
-            cfg_file = ws / "vllm_ascend/ascend_config.py"
-            cfg_file.write_text(cfg_file.read_text() + "    qwen35_moe_epi_rep: bool = False\n")
+            register_env_switch(ws / "vllm_ascend/envs.py", "VLLM_HUST_MOE_EPI_REP")
             (ws / "vllm_ascend/ops/moe.py").write_text("def moe_step():\n    return 88\n")
             patch_bytes = subprocess.check_output(["git", "-C", ws, "diff", "--binary", "HEAD"])
             (run / "candidate.patch").write_bytes(patch_bytes)
@@ -312,8 +311,8 @@ class OpportunitiesAndReports(HubFixture):
                 run / "arms.json",
                 {
                     "reference": catalog.switches(),
-                    "B0": catalog.switches("qwen35_moe_epi_rep", False),
-                    "B1": catalog.switches("qwen35_moe_epi_rep", True),
+                    "B0": catalog.switches("VLLM_HUST_MOE_EPI_REP", False),
+                    "B1": catalog.switches("VLLM_HUST_MOE_EPI_REP", True),
                 },
             )
             for label in schedule(plan["blocks"]):
@@ -347,7 +346,7 @@ class OpportunitiesAndReports(HubFixture):
             self.assertIn("opp-rep-1", md)
             self.assertIn("GroupedMatmul", md)
             self.assertIn("2. 如何实现", md)
-            self.assertIn("qwen35_moe_epi_rep", md)
+            self.assertIn("VLLM_HUST_MOE_EPI_REP", md)
             self.assertIn("vllm_ascend/ops/moe.py", md)
             self.assertIn("3. 失败过什么", md)
             self.assertIn("FP16 累加融合", md)

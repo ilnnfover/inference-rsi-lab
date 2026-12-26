@@ -49,7 +49,7 @@ def _resolve_entry_adapter_id(entry):
     info = entry.get("replay_adapter")
     if isinstance(info, dict) and info.get("adapter_id"):
         return info["adapter_id"]
-    if entry.get("flag") == replay.FLAG and entry.get("target") == "ops/linear.py":
+    if entry.get("flag") in replay.FLAGS and entry.get("target") == "ops/linear.py":
         return "mm_allreduce"
     res = op_registry.resolve({
         "target": entry.get("target"), "method": entry.get("method"), "flag": entry.get("flag"),

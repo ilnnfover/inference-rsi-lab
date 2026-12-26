@@ -86,7 +86,7 @@ class RegionTests(unittest.TestCase):
 
     def test_preview_checks_before_workspaces(self):
         batch = region_screen.screen([], ["gdn-decode-preprocess"], ["P2", "D4"], "0,1")
-        self.assertEqual(batch["candidates"][0]["flag"], "qwen35_gdn_decode_preprocess")
+        self.assertEqual(batch["candidates"][0]["flag"], "VLLM_HUST_GDN_DECODE_PREPROCESS")
         self.assertNotIn("compact_graphs", batch)
         self.assertNotIn("quick_compile_cache", batch)
         self.assertNotIn("worker_cls", batch["engine"])
@@ -300,6 +300,7 @@ class RegionTests(unittest.TestCase):
         entry = {k: sub[k] for k in ("flag", "patch_sha256", "submission_id")}
         with (patch.object(region_screen, "candidates", return_value=([(entry, patch_file)], catalog.read("baseline"))),
               patch.object(lab, "_apply_patch", return_value=b"patch"),
+              patch.object(catalog, "require_default_off_env_switch"),
               patch.object(lab, "git", side_effect=lambda repo, *args: b"" if repo == self.clean else b"patch")):
             trial = self.trial()
         subs = [sub, dict(sub, submission_id="second", flag="other")]

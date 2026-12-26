@@ -241,7 +241,7 @@ class WorkspaceIsolation(MultiAgentFixture):
                 acquire.assert_not_called()
                 self.assertFalse((self.runs / "busy").exists())
 
-            self._make_dev_run("r", self.seed_engine, "qwen35_x", "ops/gdn.py", "fuse", "x = 1")
+            self._make_dev_run("r", self.seed_engine, "VLLM_HUST_X", "ops/gdn.py", "fuse", "x = 1")
 
             def submit(agent, cid):
                 lab.submit_run(

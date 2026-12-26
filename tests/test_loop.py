@@ -236,7 +236,9 @@ class Loop(unittest.TestCase):
         src = self.run / "src"
         pkg = src / "vllm_ascend"
         pkg.mkdir(parents=True)
-        (pkg / "ascend_config.py").write_text("qwen35_trial: bool = False\n")
+        (pkg / "envs.py").write_text(
+            'import os\nenv_variables = {\n    "VLLM_HUST_TRIAL": lambda: os.getenv("VLLM_HUST_TRIAL", "0") == "1",\n}\n'
+        )
         (pkg / "candidate.py").touch()
 
         def fake_execute(run, arm, plan, *, source=None):
@@ -291,11 +293,11 @@ class Loop(unittest.TestCase):
                     )
                 )
             )
-            for flag in ["VLLM_HUST_other", "qwen35_unknown", "qwen35_trial"]:
+            for flag in ["VLLM_HUST_other", "qwen35_trial", "VLLM_HUST_UNKNOWN", "VLLM_HUST_TRIAL"]:
                 (self.run / "change.json").write_text(
                     json.dumps({"flag": flag, "action": "new", "change": "test", "test": "ok"})
                 )
-                if flag != "qwen35_trial":
+                if flag != "VLLM_HUST_TRIAL":
                     with self.assertRaises(ValueError):
                         lab.verify(self.run)
             raw = self.run / "raw/step_trace_time.csv"
@@ -348,7 +350,7 @@ class Loop(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "未执行"):
                 lab.verify(self.run)
             arms = lab.read(self.run / "arms.json")
-            self.assertFalse(arms["B0"]["additional_config"]["qwen35_trial"])
-            self.assertTrue(arms["B1"]["additional_config"]["qwen35_trial"])
-            self.assertEqual(arms["B0"]["env"], arms["B1"]["env"])
+            self.assertEqual(arms["B0"]["env"]["VLLM_HUST_TRIAL"], "0")
+            self.assertEqual(arms["B1"]["env"]["VLLM_HUST_TRIAL"], "1")
+            self.assertEqual(arms["B0"]["additional_config"], arms["B1"]["additional_config"])
             self.assertEqual(lab.read(self.run / "result.json")["verdict"], "within_noise")

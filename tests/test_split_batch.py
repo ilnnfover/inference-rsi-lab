@@ -13,7 +13,7 @@ from rsi_lab.delivery import split_batch as sb
 from rsi_lab.delivery import split_checks
 from rsi_lab.core.evidence import candidate, digest, save, schedule
 
-FLAG = "qwen35_gdn_decode_preprocess"
+FLAG = "VLLM_HUST_GDN_DECODE_PREPROCESS"
 OP = "gdn_decode_preprocess"
 
 

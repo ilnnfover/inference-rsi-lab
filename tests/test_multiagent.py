@@ -27,7 +27,7 @@ class MultiAgentSystem(MultiAgentFixture):
             ws = node.prepare_workspace("bind-ws", pin, cfg=self.node_cfg, seed_repo=self.seed_engine)
 
             # 1. Submitting without verify AND without --pre-verify must FAIL
-            self._make_dev_run("r-unver", ws, "qwen35_bind_a", "ops/gdn.py", "bind-a", "def gdn_step():\n    return 2\n")
+            self._make_dev_run("r-unver", ws, "VLLM_HUST_BIND_A", "ops/gdn.py", "bind-a", "def gdn_step():\n    return 2\n")
             with self.assertRaisesRegex(ValueError, "必须绑定已完成的 verify 实验结果"):
                 lab.submit_run("r-unver", task_id="task-bind", engine=ws, hub_root=self.hub_root)
 
@@ -36,7 +36,7 @@ class MultiAgentSystem(MultiAgentFixture):
             vrun = self._make_dev_run(
                 "r-ver",
                 ws2,
-                "qwen35_bind_b",
+                "VLLM_HUST_BIND_B",
                 "ops/gdn.py",
                 "bind-b",
                 "def gdn_step():\n    return 3\n",
@@ -99,7 +99,7 @@ class MultiAgentSystem(MultiAgentFixture):
             self._make_dev_run(
                 "s1-gdn01",
                 ws_dev,
-                "qwen35_modec_fuse",
+                "VLLM_HUST_MODEC_FUSE",
                 "ops/gdn.py",
                 "gdn-fuse-modec",
                 "def gdn_step():\n    return 42\n",
@@ -154,9 +154,9 @@ class MultiAgentSystem(MultiAgentFixture):
                 locks_now = node.inspect_locks(self.locks)
                 observed_locks.append((arm, set(locks_now.keys()), locks_now["0"]["scope"]))
                 if arm in ("R0", "R1"):
-                    self.assertNotIn("qwen35_modec_fuse", (source / "vllm_ascend/ascend_config.py").read_text())
+                    self.assertNotIn("VLLM_HUST_MODEC_FUSE", (source / "vllm_ascend/envs.py").read_text())
                 else:
-                    self.assertIn("qwen35_modec_fuse", (Path(engine) / "vllm_ascend/ascend_config.py").read_text())
+                    self.assertIn("VLLM_HUST_MODEC_FUSE", (Path(engine) / "vllm_ascend/envs.py").read_text())
                     self.assertTrue((Path(engine) / "vllm_ascend/ops/gdn_helper.py").is_file())
                 write_arm(run / f"{arm}.jsonl", tpot=0.88 if candidate(arm) else 1.0)
 
@@ -182,7 +182,7 @@ class MultiAgentSystem(MultiAgentFixture):
             vrun = self.runs / "s2-verify-modec"
             l4 = {
                 "manifest_sha256": digest(vrun / "manifest.json"),
-                "flag": "qwen35_modec_fuse",
+                "flag": "VLLM_HUST_MODEC_FUSE",
                 "numerical_passed": True,
                 "ranks": {},
             }
@@ -269,7 +269,7 @@ class MultiAgentSystem(MultiAgentFixture):
             self._make_dev_run(
                 "r-bad-wl",
                 ws_bad,
-                "qwen35_moe_bad",
+                "VLLM_HUST_MOE_BAD",
                 "ops/moe.py",
                 "bad-wl",
                 "def moe_step():\n    return 99\n",
@@ -284,7 +284,7 @@ class MultiAgentSystem(MultiAgentFixture):
             self._make_dev_run(
                 "r1",
                 ws1,
-                "qwen35_moe_triton",
+                "VLLM_HUST_MOE_TRITON",
                 "ops/moe.py",
                 "triton-fuse",
                 "def moe_step():\n    return 10\n",
@@ -305,7 +305,7 @@ class MultiAgentSystem(MultiAgentFixture):
             self._make_dev_run(
                 "r2",
                 ws2,
-                "qwen35_moe_acl",
+                "VLLM_HUST_MOE_ACL",
                 "ops/moe.py",
                 "acl-pack",
                 "def moe_step():\n    return 20\n",
@@ -419,4 +419,4 @@ class MultiAgentSystem(MultiAgentFixture):
             old = catalog.audit(self.seed_engine, self.host_repo)[0]
             self.assertIsNone(old["runtime_verified"])
             self.assertIsNone(old["performance_verified"])
-            self.assertNotIn("qwen35_moe_acl", catalog.switches()["additional_config"])
+            self.assertNotIn("VLLM_HUST_MOE_ACL", catalog.switches()["env"])

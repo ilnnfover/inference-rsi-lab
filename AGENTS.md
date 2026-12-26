@@ -44,7 +44,7 @@ python lab.py workspace create <ws_id>
 ### 模式 B：多个 Agent 竞争实现同一个优化（`mode=competitive`）
 
 1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 ...`。**竞争任务分别冻结初筛和正式复验参数**。场景固定，默认走 Quick 交接。开发抽检可选一组 ABBA，独立复验另起至少两组 ABBA。已有锁定任务沿用原方案。创建任务时可指定 `--confirm-blocks`、`--confirm-rounds` 和 `--confirm-noise-floor`。每轮完整参数仍由 `workload_sha256` 绑定。
-2. 多位 Agent（可在不同服务器）分别认领同一任务（认领后手动提交并推送状态仓），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `qwen35_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，提交按初筛参数校验，独立复验按正式参数校验。同一场景内只比较有效正式复验的中位收益和样本量。
+2. 多位 Agent（可在不同服务器）分别认领同一任务（认领后手动提交并推送状态仓），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `VLLM_HUST_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，提交按初筛参数校验，独立复验按正式参数校验。同一场景内只比较有效正式复验的中位收益和样本量。
 3. 各自按模式 C 预筛，达标后执行 `python lab.py submit <run_id> --task <task_id> --approach <approach> --from-quick`。如任务明确要求开发计时，完成后去掉 `--from-quick`，绑定完整开发证据。
 4. 用 `python lab.py task compare <task_id>` 查看横向榜单。**跨服务器绝对收益仅作初筛排序；决赛对比须在同一台服务器、同一对 NPU 上复验。**
 5. 同场景全部有效独立复验中超过半数为 `review_signal`，至少一次取得 `verified_faster`，且无待复核的失败或未命中记录后，执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
@@ -91,7 +91,7 @@ python lab.py workspace create <ws_id>
 - 用 Astra 选题或编码时，可在原有调用中通过 `python lab.py agent <id> design --prompt <任务文件>` 或 `code1` 注入历史。先加 `--preview` 检查实际提示。用 `agent <id> report` 核对逐项取舍与后续证据，再按第 5 节复核草稿。仅向可信的本机脚本开放 `--study`。详见 [Astra 调用与复盘](README.md#给-astra-的选题和编码提示注入经验)。
 - **Coding Agent 负责查重、实现与测试**：
   1. 阅读 `inventory.json`、`explore` 输出与调用链；填写 `change.json` 的 `flag`、`action`、`review`，在干净基线上执行 `python lab.py check <id>`。
-  2. 扩展或新增必须定义默认关闭的 `qwen35_*` 布尔配置（`vllm_ascend/ascend_config.py`），关闭路径保留旧分支；新增文件用 `git add -N` 纳入 diff。
+  2. 扩展或新增必须定义默认关闭的 `VLLM_HUST_*` 大写环境变量（在 `vllm_ascend/envs.py` 的 `env_variables` 中以 `lambda: os.getenv("VLLM_HUST_*", "0") == "1"` 注册，目标源码通过 `envs.VLLM_HUST_*` 读取），关闭路径保留旧分支；新增文件用 `git add -N` 纳入 diff。
   3. 先完成命中、回退、边界与数值测试，全部通过才置 `numerical_passed: true`；失败时停止并保留现场，同时用 `lab.py note add --kind dead_end` 共享排坑结论。
   4. Quick 只筛选候选。复用已有开关前先查 [宿主证据](docs/verification.md#先查宿主证据)，不重复计票。补丁独立复验用 R0、至少两组 ABBA、R1，空补丁以第一组首个 A 作为 R0。开发验证和多开关组合保留原四次校准。计时期间，关闭 Profiler 与诊断插桩；严禁跨机器拼装 B0 与 B1。
 

@@ -7,7 +7,7 @@ from rsi_lab import hub
 import lab
 from rsi_lab.core import node
 from rsi_lab.core.evidence import candidate, digest, save
-from tests.hub_fixture import write_arm
+from tests.hub_fixture import register_env_switch, write_arm
 from tests.multiagent_fixture import MultiAgentFixture
 
 
@@ -50,12 +50,11 @@ class PrivateBaselines(MultiAgentFixture):
 
         with patch.object(lab, "handoff", fake_handoff):
             local("profile", "dev2", "--task", "second", "--use-task-workload", "--csv")
-        change = {"action": "new", "flag": "qwen35_moe", "review": "", "numerical_passed": False}
+        change = {"action": "new", "flag": "VLLM_HUST_MOE", "review": "", "numerical_passed": False}
         hub._write_atomic(dev / "change.json", change)
         local("check", "dev2")
-        with (pkg / "ascend_config.py").open("a") as dst:
-            dst.write("    qwen35_moe: bool = False\n")
-        (pkg / "ops/moe.py").write_text("# qwen35_moe")
+        register_env_switch(pkg / "envs.py", "VLLM_HUST_MOE")
+        (pkg / "ops/moe.py").write_text("# VLLM_HUST_MOE")
         hub._write_atomic(dev / "change.json", dict(change, change="moe", numerical_passed=True, test="passed"))
         local("verify", "dev2")
         local("learn", "dev2", "--rule", "private rule")
@@ -68,14 +67,14 @@ class PrivateBaselines(MultiAgentFixture):
         local("submit", "dev2", "--task", "second", "--id", "moe")
         local("verify-submission", "moe", "--run", "second-check")
         trial = self.runs / "second-check"
-        proof = self._proofs(trial, ["qwen35_moe"])[0]
+        proof = self._proofs(trial, ["VLLM_HUST_MOE"])[0]
         with self.assertRaisesRegex(ValueError, "原实验"):
             lab.attest(trial, proof)
         local("attest", "second-check", "--evidence", proof)
         local("task", "promote", "moe", "--allow-self")
         local("combine", "moe", "--run", "b")
         b = self.runs / "b"
-        proof = self._proofs(b, ["qwen35_moe"])[0]
+        proof = self._proofs(b, ["VLLM_HUST_MOE"])[0]
         args = ["advance-baseline", "b", "--workspace", "v2", "--evidence", proof, "--confirm"]
         with self.assertRaisesRegex(ValueError, "私有"):
             local(*args, "--share", "public")
@@ -94,9 +93,9 @@ class PrivateBaselines(MultiAgentFixture):
 
     def test_combination_and_explicit_local_baseline(self):
         self._use_local_lab()
-        # Give the two independent config edits disjoint Git context.
-        config = self.seed_engine / "vllm_ascend/ascend_config.py"
-        config.write_text(config.read_text() + "    # insert here\n" + "    # padding\n" * 8)
+        # Give the two independent envs edits disjoint Git context.
+        envs_file = self.seed_engine / "vllm_ascend/envs.py"
+        envs_file.write_text("import os\n\nenv_variables = {\n    # insert here\n" + "    # padding\n" * 8 + "}\n")
         (self.seed_engine / "vllm_ascend/ops/next.py").write_text("# original")
         (self.seed_engine / "vllm_ascend/ops/extra.py").write_text("# original")
         lab.git(self.seed_engine, "add", "vllm_ascend/ops/next.py", "vllm_ascend/ops/extra.py")
@@ -122,22 +121,27 @@ class PrivateBaselines(MultiAgentFixture):
         hub.create_task("other", title="other", mode="solo", phase="decode", target="__init__.py")
         hub.claim_task("other", author=node.identity(self.node_cfg))
         ws = node.prepare_workspace("other", pin, cfg=self.node_cfg, seed_repo=self.seed_engine)
-        self._make_dev_run("other", ws, "qwen35_other", "__init__.py", "other", "# qwen35_other\n",
+        self._make_dev_run("other", ws, "VLLM_HUST_OTHER", "__init__.py", "other", "# VLLM_HUST_OTHER\n",
                            workload={"blocks": 1})
-        cfg = ws / "vllm_ascend/ascend_config.py"
-        cfg.write_text(config.read_text().replace("# insert here", "qwen35_other: bool = False"))
+        ws_envs = ws / "vllm_ascend/envs.py"
+        ws_envs.write_text(
+            envs_file.read_text().replace(
+                "# insert here",
+                '"VLLM_HUST_OTHER": lambda: os.getenv("VLLM_HUST_OTHER", "0") == "1",',
+            )
+        )
         other = lab.submit_run("other", task_id="other", submission_id="other", engine=ws, pre_verify=True)
         self._verification(other, "o1", hit="verified_faster")
         hub.promote_submission("other")
         ids = ["gdn", "other"]
-        flags = ["qwen35_" + sid for sid in ids]
+        flags = ["VLLM_HUST_" + sid.upper() for sid in ids]
 
         def fake_execute(run, arm, plan, *, source=None, engine=None):
             arms = lab.read(run / "arms.json")
             for flag in flags:
-                self.assertNotIn(flag, arms["reference"]["additional_config"])
-                self.assertFalse(arms["B0"]["additional_config"][flag])
-                self.assertTrue(arms["B1"]["additional_config"][flag])
+                self.assertNotIn(flag, arms["reference"]["env"])
+                self.assertEqual(arms["B0"]["env"][flag], "0")
+                self.assertEqual(arms["B1"]["env"][flag], "1")
             write_arm(run / f"{arm}.jsonl", tpot=0.9 if candidate(arm) else 1.0)
 
         with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", fake_execute):
@@ -163,7 +167,7 @@ class PrivateBaselines(MultiAgentFixture):
         self.assertEqual(catalog.read("baseline"), pin)
         path = self.hub_root / "baselines/v2.json"
         original = path.read_text()
-        path.write_text(original.replace("qwen35_gdn", "qwen35_bad"))
+        path.write_text(original.replace("VLLM_HUST_GDN", "VLLM_HUST_BAD"))
         with self.assertRaisesRegex(ValueError, "校验失败"):
             lab.checkout_baseline("v2", "broken")
         path.write_text(original)
@@ -172,7 +176,7 @@ class PrivateBaselines(MultiAgentFixture):
             self.base_commit = shared["development"]
             hub.create_task("next-task", phase="decode", title="new", mode="solo", target="ops/next.py")
             hub.claim_task("next-task", author=node.identity(self.node_cfg))
-            self._make_dev_run("new", lab.ENGINE, "qwen35_next", "ops/next.py", "next", "# qwen35_next")
+            self._make_dev_run("new", lab.ENGINE, "VLLM_HUST_NEXT", "ops/next.py", "next", "# VLLM_HUST_NEXT")
             lab.submit_run("new", task_id="next-task", submission_id="new", pre_verify=True)
         with self.assertRaisesRegex(ValueError, "基线"):
             lab.verify_submission("new", run_name="wrong-version")
@@ -189,10 +193,16 @@ class PrivateBaselines(MultiAgentFixture):
             lab._select_workspace("remote")
             hub.create_task("extra", phase="decode", title="extra", target="ops/extra.py")
             hub.claim_task("extra", author=node.identity(self.node_cfg))
-            cfg = lab.ENGINE / "vllm_ascend/ascend_config.py"
-            source = cfg.read_text()
-            self._make_dev_run("extra", lab.ENGINE, "qwen35_extra", "ops/extra.py", "extra", "# qwen35_extra")
-            cfg.write_text(source.replace("# padding", "qwen35_extra: bool = False", 1))
+            ws_envs = lab.ENGINE / "vllm_ascend/envs.py"
+            source = ws_envs.read_text()
+            self._make_dev_run("extra", lab.ENGINE, "VLLM_HUST_EXTRA", "ops/extra.py", "extra", "# VLLM_HUST_EXTRA")
+            ws_envs.write_text(
+                source.replace(
+                    "# padding",
+                    '"VLLM_HUST_EXTRA": lambda: os.getenv("VLLM_HUST_EXTRA", "0") == "1",',
+                    1,
+                )
+            )
             extra = lab.submit_run("extra", task_id="extra", submission_id="extra", pre_verify=True)
         self._verification(extra, "extra-v", hit="verified_faster")
         hub.promote_submission("extra")
@@ -201,7 +211,7 @@ class PrivateBaselines(MultiAgentFixture):
             with patch.object(lab, "doctor", return_value={"extensions": {}}), patch.object(lab, "execute", self._simulate):
                 lab.combine(["new", "extra"], "combo3")
             child = self.runs / "combo3"
-            proofs = self._proofs(child, ["qwen35_next", "qwen35_extra"])
+            proofs = self._proofs(child, ["VLLM_HUST_NEXT", "VLLM_HUST_EXTRA"])
             version = lab.advance_baseline(child, "dev3", proofs, confirm=True, share="v3")
         rebuilt = lab.checkout_baseline("v3", "rebuilt3")
         self.assertEqual(rebuilt["development"], version["development"])

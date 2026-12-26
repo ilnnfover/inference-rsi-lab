@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -482,10 +481,8 @@ def checked_candidate(run):
     if change.get("numerical_passed") is not True:
         raise ValueError("数值测试未通过或未确认，停止计时")
     flag = change["flag"]
-    if flag.startswith("qwen35_"):
-        config = (lab.ENGINE / "vllm_ascend/ascend_config.py").read_text()
-        if not re.search(rf"^\s*{re.escape(flag)}:\s*bool\s*=\s*False\b", config, re.MULTILINE):
-            raise ValueError("要求单个默认关闭的 Qwen 开关")
+    if change["action"] != "reuse":
+        catalog.require_default_off_env_switch(lab.ENGINE, flag)
     patch = lab.git(lab.ENGINE, "diff", "--binary", "HEAD")
     if bool(patch) == (change["action"] == "reuse"):
         raise ValueError("复用要求空补丁，新实现或增强需要实际补丁")

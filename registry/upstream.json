@@ -5,7 +5,6 @@
     "target": "ops/gdn.py",
     "method": "pack-norm-gates",
     "flags": [
-      "qwen35_gdn_decode_preprocess",
       "VLLM_HUST_GDN_DECODE_PREPROCESS"
     ],
     "guard": "BF16 TP2 uniform，实际 token ≤128，head=128，NONE/FULL，检查布局和 head 比例"
@@ -124,7 +123,6 @@
     "target": "ops/gdn.py",
     "method": "gdn-prefill-fused-stride-aware",
     "flags": [
-      "qwen35_gdn_prefill_fused",
       "VLLM_HUST_GDN_PREFILL_FUSED"
     ],
     "guard": "默认关闭。纯 Prefill、无投机掩码、PCP=1、支持的 BF16 头布局与连续 FP32 状态池，索引和掩码按各自步幅读写；输出归一化可跨相位，组合前重验（PR #86）"
@@ -135,7 +133,7 @@
     "target": "ops/fused_moe/token_dispatcher.py",
     "method": "single-token-top8-direct-dispatch",
     "flags": [
-      "qwen35_moe_decode_dispatch"
+      "VLLM_HUST_MOE_DECODE_DISPATCH"
     ],
     "guard": "默认关闭。Ascend A2、Qwen3.5 MoE、TP2、非 EP、本地 256 专家、Top-8、无量化/LoRA/EPLB/路由追踪、单行连续 BF16[1,2048] + INT32[1,8] 走 type=2 稀疏分组表；多行与不支持分支回退原生路由，无 Triton 环境可安全冷导入（PR #110）"
   }

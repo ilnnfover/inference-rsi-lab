@@ -57,7 +57,7 @@ ADAPTERS: tuple[AdapterSpec, ...] = (
         phases=("prefill", "decode", "both"),
         targets=("ops/linear.py",),
         methods=("mm-allreduce", "fused-mm-allreduce", "mm_allreduce"),
-        flags=("qwen35_mm_allreduce_fused",),
+        flags=("VLLM_HUST_MM_ALLREDUCE_FUSED", "qwen35_mm_allreduce_fused"),
         capabilities=("extract", "replay", "graph_replay", "pipeline_replay"),
         notes="TP2 HCCL MM-AllReduce; keeps exact ops/linear.py and patch constraints.",
     ),
