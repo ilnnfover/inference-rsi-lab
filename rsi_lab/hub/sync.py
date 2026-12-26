@@ -45,8 +45,68 @@ def _is_non_fast_forward(stderr: str) -> bool:
     lower = (stderr or "").casefold()
     return any(
         token in lower
-        for token in ("non-fast-forward", "fetch first", "rejected", "failed to push some refs")
+        for token in ("non-fast-forward", "fetch first", "stale info", "cannot lock ref")
     )
+
+
+def _dirty_paths(repo: Path) -> list[str]:
+    out = _git_checked(repo, "status", "--porcelain", "-uall")
+    paths = []
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        raw = line[3:].strip()
+        if " -> " in raw:
+            raw = raw.split(" -> ", 1)[1].strip()
+        paths.append(raw.strip('"'))
+    return paths
+
+
+def _normalize_rel_paths(repo: Path, paths: list[str | Path]) -> list[str]:
+    root = repo.resolve()
+    normalized = []
+    for item in paths:
+        p = Path(item)
+        if p.is_absolute():
+            rel = p.resolve().relative_to(root).as_posix()
+        else:
+            rel = p.as_posix().lstrip("./")
+        if rel not in normalized:
+            normalized.append(rel)
+    return normalized
+
+
+def _path_covered(candidate: str, allowed: list[str]) -> bool:
+    for prefix in allowed:
+        norm = prefix.rstrip("/")
+        if candidate == norm or candidate.startswith(norm + "/"):
+            return True
+    return False
+
+
+def require_clean_state_repo(hub_root=None) -> Path:
+    """Ensure hub_root is a standalone state repo with no pre-existing uncommitted changes."""
+    hub = _hub()
+    base = Path(hub_root) if hub_root else hub.HUB
+    if not is_standalone_state_repo(base):
+        raise ValueError("--push 仅支持独立状态仓（hub/.git），代码仓请走正常分支与 PR 流程")
+    dirty = _dirty_paths(base)
+    if dirty:
+        sample = ", ".join(dirty[:5])
+        raise ValueError(
+            f"状态仓存在未提交改动（{sample}），拒绝自动 --push 以免混入或误回滚无关文件；"
+            "请先执行 `python lab.py sync --push` 或清理状态仓工作树"
+        )
+    return base
+
+
+def _rollback_created_commit(repo: Path, pre_head: str, branch: str) -> None:
+    """Undo ONLY the newly created commit without ever destroying prior unpushed commits."""
+    prior_unpushed = _git(repo, "rev-list", "--count", f"origin/{branch}..{pre_head}")
+    if prior_unpushed.returncode == 0 and int((prior_unpushed.stdout or "0").strip() or "0") == 0:
+        _git(repo, "reset", "--hard", f"origin/{branch}")
+    else:
+        _git(repo, "reset", "--hard", pre_head)
 
 
 def sync_state(
@@ -56,7 +116,7 @@ def sync_state(
     pull: bool = False,
     push: bool = False,
     message: str = "",
-    paths: list[str] | None = None,
+    paths: list[str | Path] | None = None,
     validate_after_rebase=None,
     max_retries: int = 2,
 ) -> dict:
@@ -88,8 +148,20 @@ def sync_state(
     if not branch or branch == "HEAD":
         raise ValueError("状态仓当前处于分离 HEAD 状态，无法执行 --push")
 
-    if paths:
-        _git_checked(target_repo, "add", "--", *paths)
+    pre_head = _git_checked(target_repo, "rev-parse", "HEAD").strip()
+    if paths is not None:
+        rel_paths = _normalize_rel_paths(target_repo, paths)
+        dirty = _dirty_paths(target_repo)
+        unrelated = [p for p in dirty if not _path_covered(p, rel_paths)]
+        if unrelated:
+            sample = ", ".join(unrelated[:5])
+            raise ValueError(
+                f"状态仓存在与本次操作无关的未提交改动（{sample}），拒绝自动 --push；"
+                "请先执行 `python lab.py sync --push` 或清理工作树"
+            )
+        stage_targets = [p for p in rel_paths if (target_repo / p).exists() or p in dirty]
+        if stage_targets:
+            _git_checked(target_repo, "add", "--", *stage_targets)
     else:
         _git_checked(target_repo, "add", "-A")
 
@@ -111,16 +183,17 @@ def sync_state(
                 if rebase.returncode != 0:
                     _git(target_repo, "rebase", "--abort")
                     if created_commit:
-                        _git(target_repo, "reset", "--hard", f"origin/{branch}")
+                        _rollback_created_commit(target_repo, pre_head, branch)
                     raise ValueError(
-                        "远端状态仓存在并发写入冲突，已中止推送并回滚本地未推送提交；请先执行 `python lab.py sync --pull` 排查"
+                        "远端状态仓存在并发写入冲突，已中止推送并回滚本次提交（未影响前序提交）；"
+                        "请先执行 `python lab.py sync --pull` 排查"
                     )
                 if validate_after_rebase is not None:
                     try:
                         validate_after_rebase()
                     except Exception:
                         if created_commit:
-                            _git(target_repo, "reset", "--hard", f"origin/{branch}")
+                            _rollback_created_commit(target_repo, pre_head, branch)
                         raise
 
         pushed = _git(target_repo, "push", "origin", branch)

@@ -71,7 +71,7 @@ python lab.py workspace create <ws_id>
 
 ## 2. 远端 Git 同步规范
 
-多服务器协作以状态仓 `ilnnfover/inference-rsi-state` 的 `origin/main` 为唯一共享事实源。所有 Hub 命令（含独立状态仓模式下的 `task promote` 写入的 `hub/registry/local.json`、`hub/registry/rejected.json`）均只写本地 `hub/`（状态仓）。推荐使用轻量 fast-forward CAS 推送：`python lab.py sync --push`、`task claim --push`、`opp claim --push`、`task promote --push`（多机并发认领同一 `solo` 任务时，若远端已被抢占会自动 `rebase` 校验并回滚本地认领，防止开卡白烧 NPU）；也支持在 `hub/` 内常规 `git add && git commit && git push`。推送前若远端已更新，先执行 `python lab.py sync --pull`。原始大文件（`runs/`、`workspaces/`、`engine/`、`node.local.json`、`.locks/`）严禁推送。
+多服务器协作以状态仓 `ilnnfover/inference-rsi-state` 的 `origin/main` 为唯一共享事实源。所有 Hub 命令（含独立状态仓模式下的 `task promote` 写入的 `hub/registry/local/<id>.json`、`hub/registry/rejected/<id>.json`）均只写本地 `hub/`（状态仓）。推荐使用轻量 fast-forward CAS 推送：`sync --push` 及各写命令的 `--push`（`task claim/release/promote`、`opp claim`、`submit`、`verify-submission`、`attest`、`review add`、`note add`；带 `--push` 的写命令会校验状态仓干净、精确暂存路径，并在冲突回滚时仅撤销本次提交、保留前序未推送提交）。推送前若远端已更新，先执行 `python lab.py sync --pull`。原始大文件（`runs/`、`workspaces/`、`engine/`、`node.local.json`、`.locks/`）严禁推送。
 
 | 生命周期操作 | 同步到状态仓/代码仓的轻量文件 |
 |---|---|

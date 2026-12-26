@@ -226,12 +226,10 @@ def promote_submission(
     independent = any(v["independent"] for v in hits)
     level = "independent" if independent else "self" if hits else "screen"
     local_path = reg / "local.json"
-    if local_path.is_file():
-        local_items = hub._read_json(local_path)
-    elif use_state_reg and (default_reg / "local.json").is_file():
-        local_items = hub._read_json(default_reg / "local.json")
+    if use_state_reg:
+        local_items = catalog._read_state_dynamic(reg, "local")
     else:
-        local_items = []
+        local_items = hub._read_json(local_path) if local_path.is_file() else []
     item_id = sub["submission_id"]
     if task.get("promoted_submission") not in (None, item_id):
         raise ValueError("该任务已晋升其他提交")
@@ -255,11 +253,16 @@ def promote_submission(
         "verification_level": level,
     }
     entry = hub._register_phase(local_items, entry, base)
+    owner_record = next(x for x in local_items if sub["flag"] in x.get("flags", []))
     task.update(
         status="promoted", promoted_submission=item_id,
         promoted_at=task.get("promoted_at") or node.utc_now(), verification_level=level,
     )
-    writes = {local_path: local_items, base / "tasks" / f"{task['task_id']}.json": task}
+    if use_state_reg:
+        owner_file = reg / "local" / f"{node.sanitize_id(owner_record['id'], 'submission_id')}.json"
+        writes = {owner_file: owner_record, base / "tasks" / f"{task['task_id']}.json": task}
+    else:
+        writes = {local_path: local_items, base / "tasks" / f"{task['task_id']}.json": task}
     if oid := task.get("opportunity_id"):
         opp = hub.get_opportunity(oid, base)
         required = ("title", "phase", "target", "hypothesis", "falsifier", "evidence", "workload")
@@ -279,12 +282,10 @@ def promote_submission(
     rejected_added = []
     if reject_others:
         rej_path = reg / "rejected.json"
-        if rej_path.is_file():
-            rej_items = hub._read_json(rej_path)
-        elif use_state_reg and (default_reg / "rejected.json").is_file():
-            rej_items = hub._read_json(default_reg / "rejected.json")
-        else:
-            rej_items = []
+        rej_items = catalog._read_state_dynamic(reg, "rejected") if use_state_reg else (
+            hub._read_json(rej_path) if rej_path.is_file() else []
+        )
+        new_rejected = []
         for other in hub.list_submissions(sub["task_id"], base):
             if other["submission_id"] == sub["submission_id"]:
                 continue
@@ -301,16 +302,35 @@ def promote_submission(
                 "retry_if": "负载、硬件或实现路径发生实质变化时可重新评估",
             }
             rej_items.append(rej_entry)
+            new_rejected.append(rej_entry)
             rejected_added.append(other["submission_id"])
-        writes[rej_path] = rej_items
+        if use_state_reg:
+            for rej_entry in new_rejected:
+                rej_file = reg / "rejected" / f"{node.sanitize_id(rej_entry['id'], 'submission_id')}.json"
+                writes[rej_file] = rej_entry
+        else:
+            writes[rej_path] = rej_items
 
-    for path, payload in writes.items():
-        hub._write_atomic(path, payload)
+    backups = {p: (p.read_bytes() if p.is_file() else None) for p in writes}
+    written = []
+    try:
+        for path, payload in writes.items():
+            hub._write_atomic(path, payload)
+            written.append(path)
+    except OSError:
+        for path in reversed(written):
+            prev = backups[path]
+            if prev is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(prev)
+        raise
     return {
         "promoted": entry,
         "task": task["task_id"],
         "rejected_others": rejected_added,
         "registry_dir": str(reg),
+        "written_paths": [str(p) for p in writes],
     }
 
 

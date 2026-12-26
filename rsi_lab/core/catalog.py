@@ -133,13 +133,28 @@ def require_default_off_env_switch(
         raise ValueError(message)
 
 
+def _read_state_dynamic(state_dir: Path, name: str) -> list[dict]:
+    """Read per-entity hub/registry/<name>/*.json (and merge legacy <name>.json if present)."""
+    by_id = {}
+    legacy = state_dir / f"{name}.json"
+    if legacy.is_file():
+        for item in json.loads(legacy.read_text()):
+            by_id[item["id"]] = item
+    folder = state_dir / name
+    if folder.is_dir():
+        for path in sorted(folder.glob("*.json")):
+            item = json.loads(path.read_text())
+            by_id[item["id"]] = item
+    return [by_id[k] for k in sorted(by_id)]
+
+
 def read(name, registry=None):
     if registry is not None:
         return json.loads(registry[name + ".json"])
     if name in DYNAMIC_NAMES:
         state_dir = _state_registry_dir()
-        if state_dir is not None and (state_dir / f"{name}.json").is_file():
-            return json.loads((state_dir / f"{name}.json").read_text())
+        if state_dir is not None:
+            return _read_state_dynamic(state_dir, name)
     return json.loads((REGISTRY / (name + ".json")).read_text())
 
 
@@ -148,9 +163,8 @@ def registry_snapshot():
     state_dir = _state_registry_dir()
     if state_dir is not None:
         for name in DYNAMIC_NAMES:
-            candidate = state_dir / f"{name}.json"
-            if candidate.is_file():
-                files[f"{name}.json"] = candidate.read_bytes().decode("utf-8")
+            items = _read_state_dynamic(state_dir, name)
+            files[f"{name}.json"] = json.dumps(items, ensure_ascii=False, indent=2) + "\n"
     return files
 
 

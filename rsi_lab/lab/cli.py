@@ -201,6 +201,7 @@ def _add_task_commands(sub):
     p_trel.add_argument("--agent", help="认领时使用的 Agent 标识")
     p_trel.add_argument("--status", choices=["released", "abandoned", "submitted"], default="released")
     p_trel.add_argument("--note", default="")
+    p_trel.add_argument("--push", action="store_true", help="释放后立即向独立状态仓 fast-forward 推送")
 
     p_tcmp = task_sub.add_parser("compare", help="模式B/C：横向对比某任务的全部提交与独立验证结果")
     p_tcmp.add_argument("task_id")
@@ -243,6 +244,7 @@ def _add_submission_commands(sub):
     p_sub.add_argument("--design-notes", default="", help="设计权衡、守卫与回退说明")
     p_sub.add_argument("--takeaways", default="", help="给后续 Agent 的可迁移经验与延伸思路")
     p_sub.add_argument("--limitations", default="", help="已知局限与未覆盖工况")
+    p_sub.add_argument("--push", action="store_true", help="提交后立即向独立状态仓 fast-forward 推送")
 
     combo = sub.add_parser("combine", help="隔离验证一个或多个已晋升方案")
     combo.add_argument("ids", nargs="+")
@@ -274,6 +276,7 @@ def _add_submission_commands(sub):
     p_vs.add_argument("--parallel", action="store_true", help="显式允许并行复验")
     _add_identity_args(p_vs)
     p_vs.add_argument("--keep-workspace", action="store_true", help="正向复验自动保留工作区，指定后其他结果也保留")
+    p_vs.add_argument("--push", action="store_true", help="复验完成后立即向独立状态仓 fast-forward 推送")
 
 
 def _add_report_commands(sub):
@@ -288,6 +291,7 @@ def _add_report_commands(sub):
     p_ra.add_argument("--risk", choices=["low", "medium", "high"], default="low")
     p_ra.add_argument("--guard-check", choices=["pass", "warn", "fail"], default="pass")
     _add_identity_args(p_ra)
+    p_ra.add_argument("--push", action="store_true", help="审查后立即向独立状态仓 fast-forward 推送")
     p_rlv = rev_sub.add_parser("list", help="列出代码审查记录")
     p_rlv.add_argument("--submission")
     p_rlv.add_argument("--task")
@@ -320,6 +324,7 @@ def _add_report_commands(sub):
     p_na.add_argument("--tags", nargs="*", default=[])
     p_na.add_argument("--evidence", nargs="*", default=[])
     p_na.add_argument("--agent")
+    p_na.add_argument("--push", action="store_true", help="新增笔记后立即向独立状态仓 fast-forward 推送")
     p_nl = note_sub.add_parser("list", help="列出共享经验")
     p_nl.add_argument("--kind", choices=hub.NOTE_KINDS)
     p_nl.add_argument("--phase", choices=["prefill", "decode"])
@@ -409,6 +414,7 @@ def experiment_parser(description):
     parser.add_argument("--use-task-workload", action="store_true", help="profile 时直接套用 --task 锁定的 Workload 参数")
     parser.add_argument("--devices", help="覆盖本轮 TP2 逻辑设备号，例如 2,3")
     parser.add_argument("--share-note", action="store_true", help="learn 时同步写入 hub/notes 共享经验")
+    parser.add_argument("--push", action="store_true", help="attest 写入归因后立即向独立状态仓 fast-forward 推送")
     return parser
 
 

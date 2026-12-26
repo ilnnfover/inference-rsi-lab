@@ -370,7 +370,22 @@ def dispatch(parser, args, *, capture_only=False, prepared=None):
     if args.cmd == "attest":
         if not args.evidence:
             parser.error("缺少 --evidence")
+        if args.push:
+            if NODE_CFG.get("local_parent"):
+                raise ValueError("本机私有基线不能推送状态仓")
+            hub.require_clean_state_repo()
         attest(run, args.evidence)
+        if args.push:
+            plan = read(run / "plan.json")
+            sid = plan.get("verification_of")
+            if sid:
+                verifs = [v for v in hub.list_verifications(submission_id=sid) if v.get("run_id") == run.name]
+                paths = [
+                    *(f"verifications/{sid}__{v['verify_id']}.json" for v in verifs),
+                    f"submissions/{sid}/report.json",
+                    f"submissions/{sid}/REPORT.md",
+                ]
+                hub.sync_state(push=True, message=f"attest({sid}): {run.name}", paths=paths)
         return
     if args.cmd in ("verify", "check"):
         if not (run / "inputs.json").exists():

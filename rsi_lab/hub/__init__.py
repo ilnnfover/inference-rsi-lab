@@ -93,6 +93,7 @@ from rsi_lab.hub.records import (
 )
 from rsi_lab.hub.sync import (
     is_standalone_state_repo as is_standalone_state_repo,
+    require_clean_state_repo as require_clean_state_repo,
     state_registry_dir as state_registry_dir,
     sync_state as sync_state,
 )
