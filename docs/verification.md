@@ -62,6 +62,7 @@ python lab.py agent d01 report
 ```
 
 - 自动检索最多 3 条相关历史经验附加在提示末尾，模型须逐条给出 `adopted` / `modified` / `ignored` / `retried` 决策与理由（`retried` 必须写明 `changed`）。
+- 选题阶段若已明确阶段、目标文件、开关族、引擎及宿主基线和硬件，会为匹配的数值反例与另一补丁的独立 `verified_faster` 复验各保留一条引用。缺少任一侧时沿用原排序。反例仅约束绑定的补丁，复验只说明对应工况下的结果。编码阶段沿用原检索方式。
 - 仅调用本机登录的 Codex CLI（无 shell、无联网），可选 `--study` 仅接受操作者审阅过的可信本地 MCP 脚本；编码阶段的自动迭代与 Operator Lab 微基准反馈见 [Quick 预筛 §Coding 阶段有界自动修复](quick-screening.md#coding-阶段有界自动修复与-operator-lab-微基准反馈)。
 - 本地回执保存在 `runs/.coding/<run>/<stage>/`（不提交），`agent <run> report` 按时间先后关联后续实测与复验，经人工复核脱敏后用 `learn <run> --save-review` 写入 Hub 决策笔记。
 

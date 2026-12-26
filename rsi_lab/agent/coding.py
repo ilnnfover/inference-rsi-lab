@@ -630,7 +630,7 @@ def command(argv, runs, cfg, rules):
     args.selection = _select(run, plan, args.choice) if args.stage.startswith("code") else None
     refs, args.candidate_sources = history.for_run(
         run, plan, rules, exclude_self=True, selection=args.selection,
-        with_candidates=True,
+        design=args.stage.startswith("design"), with_candidates=True,
     )
     args.assessment = None
     if args.case or args.baseline or (args.selection and plan["primary"] in ("tpot_s", "ttft_s")):

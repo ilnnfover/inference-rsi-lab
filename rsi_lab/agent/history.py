@@ -12,6 +12,7 @@ from rsi_lab.core import catalog
 LIMIT = 240
 # Reserve 0..7 for the original phase, hotspot and file tie-breakers.
 LINK, METHOD, OPERATOR = 24, 16, 8
+COUNTEREXAMPLE, INDEPENDENT = 5, 3
 INVALID = experience.INVALID
 SWITCH = re.compile(r"(?:qwen35|vllm_hust)_[a-z0-9_]+", re.I)
 OP_NAMES = (
@@ -158,24 +159,24 @@ def _results(sub, task, base):
         nid = failures[0].removeprefix("counterexample:")
         note = json.loads((base / "notes" / f"{nid}.json").read_text())
         text = f"{note['phase']} 数值反例 patch={sub['patch_sha256'][:8]} base={sub['base_commit'][:8]} {note['title']}"
-        yield author_hw, 5, note["created_at"], False, "notes/" + nid, text[:LIMIT]
+        yield author_hw, note, COUNTEREXAMPLE, note["created_at"], False, "notes/" + nid, text[:LIMIT]
         return
     dev = sub.get("dev_result")
     quick = sub["evidence_digests"].get("quick_screening")
     if quick:
         _, text = _summary(sub, quick, "Quick 预筛", wl, quick=True)
-        yield author_hw, 1, sub["submitted_at"], False, "submissions/" + sid, text
+        yield author_hw, None, 1, sub["submitted_at"], False, "submissions/" + sid, text
     elif sub["submission_kind"] == "verified_run" and dev and (dev.get("primary") == wl["primary"] or hub._failed(dev)):
         failed, text = _summary(sub, dev, "开发初筛", wl)
-        yield author_hw, 4 if failed else 2, sub["submitted_at"], False, "submissions/" + sid, text
+        yield author_hw, None, 4 if failed else 2, sub["submitted_at"], False, "submissions/" + sid, text
     for name, v in verifications(sub, task, base):
         stage = "自验"
         if v["independent"]:
             stage = "独立正式复验" if v["workload"]["blocks"] >= hub.MIN_CONFIRM_BLOCKS else "独立初筛"
         failed, text = _summary(sub, v, stage, v["workload"])
         if failed or hub._measured(v, wl["primary"]):
-            rank = 4 if failed else (3 if v["independent"] else 2)
-            yield (v["verifier"].get("hardware_tag"), rank, v["verified_at"],
+            rank = 4 if failed else (INDEPENDENT if v["independent"] else 2)
+            yield (v["verifier"].get("hardware_tag"), v, rank, v["verified_at"],
                    bool(v.get("attribution_verdict")), "verifications/" + name, text)
 
 
@@ -232,7 +233,30 @@ def _key(item):
             item.get("hardware_tag"), hub.canonical_sha256(item["workload"]))
 
 
-def _measurements(plan, base, context):
+def _pairable(plan, sub, hardware, record, rank, current_run):
+    """Check the actual note or verification, never a title or a shared switch alone."""
+    if not record or not record.get("run_id") or not hardware:
+        return False
+    if current_run and current_run in (sub.get("source_run"), record["run_id"]):
+        return False
+    target = (plan.get("target") or "").removeprefix("vllm_ascend/")
+    family = _family(plan.get("flag"))
+    env = plan.get("environment", {})
+    if (not target or target != (sub.get("target") or "").removeprefix("vllm_ascend/")
+            or not family or family != _family(sub["flag"])
+            or hardware != plan.get("node", {}).get("hardware_tag")
+            or not env.get("commit") or env["commit"] != sub["base_commit"]
+            or not env.get("host_commit") or env["host_commit"] != sub["host_commit"]):
+        return False
+    if rank == COUNTEREXAMPLE:
+        return (record["phase"] == plan["phase"]
+                and (record.get("author") or {}).get("hardware_tag") == hardware
+                and (record.get("target") or "").removeprefix("vllm_ascend/") == target)
+    return (rank == INDEPENDENT and record.get("attribution_verdict") == "verified_faster"
+            and record.get("hardware_tag") == hardware and hub.confirmation_signal(record))
+
+
+def _measurements(plan, base, context, *, design=False, current_run=None):
     phase = plan["phase"]
     for path in (base / "submissions").glob("*/submission.json"):
         try:
@@ -248,11 +272,12 @@ def _measurements(plan, base, context):
             # A replica can verify on different hardware. Score and group each
             # measurement before choosing the strongest evidence for a build.
             item = dict(sub, opportunity_id=task.get("opportunity_id"), workload=hub.scenario(sub["workload"]))
-            for hardware, *result in _results(sub, task, base):
+            for hardware, record, *result in _results(sub, task, base):
                 item["hardware_tag"] = hardware
                 score = _score(plan, item, context)
                 if score and isinstance(result[1], str):
-                    yield (score + 6, *result, _key(item), _family(item["flag"]))
+                    scoped = design and _pairable(plan, sub, hardware, record, result[0], current_run)
+                    yield (score + 6, *result, _key(item), _family(item["flag"]), scoped)
         except INVALID:  # Invalid or incomplete history must not prevent a new capture.
             continue
 
@@ -305,7 +330,7 @@ def _observations(plan, base, context, current_run):
                     else:
                         text += f" 算子实验[{label}]（仅局部）"
             yield (score + 5, rank, row["recorded_at"], bool(row.get("attribution_verdict")),
-                   "experience/" + key, text[:LIMIT], identity, _family(row["flag"]))
+                   "experience/" + key, text[:LIMIT], identity, _family(row["flag"]), False)
         except INVALID:
             continue
 
@@ -373,7 +398,7 @@ def run_query(run, plan):
 
 
 def for_run(run, plan, rules, *, limit=3, exclude_self=False, selection=None,
-            with_candidates=False):
+            design=False, with_candidates=False):
     """Use the current diagnosis and candidate for both inspection and dispatch."""
     query = run_query(run, plan)
     if selection:
@@ -381,11 +406,25 @@ def for_run(run, plan, rules, *, limit=3, exclude_self=False, selection=None,
     profile = run / "profile.json"
     return references(query, json.loads(profile.read_text()) if profile.is_file() else {}, hub.HUB, rules,
                       limit=limit, current_run=run.name if exclude_self else None,
-                      with_candidates=with_candidates)
+                      design=design, with_candidates=with_candidates)
+
+
+def _patch_pair(builds):
+    """Pick the strongest bound counterexample and independent success on a different patch."""
+    eligible = sorted(((match, key[2]) for key, (_, match, scoped) in builds.items() if scoped),
+                      reverse=True)
+    verified = [(match, patch) for match, patch in eligible if match[1] == INDEPENDENT]
+    for failure, patch in eligible:
+        if failure[1] != COUNTEREXAMPLE:
+            continue
+        for success, other in verified:
+            if other != patch:
+                return failure, success
+    return ()
 
 
 def references(plan, profile, hub_root, rules, *, limit=3, current_run=None,
-               with_candidates=False):
+               design=False, with_candidates=False):
     """Optionally return (displayed references, eligible source IDs) from the same snapshot."""
     phase = plan.get("phase")
     if not phase:
@@ -399,16 +438,17 @@ def references(plan, profile, hub_root, rules, *, limit=3, current_run=None,
         skip = current_run if origin == base else None
         # Keep one result per build/scenario across replicas. A counterexample
         # outranks even a more recent successful timing from another copy.
-        for rows in (_measurements(plan, origin, context), _observations(plan, origin, context, skip)):
-            for score, rank, when, attested, src, text, key, family in rows:
+        measurements = _measurements(plan, origin, context, design=design, current_run=skip)
+        for rows in (measurements, _observations(plan, origin, context, skip)):
+            for score, rank, when, attested, src, text, key, family, scoped in rows:
                 priority = (rank, when, attested, score)
                 if key not in builds or priority > builds[key][0]:
                     # A counterexample or failure applies to one specific patch.
                     # Keep it even if a faster build has the same switch.
                     group = "" if rank >= 4 or key[0] == "failure" else family
-                    builds[key] = (priority, (score, rank, when, src, text, group))
+                    builds[key] = (priority, (score, rank, when, src, text, group), scoped)
         matches.extend(_notes(phase, origin, context, skip))
-    matches.extend(match for _, match in builds.values())
+    matches.extend(match for _, match, _ in builds.values())
     patterns = _patterns(local)
     for path in rules.glob("*.md"):
         text = path.read_text()
@@ -420,15 +460,22 @@ def references(plan, profile, hub_root, rules, *, limit=3, current_run=None,
         score += int(phase in text.casefold())
         if score:
             matches.append((score, 0, "", "references/" + path.name, excerpt, ""))
+    # Reserve the pair before filling remaining slots, then restore relevance order.
+    pair = _patch_pair(builds) if design and limit >= 2 else ()
     selected = {}
     families = set()
-    for *_, src, text, family in sorted(matches, reverse=True):
+    matches.sort(reverse=True)
+    matches[:0] = pair
+    for match in matches:
+        *_, src, text, family = match
         if src in selected or (family and family in families):
             continue
-        selected[src] = text
+        selected[src] = match
         if family:
             families.add(family)
         if len(selected) == limit and not with_candidates:
             break
-    refs = [{"source": src, "excerpt": selected[src]} for src in list(selected)[:limit]]
+    top = list(selected.values())[:limit]
+    refs = [{"source": src, "excerpt": text}
+            for *_, src, text, _ in sorted(top, reverse=True)]
     return (refs, list(selected)) if with_candidates else refs
