@@ -21,6 +21,19 @@ python lab.py opp discover <run_id> --max 5 --no-publish
 - [analyst.py](../rsi_lab/agent/analyst.py) 查找顺序：`MSAGENT_BIN` → `.msagent-venv` → `PATH`。会话报错、截断或 JSON 无效均判失败，不覆盖已有 `diagnosis.json` / `opportunities.json`。
 - 采集文件中的文本均视作不可信数据。证据不足时留空 `target`、填写 `missing` 并停止研发。
 
+### 只用 CSV 复算双卡逐步热点
+
+在仓库根目录指定已有实验目录。命令不占卡、不调用模型、不读 Trace，也不改写实验目录。成功时向标准输出写 JSON，原件冲突或无法配对时向标准错误报告原因并以非零状态退出。
+
+```bash
+python -m rsi_lab.core.step_hotspots runs/d01 > /tmp/d01-hotspots.json
+```
+
+- 输入为已锚定的 `alignment.json` 和同一次采集两卡的 `step_trace_time.csv`、`kernel_details.csv`。先核对适用的清单摘要和配对结果，再按 rank 与本地 `Step Id` 关联 Kernel。离线副本缺少 `step_map.json` 时在临时目录中用内嵌锚点复算。无清单、单卡缺 Kernel 表等局限见 `gaps`，缺失值不按零计。
+- 报告版本 1 的 `sources` 保留逐卡 CSV 路径、摘要和未分配的行数与耗时。`groups` 沿用对齐分组，`steps[].ranks` 包含每步算子调用数、累计 μs、可用的输入输出形状频次和 CSV 行号（表头为 1）。`rank1_minus_rank0` 给出同一步卡 1 减卡 0 的差值，`vs_p50` 给出近 P95 和最慢实际步减近 P50 实际步的差值。仅对共有类型计算差值，其余列入 `unpaired_types`。
+- `statistics` 按卡和类型列出覆盖步数、总耗时、逐步耗时样本标准差和与同卡 Stage 的 Pearson 相关系数。少于两步时标准差为 `null`，少于三步、序列无方差或覆盖不完整时相关系数为 `null` 并附原因。保留首步和异常步。Kernel 与宏观耗时有重叠，不相加，不据此推断因果、关键路径或优化收益。
+- `diagnose` 和 `opp discover` 默认附上有界摘要，从全部配对中选代表步，按最慢步耗时降序展示负载组。未锚定、缺少原始目录或逐步 CSV 的旧采集保留原有宏观提示并注明缺口。已绑定文件摘要不符时拒绝送出。`MSAGENT_EVIDENCE_MODE=files` 仍使用原文件提示。
+
 ## msAgent 依赖检查
 
 无需 NPU 与模型密钥，独立于 `lab.py doctor`：
