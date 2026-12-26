@@ -251,6 +251,9 @@ def _execute(run, root, cfg, args, plan_sha, prompt, refs):
         save(folder / "record.json", dict(record, binding_sha256=hub.canonical_sha256(record)))
         folder.rename(dest)
     result = {"stage": args.stage, "answer": str(dest / "answer.txt"), "decisions": reply["decisions"]}
+    if args.max_iters >= 3:
+        # Only the current loop consumes this excerpt. Never reopen a model-supplied path.
+        result["_attempt"] = " ".join(reply["answer"].strip()[:80].split())
     if args.assessment:
         result["assessment"] = args.assessment
     if "proposals" in reply:
