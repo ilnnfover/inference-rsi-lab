@@ -1,6 +1,8 @@
 import asyncio
 import csv
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +25,33 @@ def resolved_config():
 
 
 class Pipeline(unittest.TestCase):
+    def test_qkv_launch_resolves_after_runtime_env(self):
+        runtime = self.root / "runtime.env"
+        runtime.write_text(
+            'export VLLM_ASCEND_GDN_QKV_NORM=1\n'
+            'python() { echo "${VLLM_ASCEND_GDN_QKV_NORM-unset} $VLLM_HUST_GDN_QKV_NORM"; }\n'
+        )
+        for flag, norm, code in (("0", "0", 0), ("1", "0", 0), ("1", "1", 2)):
+            env = dict(os.environ, RSI_RUNTIME_ENV=str(runtime), VLLM_HUST_GDN_QKV_NORM=flag,
+                       USE_DEFAULT_FLA_NORM=norm)
+            result = subprocess.run(["bash", lab.ROOT / "launch.sh", self.root, "B1"],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, code, result.stderr)
+            if not code:
+                self.assertEqual(result.stdout.strip(), f"unset {flag}")
+            else:
+                self.assertIn("USE_DEFAULT_FLA_NORM", result.stderr)
+
+    def test_prefill_alias_resolves_like_explicit_config(self):
+        key = "qwen35_gdn_prefill_fused"
+        alias = "VLLM_HUST_GDN_PREFILL_FUSED"
+        for flag in (alias, key, [alias, "qwen35_moe_decode_dispatch"]):
+            for active in (False, True):
+                settings = catalog.switches(flag, active)
+                config = settings["additional_config"]
+                self.assertIs(config.get(key, settings["env"][alias] == "1"), active)
+                self.assertFalse(config["qwen35_gdn_decode_preprocess"])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

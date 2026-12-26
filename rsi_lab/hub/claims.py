@@ -85,6 +85,8 @@ def check_task_owner(task, author, hub_root=None, *, claim_id=None):
     base = Path(hub_root) if hub_root else hub.HUB
     active = hub.list_claims(tid, base, active_only=True)
     if task["mode"] == "solo":
+        if len(active) > 1:
+            raise ValueError(f"任务 {tid} 的独占认领冲突，请释放多余认领并同步状态仓")
         if not active:
             raise ValueError(f"任务 {tid} 无有效认领，请先执行 task claim")
         if claim_id is None:
@@ -137,14 +139,15 @@ def claim_task(
     hub = _hub()
     base = hub.ensure_layout(hub_root)
     task = hub.get_task(task_id, base)
-    if task.get("baseline_version") or catalog.read("baseline").get("version"):
-        hub.check_baseline(task)
+    hub.check_baseline(task)
     if task["status"] in ("promoted", "closed"):
         raise ValueError(f"任务 {task_id} 已结束（{task['status']}），请新建任务")
     author = author or node.identity()
     active = hub.list_claims(task_id, base, active_only=True)
 
     if task["mode"] == "solo":
+        if active and claim_id:
+            raise ValueError(f"任务 {task_id} 已有活跃认领，请先释放")
         others = [
             c
             for c in active

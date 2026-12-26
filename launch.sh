@@ -4,6 +4,14 @@ root="$(cd "$(dirname "$0")" && pwd)"
 runtime_env="${RSI_RUNTIME_ENV:-/root/.venvs/vllm-ascend-npu.env}"
 vllm_host="${ASCEND_VLLM_HOST:-/root/npu-stack/git/vllm-partial}"
 source "$runtime_env"
+# The pinned host gives the Ascend alias priority over the controlled HUST flag.
+if [[ -n "${VLLM_HUST_GDN_QKV_NORM:-}" ]]; then
+    unset VLLM_ASCEND_GDN_QKV_NORM
+    if [[ "$VLLM_HUST_GDN_QKV_NORM" == 1 && "${USE_DEFAULT_FLA_NORM-0}" != 0 ]]; then
+        echo "USE_DEFAULT_FLA_NORM conflicts with VLLM_HUST_GDN_QKV_NORM=1" >&2
+        exit 2
+    fi
+fi
 cd /tmp
 export PYTHONPATH="$ASCEND_QWEN_SOURCE:$vllm_host:$root:${PYTHONPATH:-}"
 export VLLM_WORKER_MULTIPROC_METHOD=spawn OMP_NUM_THREADS=1

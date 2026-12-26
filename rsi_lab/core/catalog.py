@@ -220,4 +220,7 @@ def switches(flag=None, active=False, *, registry=None):
         if not re.fullmatch(r"qwen35_\w+", extra_flag):
             raise ValueError("未登记的开关")
         config[extra_flag] = active
+    # AscendConfig uses setdefault for Prefill. An explicit False masks the env alias.
+    if env.get("VLLM_HUST_GDN_PREFILL_FUSED") == "1" and not config.get("qwen35_gdn_prefill_fused"):
+        config.pop("qwen35_gdn_prefill_fused", None)
     return {"additional_config": config, "env": env}

@@ -4,6 +4,8 @@
 
 默认先做 Quick 预筛，达标后直接交接独立复验。多负载筛选和算子回放见 [Quick 预筛](quick-screening.md)。已有实验可直接查看[恢复与复盘](#在本机恢复实验和复盘)。
 
+GDN Prefill 优先用 `qwen35_gdn_prefill_fused`。选择环境变量别名 `VLLM_HUST_GDN_PREFILL_FUSED` 时，B1 省略会覆盖它的显式关闭值。旧版按该别名取得的结果需重新确认命中。QKV Norm 实验由 `VLLM_HUST_GDN_QKV_NORM` 控制，启动脚本会清除优先级更高的同名 Ascend 开关。开启时若 `USE_DEFAULT_FLA_NORM` 非零，启动前报错。已开始的实验请用原版本收尾，避免混用不同启动脚本。
+
 ## 先查宿主证据
 
 已配置本机 Split-Batch 克隆后，先同步再查询。查询只读 `origin/main` 快照，不加载模型。
@@ -123,7 +125,7 @@ R0 必须命中本轮生成的模型描述，未命中时会在候选启动前�
 将诊断名换为 `pipeline-model-info-reverse` 可先并行再串行。对照只测启动成本，不能替代候选复验。
 
 ```bash
-python -m tools.startup_probe --devices 0,1 --diagnostic pipeline-model-info \
+python -m tools.probes.startup_probe --devices 0,1 --diagnostic pipeline-model-info \
   --tasks task-opp-prefill-comm-overlap task-decode-mm-allreduce-fused
 ```
 
@@ -249,7 +251,7 @@ python lab.py agent d01 report
   已有设计时 `--case` 只能补充数据。预测用百分数，正值表示加速。`priors/failures.json`
   按工况和机制检索经过摘要校验的失败案例，区分已测代价与瓶颈假设。
 - `priors/hardware.json` 首批只覆盖一个双投影工况。可用
-  `python tools/fit_moe_rates.py native.csv context.json` 重算一条记录，第二个文件取
+  `python -m tools.matrix.fit_moe_rates native.csv context.json` 重算一条记录，第二个文件取
   `assess` 输出的 `binding.context`。CSV 包含顺序位置 index、40 层活跃专家总数 active_experts、
   三次原生计时 us1/us2/us3 和 median_us。按每个活跃 BF16 权重读一次估算流量，以逻辑运算量
   估算算力。可补充整个候选的 `bytes`、`flops`、未重叠的 `extra_us`。两项有效速率取各位置
@@ -357,10 +359,10 @@ verify 在临时目录检出采集时固定的 Git 提交，复用与采集时�
 **独立复验后的双卡归因。** `verify-submission` 得到 `review_signal` 后自动保留工作区并打印路径。修改脚本或登记晋升前，由同一复验者在原机器执行以下步骤。如果原命令用 `--agent` 或模型参数覆盖本机身份，采集和写入时用 `RSI_AGENT_ID`、`RSI_MODEL_PROVIDER`、`RSI_MODEL_NAME`、`RSI_AGENT_HARNESS` 指定相同身份。
 
 ```bash
-python -m tools.l4_capture <复验编号>
+python -m tools.matrix.l4_capture <复验编号>
 # 以下解析器仅适用于 FULL_AND_PIECEWISE 的 GDN 首块场景
-python -m tools.gdn_prefill_l4 <复验编号>
-python -m tools.gdn_prefill_l4 <复验编号> --write
+python -m tools.matrix.gdn_prefill_l4 <复验编号>
+python -m tools.matrix.gdn_prefill_l4 <复验编号> --write
 ```
 
 采集复用正式计划、设备、模型、工作区、补丁与两臂开关。在实验锁内分别运行开启 Profiler 的 B0 和 B1，对齐 R0 首轮输入和输出，导出至本机 `runs/.l4/<复验编号>/`。两臂的 `profile.graph.json` 必须与正式复验清单绑定的 `R0.graph.json` 一致，缺失或不一致时停止。不追加计时样本，不推送原始记录。发现工作区变化、已知反例、输出差异或锚点不完整时停止并保留现场。目录已有内容时拒绝覆盖。先排查失败原因，保留原件后再另行安排复测。

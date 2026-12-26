@@ -74,6 +74,22 @@ class PromotionRollback(MultiAgentFixture):
 
 
 class Promotion(MultiAgentFixture):
+    def test_inconsistent_signal_cannot_promote(self):
+        self._use_local_lab()
+        sub = self._candidate("gdn")
+        self._verification(sub, "ok", hit="verified_faster")
+        path = next((self.hub_root / "verifications").glob("*.json"))
+        record = hub._read_json(path)
+        for changes in (dict(gains={"tpot_s": -0.1}), dict(noise={"tpot_s": 0.1}),
+                        dict(block_gains=[0.0] * len(record["block_gains"]))):
+            with self.subTest(changes=changes):
+                hub._write_atomic(path, dict(record, **changes))
+                with self.assertRaisesRegex(ValueError, "review_signal"):
+                    hub.promote_submission("gdn")
+                self.assertFalse(catalog.read("local"))
+        hub._write_atomic(path, record)
+        self.assertTrue(hub.promote_submission("gdn")["promoted"]["performance_verified"])
+
     def test_one_block_screen_confirms_with_two(self):
         self._use_local_lab()
         workload = {"batch": 1, "input_len": 32, "output_len": 2, "decode_steps": 1, "rounds": 3, "blocks": 1}

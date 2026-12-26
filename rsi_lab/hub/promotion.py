@@ -1,11 +1,12 @@
 """Evaluate submission evidence and commit promotion updates."""
 
 import math
+import sys
 from pathlib import Path
 
 from rsi_lab.core import catalog
 from rsi_lab.core import node
-import sys
+from rsi_lab.core.evidence import _above_noise
 
 
 def _hub():
@@ -62,6 +63,14 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, 
             continue
         hub.assert_workload_matches(task, v["workload"], context="独立验证", formal=True)
         if hub._measured(v, primary):
+            if v["verdict"] == "review_signal":
+                floor = v["workload"]["noise_floor"]
+                noise = (v.get("noise") or {}).get(primary, floor)
+                if (type(noise) not in (int, float) or not math.isfinite(noise)
+                        or not _above_noise(v["gains"][primary], max(noise, floor))
+                        or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0
+                               for x in v["block_gains"])):
+                    raise ValueError(f"复验 {v['verify_id']} 的收益或噪声与 review_signal 不一致")
             samples.append(v)
 
     # Keep self runs out of both the independent median and the majority vote.
