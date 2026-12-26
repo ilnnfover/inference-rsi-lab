@@ -89,7 +89,7 @@ def _verified_evidence(hub, run, change, patch_sha, validate_run_fn):
     return ev_digests, dev_result
 
 
-def _contributors(hub, base, task, run, author, contributors):
+def _contributors(hub, base, task, run, author, contributors, claim):
     discovery_author = None
     if task.get("opportunity_id"):
         opp_path = base / "opportunities" / f"{task['opportunity_id']}.json"
@@ -98,15 +98,7 @@ def _contributors(hub, base, task, run, author, contributors):
     if discovery_author is None and (run / "diagnosis.meta.json").is_file():
         discovery_author = hub._read_json(run / "diagnosis.meta.json").get("author_identity")
 
-    design_author = None
-    for c in hub.list_claims(task["task_id"], base):
-        if (
-            (c["owner"]["node_id"], c["owner"]["agent_id"]) == (author["node_id"], author["agent_id"])
-            and c.get("transferred_from")
-        ):
-            design_author = c["transferred_from"].get("owner")
-            break
-
+    design_author = ((claim or {}).get("transferred_from") or {}).get("owner")
     explicit = contributors or {}
     return {
         "opportunity_discovery": hub._normalize_identity(
@@ -142,12 +134,14 @@ def publish_submission(
     task = hub.get_task(task_id, base)
     author = hub._normalize_identity(author or node.identity())
     hub.check_baseline(task)
-    hub.check_task_owner(task, author, base, claim_id=claim_id)
 
     run = Path(run_dir)
     plan, diagnosis, change, review = _submission_documents(hub, run, task_id, patch_bytes)
     run_workload = _plan_workload(hub, plan)
     hub.assert_workload_matches(task, run_workload, context="提交")
+    claim = hub.check_task_owner(task, author, base, claim_id=claim_id, approach=approach)
+    if claim and task["mode"] == "competitive":
+        approach = claim["approach"]
 
     pin = catalog.read("baseline")
     env_info = plan.get("environment", {})
@@ -173,7 +167,7 @@ def publish_submission(
         hub._validate_quick_screening(quick_screening, run_workload, ev_digests["files"], patch_sha)
         ev_digests["quick_screening"] = quick_screening
 
-    stage_contributors = _contributors(hub, base, task, run, author, contributors)
+    stage_contributors = _contributors(hub, base, task, run, author, contributors, claim)
     sub_dir = base / "submissions" / sid
     if sub_dir.exists():
         raise ValueError(f"提交编号已存在: {sid}")
@@ -219,7 +213,7 @@ def publish_submission(
         "status": "submitted",
     }
     hub.save(sub_dir / "submission.json", record)
-    return record
+    return dict(record, claim_id=claim["claim_id"]) if claim else record
 
 
 def load_submission(submission_id, hub_root=None):

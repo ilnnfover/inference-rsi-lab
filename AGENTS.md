@@ -46,8 +46,8 @@ python lab.py workspace create <ws_id>
 ### 模式 B：多个 Agent 竞争实现同一个优化（`mode=competitive`）
 
 1. 针对高价值瓶颈创建竞争任务：`python lab.py task create <task_id> --mode competitive --phase decode --batch 32 --input-len 1024 --output-len 64 --decode-steps 32 --blocks 1 --rounds 7 ...`。**竞争任务分别冻结初筛和正式复验参数**。场景固定，默认走 Quick 交接。开发抽检可选一组 ABBA，独立复验另起至少两组 ABBA。已有锁定任务沿用原方案。创建任务时可指定 `--confirm-blocks`、`--confirm-rounds` 和 `--confirm-noise-floor`。每轮完整参数仍由 `workload_sha256` 绑定。
-2. 多位 Agent（可在不同服务器）分别认领同一任务（认领后手动提交并推送状态仓），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `VLLM_HUST_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，提交按初筛参数校验，独立复验按正式参数校验。同一场景内只比较有效正式复验的中位收益和样本量。
-3. 各自按模式 C 预筛，达标后执行 `python lab.py submit <run_id> --task <task_id> --approach <approach> --from-quick`。如任务明确要求开发计时，完成后去掉 `--from-quick`，绑定完整开发证据。
+2. 多位 Agent（可在不同服务器）分别认领同一任务（可用 `task claim --push` 同步），必须填写不同的 `--approach` 并在各自独立工作区使用独立的 `VLLM_HUST_*` 开关；`profile --task <task_id> --use-task-workload` 会完整贯通 `phase/batch/input_len/output_len/decode_steps/primary/rounds/blocks/noise_floor`，提交按初筛参数校验，独立复验按正式参数校验。同一场景内只比较有效正式复验的中位收益和样本量。
+3. 各自按模式 C 预筛，达标后执行 `python lab.py submit <run_id> --task <task_id> --approach <approach> --from-quick`。同一 Agent 有多条认领时，填写唯一匹配的思路或用 `--claim-id` 选定单条认领。如任务明确要求开发计时，完成后去掉 `--from-quick`，绑定完整开发证据。
 4. 用 `python lab.py task compare <task_id>` 查看横向榜单。**跨服务器绝对收益仅作初筛排序；决赛对比须在同一台服务器、同一对 NPU 上复验。**
 5. 同场景全部有效独立复验中超过半数为 `review_signal`，至少一次取得 `verified_faster`，且无待复核的失败或未命中记录后，执行 `python lab.py task promote <submission_id> --reject-others` 写入 `registry/local.json`（标记 `patch_only: true` 直至合入基线），落选方案记录失败或权衡原因。
 
@@ -73,12 +73,12 @@ python lab.py workspace create <ws_id>
 
 ## 2. 远端 Git 同步规范
 
-多服务器协作以状态仓 `ilnnfover/inference-rsi-state` 的 `origin/main` 为唯一共享事实源。所有 Hub 命令（含独立状态仓模式下的 `task promote` 写入的 `hub/registry/local/<id>.json`、`hub/registry/rejected/<id>.json`）均只写本地 `hub/`（状态仓）。推荐使用轻量 fast-forward CAS 推送：`sync --push` 及各写命令的 `--push`（`task claim/release/promote`、`opp claim`、`submit`、`verify-submission`、`attest`、`review add`、`note add`；带 `--push` 的写命令会校验状态仓干净、精确暂存路径，并在冲突回滚时仅撤销本次提交、保留前序未推送提交）。推送前若远端已更新，先执行 `python lab.py sync --pull`。原始大文件（`runs/`、`workspaces/`、`engine/`、`node.local.json`、`.locks/`）严禁推送。
+多服务器协作以状态仓 `ilnnfover/inference-rsi-state` 的 `origin/main` 为唯一共享事实源。所有 Hub 命令（含独立状态仓模式下的 `task promote` 写入的 `hub/registry/local/<id>.json`、`hub/registry/rejected/<id>.json`）均只写本地 `hub/`（状态仓）。推荐使用轻量 fast-forward CAS 推送：`sync --push` 及各写命令的 `--push`（`task create/claim/release/promote`、`opp claim`、`submit`、`verify-submission`、`attest`、`review add`、`note add`；带 `--push` 的写命令会校验状态仓干净、精确暂存路径，并在冲突回滚时仅撤销本次提交、保留前序未推送提交）。推送前若远端已更新，先执行 `python lab.py sync --pull`。原始大文件（`runs/`、`workspaces/`、`engine/`、`node.local.json`、`.locks/`）严禁推送。
 
 | 生命周期操作 | 同步到状态仓/代码仓的轻量文件 |
 |---|---|
 | 机会发现 / 驳回 `opp discover` / `add` / `dismiss` | `hub/opportunities/*.json`（及可选 `hub/notes/dismiss-*.json`） |
-| 任务创建 / 认领 / 释放 `task create` / `claim [--push]` / `release` / `opp claim [--push]` | `hub/tasks/*.json`、`hub/claims/*.json`、`hub/opportunities/*.json` |
+| 任务创建 / 认领 / 释放 `task create [--push]` / `claim [--push]` / `release [--push]` / `opp claim [--push]` | `hub/tasks/*.json`、`hub/claims/*.json`、`hub/opportunities/*.json` |
 | 提交候选 / 代码审查 `submit` / `review add` | `hub/submissions/<sub_id>/{submission.json, candidate.patch, report.json, REPORT.md}`、`hub/reviews/*.json` |
 | 独立验证 / 归因 `verify-submission` / `attest` / `report refresh` | `hub/verifications/*.json`、刷新的 `report.json` 与 `REPORT.md` |
 | 晋升与复盘 `task promote [--push]` / `note add` / `learn --share-note` | 状态仓 `hub/registry/{local,rejected}.json`、`hub/tasks/*.json`、`hub/notes/*.json`；代码仓仅在合入上游升基线时更新 `registry/{baseline,upstream}.json` 及 `.agents/skills/ascend-inference-loop/references/*.md` |

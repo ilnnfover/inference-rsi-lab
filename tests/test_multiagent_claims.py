@@ -9,6 +9,68 @@ from tests.multiagent_fixture import GRAPH, MultiAgentFixture
 
 
 class ClaimsAndLeases(MultiAgentFixture):
+    def _competitive_run(self, *approaches):
+        self._use_local_lab()
+        task = hub.create_task("race", title="GDN", mode="competitive", phase="decode")
+        for cid, approach in approaches:
+            hub.claim_task("race", claim_id=cid, approach=approach, author=node.identity(self.node_cfg))
+        self._make_dev_run("dev", self.seed_engine, "VLLM_HUST_RACE", "ops/gdn.py", "fusion",
+                           "x = 1", workload=task["workload"])
+
+    def test_competitive_submit_resolves_only_matching_claim(self):
+        self._competitive_run(("a", "Fuse"), ("b", "Pack"))
+        other = self.hub_root / "claims/race__b.json"
+        before = other.read_bytes()
+        sub = lab.submit_run("dev", task_id="race", approach=" FUSE ", pre_verify=True)
+        self.assertEqual(other.read_bytes(), before)
+        self.assertEqual(sub["claim_id"], "a")
+        self.assertEqual(hub.list_claims("race")[0]["status"], "submitted")
+        self.assertEqual(hub.compare_task("race")["leaderboard"][0]["approach"], "Fuse")
+
+    def test_competitive_submit_rejects_ambiguity_and_mismatch_before_writes(self):
+        self._competitive_run(("a", "Fuse"), ("b", "Pack"))
+        before = lab.evidence_files(self.hub_root)
+        for options in ({}, {"approach": "other"}, {"claim_id": "a", "approach": "Pack"},
+                        {"claim_id": "a", "agent": "other"}):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(ValueError, "认领"):
+                    lab.submit_run("dev", task_id="race", pre_verify=True, **options)
+                self.assertEqual(lab.evidence_files(self.hub_root), before)
+
+        sub = lab.submit_run("dev", task_id="race", claim_id="b", pre_verify=True)
+        self.assertEqual((sub["claim_id"], sub["approach"]), ("b", "Pack"))
+        self.assertEqual([c["claim_id"] for c in hub.list_claims(active_only=True)], ["a"])
+
+    def test_competitive_submit_cannot_reuse_another_owners_approach(self):
+        self._competitive_run(("a", "Fuse"))
+        before = lab.evidence_files(self.hub_root)
+        with self.assertRaisesRegex(ValueError, "相同思路"):
+            lab.submit_run("dev", task_id="race", agent="other", approach="fuse", pre_verify=True)
+        self.assertEqual(lab.evidence_files(self.hub_root), before)
+
+    def test_duplicate_approach_after_sync_blocks_inferred_and_explicit_claim(self):
+        self._competitive_run(("a", "Fuse"))
+        claim, = hub.list_claims()
+        other = dict(claim, claim_id="b", owner=dict(claim["owner"], agent_id="other"))
+        hub._write_atomic(self.hub_root / "claims/race__b.json", other)
+        before = lab.evidence_files(self.hub_root)
+        for cid in (None, "a"):
+            with self.assertRaisesRegex(ValueError, "相同思路"):
+                lab.submit_run("dev", task_id="race", claim_id=cid, pre_verify=True)
+            self.assertEqual(lab.evidence_files(self.hub_root), before)
+
+    def test_competitive_submit_inherits_single_approach(self):
+        self._competitive_run(("a", "Fuse"))
+        sub = lab.submit_run("dev", task_id="race", pre_verify=True)
+        self.assertEqual((sub["claim_id"], sub["approach"]), ("a", "Fuse"))
+
+    def test_competitive_submission_without_claim_remains_supported(self):
+        self._competitive_run()
+        sub = lab.submit_run("dev", task_id="race", approach="Fuse", pre_verify=True)
+        self.assertEqual(sub["approach"], "Fuse")
+        self.assertNotIn("claim_id", sub)
+        self.assertFalse(hub.list_claims())
+
     def test_solo_conflict_after_sync_blocks_both_owners(self):
         self._use_local_lab()
         task = hub.create_task("solo", title="test", phase="decode")

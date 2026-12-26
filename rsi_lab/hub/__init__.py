@@ -17,6 +17,7 @@ from rsi_lab.core.evidence import validate_files as validate_files
 from rsi_lab.hub import reports as hub_reports
 from rsi_lab.hub import views as hub_views  # noqa: F401
 from rsi_lab.hub.claims import _new_claim_id as _new_claim_id
+from rsi_lab.hub.claims import check_competing_approach as check_competing_approach
 from rsi_lab.hub.claims import check_task_owner as check_task_owner
 from rsi_lab.hub.claims import claim_task as claim_task
 from rsi_lab.hub.claims import create_task as create_task
@@ -214,7 +215,13 @@ def get_opportunity(opportunity_id, hub_root=None):
     path = base / "opportunities" / f"{oid}.json"
     if not path.is_file():
         raise ValueError(f"未找到优化机会: {oid}")
-    return _read_json(path)
+    return _opportunity_record(_read_json(path))
+
+
+def _opportunity_record(record: dict) -> dict:
+    # Older snapshots kept only the last claimant, even after release.
+    record.pop("claimed_by", None)
+    return record
 
 
 def list_opportunities(
@@ -228,7 +235,7 @@ def list_opportunities(
     query=None,
 ):
     base = Path(hub_root) if hub_root else HUB
-    items = [data for data, _ in _iter_json(base / "opportunities")]
+    items = [_opportunity_record(data) for data, _ in _iter_json(base / "opportunities")]
     if status:
         items = [x for x in items if x["status"] == status]
     if phase:

@@ -136,7 +136,7 @@ def _add_opportunity_commands(sub):
     p_ol.add_argument("--op")
     p_ol.add_argument("--query")
 
-    p_os = opp_sub.add_parser("show", help="查看优化机会详情及关联任务")
+    p_os = opp_sub.add_parser("show", help="查看优化机会、关联任务和当前有效认领")
     p_os.add_argument("opportunity_id")
 
     p_oc = opp_sub.add_parser("claim", help="认领优化机会（自动创建或加入关联任务）")
@@ -177,6 +177,7 @@ def _add_task_commands(sub):
     p_tc.add_argument("--tags", nargs="*", default=[])
     p_tc.add_argument("--agent")
     p_tc.add_argument("--workspace")
+    p_tc.add_argument("--push", action="store_true", help="创建后将任务单独推送到干净的独立状态仓")
 
     p_tl = task_sub.add_parser("list", help="列出任务")
     p_tl.add_argument("--status", choices=hub.TASK_STATUSES)
@@ -199,7 +200,7 @@ def _add_task_commands(sub):
     p_trel.add_argument("task_id")
     p_trel.add_argument("--claim-id", required=True)
     p_trel.add_argument("--agent", help="认领时使用的 Agent 标识")
-    p_trel.add_argument("--status", choices=["released", "abandoned", "submitted"], default="released")
+    p_trel.add_argument("--status", choices=["released", "abandoned"], default="released")
     p_trel.add_argument("--note", default="")
     p_trel.add_argument("--push", action="store_true", help="释放后立即向独立状态仓 fast-forward 推送")
 
@@ -228,7 +229,7 @@ def _add_submission_commands(sub):
     p_sub.add_argument("--task", required=True)
     p_sub.add_argument("--id", dest="submission_id")
     p_sub.add_argument("--approach", default="")
-    p_sub.add_argument("--claim-id")
+    p_sub.add_argument("--claim-id", help="同一 Agent 有多个认领时指定编号，也可用唯一匹配的 --approach")
     p_sub.add_argument("--workspace")
     _add_identity_args(p_sub)
     p_sub.add_argument("--designer-agent", help="若方案设计由另一 Agent 完成，指定其 agent_id")

@@ -218,6 +218,74 @@ class StandaloneStateRepoTests(unittest.TestCase):
         self.assertTrue(unrelated.is_file())
         self.assertEqual(hub.list_claims("t-dirty", self.state_repo, active_only=True), [])
 
+    def test_create_push_then_claim_and_reject_dirty_or_conflicting_create(self):
+        peer = _clone_state(self.state_remote, self.tmp / "peer")
+        create = ["task", "create", "fresh", "--title", "Demo", "--phase", "decode", "--push"]
+        with patch.object(hub, "HUB", self.state_repo), redirect_stdout(io.StringIO()):
+            lab._dispatch_hub(create)
+            self.assertEqual(lab.git(self.state_repo, "status", "--porcelain"), b"")
+            lab._dispatch_hub(["task", "claim", "fresh", "--push"])
+        with patch.object(hub, "HUB", peer):
+            draft = peer / "draft.md"
+            draft.write_text("keep")
+            with self.assertRaisesRegex(ValueError, "未提交改动"):
+                lab._dispatch_hub(create)
+            self.assertFalse(hub.list_tasks())
+            self.assertEqual(draft.read_text(), "keep")
+            draft.unlink()
+            with self.assertRaisesRegex(ValueError, "并发写入冲突"):
+                lab._dispatch_hub(create)
+            self.assertEqual(lab.git(peer, "status", "--porcelain"), b"")
+            self.assertEqual(hub.get_task("fresh")["status"], "active")
+            self.assertEqual(len(hub.list_claims("fresh", active_only=True)), 1)
+
+    def test_opportunity_show_uses_live_claims_after_competing_release(self):
+        with patch.object(hub, "HUB", self.state_repo):
+            hub.create_opportunity(
+                "race", title="demo", phase="decode", target="ops/gdn.py", observation="obs",
+                hypothesis="hyp", falsifier="no gain", recommended_mode="competitive",
+            )
+            hub.sync_state(push=True)
+            for name in ("one", "two"):
+                with redirect_stdout(io.StringIO()):
+                    lab._dispatch_hub(["opp", "claim", "race", "--agent", name, "--approach", name,
+                                       "--claim-id", name, "--push"])
+            self.assertEqual(lab.git(self.state_repo, "diff", "--name-only", "HEAD~", "HEAD").splitlines(),
+                             [b"claims/task-race__two.json"])
+            with redirect_stdout(io.StringIO()):
+                lab._dispatch_hub(["task", "release", "task-race", "--agent", "two",
+                                   "--claim-id", "two", "--push"])
+        peer = _clone_state(self.state_remote, self.tmp / "show")
+        with patch.object(hub, "HUB", peer), redirect_stdout(io.StringIO()) as buf:
+            lab._dispatch_hub(["opp", "show", "race"])
+        detail = json.loads(buf.getvalue())
+        self.assertEqual([c["claim_id"] for c in detail["active_claims"]], ["one"])
+        self.assertNotIn("claimed_by", detail["opportunity"])
+
+    def test_rebased_opportunity_claim_rechecks_remote_opportunity_and_task(self):
+        with patch.object(hub, "HUB", self.state_repo):
+            hub.create_opportunity(
+                "race", title="test", phase="decode", target="gdn", observation="obs",
+                hypothesis="hyp", falsifier="fail", recommended_mode="competitive",
+            )
+            hub.claim_opportunity("race", approach="one", claim_id="first")
+            hub.sync_state(push=True)
+            peers = [_clone_state(self.state_remote, self.tmp / name) for name in ("opp", "task")]
+            hub.dismiss_opportunity("race", reason="obsolete")
+            hub.sync_state(push=True)
+        with patch.object(hub, "HUB", peers[0]):
+            with self.assertRaisesRegex(ValueError, "机会"):
+                lab._dispatch_hub(["opp", "claim", "race", "--approach", "two", "--agent", "b", "--push"])
+        task = hub.get_task("task-race", self.state_repo)
+        hub._write_atomic(self.state_repo / "tasks/task-race.json", dict(task, status="closed"))
+        hub.sync_state(self.state_repo, push=True)
+        with patch.object(hub, "HUB", peers[1]):
+            with self.assertRaisesRegex(ValueError, "已结束"):
+                lab._dispatch_hub(["task", "claim", "task-race", "--approach", "two", "--agent", "b", "--push"])
+        for peer in peers:
+            self.assertEqual([c["claim_id"] for c in hub.list_claims(hub_root=peer)], ["first"])
+            self.assertEqual(lab.git(peer, "status", "--porcelain"), b"")
+
     def test_cas_claim_push_auto_rebases_for_disjoint_tasks(self):
         author_a = {"node_id": "srv-a", "agent_id": "agent-a", "hardware_tag": "Ascend910B2"}
         for tid in ("t-disjoint-a", "t-disjoint-b"):
