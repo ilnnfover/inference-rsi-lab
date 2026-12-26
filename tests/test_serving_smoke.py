@@ -325,12 +325,12 @@ class ServingSmokeHubIntegrationTests(unittest.TestCase):
                 mock.patch.object(lab, "execute", side_effect=fake_execute),
                 mock.patch.object(lab.profile_reuse, "runtime_settings", return_value={"ok": True}),
             ):
-                preview = serving_smoke.run_smoke(flag="qwen35_demo_smoke", devices="0,1", execute=False)
+                preview = serving_smoke.run_smoke(flag="VLLM_HUST_DEMO_SMOKE", devices="0,1", execute=False)
                 self.assertEqual(preview["scope"], "serving_smoke")
                 self.assertEqual(preview["engine_starts"], 2)
                 self.assertEqual(preview["requests"], 16)
 
-                out = serving_smoke.run_smoke(flag="qwen35_demo_smoke", devices="0,1", execute=True)
+                out = serving_smoke.run_smoke(flag="VLLM_HUST_DEMO_SMOKE", devices="0,1", execute=True)
                 self.assertEqual(out["status"], "pass")
                 self.assertFalse(out["attached"])
                 trial_dir = Path(out["trial"])
@@ -339,9 +339,9 @@ class ServingSmokeHubIntegrationTests(unittest.TestCase):
 
     def test_pipeline_cli_parses_smoke_subcommand(self):
         parser = pipeline.build_parser()
-        args = parser.parse_args(["smoke", "--flag", "qwen35_demo_smoke", "--devices", "0,1", "--max-regression", "0.03"])
+        args = parser.parse_args(["smoke", "--flag", "VLLM_HUST_DEMO_SMOKE", "--devices", "0,1", "--max-regression", "0.03"])
         self.assertEqual(args.stage, "smoke")
-        self.assertEqual(args.flag, "qwen35_demo_smoke")
+        self.assertEqual(args.flag, "VLLM_HUST_DEMO_SMOKE")
         self.assertEqual(args.max_regression, 0.03)
         self.assertFalse(args.execute)
 
