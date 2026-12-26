@@ -19,11 +19,11 @@
 | `rsi_lab/core/` | 节点隔离、基线注册表、证据校验、对齐、复用与动态负载 |
 | `rsi_lab/hub/` | 协作入口、核心摘要校验、轻量任务认领、提交复验、晋升、机会池与看板 |
 | `rsi_lab/lab/` | CLI 参数定义、命令分派、工作区与基线管理、实验执行 |
-| `rsi_lab/agent/` | msAgent 分析、Astra 编码交互、历史引用、经验与进度提示 |
+| `rsi_lab/agent/` | msAgent 分析、Astra 编码交互、有界自修复与 Operator Lab 反馈闭环（`feedback_loop.py`）、历史引用、经验与进度提示 |
 | `rsi_lab/delivery/` | Split-Batch 与宿主交付校验 |
 | `rsi_lab/pipeline/` | 算子回放编排与 Quick 预筛流水线 |
 | `tools/probes/` | 一次性启动、缓存、HBM、进程派生与存储诊断探针 |
-| `tools/quick/` | Quick 预筛批次、紧缩图、区域筛选与价值核算 |
+| `tools/quick/` | Quick 预筛批次、紧缩图、区域筛选、价值核算与晋升前 Serving Smoke（`serving_smoke.py`） |
 | `tools/tp2/` | TP2 分片、打包、导出与原生对照 |
 | `tools/matrix/` | Profiling 矩阵、发现报告与 L4 采集脚本 |
 | `tools/replay/` | 算子与子图独立回放驱动及 Worker |
@@ -57,8 +57,7 @@
 `pipeline → lab → hub` 单向依赖。底层需要上层选定的路径或参数时，
 由调用方显式传入。
 
-迁移时用[模块边界测试](tests/test_module_boundaries.py)核对顶层模块的直接双向依赖。
-每消除一组循环，同步删除测试中的对应登记。
+顶层模块直接双向循环已清零，并由 [模块边界测试](tests/test_module_boundaries.py) 在 CI 中强制防回潮。
 
 ## 状态边界
 
@@ -68,9 +67,14 @@
 
 ## 离线检查
 
-从仓库根目录运行。第一条覆盖拆分后的全部多 Agent 场景，第二条覆盖全部离线用例。
+从仓库根目录运行。推荐与 CI 保持一致使用 `pytest -n auto` 和 `ruff check`（也保留标准库 `unittest` 零依赖直跑）：
 
 ```bash
+# 与 CI 一致的并行全量离线回归 + 静态检查
+pytest -n auto tests -q
+ruff check rsi_lab tools tests lab.py worker.py
+
+# 零依赖标准库定向或全量运行
 python -m unittest discover -s tests -p 'test_multiagent*.py' -v
 python -m unittest discover -s tests -v
 ```
