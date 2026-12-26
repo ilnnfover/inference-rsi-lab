@@ -4,6 +4,8 @@
 
 > **仓库目录红线（CI 强制拦截）**：禁止在仓库根目录（仅允许 `lab.py`、`worker.py`）或 `tools/` 顶层（仅允许 `pipeline.py`、`check_msagent.py`）新增平铺 `.py` 文件；禁止把动态 `hub/` 状态提交回代码仓。新增模块按职责放入 `rsi_lab/{core,hub,lab,agent,delivery,pipeline}/` 或 `tools/{probes,quick,tp2,matrix,replay,operator_lab}/`。
 
+**修改本仓库代码 / 提 PR 必读**：改 `rsi_lab/`、`tools/`、`tests/` 或文档前，须先读 [CONTRIBUTING.md](CONTRIBUTING.md)（含 Agent 防过度设计自查清单）、[CODING_STANDARDS.md](CODING_STANDARDS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)，并守住底线：先给 10 行内方案再编码；按 2–4 台服务器最简实现、同 PR 删旧代码与旧文档；警惕单文件超 700 行、运行时动态绑定和双写事实源；单测必测失败回滚与全部写入路径；提交前运行 `pytest -n auto tests -q` 与 `ruff check rsi_lab tools tests lab.py worker.py`。
+
 开始任何一轮研发前，必须先读 [Skill](.agents/skills/ascend-inference-loop/SKILL.md) 并同步全局状态：
 
 ```bash
