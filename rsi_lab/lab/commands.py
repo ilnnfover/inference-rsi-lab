@@ -89,21 +89,24 @@ def _validate_claim_after_rebase(task_id, claim_id, author, approach):
             raise ValueError(f"模式 B 任务 {task_id} 已有相同思路 {approach!r}，请区分实现方案")
 
 
-def _validate_promote_after_rebase(submission_id, task_id, flag, patch_sha256):
+def _validate_promote_after_rebase(submission_id, task_id, flag, patch_sha256, phase):
     task = hub.get_task(task_id)
     if task.get("status") != "promoted" or task.get("promoted_submission") != submission_id:
         raise ValueError(f"任务 {task_id} 晋升结果在同步后发生冲突（当前为 {task.get('promoted_submission')}）")
     owners = [item for item in catalog.read("local") if flag in item.get("flags", [])]
-    if len(owners) != 1 or owners[0].get("patch_sha256") != patch_sha256:
+    if len(owners) != 1:
         raise ValueError(f"开关 {flag} 在动态晋升台账中存在并发冲突")
     owner = owners[0]
     by_phase = owner.get("by_phase")
-    matched = (
-        owner.get("submission_id") == submission_id
-        or (isinstance(by_phase, dict) and any(p.get("submission_id") == submission_id for p in by_phase.values()))
-    )
-    if not matched:
-        raise ValueError(f"开关 {flag} 已由其他提交占领，撤销本次晋升")
+    if isinstance(by_phase, dict):
+        slot = by_phase.get(phase)
+        if not isinstance(slot, dict) or slot.get("submission_id") != submission_id:
+            raise ValueError(f"开关 {flag} 阶段 {phase} 已由其他提交占领，撤销本次晋升")
+        slot_patch = slot.get("patch_sha256", owner.get("patch_sha256"))
+        if slot_patch != patch_sha256:
+            raise ValueError(f"开关 {flag} 阶段 {phase} 补丁摘要在动态晋升台账中存在并发冲突")
+    elif owner.get("submission_id") != submission_id or owner.get("patch_sha256") != patch_sha256:
+        raise ValueError(f"开关 {flag} 在动态晋升台账中存在并发冲突")
 
 
 def _report_paths(submission_id):
@@ -237,7 +240,7 @@ def _task(lab, args):
             sync_res = _maybe_push(
                 args,
                 message=f"release({res['task_id']}): {res['claim_id']} -> {res['status']}",
-                paths=[f"claims/{res['task_id']}__{res['claim_id']}.json"],
+                paths=[f"claims/{res['task_id']}__{res['claim_id']}.json", f"locks/{res['task_id']}.json"],
             )
             if sync_res is not None:
                 res = dict(res, sync=sync_res)
@@ -260,7 +263,7 @@ def _task(lab, args):
                 message=f"promote({args.submission_id}): task {res['task']}",
                 paths=res["written_paths"],
                 validate_after_rebase=lambda: _validate_promote_after_rebase(
-                    args.submission_id, res["task"], promoted["flags"][0], promoted["patch_sha256"]
+                    args.submission_id, res["task"], promoted["flags"][0], promoted["patch_sha256"], promoted["phase"]
                 ),
             )
             if sync_res is not None:
@@ -291,10 +294,19 @@ def _submit(lab, args):
         failed_attempts=failed,
         design_notes=args.design_notes, takeaways=args.takeaways, limitations=args.limitations,
     )
+    claim_paths = [
+        f"claims/{res['task_id']}__{c['claim_id']}.json"
+        for c in hub.list_claims(res["task_id"])
+        if c.get("status") == "submitted" and c.get("note") == f"submission={res['submission_id']}"
+    ]
+    if args.claim_id:
+        explicit = f"claims/{res['task_id']}__{args.claim_id}.json"
+        if explicit not in claim_paths:
+            claim_paths.append(explicit)
     sync_res = _maybe_push(
         args,
         message=f"submit({res['submission_id']}): task {res['task_id']}",
-        paths=[f"submissions/{res['submission_id']}"],
+        paths=[f"submissions/{res['submission_id']}", *claim_paths, f"locks/{res['task_id']}.json"],
     )
     if sync_res is not None:
         res = dict(res, sync=sync_res)

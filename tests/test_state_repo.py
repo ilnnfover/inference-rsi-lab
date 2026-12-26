@@ -369,3 +369,117 @@ class StandaloneStateRepoTests(unittest.TestCase):
         verify_clone = _clone_state(self.state_remote, self.tmp / "verify-rel")
         self.assertEqual(hub.list_claims("t-rel", verify_clone, active_only=True), [])
         self.assertEqual(len(hub.list_notes(verify_clone)), 1)
+
+    def test_submit_push_stages_submission_and_updated_claim_atomically(self):
+        pin = catalog.read("baseline")
+        author = {"node_id": "srv-a", "agent_id": "agent-a", "hardware_tag": "Ascend910B2"}
+        cfg = dict(lab.NODE_CFG, node_id="srv-a", agent_id="agent-a", hardware_tag="Ascend910B2")
+        hub.create_task(
+            "t-sub-push",
+            title="Submit push",
+            mode="solo",
+            phase="decode",
+            target="ops/foo.py",
+            method="fuse",
+            hypothesis="speedup",
+            workload={"phase": "decode", "batch": 16, "input_len": 1024, "output_len": 64, "decode_steps": 32},
+            author=author,
+            hub_root=self.state_repo,
+        )
+        hub.sync_state(self.state_repo, push=True, message="seed submit task")
+
+        clone = _clone_state(self.state_remote, self.tmp / "sub-clone")
+        engine_dir = self.tmp / "fake-engine"
+        init_git_repo(
+            engine_dir,
+            {
+                "vllm_ascend/ops/foo.py": "x = 1\n",
+                "vllm_ascend/envs.py": 'import os\nenv_variables = {}\n',
+            },
+        )
+        (engine_dir / "vllm_ascend/ops/foo.py").write_text("x = 2\n")
+        (engine_dir / "vllm_ascend/envs.py").write_text(
+            'import os\nenv_variables = {"VLLM_HUST_SUB_PUSH": lambda: os.getenv("VLLM_HUST_SUB_PUSH", "0") == "1"}\n'
+        )
+
+        run_dir = self.tmp / "runs" / "r-sub-push"
+        run_dir.mkdir(parents=True)
+        lab.save(
+            run_dir / "plan.json",
+            {
+                "mode": "live",
+                "task_id": "t-sub-push",
+                "phase": "decode",
+                "batch": 16,
+                "input_len": 1024,
+                "output_len": 64,
+                "decode_steps": 32,
+                "primary": "tpot_s",
+                "rounds": 7,
+                "blocks": 1,
+                "noise_floor": 0.01,
+                "environment": {"commit": pin["development"], "host_commit": pin["host"], "runtime": {"versions": {}}},
+            },
+        )
+        lab.save(run_dir / "diagnosis.json", {"observation": "obs", "hypothesis": "hyp", "falsifier": "fal"})
+        lab.save(
+            run_dir / "change.json",
+            {"action": "new", "flag": "VLLM_HUST_SUB_PUSH", "change": "opt", "test": "pytest ok", "numerical_passed": True},
+        )
+        lab.save(run_dir / "review.json", {"target": "ops/foo.py", "method": "fuse", "flag": "VLLM_HUST_SUB_PUSH"})
+
+        with (
+            patch.object(lab, "NODE_CFG", cfg),
+            patch.object(lab, "RUNS", self.tmp / "runs"),
+            patch.object(lab, "ENGINE", engine_dir),
+            patch.object(hub, "HUB", clone),
+        ):
+            with redirect_stdout(io.StringIO()):
+                lab._dispatch_hub(["task", "claim", "t-sub-push", "--push"])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                lab._dispatch_hub([
+                    "submit", "r-sub-push", "--task", "t-sub-push", "--id", "sub-push-1", "--pre-verify", "--push"
+                ])
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["sync"]["pushed"])
+
+        self.assertEqual(lab.git(clone, "status", "--porcelain").decode().strip(), "")
+        verify_clone = _clone_state(self.state_remote, self.tmp / "verify-sub-push")
+        sub, _ = hub.load_submission("sub-push-1", verify_clone)
+        self.assertEqual(sub["submission_id"], "sub-push-1")
+        claims = hub.list_claims("t-sub-push", verify_clone)
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]["status"], "submitted")
+        self.assertEqual(claims[0]["note"], "submission=sub-push-1")
+
+    def test_validate_promote_after_rebase_supports_by_phase(self):
+        from rsi_lab.lab.commands import _validate_promote_after_rebase
+
+        author = {"node_id": "srv-a", "agent_id": "dev-1"}
+        hub.create_task("t-bp", title="By phase", mode="solo", phase="decode", author=author, hub_root=self.state_repo)
+        task_path = self.state_repo / "tasks" / "t-bp.json"
+        task = hub._read_json(task_path)
+        task.update(status="promoted", promoted_submission="sub-dec")
+        hub._write_atomic(task_path, task)
+
+        owner = {
+            "id": "sub-pre",
+            "phase": "both",
+            "flags": ["VLLM_HUST_DUAL_PHASE"],
+            "patch_sha256": "1" * 64,
+            "by_phase": {
+                "prefill": {"submission_id": "sub-pre", "patch_sha256": "1" * 64},
+                "decode": {"submission_id": "sub-dec", "patch_sha256": "2" * 64},
+            },
+        }
+        hub._write_atomic(self.state_repo / "registry" / "local" / "sub-pre.json", owner)
+
+        with patch.object(hub, "HUB", self.state_repo):
+            _validate_promote_after_rebase("sub-dec", "t-bp", "VLLM_HUST_DUAL_PHASE", "2" * 64, "decode")
+            with self.assertRaisesRegex(ValueError, "补丁摘要"):
+                _validate_promote_after_rebase("sub-dec", "t-bp", "VLLM_HUST_DUAL_PHASE", "3" * 64, "decode")
+            owner["by_phase"]["decode"]["submission_id"] = "sub-other"
+            hub._write_atomic(self.state_repo / "registry" / "local" / "sub-pre.json", owner)
+            with self.assertRaisesRegex(ValueError, "已由其他提交占领"):
+                _validate_promote_after_rebase("sub-dec", "t-bp", "VLLM_HUST_DUAL_PHASE", "2" * 64, "decode")
