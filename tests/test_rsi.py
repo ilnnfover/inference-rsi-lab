@@ -9,7 +9,7 @@ import lab
 from rsi_lab import hub
 from rsi_lab.agent import analyst, progress
 from rsi_lab.core import node
-from rsi_lab.core.evidence import evidence_files, save, schedule
+from rsi_lab.core.evidence import digest, evidence_files, save, schedule
 
 
 class ReviewTests(unittest.TestCase):
@@ -272,3 +272,104 @@ class ReviewTests(unittest.TestCase):
         hub._write_atomic(self.run / "result.json", {"verdict": "verified_faster"})
         with self.assertRaisesRegex(ValueError, "已变化"):
             self.cli("--save-review")
+
+    def failed_attempt(self, name, *, task=None, candidate=None, action="ignored", batch=1,
+                       parent=None, policy="a", source="notes/warning"):
+        run = self.campaign(name, batch=batch)
+        plan = lab.read(run / "plan.json")
+        plan["task_id"] = task or name
+        if parent:
+            plan["environment"]["local_parent"] = parent
+        hub._write_atomic(run / "plan.json", plan)
+        stage = self.runs / ".coding" / name / "code"
+        stage.mkdir(parents=True)
+        refs = [dict(source=source, excerpt="check")]
+        (stage / "prompt.md").write_text(json.dumps(refs))
+        (stage / "answer.txt").write_text("result")
+        save(stage / "history_refs.json", refs)
+        decision = dict(source=source, action=action, reason="shape", changed="batch" if action == "retried" else "")
+        save(stage / "reply.json", dict(answer="result", decisions=[decision]))
+        item = dict(schema_version=1, run=name, stage="code", identity=node.identity(lab.NODE_CFG),
+                    completed_at="2026-01-01T01:00:00+00:00", plan_sha256=digest(run / "plan.json"),
+                    policy_sha256=policy * 64, candidate_sources=[source], files=evidence_files(stage))
+        save(stage / "record.json", dict(item, binding_sha256=hub.canonical_sha256(item)))
+        save(run / "change.json", dict(agent_record_sha256=digest(stage / "record.json")))
+        (run / "candidate.patch").write_text(candidate or name)
+        hub._write_atomic(run / "result.json", dict(mode="live", verdict="reject_tokens", mismatches=["x"]))
+        (run / "manifest.json").unlink()
+        save(run / "manifest.json", evidence_files(run))
+        return run
+
+    def test_single_proposal_review_and_followup_keep_manual_edits(self):
+        other = self.failed_attempt("other")
+        self.assertFalse(lab.read(progress.draft_lesson(other))["improvement"]["stage"])
+        self.run = self.failed_attempt("next")
+        before = evidence_files(self.run)
+        path = self.cli("--draft")
+        draft = lab.read(path)
+        item = draft["improvement"]
+        self.assertEqual(item["stage"], "proposed")
+        self.assertIn("prefill，batch=1，主指标 ttft_s", item["condition"])
+        self.assertIn("notes/warning", json.dumps(item))
+        self.assertIn("a" * 64, json.dumps(item))
+        self.assertFalse(hub.HUB.exists())
+        self.campaign("later", day=2)
+        item.update(stage="tested", change_ref="v2", test="replayed", proposal="edited")
+        item["followups"].append(dict(run="later", condition=item["condition"], outcome="effective"))
+        hub._write_atomic(path, draft)
+        self.assertEqual(lab.read(self.cli("--draft")), draft)
+        review = lab.read(self.cli("--save-review"))["rsi"]["improvement"]
+        self.assertTrue(review["followups"][0]["comparable"])
+        self.assertEqual(review["proposal"], "edited")
+        self.assertEqual(before, evidence_files(self.run))
+        for stage in ("failed", "withdrawn"):
+            item["stage"] = stage
+            hub._write_atomic(path, draft)
+            self.assertFalse(lab.read(progress.draft_lesson(self.failed_attempt(stage)))["improvement"]["stage"])
+
+    def test_malformed_proposal_key_does_not_supply_a_second_failure(self):
+        self.run = self.failed_attempt("current")
+        path = self.cli("--draft")
+        self.failed_attempt("broken")
+        for key in (["invalid"], {}, "bad-digest"):
+            hub._write_atomic(path.parent / "broken.json", {"proposal_key": key})
+            self.assertFalse(lab.read(self.cli("--draft"))["improvement"]["stage"])
+        self.failed_attempt("valid")
+        self.assertEqual(lab.read(self.cli("--draft"))["improvement"]["stage"], "proposed")
+
+    def test_proposal_requires_independent_comparable_attempts(self):
+        self.run = self.failed_attempt("current")
+        for case, fields in [
+            ("copy", {"task": "current"}), ("repeat", {"candidate": "current"}),
+            ("retry", {"action": "retried"}), ("batch", {"batch": 2}), ("private", {"parent": "v2"}),
+            ("version", {"policy": "b"}), ("different", {"source": "notes/other"}),
+        ]:
+            self.failed_attempt(case, **fields)
+        damaged = self.failed_attempt("damaged")
+        (damaged / "change.json").write_text("{}")
+        path = self.cli("--draft")
+        self.assertFalse(lab.read(path)["improvement"]["stage"])
+        self.failed_attempt("valid")
+        self.assertEqual(lab.read(self.cli("--draft"))["improvement"]["stage"], "proposed")
+
+    def test_failure_draft_isolated_and_interrupted_write_preserves_edits(self):
+        self.run = self.failed_attempt("original")
+        path = self.cli("--draft")
+        self.failed_attempt("private", parent="other")
+        self.failed_attempt("broken")
+        (path.parent / "broken.json").write_text("{")
+        private = path.parent / "private.json"
+        private.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "父工作区"):
+            progress.draft_lesson(self.runs / "private")
+        self.failed_attempt("independent")
+        edited = dict(lab.read(path), cause="manual")
+        hub._write_atomic(path, edited)
+        with patch.object(Path, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.cli("--draft")
+        self.assertEqual(lab.read(path), edited)
+        with patch.object(progress, "_read", wraps=progress._read) as reader:
+            result = lab.read(self.cli("--draft"))
+            self.assertNotIn(private, [call.args[0] for call in reader.call_args_list])
+        self.assertEqual(result["cause"], "manual")
+        self.assertEqual(result["improvement"]["stage"], "proposed")

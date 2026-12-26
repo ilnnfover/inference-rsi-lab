@@ -7,13 +7,13 @@ import shlex
 from pathlib import Path
 
 from rsi_lab import hub
+from rsi_lab.agent import coding, experience, proposals
 from rsi_lab.core import node
 from rsi_lab.core.evidence import (
     MIN_CONFIRM_BLOCKS,
     confirmation_signal,
     digest,
     local_result,
-    save,
     validate_files,
 )
 from rsi_lab.runs import measurement_started
@@ -379,7 +379,6 @@ def _agent_decisions(run, plan, draft):
     """Allow manual redaction and outcome review, retaining the actual source, stage and action."""
     if not draft.get("agent_decisions"):
         return [], []
-    from rsi_lab.agent import coding
     report = coding.report(run, plan)
     records = {r["stage"]: r for r in report["stages"]}
     choices = {(r["stage"], row["source"]): row["action"]
@@ -549,7 +548,6 @@ def save_review(run, author, parent=None):
     payload = {"history_refs": decisions, "improvement": improvement, "context": context}
     indexing = {}
     if agent_decisions:
-        from rsi_lab.agent import experience
         meta = experience._metadata(run, plan)
         tags = sorted(set([meta["flag"], meta["method"], *meta["hot_ops"]]) - {""})
         indexing = dict(task_id=meta["task_id"], target=meta["target"], tags=tags)
@@ -589,22 +587,70 @@ def save_review(run, author, parent=None):
     return path
 
 
-def draft_lesson(run):
+def _peers(run, plan, parent, context):
+    task = plan.get("task_id")
+    if not isinstance(task, str) or not task.strip():
+        return
+    for folder in sorted((run.parent / ".coding").glob("*")):
+        peer = run.parent / folder.name
+        if peer == run or folder.is_symlink() or peer.is_symlink() or (peer / "plan.json").is_symlink():
+            continue
+        try:
+            other = _read(peer / "plan.json")
+            if _review_parent(peer, other) != parent or _context(other) != context:
+                continue
+            path = run.parent / ".drafts" / f"{peer.name}.json"
+            if path.is_symlink():
+                continue
+            prior = _read(path)
+            if "proposal_key" in prior:
+                key = prior["proposal_key"]
+                if not isinstance(key, str) or not experience.SHA.fullmatch(key):
+                    continue
+                yield key, None
+            if isinstance(other.get("task_id"), str) and other["task_id"].strip() not in ("", task.strip()):
+                if records := coding.analyzed_receipts(peer, other):
+                    yield None, records[-1]
+        except experience.INVALID:
+            # A damaged or incomplete peer is never evidence for this draft.
+            continue
+
+
+def draft_lesson(run, parent=None):
     """Keep one editable note outside the run's immutable manifest."""
-    dest = run.parent / ".drafts" / f"{run.name}.json"
-    from rsi_lab.agent import coding
-    agent_decisions = coding.choices(run)
-    if dest.exists():
-        if agent_decisions:
-            draft = _read(dest)
-            rows = draft.setdefault("agent_decisions", [])
-            seen = {(row["stage"], row["source"]) for row in rows}
-            additions = [row for row in agent_decisions if (row["stage"], row["source"]) not in seen]
-            if additions:
-                rows.extend(additions)
-                hub._write_atomic(dest, draft)
-        return dest
+    if run.is_symlink() or (run / "plan.json").is_symlink():
+        raise ValueError("实验归属不能使用符号链接")
     plan = _read(run / "plan.json")
+    if (run.parent / ".coding" / run.name).exists() and _review_parent(run, plan) != parent:
+        raise ValueError("复盘须在原实验的本机父工作区执行")
+    records = coding.analyzed_receipts(run, plan)
+    agent_decisions = coding.choices(records)
+    dest = run.parent / ".drafts" / f"{run.name}.json"
+    if dest.is_symlink() or dest.parent.is_symlink():
+        raise ValueError("复盘草稿不能使用符号链接")
+    dest.parent.mkdir(exist_ok=True)
+    with node._workspace_lock(dest.parent, exclusive=True):
+        existing = dest.exists()
+        draft = _read(dest) if existing else _new_draft(run, plan, agent_decisions)
+        rows = draft.get("agent_decisions", [])
+        seen = {(row["stage"], row["source"]) for row in rows}
+        additions = [row for row in agent_decisions if (row["stage"], row["source"]) not in seen]
+        if additions:
+            draft["agent_decisions"] = rows + additions
+        suggestion = None
+        if (records and isinstance(draft.get("improvement"), dict)
+                and "proposal_key" not in draft and not any(draft["improvement"].values())):
+            context = _context(plan)
+            suggestion = proposals.suggest(records[-1], plan=plan, parent=parent, context=context,
+                                           peers=_peers(run, plan, parent, context))
+            if suggestion:
+                draft.update(suggestion)
+        if not existing or additions or suggestion:
+            hub._write_atomic(dest, draft)
+    return dest
+
+
+def _new_draft(run, plan, agent_decisions):
     diagnosis = _read(run / "diagnosis.json")
     result = _read(run / "result.json")
     change = _read(run / "change.json")
@@ -635,7 +681,7 @@ def draft_lesson(run):
     if not facts and not sources and not agent_decisions:
         raise ValueError("没有可复盘的结果或失败记录")
     snapshots = {name for prompts in sources.values() for name in prompts}
-    draft = {
+    return {
         "run": run.name, "phase": plan.get("phase"), "target": diagnosis.get("target", ""),
         "evidence_dir": str(run), "observations": facts, "cause": "",
         "applies_when": "", "retry_when": "",
@@ -649,11 +695,3 @@ def draft_lesson(run):
             "stage": "", "change_ref": "", "test": "", "followups": [],
         },
     }
-    if agent_decisions:
-        draft["agent_decisions"] = agent_decisions
-    dest.parent.mkdir(exist_ok=True)
-    try:
-        save(dest, draft)
-    except FileExistsError:
-        pass
-    return dest

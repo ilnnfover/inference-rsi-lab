@@ -174,7 +174,7 @@ class ValueTest(unittest.TestCase):
         proof = dict(d["binding"], reviewed=True, basis="review", upper_ms=2)
         side = self.root / "case"
         hub._write_atomic(side, dict(proof=proof))
-        with patch.object(coding.history, "for_run", return_value=[]), patch.object(coding, "_invoke") as call:
+        with patch.object(coding.history, "for_run", return_value=([], [])), patch.object(coding, "_invoke") as call:
             self.assertFalse(invoke("code", "--case", str(side), "--prompt", str(side))["dispatched"])
             self.assertFalse(call.called)
             hub._write_atomic(side, dict(trial=dict(d["binding"], pairs_ms=[[10, 5]] * 15, exact=True, activated=True)))

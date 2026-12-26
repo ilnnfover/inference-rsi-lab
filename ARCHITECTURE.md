@@ -10,6 +10,7 @@
 | 观察 B0 调度与推荐采集工况 | [ScheduleWorker](rsi_lab/core/step_worker.py) 在诊断服务 rank 0 新建本地 JSONL（单调时间 ns、长度 token），中断保留现场。[schedule_report](tools/matrix/schedule_report.py) 只读完整日志，输出分布和预览，非法输入非零退出 | [调度与推荐](tests/test_schedule_report.py) |
 | 复算双卡逐步热点 | [step_hotspots.py](rsi_lab/core/step_hotspots.py) 只读校验采集目录中的对齐记录和 CSV（μs），输出 JSON 或供 [analyst.py](rsi_lab/agent/analyst.py) 摘要引用。失败不写实验目录 | [离线复算与两个提示入口](tests/test_step_hotspots.py) |
 | 核对单行 MoE 开关的适用范围 | [RouteWorker](tools/probes/moe_route.py) 只在独立诊断进程逐卡新建 JSONL，每步记录 token 数、物理行和分支次数。中断保留现场。[moe_scope](rsi_lab/pipeline/moe_scope.py) 只读原件，缺证时输出 `keep_disabled`，不写 Hub。参见[复现步骤](docs/moe-scope.md) | [探针](tests/test_moe_route.py)、[范围核对](tests/test_moe_scope.py) |
+| 复盘编码失败 | [proposals.py](rsi_lab/agent/proposals.py) 供 `coding.report` 与 `progress.draft_lesson` 根据绑定回执和本地清单分类，按不同任务与补丁去重。只返回建议，由 `progress` 在原工作区原子更新草稿。证据不足不提案，写入失败保留原稿 | [调用记录](tests/test_coding.py)、[复盘](tests/test_rsi.py) |
 | 调整看板视图 | [rsi_lab/hub/views.py](rsi_lab/hub/views.py) 生成任务看板和后续建议 | [查询隔离](tests/test_hub_views.py) |
 | 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[rsi_lab/delivery/delivery.py](rsi_lab/delivery/delivery.py) 和 [rsi_lab/delivery/split_batch.py](rsi_lab/delivery/split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
 
