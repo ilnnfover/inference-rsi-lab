@@ -211,6 +211,7 @@ def _add_task_commands(sub):
     p_tpro.add_argument("submission_id")
     p_tpro.add_argument("--allow-self", action="store_true")
     p_tpro.add_argument("--require-l4", action="store_true", help="兼容旧命令，默认要求 L4 归因")
+    p_tpro.add_argument("--require-smoke", action="store_true", help="晋升前要求至少一条通过的 Serving Smoke 记录")
     p_tpro.add_argument("--guard", default="")
     p_tpro.add_argument("--reject-others", action="store_true")
     p_tpro.add_argument("--reason", default="")

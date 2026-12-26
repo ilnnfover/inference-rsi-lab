@@ -403,6 +403,37 @@ def attach_attribution(
     return [data]
 
 
+def attach_serving_smoke(submission_id, verify_id, smoke, *, hub_root=None):
+    """Attach a portable Serving Smoke summary to an existing verification record."""
+    hub = _hub()
+    base = Path(hub_root) if hub_root else hub.HUB
+    sid = node.sanitize_id(submission_id, "submission_id")
+    vid = node.sanitize_id(verify_id, "verify_id")
+    sub, _ = hub.load_submission(sid, base)
+    hub.validate_serving_smoke(smoke)
+    if smoke.get("patch_sha256") != sub["patch_sha256"]:
+        raise ValueError("Serving Smoke 补丁摘要与提交不一致")
+    matches = [
+        (v, path)
+        for v, path in hub._iter_json(base / "verifications")
+        if v["submission_id"] == sid and v["verify_id"] == vid
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"未找到唯一的复验记录: {sid}__{vid}")
+    data, path = matches[0]
+    hub.validate_verification_record(data, sub)
+    existing = data.get("serving_smoke")
+    if existing is not None:
+        if existing != smoke:
+            raise ValueError(f"复验记录 {vid} 已绑定不同的 Serving Smoke 结果，拒绝覆盖")
+    else:
+        data["serving_smoke"] = dict(smoke)
+        data["serving_smoke_updated_at"] = node.utc_now()
+        hub._write_atomic(path, data)
+    hub.refresh_existing_report(sid, base)
+    return data
+
+
 def compare_task(task_id, hub_root=None):
     """Build a Mode B/C comparison leaderboard, verifying workload parity & full cryptographic bindings."""
     hub = _hub()

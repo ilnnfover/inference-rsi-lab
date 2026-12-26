@@ -239,7 +239,7 @@ async def run(folder, arm):
         workloads = plan.get("screen_workloads")
         if plan.get("mode") == "matrix_r0":
             await matrix_r0(engine, folder, arm, plan, timing)
-        elif plan.get("mode") == "dynamic_profile":
+        elif plan.get("mode") in ("dynamic_profile", "serving_smoke"):
             from rsi_lab.core.dynamic_workload import run_dynamic
 
             await run_dynamic(engine, folder, arm, plan, timing)
