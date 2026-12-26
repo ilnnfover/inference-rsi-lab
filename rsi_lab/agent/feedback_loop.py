@@ -273,7 +273,7 @@ def format_feedback(iter_idx, test_res, oplab_res, *, handoff=""):
             lines.append(handoff)
             budget = FEEDBACK_OUTPUT_LIMIT - len("\n".join(lines)) - len("\n```text\n\n```")
             if len(output) > budget:
-                output = "…" + output[1 - budget:]
+                output = ("…" + output[-(budget - 1):]) if budget > 1 else ""
         if output:
             lines.append("```text\n" + output + "\n```")
     if oplab_res is not None and not oplab_res["passed"]:
