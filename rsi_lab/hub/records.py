@@ -231,6 +231,29 @@ def development_verdict(result, evidence):
     return "quick_screen" if isinstance(evidence, dict) and evidence.get("quick_screening") else "pre_verify"
 
 
+def validate_serving_smoke(smoke):
+    """Validate the portable serving-smoke summary attached to a verification record."""
+    if not isinstance(smoke, dict):
+        raise ValueError("Serving Smoke 摘要格式错误")
+    trial = node.sanitize_id(smoke.get("trial"), "trial")
+    status = smoke.get("status")
+    mismatches = smoke.get("mismatches_count")
+    requests = smoke.get("requests")
+    max_reg = smoke.get("max_regression")
+    if (
+        not trial.startswith("smoke-")
+        or status not in ("pass", "fail")
+        or not re.fullmatch(r"[0-9a-f]{64}", str(smoke.get("smoke_sha256")))
+        or not re.fullmatch(r"[0-9a-f]{64}", str(smoke.get("manifest_sha256")))
+        or type(requests) is not int or requests < 1
+        or type(mismatches) is not int or mismatches < 0
+        or type(max_reg) not in (int, float) or not math.isfinite(max_reg) or not 0 < max_reg < 1
+    ):
+        raise ValueError("Serving Smoke 摘要字段缺失或格式无效")
+    if mismatches > 0 and status != "fail":
+        raise ValueError("Serving Smoke 存在 token 不一致时状态必须为 fail")
+
+
 def validate_verification_record(record, submission):
     if record["submission_id"] != submission["submission_id"]:
         raise ValueError("验证记录与提交编号不匹配")
@@ -258,12 +281,18 @@ def validate_verification_record(record, submission):
             raise ValueError(f"验证记录 {record['verify_id']} 的证据摘要链不完整或不一致")
         if record.get("attribution_verdict") is not None and not record.get("attribution_sha256"):
             raise ValueError(f"验证记录 {record['verify_id']} 缺少 L4 归因摘要 attribution_sha256")
+    if record.get("serving_smoke") is not None:
+        smoke = record["serving_smoke"]
+        validate_serving_smoke(smoke)
+        if smoke.get("patch_sha256") not in (None, submission["patch_sha256"]):
+            raise ValueError(f"验证记录 {record['verify_id']} 的 Serving Smoke 补丁摘要与提交不一致")
 
 
 def _failed(v):
     return (bool(v.get("mismatches_count"))
             or v.get("verdict") in ("reject_tokens", "regression", "patch_regression", "patch_tokens")
-            or v.get("attribution_verdict") in ("correctness_failed", "not_activated"))
+            or v.get("attribution_verdict") in ("correctness_failed", "not_activated")
+            or (v.get("serving_smoke") or {}).get("status") == "fail")
 
 
 def _opportunity_key(opp):

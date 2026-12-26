@@ -340,3 +340,21 @@ python -m tools.quick.quick_submissions --devices 0,1 --text-only --reuse-model-
 - 仅从本次干净 R0 取出宿主 `Qwen3_5MoeForConditionalGeneration` 的一份 JSON，保存为 `R0.modelinfo.json` 并校验 SHA256。额外的默认配置对照始终独立启动。候选和 R1 各用新的缓存目录，互不回写。编译图、权重、KV 和 Triton 缓存均不随这份文件传递。
 - 候选的环境开关必须与基线一致（允许仅新增单个在 `vllm_ascend/envs.py` 中默认关闭的 `VLLM_HUST_*` 补丁开关），变更范围限于 `tests/`、`vllm_ascend/ascend_config.py`、`vllm_ascend/envs.py` 和 `vllm_ascend/ops/` 下除 `__init__.py` 外的 Python 文件。超出范围的候选保留冷启动。缺少目标记录时按原流程检查模型类。vLLM 自行校验源码哈希和结构，过期时重新检查。请只对确认不改变模型类属性的补丁使用此选项。
 - `quick.json` 中的 `model_info_eligible` 只列出允许复用的组。运行 `python -m tools.probes.startup <目录>` 查看每个进程的 `model_info_hit` 与 `registry_inspect_s`。命中以宿主日志为准，缺日志为 `null`。该耗时已计入引擎初始化。若共享模式的 R0 未命中、R1 命中，按每组单独运行时各付一次冷启动估算，`estimated_avoided_init_s` 为 (G−1) × R0 初始化时间 − R1 初始化时间。负值表示多启动一次末尾基线的额外成本。正式复验保持原有隔离方式。
+
+## Coding 阶段有界自动修复与 Operator Lab 微基准反馈
+
+在 `lab.py agent <run> code` 阶段可启用有界自动迭代闭环，在不启动完整模型引擎的情况下，将单元/数值测试失败与 Operator Lab 逐 shape 微基准结果直接反馈给下一轮编码：
+
+```bash
+python lab.py agent <run_id> code \
+  --prompt prompt.md \
+  --max-iters 3 \
+  --test-cmd "pytest tests/ut/ops/test_gdn.py -q" \
+  --op-lab \
+  --workspace <ws> \
+  --devices 0,1
+```
+
+- 默认 `--max-iters 1` 保持原有单轮行为不变；启用 `--max-iters > 1` / `--test-cmd` / `--op-lab` 后，每轮按 `code1`、`code2`… 写入完整可验回执并记录 `.coding/<run>/loop.json`。
+- 单测失败时截取末尾报错信息注入下一轮；单测通过且存在匹配的 Operator Lab 适配器时，自动运行 discovery 微基准并回传逐 shape 增益/噪声表；无匹配适配器时自动透传（`unsupported`）。
+- 全部门禁通过即提前终止（`ready_for_quick: true`）；达到预算上限仍未通过时，自动追加 `failures.jsonl` 并写入 `runs/.experience/` 防止后续重复踩坑。

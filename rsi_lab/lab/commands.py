@@ -176,8 +176,9 @@ def _task(lab, args):
             lab._print_json(hub.record_counterexample(args.submission_id, args.note))
         case "promote":
             lab._print_json(hub.promote_submission(
-                args.submission_id, allow_self=args.allow_self, runs_dir=lab.RUNS, guard=args.guard,
-                reject_others=args.reject_others, reason=args.reason, merged=args.merged,
+                args.submission_id, allow_self=args.allow_self, require_smoke=args.require_smoke,
+                runs_dir=lab.RUNS, guard=args.guard, reject_others=args.reject_others,
+                reason=args.reason, merged=args.merged,
             ))
 
 

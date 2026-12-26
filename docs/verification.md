@@ -391,3 +391,22 @@ attest 校验文件摘要与申报值，无法自动判读任意算子的插桩�
 **所有结果仅限本次进程内负载**，不自动启用、合入或替代正式验收。acceptance_passed 始终为 null。正式服务仍需按协议验证吞吐、TTFT、TPOT、质量、算力、五数据集、长窗口和成本。
 
 engine/、workspaces/、runs/、.locks/、node.local.json、本机虚拟环境与配置均被忽略。`hub/`、`registry/` 与 Skill 参考条目通过 Git 跨服务器同步。分享实验时另存清单和必要证据，先检查日志中的敏感数据。
+
+## 晋升前混合负载与确定性 QA 冒烟（Serving Smoke）
+
+在 `verify-submission` 通过与 `task promote` 之间，可使用轻量双臂混合负载冒烟检查（12 条 128–4096 混长交错到达请求 + 4 条确定性文本 QA，共 2 次引擎启动）提前拦截混批 TTFT/TPOT 回退或确定性 token 分歧：
+
+```bash
+# 默认预览
+python lab.py pipeline smoke --submission <submission_id> --verify-id <verify_id> --devices 0,1
+# 实机执行并把摘要绑定到复验记录
+python lab.py pipeline smoke --submission <submission_id> --verify-id <verify_id> --devices 0,1 --execute
+# 开发者直接对当前工作区的单开关执行冒烟
+python lab.py pipeline smoke --flag <flag> --workspace <ws> --devices 0,1 --execute
+# 晋升时强制要求通过 Serving Smoke
+python lab.py task promote <submission_id> --require-smoke
+```
+
+- 任一请求（混合或 QA）出现 token 不一致，或 `ttft_p95` / `tpot_p95` / 长输入（`>= 2048`）`ttft_p95` 相对 `B0` 回退超过 `--max-regression`（默认 `2%`），即判 `fail`。
+- 绑定到复验记录的 `status: "fail"` 会自动作为硬否决阻止晋升；`--require-smoke` 进一步要求至少存在一条 `status: "pass"` 的绑定记录。
+- 证据保存在本机 `runs/.smoke/smoke-*/{plan,arms,smoke,cost,manifest}.json`。

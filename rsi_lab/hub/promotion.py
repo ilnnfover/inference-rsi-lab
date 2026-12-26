@@ -118,7 +118,9 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, 
     }
 
 
-def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True, runs_dir=None):
+def promotion_evidence(
+    submission_id, base, *, allow_self=False, require_l4=True, require_smoke=False, runs_dir=None
+):
     hub = _hub()
     sub, patch = hub.load_submission(submission_id, base)
     task = hub.get_task(sub["task_id"], base)
@@ -132,6 +134,11 @@ def promotion_evidence(submission_id, base, *, allow_self=False, require_l4=True
     if not passing:
         requirement = "verified_faster（含 L4 归因）" if require_l4 else "review_signal"
         raise ValueError(f"提交 {submission_id} 未满足晋升门槛：需要独立的 {requirement}")
+    if require_smoke and not any((v.get("serving_smoke") or {}).get("status") == "pass" for v in passing):
+        raise ValueError(
+            f"提交 {submission_id} 未通过 Serving Smoke 检查；"
+            f"请先运行 `python lab.py pipeline smoke --submission {submission_id} --verify-id <vid> --execute`"
+        )
 
     status = hub.verification_status(
         sub, task, None, runs_dir=runs_dir or Path(base or hub.HUB).parent / "runs",
@@ -193,6 +200,7 @@ def promote_submission(
     hub_root=None,
     allow_self=False,
     require_l4=True,
+    require_smoke=False,
     runs_dir=None,
     guard="",
     reject_others=False,
@@ -204,7 +212,8 @@ def promote_submission(
     base = Path(hub_root) if hub_root else hub.HUB
     reg = Path(registry_dir) if registry_dir else catalog.REGISTRY
     sub, task, passing, _ = hub.promotion_evidence(
-        submission_id, base, allow_self=allow_self, require_l4=require_l4, runs_dir=runs_dir,
+        submission_id, base, allow_self=allow_self, require_l4=require_l4,
+        require_smoke=require_smoke, runs_dir=runs_dir,
     )
     hits = [v for v in passing if v.get("attribution_verdict") == "verified_faster"]
     independent = any(v["independent"] for v in hits)

@@ -56,7 +56,7 @@ from rsi_lab.pipeline.screening import (
     validate_candidate as validate_candidate,
 )
 from tools.matrix import pipeline_matrix as matrix
-from tools.quick import quick_graphs, quick_submissions as quick, quick_value
+from tools.quick import quick_graphs, quick_submissions as quick, quick_value, serving_smoke
 from tools.probes import startup as startup
 
 B1 = "00-0-B1"
@@ -344,6 +344,8 @@ def build_parser():
     mode = cmd.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preview", action="store_true", help="检查当前复验阶段、可选预筛证据与启动预算")
     mode.add_argument("--execute", action="store_true", help="执行独立复验")
+    p_smoke = stages.add_parser("smoke", help="混合负载 + 确定性 QA Serving Smoke 检查（默认预览）")
+    serving_smoke.add_arguments(p_smoke)
     return parser
 
 
@@ -366,6 +368,18 @@ def main(argv):
         op_service.audit_experiment(args.root, require_experiment_eligible=args.experiment)
         mode = "test-only" if args.test_only else "experiment"
         return lab._print_json(op_service.render_policy(args.root, mode=mode))
+    if args.stage == "smoke":
+        return lab._print_json(serving_smoke.run_smoke(
+            submission_id=args.submission,
+            verify_id=args.verify_id,
+            flag=args.flag,
+            workspace=args.workspace,
+            devices=args.devices,
+            batch=args.batch,
+            max_regression=args.max_regression,
+            long_input_threshold=args.long_input_threshold,
+            execute=args.execute,
+        ))
     if args.stage in ("plan", "screen"):
         batch = plan_batch(args.runs, cases=args.cases, limit=args.limit, min_e2e_gain=args.min_e2e_gain,
                            fast_start=args.fast_start, skip_replay=args.skip_replay,

@@ -29,6 +29,7 @@ def summarize_verifications(submission: dict, records: list[dict]) -> list[dict]
                 "sign_test_p": v.get("sign_test_p"),
                 "mismatches_count": v.get("mismatches_count"),
                 "attribution_verdict": v.get("attribution_verdict"),
+                "serving_smoke": v.get("serving_smoke"),
                 "manifest_sha256": v.get("manifest_sha256"),
                 "result_sha256": v.get("result_sha256"),
             }
@@ -221,15 +222,21 @@ def render_markdown(report):
     if verifs:
         lines.extend(
             [
-                "| Verify ID | 验证者身份 | 独立 | 硬件 | Verdict | 主指标增益 | p 值 | L4 归因 |",
-                "|---|---|---|---|---|---|---|---|",
+                "| Verify ID | 验证者身份 | 独立 | 硬件 | Verdict | 主指标增益 | p 值 | L4 归因 | Serving Smoke |",
+                "|---|---|---|---|---|---|---|---|---|",
             ]
         )
         for v in verifs:
+            smoke = v.get("serving_smoke")
+            smoke_txt = (
+                f"{smoke['status']} ({smoke['mismatches_count']}/{smoke['requests']} mis)"
+                if isinstance(smoke, dict)
+                else "-"
+            )
             lines.append(
                 f"| `{v['verify_id']}` | `{v['verifier_identity']}` | `{v['independent']}` | "
                 f"`{v['hardware_tag'] or '-'}` | `{v['verdict']}` | `{_fmt_pct(v['primary_gain'])}` | "
-                f"`{v['sign_test_p']}` | `{v['attribution_verdict'] or 'unverified'}` |"
+                f"`{v['sign_test_p']}` | `{v['attribution_verdict'] or 'unverified'}` | `{smoke_txt}` |"
             )
     else:
         lines.append("- 暂无独立验证记录。其他服务器可执行下方命令直接复验。")
