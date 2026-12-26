@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rsi_lab.agent import coding
 from rsi_lab import hub
+from rsi_lab.agent import coding
 from rsi_lab.agent import opportunity as value
 from rsi_lab.core.evidence import digest, save
 from tools.matrix.fit_moe_rates import fit

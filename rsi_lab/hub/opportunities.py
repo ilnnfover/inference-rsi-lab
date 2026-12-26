@@ -1,12 +1,11 @@
 """Opportunity discovery, reviews, notes and cross-task views."""
 
 import json
+import sys
 from pathlib import Path
 
-from rsi_lab.core import catalog
+from rsi_lab.core import catalog, node
 from rsi_lab.hub import views as hub_views
-from rsi_lab.core import node
-import sys
 
 
 def _hub():

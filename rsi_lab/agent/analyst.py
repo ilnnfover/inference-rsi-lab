@@ -8,8 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab.core import node
+from rsi_lab.core import catalog, node
 from rsi_lab.core.evidence import digest, save
 
 FIELDS = ("author", "observation", "hypothesis", "falsifier", "target", "method", "missing")

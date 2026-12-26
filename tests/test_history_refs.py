@@ -1,17 +1,14 @@
 import json
-from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from rsi_lab.agent import analyst
-from rsi_lab.core.evidence import save
 from rsi_lab import hub
-from rsi_lab.agent import history
-from rsi_lab.agent import progress
+from rsi_lab.agent import analyst, history, progress
+from rsi_lab.core.evidence import save
 from tools.matrix import matrix_discover
-
 
 DATA = Path(__file__).resolve().parent / "fixtures" / "hub"
 GATE = "opp-decode-moe-router-fp32"

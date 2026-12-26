@@ -1,10 +1,10 @@
 """Durable matrix stages. A timed R0 is committed as one indivisible process."""
-from contextlib import contextmanager
 import fcntl
 import json
 import os
-from pathlib import Path
 import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 
 import lab
 from rsi_lab.core import node

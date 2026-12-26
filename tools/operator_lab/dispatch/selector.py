@@ -372,7 +372,7 @@ def _build_next_probes(
             "value_score": score,
         }
 
-    for rk, route in sorted(policy_routes.items()):
+    for _rk, route in sorted(policy_routes.items()):
         for rsn in route.get("envelope_reasons", []):
             if rsn.startswith("missing_field:"):
                 _, cid, fld = rsn.split(":", 2)

@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import lab
 import worker
-from tools.quick import quick_submissions
 from tools.probes import startup, startup_probe
+from tools.quick import quick_submissions
 
 
 class QuickCompileCache(unittest.TestCase):

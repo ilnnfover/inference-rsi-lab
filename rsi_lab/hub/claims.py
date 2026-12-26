@@ -1,11 +1,10 @@
 """Lightweight task creation and local claim ownership."""
 
+import sys
 import uuid
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab.core import node
-import sys
+from rsi_lab.core import catalog, node
 
 
 def _hub():

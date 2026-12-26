@@ -4,16 +4,14 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from rsi_lab.core import catalog
 from rsi_lab import hub
-from rsi_lab.core import node
-from rsi_lab.core import profile_reuse
+from rsi_lab.core import catalog, node, profile_reuse
 from rsi_lab.core.evidence import check_measurement_arms
-import sys
 
 
 def _lab():
@@ -60,7 +58,7 @@ def _combination(ids, hub_root, *, local_only=False):
 def _apply_combination(engine, parts, patches):
     lab = _lab()
     patched_flags = []
-    for part, path in zip(parts, patches):
+    for part, path in zip(parts, patches, strict=True):
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != part["patch_sha256"]:
             raise ValueError("组合补丁已变化")

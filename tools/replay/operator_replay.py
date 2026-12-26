@@ -13,8 +13,9 @@ from collections import Counter
 from pathlib import Path
 
 import lab
+from tools.operator_lab import runner as _lab_runner
+from tools.operator_lab import sources as _lab_sources
 from tools.quick import quick_submissions as quick
-from tools.operator_lab import runner as _lab_runner, sources as _lab_sources
 
 WORKER = Path(__file__).with_name("mmar_worker.py")
 FLAG = "VLLM_HUST_MM_ALLREDUCE_FUSED"

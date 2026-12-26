@@ -5,8 +5,8 @@ import json
 import os
 from pathlib import Path
 
-from rsi_lab.core import node
 import worker
+from rsi_lab.core import node
 from rsi_lab.core.alignment import validate_capture
 from rsi_lab.core.evidence import digest, evidence_files, validate_files
 from rsi_lab.core.graphs import check_resolved

@@ -10,10 +10,10 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import lab
 from rsi_lab import hub
 from rsi_lab.core import catalog
 from rsi_lab.hub import sync as hub_sync
-import lab
 from tests.hub_fixture import init_git_repo
 
 

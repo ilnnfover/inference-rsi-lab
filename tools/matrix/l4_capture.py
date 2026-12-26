@@ -4,14 +4,11 @@ import argparse
 import json
 from contextlib import contextmanager
 
-from rsi_lab.core import alignment
-from rsi_lab.core import catalog
-from rsi_lab.core import evidence
-from rsi_lab import hub
 import lab
-from rsi_lab.core import node
-from rsi_lab.core.evidence import digest, save
 from lab import read
+from rsi_lab import hub
+from rsi_lab.core import alignment, catalog, evidence, node
+from rsi_lab.core.evidence import digest, save
 
 
 def bound_result(run):

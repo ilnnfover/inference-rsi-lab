@@ -1,7 +1,14 @@
 """Build the task board, verification queue and recommended actions."""
 
 from rsi_lab.core.evidence import formal_protocol, schedule
-from rsi_lab.hub.records import OPP_PRIORITIES, _parse_ts, _preferred_opportunities, confirmation, is_claim_expired, workload_sha256
+from rsi_lab.hub.records import (
+    OPP_PRIORITIES,
+    _parse_ts,
+    _preferred_opportunities,
+    confirmation,
+    is_claim_expired,
+    workload_sha256,
+)
 
 
 def latest_submissions(submissions):

@@ -1,11 +1,11 @@
 """Two-pass, local-only msAgent discovery for a verified matrix report."""
 import argparse
-from collections import defaultdict
 import json
+from collections import defaultdict
 
-from rsi_lab.agent import analyst
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
+from rsi_lab.agent import analyst
 from rsi_lab.core.evidence import digest, save
 from tools.matrix import matrix_report
 

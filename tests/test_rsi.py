@@ -5,11 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rsi_lab.agent import analyst
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
+from rsi_lab.agent import analyst, progress
 from rsi_lab.core import node
-from rsi_lab.agent import progress
 from rsi_lab.core.evidence import evidence_files, save, schedule
 
 

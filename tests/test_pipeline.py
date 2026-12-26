@@ -9,10 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from rsi_lab.agent import analyst
-from rsi_lab.core import catalog
 import lab
 import worker
+from rsi_lab.agent import analyst
+from rsi_lab.core import catalog
 from rsi_lab.core.alignment import align, scheduler_anchor
 from rsi_lab.core.evidence import digest, save
 

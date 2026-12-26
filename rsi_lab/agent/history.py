@@ -5,9 +5,9 @@ import math
 import re
 from pathlib import Path
 
-from rsi_lab.core import catalog
-from rsi_lab.agent import experience
 from rsi_lab import hub
+from rsi_lab.agent import experience
+from rsi_lab.core import catalog
 
 LIMIT = 240
 # Reserve 0..7 for the original phase, hotspot and file tie-breakers.

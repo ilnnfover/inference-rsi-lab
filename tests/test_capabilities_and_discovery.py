@@ -1,4 +1,3 @@
-import io
 import json
 import shutil
 import subprocess
@@ -6,13 +5,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from rsi_lab.agent import analyst
-from rsi_lab.core import catalog
-from rsi_lab import hub
 import lab
-from rsi_lab.core import node
+from rsi_lab import hub
+from rsi_lab.agent import analyst
+from rsi_lab.core import catalog, node
+from rsi_lab.core.evidence import candidate, save, schedule
 from rsi_lab.hub import report as report_mod
-from rsi_lab.core.evidence import candidate, digest, save, schedule
 from tests.hub_fixture import HubFixture, register_env_switch, write_arm
 
 

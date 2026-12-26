@@ -3,8 +3,8 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
 from rsi_lab.core import node
 from rsi_lab.core.evidence import candidate, digest, save
 from tests.hub_fixture import write_arm

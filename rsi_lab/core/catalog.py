@@ -48,7 +48,7 @@ def _env_var_entries(text: str, flag: str) -> list[ast.AST]:
             target, value = node.targets[0].id, node.value
         if target != "env_variables" or not isinstance(value, ast.Dict):
             continue
-        for key, val in zip(value.keys, value.values):
+        for key, val in zip(value.keys, value.values, strict=True):
             if isinstance(key, ast.Constant) and key.value == flag:
                 entries.append(val)
     return entries

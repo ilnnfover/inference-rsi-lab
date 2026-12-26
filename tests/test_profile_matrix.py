@@ -9,10 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from rsi_lab.core import alignment
-from rsi_lab.core import dynamic_workload
 import lab
 import worker
+from rsi_lab.core import alignment, dynamic_workload
 from tools.matrix import profile_matrix as matrix
 
 
@@ -96,13 +95,13 @@ class Matrix(unittest.TestCase):
                 progress.mkdir(parents=True)
                 lab.save(progress / "ready.json", lab.digest(run / "inputs.json"))
 
-                def device_check(cmd, **kwargs):
+                def device_check(cmd, *, _shared=shared, _row=row, **kwargs):
                     self.assertEqual(cmd, ["npu-smi", "info"])
                     for device in ("0", "1"):
                         owner = lab.read(locks / f"npu-{device}.lock")
                         self.assertEqual(owner["stage"], "matrix_baseline")
                         self.assertEqual(owner["arm"], "R0")
-                        self.assertEqual(owner["run"], "shared" if shared else row["run"])
+                        self.assertEqual(owner["run"], "shared" if _shared else _row["run"])
                     with self.assertRaisesRegex(RuntimeError, "占用"):
                         with lab.node.acquire_devices(["0", "1"], {"run": "unrelated"}, locks):
                             self.fail("another run entered the baseline reservation")

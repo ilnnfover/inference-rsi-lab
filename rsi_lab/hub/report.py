@@ -4,8 +4,8 @@ from pathlib import Path
 
 from rsi_lab import hub
 from rsi_lab.core import node
-from rsi_lab.hub.records import _read_json
 from rsi_lab.hub import reports
+from rsi_lab.hub.records import _read_json
 from rsi_lab.hub.reports import render_markdown
 
 

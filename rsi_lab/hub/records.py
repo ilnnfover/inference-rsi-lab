@@ -10,14 +10,13 @@ import re
 from pathlib import Path
 
 from rsi_lab.core import node
-from rsi_lab.core.graphs import DEFAULT as _GRAPH_DEFAULT, compact_sizes as _compact_graph_sizes
-from rsi_lab.core.workload import (
-    WORKLOAD_KEYS as WORKLOAD_KEYS,
-    canonical_bytes as canonical_bytes,
-    canonical_sha256 as canonical_sha256,
-    canonical_workload as canonical_workload,
-    workload_sha256 as workload_sha256,
-)
+from rsi_lab.core.graphs import DEFAULT as _GRAPH_DEFAULT
+from rsi_lab.core.graphs import compact_sizes as _compact_graph_sizes
+from rsi_lab.core.workload import WORKLOAD_KEYS as WORKLOAD_KEYS
+from rsi_lab.core.workload import canonical_bytes as canonical_bytes
+from rsi_lab.core.workload import canonical_sha256 as canonical_sha256
+from rsi_lab.core.workload import canonical_workload as canonical_workload
+from rsi_lab.core.workload import workload_sha256 as workload_sha256
 from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, digest
 
 OPP_PRIORITIES = ("high", "medium", "low")
@@ -125,7 +124,7 @@ def is_claim_expired(claim, *, now=None):
     expires = claim.get("expires_at")
     if not expires:
         return False
-    ref = now or dt.datetime.now(dt.timezone.utc)
+    ref = now or dt.datetime.now(dt.UTC)
     return ref >= _parse_ts(expires)
 
 

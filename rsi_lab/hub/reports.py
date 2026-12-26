@@ -4,7 +4,13 @@ import json
 from pathlib import Path
 
 from rsi_lab.core import node
-from rsi_lab.hub.records import _read_json, _write_atomic, development_verdict, validate_review_record, validate_verification_record
+from rsi_lab.hub.records import (
+    _read_json,
+    _write_atomic,
+    development_verdict,
+    validate_review_record,
+    validate_verification_record,
+)
 
 
 def summarize_verifications(submission: dict, records: list[dict]) -> list[dict]:

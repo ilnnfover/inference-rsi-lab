@@ -13,8 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lab
-from rsi_lab.core import node
 import worker
+from rsi_lab.core import node
 from tools.matrix import matrix_report, profile_matrix
 from tools.quick import quick_graphs
 

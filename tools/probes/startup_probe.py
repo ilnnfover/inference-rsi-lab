@@ -8,8 +8,8 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import lab
-from tools.quick import quick_graphs
 from tools.probes import startup
+from tools.quick import quick_graphs
 from tools.quick import quick_submissions as quick
 
 PIPELINE_INSPECTION = ("pipeline-model-info", "pipeline-model-info-reverse")

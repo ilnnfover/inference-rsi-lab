@@ -37,7 +37,7 @@ def _classify_chain(mid_rows: list[dict[str, str]]) -> str:
     types = tuple(r.get("Type", "") for r in mid_rows)
     if types == _BASELINE_CHAIN_TYPES:
         return "baseline_7_chain"
-    if any("gdn_decode_preprocess" in (t + " " + r.get("Name", "")).casefold() for t, r in zip(types, mid_rows)):
+    if any("gdn_decode_preprocess" in (t + " " + r.get("Name", "")).casefold() for t, r in zip(types, mid_rows, strict=True)):
         return "fused_preprocess"
     return "other_chain"
 

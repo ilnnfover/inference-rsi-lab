@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from rsi_lab import hub
 from rsi_lab.hub.records import canonical_sha256

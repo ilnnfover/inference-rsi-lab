@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 import lab
 from tools.probes import cache_audit
-from tools.replay import subgraphs
 from tools.probes.cache_probe import cache_key, check_log, probe
+from tools.replay import subgraphs
 
 
 class CacheProbe(unittest.TestCase):

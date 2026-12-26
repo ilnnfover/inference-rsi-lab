@@ -2,14 +2,14 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
 from rsi_lab.core import node
 from rsi_lab.core.evidence import candidate, digest, save
 from tests.hub_fixture import write_arm
 from tests.multiagent_fixture import GRAPH, MultiAgentFixture
-from tools.quick import quick_submissions
 from tools.probes import startup
+from tools.quick import quick_submissions
 
 
 def _write_quick_arm(run, arm, plan, *, drift=False):

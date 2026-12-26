@@ -1,15 +1,16 @@
 import contextlib
 import io
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 from unittest.mock import Mock, patch
 
-from rsi_lab.agent import analyst
-from rsi_lab import hub
 import lab
-from tools.matrix import matrix_discover as discovery, matrix_report as report
+from rsi_lab import hub
+from rsi_lab.agent import analyst
 from tests.test_matrix_report import MatrixFixture
+from tools.matrix import matrix_discover as discovery
+from tools.matrix import matrix_report as report
 
 
 class MatrixDiscovery(MatrixFixture):
@@ -152,6 +153,7 @@ class MatrixDiscovery(MatrixFixture):
 
     def test_all_twelve_cases_from_collection_to_local_ranking(self):
         import shutil
+
         from tools.matrix import profile_matrix
 
         def execute(run, arm, plan, **kwargs):
@@ -234,7 +236,7 @@ class MatrixDiscovery(MatrixFixture):
         self.assertEqual(len(data["comparisons"]), 9)
         self.assertEqual(data["cases"]["D7"]["phases"]["decode"]["kv_range"], [4096, 4127])
         self.assertEqual(data["cases"]["M2"]["baseline"]["peak_in_flight"], 32)
-        for case, row in data["cases"].items():
+        for _case, row in data["cases"].items():
             self.replies.append({"opportunities": [dict(self.item, phase=row["workload"]["phase"])]})
         self.replies.append({"groups": [dict(members=["C1"], reason="common", priority="medium")]})
         result = discovery.discover(data, report.write(data))

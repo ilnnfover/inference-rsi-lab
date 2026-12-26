@@ -1,7 +1,7 @@
 """Device-free selection of fixed Quick workloads for a development candidate."""
 
-from rsi_lab import hub
 import lab
+from rsi_lab import hub
 from tools.matrix import profile_matrix
 from tools.operator_lab import planner as op_planner
 from tools.operator_lab.registry import resolve as resolve_operator

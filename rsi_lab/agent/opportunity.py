@@ -4,11 +4,16 @@ import math
 import re
 import statistics as stats
 
-from rsi_lab.agent import experience
-from rsi_lab.agent import history
 from rsi_lab import hub
-from rsi_lab.core.evidence import batch_timing, digest, local_result, positive, table, validate_files
-
+from rsi_lab.agent import experience, history
+from rsi_lab.core.evidence import (
+    batch_timing,
+    digest,
+    local_result,
+    positive,
+    table,
+    validate_files,
+)
 from rsi_lab.paths import ROOT
 
 PRIORS = ROOT / "priors"
