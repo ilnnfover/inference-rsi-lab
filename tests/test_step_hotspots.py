@@ -268,14 +268,14 @@ class StepHotspotsTests(unittest.TestCase):
         profile_path = other / "profile.json"
         profile = json.loads(profile_path.read_text())
         profile["raw"] = str(parent_link / "raw_copy")
-        evidence.save(profile_path, profile)
+        profile_path.write_text(json.dumps(profile))
         report = build_report(other)
         self.assertEqual(report["groups"][0]["worst_step"], "L67")
 
         direct_link = self.root / "direct_raw_link"
         direct_link.symlink_to(ext_raw)
         profile["raw"] = str(direct_link)
-        evidence.save(profile_path, profile)
+        profile_path.write_text(json.dumps(profile))
         with self.assertRaisesRegex(ValueError, "无效"):
             build_report(other)
 
@@ -284,7 +284,7 @@ class StepHotspotsTests(unittest.TestCase):
         align_path = self.run / "alignment.json"
         saved = json.loads(align_path.read_text())
         saved.pop("clock_aligned", None)
-        evidence.save(align_path, saved)
+        align_path.write_text(json.dumps(saved))
         with patch("rsi_lab.core.step_hotspots.statistics.correlation", side_effect=statistics.StatisticsError("constant")):
             report = build_report(self.run)
         stats = report["groups"][0]["statistics"]["0"]["GroupedMatmul"]
