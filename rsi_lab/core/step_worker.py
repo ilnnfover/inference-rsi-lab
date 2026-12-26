@@ -1,6 +1,8 @@
-"""Profile-only worker for the pinned v1 engine. Never loaded by timed arms."""
+"""Opt-in v1 diagnostic workers. Never loaded by timed Lab arms."""
 
 import json
+import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -60,6 +62,46 @@ def _gdn_probe(records, logical_step=None):
     finally:
         gdn._rearrange_mixed_qkv, gdn.DeviceOperator = split, device
         gdn.fused_gdn_decode_preprocess = fused
+
+
+class ScheduleWorker(NPUWorker):
+    """Log one TP scheduler view during a B0 service run, without arming a profiler."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._schedule = None
+        if getattr(self.profiler_config, "profiler", None) is not None:
+            raise ValueError("ScheduleWorker 仅用于无 Profiler 的 B0 诊断")
+        if self.rank == 0:
+            self._schedule = Path(os.environ["RSI_SCHEDULE_LOG"]).open("x", encoding="utf-8")
+            self._prompts = {}
+            self._step = 0
+
+    def execute_model(self, scheduler_output):
+        if self._schedule is not None:
+            stamp = time.perf_counter_ns()
+            graph = self.vllm_config.compilation_config.cudagraph_mode
+            anchor = scheduler_anchor(scheduler_output, graph, self._prompts)
+            self._step += 1
+            row = {key: anchor[key] for key in ("phase", "batch", "tokens", "graph")}
+            row.update(step=self._step, time_ns=stamp)
+            for key in ("kv", "prompt"):
+                lengths = anchor[key + "_lengths"]
+                if None in lengths:
+                    lengths = []
+                row[key + "_min"] = min(lengths, default=None)
+                row[key + "_max"] = max(lengths, default=None)
+            self._schedule.write(json.dumps(row) + "\n")
+            if not row["batch"] or scheduler_output.finished_req_ids:
+                self._schedule.flush()
+        return super().execute_model(scheduler_output)
+
+    def shutdown(self):
+        try:
+            if self._schedule is not None:
+                self._schedule.close()
+        finally:
+            super().shutdown()
 
 
 class StepWorker(NPUWorker):
