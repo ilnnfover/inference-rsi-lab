@@ -87,10 +87,21 @@ python lab.py workspace create <ws_id>
 
 由于仓库未开启 GitHub 原生 Merge Queue，并发合入时**严禁直接合并基于旧主干的陈旧绿灯 PR**。执行 gh pr merge 前必须依次确认：
 
-1. 拉取并比对 origin/main 最新提交 SHA（gh api repos/ilnnfover/inference-rsi-lab/git/ref/heads/main --jq .object.sha）与当前 PR 的 aseRefOid / head 祖先关系。
-2. 若 PR 落后于最新 main，先执行 gh pr update-branch <PR号>（或本地 git rebase origin/main && git push --force-with-lease），再等待新 headRefOid 对应的 CI offline-tests（含分支新鲜度校验）全部通过后再合并。
+1. 拉取并比对 `origin/main` 最新提交 SHA（`gh api repos/ilnnfover/inference-rsi-lab/git/ref/heads/main --jq .object.sha`）与当前 PR 的 `baseRefOid` / `head` 祖先关系。
+2. 若 PR 落后于最新 `main`，先执行 `gh pr update-branch <PR号>`（或本地 `git rebase origin/main && git push --force-with-lease`），再等待新 `headRefOid` 对应的 CI `offline-tests`（含分支新鲜度校验）全部通过后再合并。
 
 ## 3. 单轮研发纪律（所有模式共用）
+
+### 四级验证与 NPU 成本预算（分层止损）
+
+为兼顾脚手架轻量化与晋升安全性，必须按成本梯度逐级推进，**严禁把高成本终检放进开发内循环**：
+
+| 层级 | 典型命令 | NPU / 时间成本 | 定位与准入条件 |
+|---|---|---|---|
+| L1 开发内循环 | 单测 / 算子回放 / `agent <id> code --max-iters 3 --test-cmd ... --op-lab` | 零整模启动（秒级–分钟级） | 编码与定点修复主循环；`--max-iters` 默认 `1`，仅在提供 `--test-cmd` 或 `--op-lab` 时开启多轮 |
+| L2 Quick 交接预筛 | `pipeline screen` / `tools.quick.quick_submissions` | 2 次引擎启动（R0 + B1） | 开发向独立验证交接的默认门槛，不参与晋升投票 |
+| L3 独立复验与 L4 归因 | `verify-submission` + `attest` | ≥2 组 ABBA（8–10 次启动）+ L4 采集 | 决定是否可晋升的核心性能与归因证据 |
+| L4 晋升前终检（Serving Smoke） | `serving-smoke` + `task promote --require-smoke` | 单次 ~825s / ~27.5 卡分钟 | **仅在独立复验与 L4 均通过后执行一次**，检查混合流量 + 确定性 QA；严禁在开发内循环或 Quick 阶段运行 |
 
 - [Operator Lab 的 GDN 试验](docs/operator_lab/README.md#21-gdn-增量试验)使用 `profile --gdn-meta`、`build --gdn-trial --patch` 和只读 `compare`，算子回放仅供诊断。开工前按该节用 `assess` 评估投入，估算局部提速能省下的每步时间。
 - 改代码前先按[轻量级 TDD](CODING_STANDARDS.md#轻量级-tdd) 判断适用范围。适用时先在旧实现上运行用例，确认预期失败后再改实现，并在 PR 中记录前后结果。Red 阶段的预期失败不记为 `dead_end`，实机数值测试失败仍按下方规则处理。
