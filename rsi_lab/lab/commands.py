@@ -320,16 +320,17 @@ def _verify_submission(lab, args):
             batches=args.quick_batch, audit=args.audit,
             keep_workspace=args.keep_workspace,
         )
-        sync_res = _maybe_push(
-            args,
-            message=f"verify({record['submission_id']}): {record['verify_id']} ({record['verdict']})",
-            paths=[
-                f"verifications/{record['submission_id']}__{record['verify_id']}.json",
-                *_report_paths(record["submission_id"]),
-            ],
-        )
-        if sync_res is not None:
-            record = dict(record, sync=sync_res)
+        if getattr(args, "push", False) and record.get("verify_id") and record.get("submission_id"):
+            sync_res = _maybe_push(
+                args,
+                message=f"verify({record['submission_id']}): {record['verify_id']} ({record.get('verdict', '')})",
+                paths=[
+                    f"verifications/{record['submission_id']}__{record['verify_id']}.json",
+                    *_report_paths(record["submission_id"]),
+                ],
+            )
+            if sync_res is not None:
+                record = dict(record, sync=sync_res)
         lab._print_json(record)
     finally:
         lab.NODE_CFG = original
