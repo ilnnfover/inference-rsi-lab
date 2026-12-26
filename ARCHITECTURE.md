@@ -7,6 +7,7 @@
 | 新增参数、帮助文本或互斥选项 | [rsi_lab/lab/cli.py](rsi_lab/lab/cli.py) 定义参数，[lab.py](lab.py) 分派命令、选择工作区并运行实验 | [命令解析和分派](tests/test_lab_cli.py) |
 | 修改任务协作或认领 | [rsi_lab/hub/__init__.py](rsi_lab/hub/__init__.py) 与 [rsi_lab/hub/claims.py](rsi_lab/hub/claims.py) 管理任务和认领，[rsi_lab/core/node.py](rsi_lab/core/node.py) 管理本机工作区和设备锁 | [认领与复验工作区](tests/test_multiagent_claims.py)、[工作区隔离](tests/test_multiagent_workspaces.py)、[独立状态仓](tests/test_state_repo.py) |
 | 检查提交、负载和证据 | [rsi_lab/hub/records.py](rsi_lab/hub/records.py) 定义记录格式和核心摘要校验，[rsi_lab/core/evidence.py](rsi_lab/core/evidence.py) 处理逐臂结果 | [提交、复验和晋升](tests/test_multiagent.py) |
+| 复算双卡逐步热点 | [step_hotspots.py](rsi_lab/core/step_hotspots.py) 只读校验采集目录中的对齐记录和 CSV（μs），输出 JSON 或供 [analyst.py](rsi_lab/agent/analyst.py) 摘要引用。失败不写实验目录 | [离线复算与两个提示入口](tests/test_step_hotspots.py) |
 | 调整看板视图 | [rsi_lab/hub/views.py](rsi_lab/hub/views.py) 生成任务看板和后续建议 | [查询隔离](tests/test_hub_views.py) |
 | 调整基线选择和交付 | [lab.py](lab.py) 切换本机父版本，[rsi_lab/delivery/delivery.py](rsi_lab/delivery/delivery.py) 和 [rsi_lab/delivery/split_batch.py](rsi_lab/delivery/split_batch.py) 处理交付 | [私有基线](tests/test_multiagent_baselines.py)、[宿主交付](tests/test_multiagent_delivery.py) |
 

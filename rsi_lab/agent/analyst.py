@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from rsi_lab.core import catalog, node
+from rsi_lab.core import catalog, node, step_hotspots
 from rsi_lab.core.evidence import digest, save
 
 FIELDS = ("author", "observation", "hypothesis", "falsifier", "target", "method", "missing")
@@ -149,15 +149,67 @@ def prepare_discovery(run, engine, *, max_opportunities=5, existing_ids=None, hu
     return dest
 
 
+def _hotspot_rows(group):
+    steps = {s["logical_step"]: s["ranks"] for s in group["steps"]}
+    yield f"负载 {group['context']} 样本 {group['samples']} KV {group['kv_range']}"
+    for rank, stats in group["statistics"].items():
+        top = sorted(stats, key=lambda op: -stats[op]["total_us"])[:3]
+        yield f"rank{rank} 累计 " + json.dumps({
+            op: [round(stats[op]["total_us"], 3), stats[op]["samples"],
+                 stats[op]["stage_pearson"], stats[op].get("reason")] for op in top
+        }, ensure_ascii=False)
+    for label in ("p50", "worst", "p95"):
+        key = group[label + "_step"]
+        for rank, row in steps[key].items():
+            metrics = row if label == "p50" else group["vs_p50"][label][rank]
+            values = {k: round(metrics[k], 3) for k in step_hotspots.METRICS}
+            ops = metrics["kernels"]
+            # Tail deltas may come from an op outside the cumulative top list.
+            top = sorted(ops, key=lambda op: -abs(ops[op]["duration_us"]))[:3]
+            values["kernels"] = {
+                op: [ops[op]["calls"], round(ops[op]["duration_us"], 3),
+                     row["kernels"][op]["lines"][0]] for op in top
+            }
+            yield (f"{label} {key} rank{rank} step={row['step']} "
+                   + json.dumps(values, ensure_ascii=False))
+
+
+def _hotspot_prompt(run):
+    try:
+        report = step_hotspots.build_report(run)
+    except step_hotspots.MissingTables as exc:
+        return f"逐步热点证据缺口，{exc}，仅有历史宏观统计，无法核对逐步 Kernel。"
+
+    lines = [
+        "CSV 逐步热点（μs）。负载按阶段、batch、token、图配置和可选推测 token 分组。",
+        "累计列为 [总耗时,覆盖步数,同卡 Stage 相关系数,不可用原因]。"
+        "p50 为典型步实测，worst 和 p95 均为相对 p50 的差值，Kernel 列为 "
+        "[次数,耗时,kernel_details.csv 当前步首个对应行号]。仅对比两步共有类型。",
+        "宏观指标与 Kernel 时间有重叠，禁止相加。相关性不能证明因果或收益。"
+        "通信变慢原因和源码命中仍需验证，证据缺口 " + json.dumps(report["gaps"], ensure_ascii=False),
+    ]
+    budget = 6000
+    for group in sorted(report["groups"], key=lambda g: -g["worst_us"]):
+        for line in _hotspot_rows(group):
+            if len(line.encode()) + 1 > budget:
+                return "\n".join([*lines, "其余数据超出提示预算，详见离线复算。"])
+            lines.append(line)
+            budget -= len(line.encode()) + 1
+    return "\n".join(lines)
+
+
 def _batch_prompt(run, prompt, engine):
     """Add step-level evidence even for frozen prompts from older captures."""
     if os.environ.get("MSAGENT_EVIDENCE_MODE") == "files":
         return prompt
     alignment = run / "alignment.json"
     rows = []
+    hotspots = "逐步热点证据缺口，缺少调度锚点。以下本地步配对仅供参考。"
     if alignment.is_file():
-        pairs = json.loads(alignment.read_text())["pairs"]
-        for pair in pairs[:64]:
+        saved = json.loads(alignment.read_text())
+        if saved.get("status") == "anchored":
+            hotspots = _hotspot_prompt(run)
+        for pair in saved.get("pairs", [])[:64]:
             rows.append([
                 [rank.get(k) for k in ("step", "computing_us", "exposed_comm_us", "free_us", "stage_us")]
                 for rank in (pair["ranks"]["0"], pair["ranks"]["1"])
@@ -183,6 +235,7 @@ def _batch_prompt(run, prompt, engine):
 {prompt}
 alignment.json 前 64 对逻辑步。每行为 [rank0,rank1]，每卡依次为 [步号,计算us,未重叠通信us,空闲us,Stage us]。
 {json.dumps(rows, separators=(",", ":"))}
+{hotspots}
 采集时的已知路径和方法（节选） {json.dumps(known, ensure_ascii=False)}
 当前 registry 中的来源、路径和方法（节选） {json.dumps(registry, ensure_ascii=False)}
 vllm_ascend 下的目录和 Python 文件名（节选） {source_index}
