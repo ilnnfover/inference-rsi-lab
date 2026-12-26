@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from rsi_lab import hub
-from rsi_lab.agent import analyst, history, progress
+from rsi_lab.agent import analyst, coding, history, progress
 from rsi_lab.core.evidence import save
 from tools.matrix import matrix_discover
 
@@ -46,7 +46,7 @@ class HistoryRefs(unittest.TestCase):
     def test_switch_diversity_preserves_specific_counterexamples_and_fills_limit(self):
         def row(key, flag, rank):
             return (20, rank, key, False, "verifications/" + key, "text",
-                    ("base", "host", key, flag, "device", "workload"), history._family(flag))
+                    ("base", "host", key, flag, "device", "workload"), history._family(flag), False)
 
         rows = [row("3", "qwen35_aiv", 3), row("2", "VLLM_HUST_AIV", 3),
                 row("1", "qwen35_aiv", 3), row("4", "qwen35_aiv", 5)]
@@ -152,35 +152,148 @@ class HistoryRefs(unittest.TestCase):
                 self.assertNotIn("None", text)
         self.assertFalse(self.refs(target="ops/linear.py", method="different"))
 
-    def test_pre_verify_quick_and_invalid_binding(self):
-        sub = self.copy_submission(PREFIX + "hccl-aiv-dec-02")
-        sid = sub["submission_id"]
-        self.assertFalse(self.refs(task_id=sub["task_id"]))
+    def quick_record(self, sub):
         ev = sub["evidence_digests"]
         binding = {name: ev["files"][name] for name in hub.CANDIDATE_FILES}
         binding["patch_sha256"] = sub["patch_sha256"]
         ev["quick_screening"] = dict(trial="trial-test", manifest_sha256="f" * 64,
-                                     candidate_sha256=hub.canonical_sha256(binding), primary="tpot_s",
+                                     candidate_sha256=hub.canonical_sha256(binding),
+                                     primary=sub["workload"]["primary"],
                                      noise_floor=sub["workload"]["noise_floor"], gain_vs_R0=0.035,
                                      cases=1, fast_start=False, acceptance_passed=None)
-        path = self.base / "submissions" / sid / "submission.json"
+        sub.update(submission_kind="pre_verify_patch", dev_result=None)
+        path = self.base / "submissions" / sub["submission_id"] / "submission.json"
         hub._write_atomic(path, sub)
+        return path
+
+    def test_pre_verify_quick_and_invalid_binding(self):
+        sub = self.copy_submission(PREFIX + "hccl-aiv-dec-02")
+        sid = sub["submission_id"]
+        self.assertFalse(self.refs(task_id=sub["task_id"]))
+        path = self.quick_record(sub)
         text = self.refs(task_id=sub["task_id"])["submissions/" + sid]
         self.assertIn("Quick 预筛", text)
         self.assertIn("gain_vs_R0=+3.50%", text)
         self.assertIn("noise_floor=", text)
         self.assertNotIn("noise=", text)
-        ev["quick_screening"]["candidate_sha256"] = "0" * 64
+        sub["evidence_digests"]["quick_screening"]["candidate_sha256"] = "0" * 64
         hub._write_atomic(path, sub)
         self.assertFalse(self.refs(task_id=sub["task_id"]))
 
-    def test_discovery_after_diagnosis_and_counterexample_per_patch(self):
-        self.copy_submission(PREFIX + "gdn-prefill-01")
+    def gdn_pair(self):
+        sub = self.copy_submission(PREFIX + "gdn-prefill-01")
         self.copy_submission("gdn-prefill-v2-srv-a")
         nid = "deadend-gdn-prefill-ssm-stride2-r02"
         shutil.copy(DATA / "notes" / f"{nid}.json", self.base / "notes")
         folder = next((DATA / "counterexamples").glob(f"*/{nid}.json")).parent
         shutil.copytree(folder, self.base / "counterexamples" / folder.name)
+        return sub
+
+    def gdn_query(self, notes=3):
+        sub = self.gdn_pair()
+        task = hub.get_task(sub["task_id"], self.base)
+        task.update(task_id="new-gdn", opportunity_id="")
+        save(self.base / "tasks/new-gdn.json", task)
+        for i in range(notes):
+            self.add_insight(i)
+        return dict(sub["workload"], task_id="new-gdn", target="ops/gdn.py", flag=sub["flag"],
+                    environment=dict(commit=sub["base_commit"], host_commit=sub["host_commit"]),
+                    node=dict(hardware_tag=sub["author"]["hardware_tag"]))
+
+    def add_insight(self, i):
+        hub.add_note(f"n{i}", kind="insight", phase="prefill", title=f"local {i}",
+                     body="check input", task_id="new-gdn", target="ops/gdn.py", hub_root=self.base)
+
+    def preview(self, plan, stage="design", *, expected=None):
+        run = self.root / "next"
+        run.mkdir(exist_ok=True)
+        hub._write_atomic(run / "plan.json", plan)
+        prompt = self.root / "task"
+        prompt.write_text("test")
+        result = coding.command([run.name, stage, "--preview", "--prompt", str(prompt)],
+                                self.root, {}, self.root / "empty")
+        refs = result["history_refs"]
+        payload = result["prompt"].splitlines()[-1]
+        self.assertEqual(json.loads(payload), refs)
+        if expected is not None:
+            self.assertEqual(payload.encode(), json.dumps(expected, ensure_ascii=False).encode())
+        self.assertLessEqual(len(refs), 3)
+        self.assertTrue(all(len(r["excerpt"]) <= 240 for r in refs))
+        return refs
+
+    def test_design_preserves_bound_counterexample_and_distinct_verified_patch(self):
+        plan = self.gdn_query(notes=0)
+        pair = self.preview(plan, "code")
+        self.assertEqual(len(pair), 2)
+        self.assertIn("数值反例 patch=76783d25", pair[0]["excerpt"])
+        self.assertIn("patch=6386b374", pair[1]["excerpt"])
+        self.assertIn("L4=verified_faster", pair[1]["excerpt"])
+        for count in range(4):
+            if count:
+                self.add_insight(count)
+            with self.subTest(notes=count):
+                original = self.preview(plan, "code")
+                self.assertEqual(original, history.for_run(self.root / "next", plan,
+                                                          self.root / "empty", exclude_self=True))
+                self.assertEqual(original[count:], pair[:3 - count])
+                self.preview(plan, expected=original[:min(1, count)] + pair)
+
+    def test_design_skips_pair_if_scope_is_missing_or_mismatched(self):
+        plan = self.gdn_query()
+        for change in (dict(phase="decode", primary="tpot_s", decode_steps=32, output_len=64),
+                       dict(target="ops/other.py"), dict(target=""),
+                       dict(flag="qwen35_other"), dict(flag=""), dict(node={}),
+                       dict(node={"hardware_tag": "other"}),
+                       dict(environment=dict(plan["environment"], commit="other")),
+                       dict(environment=dict(plan["environment"], host_commit="other"))):
+            with self.subTest(change=change):
+                query = dict(plan, **change)
+                self.preview(query, expected=self.preview(query, "code"))
+
+    def test_design_rejects_self_verification_missing_l4_and_damaged_bindings(self):
+        plan = self.gdn_query()
+        original = self.preview(plan, "code")
+        sub, _ = hub.load_submission("gdn-prefill-v2-srv-a", self.base)
+        path, = (self.base / "verifications").glob("*.json")
+        v = json.loads(path.read_text())
+        for change in (dict(independent=False, verifier=sub["author"]),
+                       dict(attribution_verdict=None), dict(attribution_verdict="inconclusive"),
+                       dict(run_id="next"), dict(hardware_tag="other"), dict(verdict="within_noise"),
+                       dict(patch_sha256="0" * 64), dict(attribution_sha256=None),
+                       dict(verifier=dict(v["verifier"], hardware_tag="other"))):
+            with self.subTest(change=change):
+                hub._write_atomic(path, dict(v, **change))
+                self.preview(plan, expected=original)
+        hub._write_atomic(path, v)
+        binding, = (self.base / "counterexamples").glob("*/*.json")
+        hub._write_atomic(binding, dict(json.loads(binding.read_text()), note_sha256="0" * 64))
+        self.preview(plan, expected=original)
+
+    def test_design_does_not_pair_the_current_submission_or_read_other_parents(self):
+        plan = self.gdn_query()
+        original = self.preview(plan, "code")
+        path = self.base / "submissions/gdn-prefill-v2-srv-a/submission.json"
+        hub._write_atomic(path, dict(json.loads(path.read_text()), source_run="next"))
+        self.preview(plan, "design2", expected=original)
+        private = hub.ensure_layout(self.root / ".local-hubs/other/hub")
+        private_plan = dict(plan, environment=dict(plan["environment"], local_parent="other"))
+        config = {"history_hubs": [str(self.base)]}
+        with patch.object(history.experience.node, "load_config", return_value=config):
+            refs = history.references(private_plan, {}, private, self.root / "empty", design=True)
+            self.assertFalse(refs)
+
+    def test_design_does_not_reserve_a_slot_for_quick_only(self):
+        plan = self.gdn_query()
+        sub, _ = hub.load_submission("gdn-prefill-v2-srv-a", self.base)
+        self.quick_record(sub)
+        path, = (self.base / "verifications").glob("*.json")
+        path.unlink()
+        refs = self.refs(phase="prefill", task_id=sub["task_id"])
+        self.assertIn("Quick 预筛", refs["submissions/" + sub["submission_id"]])
+        self.preview(plan, expected=self.preview(plan, "code"))
+
+    def test_discovery_after_diagnosis_and_counterexample_per_patch(self):
+        self.gdn_pair()
         save(self.root / "plan.json", {"phase": "prefill"})
         save(self.root / "profile.json", {"raw": "raw"})
         save(self.root / "change.json", {"flag": "qwen35_gdn_prefill_fused"})
