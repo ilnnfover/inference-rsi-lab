@@ -1,51 +1,5 @@
 [
   {
-    "id": "gdn-prefill-v2-srv-a",
-    "base_commit": "432430529560260f942b880c609c590fe2ba7752",
-    "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
-    "phase": "prefill",
-    "target": "ops/gdn.py",
-    "method": "gdn-prefill-fused-stride-aware",
-    "flags": [
-      "qwen35_gdn_prefill_fused"
-    ],
-    "guard": "默认关闭。纯 Prefill、无投机掩码、PCP=1、支持的 BF16 头布局与连续 FP32 状态池，索引和掩码按各自步幅读写。输出归一化可跨相位，组合前重验。",
-    "patch_only": true,
-    "submission_id": "gdn-prefill-v2-srv-a",
-    "task_id": "task-opp-prefill-gdn-skip-zero-gather",
-    "patch_sha256": "6386b374507ae0a77fe37091ee91da121ef795987df3bc757d946a14dfd0cc68",
-    "workload_sha256": "88e778309587bd303898b493a32639942c11208b77b30ed7fadfa5b511a48343",
-    "verifications": [
-      "v-gdn-prefill-v2-srv-a"
-    ],
-    "runtime_verified": true,
-    "performance_verified": true,
-    "verification_level": "independent"
-  },
-  {
-    "id": "opt02-d1-moe-sparse-gmm",
-    "base_commit": "432430529560260f942b880c609c590fe2ba7752",
-    "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
-    "phase": "decode",
-    "target": "ops/fused_moe/token_dispatcher.py",
-    "method": "single-token-top8-direct-dispatch",
-    "flags": [
-      "qwen35_moe_decode_dispatch"
-    ],
-    "guard": "在 TokenDispatcherWithAllGather 新增单行 Top8 分发。仅在目标 A2、Qwen3.5 MoE、TP2、本地 256 个专家、BF16[1,2048]、连续 INT32[1,8] 的兼容路径启用。单次 Triton 启动展开激活，计算稳定反排和按专家编号分组的有序非空前缀与空组后缀。两次原生 GMM 直接消费 type=2 的 256×2 分组表。保留原门控、权重、激活、反排和默认关闭路径。其他形状、量化、EP、LoRA、EPLB、映射、计数追踪等回退原分发。",
-    "patch_only": true,
-    "submission_id": "opt02-d1-moe-sparse-gmm",
-    "task_id": "opt02-d1-moe-dispatch",
-    "patch_sha256": "35aca71f03add85a0c75751b5889cf2f842d8314e7b54719930ee6479ee5e8db",
-    "workload_sha256": "f781f31bf51d706c2072ff289aa49747d0a677dd2e52bc4adfb5e1db427992df",
-    "verifications": [
-      "v-opt02-d1-formal"
-    ],
-    "runtime_verified": true,
-    "performance_verified": true,
-    "verification_level": "independent"
-  },
-  {
     "id": "coder-user-hust-lss-auto-88767b8df-nljjg-r-hccl-aiv-dec-02",
     "base_commit": "432430529560260f942b880c609c590fe2ba7752",
     "host_commit": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",

@@ -2,7 +2,7 @@
   "repository": "https://github.com/vLLM-HUST/vllm-ascend-hust.git",
   "branch": "based/split-batch-baseline",
   "reference": "74f0c0a272376412b51e1c1864803d5f3a0f1b5f",
-  "development": "432430529560260f942b880c609c590fe2ba7752",
+  "development": "ff5d6cb386c78ea1d4a2420d60e2861f8f8617e6",
   "host": "f18cf803c5f63625e2c71253ddaf8b0bad0bad1a",
   "triton-ascend": "3.2.2",
   "enabled": []
