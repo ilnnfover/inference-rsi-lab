@@ -97,4 +97,5 @@ python lab.py agent <run_id> code \
 
 - 默认 `--max-iters 1` 保持原有单轮行为不变；启用 `--max-iters > 1` / `--test-cmd` / `--op-lab` 后，每轮按 `code1`、`code2`… 写入完整可验回执并记录 `.coding/<run>/loop.json`。
 - 单测失败时截取末尾报错注入下一轮；单测通过且存在匹配的 Operator Lab 适配器时，自动运行 discovery 微基准并回传逐 shape 增益/噪声表；无匹配适配器时自动透传（`unsupported`）。
+- 如果连续两轮的 pytest 或 unittest 输出都能确定同一项失败测试和同一异常类型，下一轮在 3000 字符反馈预算内保留最新报错，并附最近两轮去重的答复节选和来源。答复只反映报告的尝试，实际改动与根因仍需核实。超时、测试身份不明或出现多个失败时沿用普通反馈。
 - 全部门禁通过即提前终止（`ready_for_quick: true`）；达到预算上限仍未通过时，自动追加 `failures.jsonl` 并写入 `runs/.experience/` 防止后续重复踩坑。

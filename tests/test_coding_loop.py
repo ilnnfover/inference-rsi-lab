@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from rsi_lab import hub
-from rsi_lab.agent import coding, experience
+from rsi_lab.agent import coding, experience, feedback_loop
 from rsi_lab.core.evidence import save
 
 
@@ -58,6 +58,112 @@ def _seed_run(root: Path, *, name="run-loop"):
 
 
 class CodingFeedbackLoopTests(unittest.TestCase):
+    def _replay(self, outputs, *, attempts=(), max_iters=None, name="run-loop", timeout=False):
+        """Capture actual model inputs. None denotes a successful test command."""
+        with tempfile.TemporaryDirectory() as tmp:
+            runs, run, hub_root, ws, rules, task, cfg = _seed_run(Path(tmp), name=name)
+            prompts = []
+
+            def invoke(folder, stage, prompt_bytes, study, timeout):
+                prompts.append(prompt_bytes.decode())
+                reply = {"answer": next(answers, "done"), "decisions": []}
+                save(folder / "reply.json", reply)
+                return reply
+
+            answers = iter(attempts)
+            tests = [
+                dict(
+                    passed=out is None, returncode=int(out is not None), timed_out=False,
+                    elapsed_s=i + 1, output_tail=feedback_loop.truncate_output(out),
+                )
+                for i, out in enumerate(outputs)
+            ]
+            if timeout:
+                tests[0].update(timed_out=True, returncode=None)
+            with (
+                mock.patch.object(hub, "HUB", hub_root),
+                mock.patch.object(coding, "_invoke", side_effect=invoke),
+                mock.patch.object(coding, "_resolve_workspace_engine", return_value=ws),
+                mock.patch.object(coding, "_run_test_cmd", side_effect=tests) as runner,
+            ):
+                result = coding.command(
+                    [
+                        run.name, "code", "--prompt", str(task), "--test-cmd", "pytest -q",
+                        "--max-iters", str(max_iters or len(outputs)), "--iter-timeout", "27",
+                    ],
+                    runs, cfg, rules,
+                )
+            self.assertEqual(runner.call_args_list, [mock.call("pytest -q", ws, 27)] * len(outputs))
+            self.assertEqual(len(list(coding.receipts(run))), len(outputs))
+            self.assertEqual(len(prompts), len(outputs))
+            self.assertEqual(set(result), {"answer", "stage", "decisions", "loop"})
+            plan = json.loads((run / "plan.json").read_text())
+            original = [
+                coding._prompt(
+                    f"code{i + 1}", task.read_text() + feedback_loop.format_feedback(i, test, None),
+                    plan, [], None,
+                )
+                for i, test in enumerate(tests[:-1], 1)
+            ]
+            return prompts[1:], original, result["loop"]
+
+    def test_same_failure_hands_off_attempts_with_evidence_then_stops(self):
+        signature = "FAILED tests/test_layout.py::test_stride[2] - AssertionError: "
+        prompts, original, loop = self._replay(
+            ["/tmp/a:10\n" + signature + "slot=1", "/tmp/b:12\n" + signature + "slot=3", None],
+            attempts=["修复读取步幅", "修复写入步幅"], max_iters=5,
+        )
+        self.assertEqual(prompts[0], original[0])
+        self.assertEqual(prompts[1].count("连续失败"), 1)
+        for detail in (
+            "修复读取步幅", "修复写入步幅", "code1/answer.txt", "code2/answer.txt", "根因未知", "slot=3",
+        ):
+            self.assertIn(detail, prompts[1])
+        self.assertNotIn("slot=1", prompts[1])
+        self.assertTrue(loop["ready_for_quick"])
+        self.assertNotIn("修复读取步幅", json.dumps(loop, ensure_ascii=False))
+
+    def test_ambiguous_or_changed_test_preserves_ordinary_feedback(self):
+        failure = "FAILED tests/a.py::test_x[2] - AssertionError: mismatch"
+        for prior in (
+            failure.replace("a.py", "b.py"), failure.replace("[2]", "[3]"),
+            failure.replace("AssertionError", "IndexError"), "AssertionError: mismatch",
+            failure + "\nFAILED tests/a.py::test_y - AssertionError: mismatch", "boom",
+            "x" * 3600 + "\n" + failure + "\n2 failed in 0.03s",
+        ):
+            with self.subTest(prior=prior[-90:]):
+                prompts, original, _ = self._replay([prior, failure, None])
+                self.assertEqual(prompts, original)
+        prompts, original, _ = self._replay(["boom", "boom", None])
+        self.assertEqual(prompts, original)
+        multi = "x" * 4000 + "\nFAIL: test_x (m.C.test_x)\nIndexError: 8\nFAILED (failures=2)"
+        prompts, original, _ = self._replay([multi, multi, None])
+        self.assertEqual(prompts, original)
+
+    def test_same_error_does_not_carry_across_tasks_or_timeouts(self):
+        failure = "FAILED tests/a.py::test_row - assert 7 == 8"
+        _, _, loop = self._replay([failure] * 2, name="first", attempts=["私有尝试"] * 2)
+        self.assertEqual(loop["status"], "budget_exhausted")
+        prompts, original, _ = self._replay([failure, None], name="second", max_iters=3)
+        self.assertEqual(prompts, original)
+        prompts, original, _ = self._replay([failure, failure, None], timeout=True)
+        self.assertEqual(prompts, original)
+
+    def test_repeated_long_failures_keep_one_bounded_handoff_and_latest_tail(self):
+        failed = "FAIL: test_add (test_ops.Layout.test_add)\n---\nAssertionError: "
+        outputs = ["x" * 4000 + "\n" + failed + f"latest-{i}\nFAILED (failures=1)" for i in range(4)]
+        attempt = "改成连续布局" + "x" * 200 + "不可回显"
+        prompts, _, loop = self._replay(outputs, attempts=[attempt] * 4)
+        self.assertEqual(loop["status"], "budget_exhausted")
+        for i, prompt in enumerate(prompts[1:], 1):
+            feedback = prompt.split("parity.")[1].split("\n\n本轮任务信息")[0]
+            self.assertLessEqual(len(feedback), coding.FEEDBACK_OUTPUT_LIMIT)
+            self.assertEqual(feedback.count("改成连续布局"), 1)
+            self.assertNotIn("不可回显", feedback)
+            self.assertIn(f"latest-{i}", feedback)
+            self.assertNotIn(f"latest-{i - 1}", feedback)
+        self.assertNotIn("code1/answer.txt", prompts[-1])
+
     def test_pass_on_first_iteration_with_test_cmd(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
