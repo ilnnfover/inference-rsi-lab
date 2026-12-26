@@ -38,23 +38,25 @@ python lab.py profile d01 --task <task_id> --use-task-workload --workspace ws-a 
 # 模式 A（solo 互斥）与模式 B（competitive 竞争锁定 Workload）
 python lab.py task create <task_id> --title "..." --mode solo --phase decode --target ops/gdn.py
 python lab.py task claim <task_id> --workspace ws-a --devices 0,1 --push
-python lab.py task release <task_id> --claim-id <claim_id> --note "释放原因"
+python lab.py task release <task_id> --claim-id <claim_id> --note "释放原因" --push
 
-# 模式 C（开发 Quick 交接 → 独立复验 → 审查 → 晋升）
+# 模式 C（开发 Quick 交接 → 独立复验 → 归因 → 审查 → 晋升）
 python lab.py pipeline screen d01
-python lab.py submit d01 --task <task_id> --from-quick --failed "失败尝试说明"
-python lab.py verify-submission <submission_id> --devices 2,3
-python lab.py review add <submission_id> --verdict approve --summary "审查结论"
+python lab.py submit d01 --task <task_id> --from-quick --failed "失败尝试说明" --push
+python lab.py verify-submission <submission_id> --devices 2,3 --push
+python lab.py attest <verify_run_id> --evidence runs/<verify_run_id>/l4.json --push
+python lab.py review add <submission_id> --verdict approve --summary "审查结论" --push
 python lab.py task compare <task_id>
 python lab.py task promote <submission_id> --reject-others --push
 
 # 共享经验与死胡同
-python lab.py note add <note_id> --kind dead_end --phase decode --target ops/... --title "..." --body "..."
-python lab.py sync --push -m "note: share dead_end"
+python lab.py note add <note_id> --kind dead_end --phase decode --target ops/... --title "..." --body "..." --push
+# 如本地已有未推改动，也可手动批量同步
+python lab.py sync --push -m "sync: state updates"
 ```
 
-- **多机并发防撞车**：推荐认领与晋升时直接加 `--push`，状态仓以 fast-forward CAS 推送；若两台服务器同时抢同一 `solo` 任务，落败方在开卡前自动回滚本地认领并报错，零 NPU 卡时浪费。
-- **单仓原子晋升**：独立状态仓模式下，`task promote` 只写 `hub/tasks/`、`hub/opportunities/` 与 `hub/registry/{local,rejected}.json`，不改代码仓。
+- **多机并发防撞车**：9 个高频写入口（`opp claim`、`task claim`、`task release`、`submit`、`verify-submission`、`attest`、`review add`、`task promote`、`note add`）均支持 `--push`，写前校验状态仓干净、仅精确暂存本次写入路径，并以 fast-forward CAS 推送；若遇 `solo` 抢占、同思路冲突或并发晋升失败，仅回滚本次单个 commit 并报错，零 NPU 卡时浪费且不误删无关改动。
+- **单仓原子晋升**：独立状态仓模式下，`task promote` 只写状态仓 `hub/tasks/`、`hub/opportunities/` 与单实体台账 `hub/registry/{local,rejected}/<id>.json`，不改代码仓。
 - **数值反例拦截**：复验后发现数值错误，先 `note add --kind dead_end --evidence patch_sha256=<完整摘要> <证据>`，再运行 `python lab.py task counterexample <submission_id> --note <note_id>`；同补丁改名重提仍会被晋升与交付拦截。
 
 ## 跨副本经验检索

@@ -31,7 +31,7 @@ python -m tools.cache_probe runs/d01 --workspace ws1 --reverse
 
 - `stack.json` 记录本机默认安装位置可见的驱动和 CANN 版本、插件及环境摘要。版本缺失时应另行核实。每臂前后校验实验快照、运行脚本和补丁。配置摘要包含原计划中的模型与权重元数据、形状、TP、设备、软件版本、代码和编译选项，以及分臂设置和补丁。
 - `B0.inventory.json` 和 `B1.inventory.json` 记录填充后的编译文件、摘要及索引标记。复用前重查配置和文件清单。识别当前版本的非空 AOT `model` 或带同目录索引的后端 `artifact_compile_range_*`。某臂两者都没有时跳过该臂复用，记录 `no_compiled_artifact`，两臂都没有时只启动四次。
-- 实际产物含 Triton 包装器、`kernel_idx` 或 `constant_args_idx` 字节标记时阻止复用。字节扫描可能误报或漏报，不足以证明安全。复用检查失败、进程出错、出现索引异常或 token 分歧时保存 `reuse_failure.json` 并停止，在环境仍一致时用独立空目录复测一次。即使重试成功也保留原错误并以失败退出。所有临时缓存最终清理。参见 [历史故障](../hub/notes/insight-vllm-compile-cache-triton-kernel-idx.json)。
+- 实际产物含 Triton 包装器、`kernel_idx` 或 `constant_args_idx` 字节标记时阻止复用。字节扫描可能误报或漏报，不足以证明安全。复用检查失败、进程出错、出现索引异常或 token 分歧时保存 `reuse_failure.json` 并停止，在环境仍一致时用独立空目录复测一次。即使重试成功也保留原错误并以失败退出。所有临时缓存最终清理。历史故障记录见[独立状态仓](../state-repo.md)的 `notes/insight-vllm-compile-cache-triton-kernel-idx.json`。
 - 每个成功或跳过的步骤单独写 `<臂>.cache.json`，全部完成后汇总到 `cache.json`。`cache_hit_log` 只标识命中提示，null 表示未知。`loads_from_fill` 只列出明确加载且路径对应本臂填充产物的文件。仍需检查逐 rank 覆盖和回退记录。
 - `summary.json` 中 `process_saved_s` 和 `compile_saved_s` 分别用隔离耗时减复用耗时。两者重叠，不可相加。`estimated_two_start_net_s` 用两倍隔离进程耗时减去填充、复用进程耗时和两次文件检查耗时。正数表示节省，估计值不覆盖实验调度开销。单批差值或未确认加载的结果不能用于判断稳定收益。
 
