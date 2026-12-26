@@ -91,6 +91,11 @@ from rsi_lab.hub.records import (
     validate_verification_record as validate_verification_record,
     workload_sha256 as workload_sha256,
 )
+from rsi_lab.hub.sync import (
+    is_standalone_state_repo as is_standalone_state_repo,
+    state_registry_dir as state_registry_dir,
+    sync_state as sync_state,
+)
 from rsi_lab.hub.views import (
     _verification_decision as _verification_decision,
     confirmation_budget as confirmation_budget,
@@ -121,6 +126,7 @@ def git_root(hub_root=None):
 
 
 HUB = resolve_hub_root()
+catalog.register_state_registry(state_registry_dir)
 TASK_MODES = ("solo", "competitive")
 TASK_STATUSES = ("open", "active", "promoted", "closed")
 CLAIM_STATUSES = ("active", "submitted", "released", "abandoned", "transferred")

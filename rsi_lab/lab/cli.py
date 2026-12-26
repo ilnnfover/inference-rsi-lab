@@ -148,6 +148,7 @@ def _add_opportunity_commands(sub):
     p_oc.add_argument("--workspace", default="")
     p_oc.add_argument("--devices", default="")
     p_oc.add_argument("--agent")
+    p_oc.add_argument("--push", action="store_true", help="认领后立即向独立状态仓 fast-forward 推送，遇冲突自动回滚")
 
     p_od = opp_sub.add_parser("dismiss", help="驳回无效/已覆盖的优化机会")
     p_od.add_argument("opportunity_id")
@@ -192,6 +193,7 @@ def _add_task_commands(sub):
     p_tcl.add_argument("--workspace", default="")
     p_tcl.add_argument("--devices", default="")
     p_tcl.add_argument("--agent")
+    p_tcl.add_argument("--push", action="store_true", help="认领后立即向独立状态仓 fast-forward 推送，遇冲突自动回滚")
 
     p_trel = task_sub.add_parser("release", help="释放或放弃任务认领")
     p_trel.add_argument("task_id")
@@ -216,6 +218,7 @@ def _add_task_commands(sub):
     p_tpro.add_argument("--reject-others", action="store_true")
     p_tpro.add_argument("--reason", default="")
     p_tpro.add_argument("--merged", action="store_true")
+    p_tpro.add_argument("--push", action="store_true", help="晋升后立即将独立状态仓单仓改动 fast-forward 推送至远端")
 
 
 def _add_submission_commands(sub):
@@ -333,8 +336,10 @@ def _add_query_commands(sub):
     p_exp.add_argument("--target")
     p_exp.add_argument("--query")
 
-    p_sync = sub.add_parser("sync", help="查看或拉取远端 Git 协作仓最新任务与经验")
+    p_sync = sub.add_parser("sync", help="查看、拉取或 fast-forward 推送远端 Git 协作状态仓")
     p_sync.add_argument("--pull", action="store_true", help="工作树干净时执行 git pull --rebase")
+    p_sync.add_argument("--push", action="store_true", help="提交并以 fast-forward CAS 方式推送独立状态仓改动")
+    p_sync.add_argument("-m", "--message", default="", help="配合 --push 使用的状态仓提交说明")
     p_sync.add_argument("--no-fetch", action="store_true")
 
 

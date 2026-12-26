@@ -1,6 +1,6 @@
 """Route parsed Hub commands using the current Lab workspace and node configuration."""
 
-import subprocess
+import sys
 
 from rsi_lab.agent import analyst
 from rsi_lab.core import catalog
@@ -8,7 +8,6 @@ from rsi_lab import hub
 from rsi_lab.core import node
 from rsi_lab.hub import report as report_mod
 from rsi_lab.delivery import split_batch
-import sys
 
 
 def _lab():
@@ -22,8 +21,8 @@ def _local_options(args):
         "create", "claim", "list", "show", "release", "compare", "promote"
     ):
         raise ValueError("本机父工作区不支持该任务操作")
-    if getattr(args, "share", None) or getattr(args, "merged", False):
-        raise ValueError("本机私有基线不能发布共享版本或标记已合入")
+    if getattr(args, "share", None) or getattr(args, "merged", False) or getattr(args, "push", False):
+        raise ValueError("本机私有基线不能发布共享版本、标记已合入或推送状态仓")
 
 
 def _dispatch_hub(argv):
@@ -75,17 +74,43 @@ def _workspace(lab, args):
         lab._print_json({"removed": args.name})
 
 
+def _validate_claim_after_rebase(task_id, claim_id, author, approach):
+    task = hub.get_task(task_id)
+    hub.check_task_owner(task, author, claim_id=claim_id)
+    if task["mode"] == "competitive":
+        active = hub.list_claims(task_id, active_only=True)
+        dup = [
+            c
+            for c in active
+            if c["approach"].strip().casefold() == approach.strip().casefold()
+            and (c["owner"]["node_id"], c["owner"]["agent_id"]) != (author["node_id"], author["agent_id"])
+        ]
+        if dup:
+            raise ValueError(f"模式 B 任务 {task_id} 已有相同思路 {approach!r}，请区分实现方案")
+
+
 def _claim(lab, args):
+    author = node.identity(lab.NODE_CFG, agent=args.agent)
     options = dict(
-        author=node.identity(lab.NODE_CFG, agent=args.agent),
+        author=author,
         approach=args.approach, claim_id=args.claim_id,
         workspace=args.workspace, devices=args.devices,
     )
     if args.cmd == "opp":
         options.update(task_id=args.task_id, mode=args.mode)
-        lab._print_json(hub.claim_opportunity(args.opportunity_id, **options))
+        res = hub.claim_opportunity(args.opportunity_id, **options)
+        tid, cid, approach = res["task"]["task_id"], res["claim"]["claim_id"], res["claim"]["approach"]
     else:
-        lab._print_json(hub.claim_task(args.task_id, **options))
+        res = hub.claim_task(args.task_id, **options)
+        tid, cid, approach = res["task_id"], res["claim_id"], res["approach"]
+    if getattr(args, "push", False):
+        sync_res = hub.sync_state(
+            push=True,
+            message=f"claim({tid}): {author['node_id']}/{author['agent_id']} ({cid})",
+            validate_after_rebase=lambda: _validate_claim_after_rebase(tid, cid, author, approach),
+        )
+        res = dict(res, sync=sync_res)
+    lab._print_json(res)
 
 
 def _discover(lab, args):
@@ -175,11 +200,17 @@ def _task(lab, args):
         case "counterexample":
             lab._print_json(hub.record_counterexample(args.submission_id, args.note))
         case "promote":
-            lab._print_json(hub.promote_submission(
+            res = hub.promote_submission(
                 args.submission_id, allow_self=args.allow_self, require_smoke=args.require_smoke,
                 runs_dir=lab.RUNS, guard=args.guard, reject_others=args.reject_others,
                 reason=args.reason, merged=args.merged,
-            ))
+            )
+            if getattr(args, "push", False):
+                res["sync"] = hub.sync_state(
+                    push=True,
+                    message=f"promote({args.submission_id}): task {res['task']}",
+                )
+            lab._print_json(res)
 
 
 def _submit(lab, args):
@@ -308,15 +339,14 @@ def _split_batch(lab, args):
 
 def _sync(lab, args):
     lab._wire_hub_providers()
+    sync_res = hub.sync_state(
+        fetch=not args.no_fetch,
+        pull=args.pull,
+        push=args.push,
+        message=args.message,
+    )
     hub_repo = hub.git_root()
-    separate_state = hub_repo.resolve() != lab.ROOT.resolve() and (hub_repo / ".git").exists()
-    target_repo = hub_repo if separate_state else lab.ROOT
-    if not args.no_fetch:
-        subprocess.run(["git", "-C", target_repo, "fetch", "origin"], check=True)
-    if args.pull:
-        if lab.git(target_repo, "status", "--porcelain").strip():
-            raise ValueError("当前协作仓存在未提交改动，请先提交或暂存后再 --pull")
-        subprocess.run(["git", "-C", target_repo, "pull", "--rebase"], check=True)
+    separate_state = hub.is_standalone_state_repo()
     status = lab.git(lab.ROOT, "status", "-sb").decode().splitlines()
     overview = hub.board(runs_dir=lab.RUNS)
     payload = {
@@ -326,6 +356,8 @@ def _sync(lab, args):
     if separate_state:
         payload["hub_repo"] = str(hub_repo)
         payload["hub_git_status"] = lab.git(hub_repo, "status", "-sb").decode().splitlines()
+    if args.push:
+        payload["sync"] = sync_res
     lab._print_json(payload)
 
 

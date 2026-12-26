@@ -71,15 +71,15 @@ python lab.py workspace create <ws_id>
 
 ## 2. 远端 Git 同步规范
 
-多服务器协作以状态仓 `ilnnfover/inference-rsi-state` 的 `origin/main` 为唯一共享事实源。所有 Hub 命令均只写本地 `hub/`（状态仓），操作完成后按常规 `git add && git commit && git push` 同步；推送前若远端已更新，先执行 `python lab.py sync --pull`。原始大文件（`runs/`、`workspaces/`、`engine/`、`node.local.json`、`.locks/`）严禁推送。
+多服务器协作以状态仓 `ilnnfover/inference-rsi-state` 的 `origin/main` 为唯一共享事实源。所有 Hub 命令（含独立状态仓模式下的 `task promote` 写入的 `hub/registry/local.json`、`hub/registry/rejected.json`）均只写本地 `hub/`（状态仓）。推荐使用轻量 fast-forward CAS 推送：`python lab.py sync --push`、`task claim --push`、`opp claim --push`、`task promote --push`（多机并发认领同一 `solo` 任务时，若远端已被抢占会自动 `rebase` 校验并回滚本地认领，防止开卡白烧 NPU）；也支持在 `hub/` 内常规 `git add && git commit && git push`。推送前若远端已更新，先执行 `python lab.py sync --pull`。原始大文件（`runs/`、`workspaces/`、`engine/`、`node.local.json`、`.locks/`）严禁推送。
 
 | 生命周期操作 | 同步到状态仓/代码仓的轻量文件 |
 |---|---|
 | 机会发现 / 驳回 `opp discover` / `add` / `dismiss` | `hub/opportunities/*.json`（及可选 `hub/notes/dismiss-*.json`） |
-| 任务创建 / 认领 / 释放 `task create` / `claim` / `release` / `opp claim` | `hub/tasks/*.json`、`hub/claims/*.json`、`hub/opportunities/*.json` |
+| 任务创建 / 认领 / 释放 `task create` / `claim [--push]` / `release` / `opp claim [--push]` | `hub/tasks/*.json`、`hub/claims/*.json`、`hub/opportunities/*.json` |
 | 提交候选 / 代码审查 `submit` / `review add` | `hub/submissions/<sub_id>/{submission.json, candidate.patch, report.json, REPORT.md}`、`hub/reviews/*.json` |
 | 独立验证 / 归因 `verify-submission` / `attest` / `report refresh` | `hub/verifications/*.json`、刷新的 `report.json` 与 `REPORT.md` |
-| 晋升与复盘 `task promote` / `note add` / `learn --share-note` | `registry/local.json`（及可选 `registry/rejected.json`）、`hub/notes/*.json`、`.agents/skills/ascend-inference-loop/references/*.md` |
+| 晋升与复盘 `task promote [--push]` / `note add` / `learn --share-note` | 状态仓 `hub/registry/{local,rejected}.json`、`hub/tasks/*.json`、`hub/notes/*.json`；代码仓仅在合入上游升基线时更新 `registry/{baseline,upstream}.json` 及 `.agents/skills/ascend-inference-loop/references/*.md` |
 
 共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合或已晋升单项的独立复验原件创建，提交并推送 `hub/baselines/<version>.json`。请保留一个干净的只读基准工作区供 `verify-submission`、`combine` 与 `--from-workspace` 使用；每个具体开发任务先执行 `checkout-baseline <version> --workspace <ws-task>` 建出独立开发工作区后再认领和改代码。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
 
