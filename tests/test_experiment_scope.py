@@ -64,6 +64,15 @@ class ScopeTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 experiment_scope.scope(plan)
 
+    def test_unconfigured_hardware_is_missing_evidence(self):
+        plan = plan_for()
+        plan["node"]["hardware_tag"] = ""
+        plan["environment"]["runtime"]["node"]["hardware_tag"] = ""
+        unknown = experiment_scope.scope(plan)
+        self.assertIsNone(unknown["hardware"])
+        self.assertEqual(experiment_scope.compare(unknown, unknown),
+                         dict(matched=False, missing=["hardware"], differences=[]))
+
     def test_draft_cannot_receive_private_identifiers_or_a_conflicting_pin(self):
         plan = plan_for()
         plan["engine"]["dtype"] = "/private/dtype"

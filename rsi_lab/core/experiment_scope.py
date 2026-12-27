@@ -69,8 +69,8 @@ def scope(plan: dict[str, Any]) -> dict[str, Any]:
         if plan.get("protocol"):
             protocol = canonical_sha256([plan["protocol"], wl["blocks"], wl["rounds"], wl["noise_floor"]])
     value = {
-        "node": declared.get("node_id") and measured.get("node_id"),
-        "hardware": declared.get("hardware_tag") and measured.get("hardware_tag"),
+        "node": (declared.get("node_id") and measured.get("node_id")) or None,
+        "hardware": (declared.get("hardware_tag") and measured.get("hardware_tag")) or None,
         "physical": _physical(plan, runtime),
         "base": env.get("commit"),
         "host": env.get("host_commit"),
