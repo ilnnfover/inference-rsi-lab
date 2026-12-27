@@ -64,6 +64,16 @@ class ScopeTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 experiment_scope.scope(plan)
 
+    def test_draft_cannot_receive_private_identifiers_or_a_conflicting_pin(self):
+        plan = plan_for()
+        plan["engine"]["dtype"] = "/private/dtype"
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            experiment_scope.scope(plan)
+        plan = plan_for()
+        plan["environment"]["runtime"]["pin"] = {"development": "wrong"}
+        with self.assertRaisesRegex(ValueError, "commit"):
+            experiment_scope.scope(plan)
+
     def test_only_repetition_needs_identical_candidate_and_measurement(self):
         plan = plan_for()
         left = experiment_scope.scope(plan)

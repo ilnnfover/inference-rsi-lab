@@ -68,7 +68,7 @@ def scope(plan: dict[str, Any]) -> dict[str, Any]:
         workload = canonical_sha256(scenario(wl))
         if plan.get("protocol"):
             protocol = canonical_sha256([plan["protocol"], wl["blocks"], wl["rounds"], wl["noise_floor"]])
-    return {
+    value = {
         "node": declared.get("node_id") and measured.get("node_id"),
         "hardware": declared.get("hardware_tag") and measured.get("hardware_tag"),
         "physical": _physical(plan, runtime),
@@ -88,6 +88,8 @@ def scope(plan: dict[str, Any]) -> dict[str, Any]:
         "candidate": plan.get("submission_patch_sha256"),
         "protocol": protocol,
     }
+    validate(value)
+    return value
 
 
 def validate(value: dict) -> None:
