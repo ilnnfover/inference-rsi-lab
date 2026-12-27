@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import lab
 from rsi_lab import hub
-from rsi_lab.agent import experience
+from rsi_lab.agent import experience, history
 from rsi_lab.core import experiment_scope
 from rsi_lab.core.evidence import digest, evidence_files, save
 from tests.scope_fixture import plan_for
@@ -116,6 +116,19 @@ class LessonScope(unittest.TestCase):
         (self.run / "diagnosis.json").symlink_to(source)
         with self.assertRaisesRegex(ValueError, "符号链接"):
             self.draft()
+
+    def test_recalled_lesson_distinguishes_old_gain_from_current_conditions(self):
+        self.measure()
+        experience.remember(self.run, result=self.result)
+        now = dict(plan_for(("0", "5")), batch=8, input_len=4115, output_len=64,
+                   flag=FLAG, baseline=dict(env={}, additional_config={"fusion": True}))
+        ref, = history.references(now, {}, self.base, self.base / "rules")
+        self.assertTrue(ref["source"].startswith("experience/"))
+        self.assertLessEqual(len(ref["excerpt"]), history.LIMIT)
+        for part in ("异工况", "3/4", "physical", "workload", "baseline", "batch=32", "within_noise"):
+            self.assertIn(part, ref["excerpt"])
+        self.assertNotIn("/private", ref["excerpt"])
+        self.assertNotIn("增量", ref["excerpt"])
 
     def test_only_hypothesis_has_no_performance_or_hit_and_no_raw_trace(self):
         hub._write_atomic(self.run / "diagnosis.json", {"hypothesis": "trace /private/log tokens=[12345]"})
