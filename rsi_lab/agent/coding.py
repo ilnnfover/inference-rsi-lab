@@ -20,10 +20,56 @@ from rsi_lab.runs import measurement_started, review_parent
 MODEL = "gpt-6.3-astra"
 EFFORT = "max"
 STAGE = re.compile(r"(?:design|code)[0-9]{0,4}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 ACTIONS = ("adopted", "modified", "ignored", "retried")
 FILES = ("prompt.md", "history_refs.json", "reply.json", "answer.txt")
 MAX_LOOP_ITERS = feedback_loop.MAX_LOOP_ITERS
 FEEDBACK_OUTPUT_LIMIT = feedback_loop.FEEDBACK_OUTPUT_LIMIT
+
+
+def skill_manifest(skills_root: Path | None = None) -> dict | None:
+    """Fingerprint tracked Skill files under .agents/skills/ using relative paths only."""
+    if skills_root is None and (hub.ROOT / ".agents").is_symlink():
+        raise ValueError("Skill 目录不能使用符号链接")
+    root = Path(skills_root) if skills_root is not None else hub.ROOT / ".agents" / "skills"
+    if root.is_symlink():
+        raise ValueError("Skill 目录不能使用符号链接")
+    if not root.is_dir():
+        return None
+    resolved_root = root.resolve()
+    files = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("Skill 文件不能使用符号链接")
+        if not path.is_file():
+            continue
+        if not path.resolve().is_relative_to(resolved_root):
+            raise ValueError("Skill 文件不能越出 Skill 目录")
+        files[path.relative_to(root).as_posix()] = digest(path)
+    if not files:
+        return None
+    return {"manifest_sha256": hub.canonical_sha256(files), "files": files}
+
+
+def _validate_skills(value: object) -> None:
+    if not isinstance(value, dict) or set(value) != {"manifest_sha256", "files"}:
+        raise ValueError("Skill 清单格式无效")
+    files = value["files"]
+    if not isinstance(files, dict) or not files:
+        raise ValueError("Skill 清单文件列表无效")
+    for rel, sha in files.items():
+        if (
+            not isinstance(rel, str)
+            or not rel
+            or rel.startswith("/")
+            or "\\" in rel
+            or ".." in rel.split("/")
+            or not isinstance(sha, str)
+            or not _SHA256.fullmatch(sha)
+        ):
+            raise ValueError("Skill 清单路径或摘要无效")
+    if value["manifest_sha256"] != hub.canonical_sha256(files):
+        raise ValueError("Skill 清单摘要不一致")
 
 
 def _object(**fields):
@@ -248,6 +294,8 @@ def _execute(run, root, cfg, args, plan_sha, prompt, refs):
             record["selection"] = args.selection
         if args.assessment:
             record["assessment"] = args.assessment
+        if getattr(args, "skills", None):
+            record["skills"] = args.skills
         save(folder / "record.json", dict(record, binding_sha256=hub.canonical_sha256(record)))
         folder.rename(dest)
     result = {"stage": args.stage, "answer": str(dest / "answer.txt"), "decisions": reply["decisions"]}
@@ -278,6 +326,8 @@ def receipts(run):
             or set(record["files"]) != set(FILES)
         ):
             raise ValueError("Agent 调用记录已变化")
+        if "skills" in record:
+            _validate_skills(record["skills"])
         validate_files(run, {"plan.json": record["plan_sha256"]})
         validate_files(folder, record["files"])
         refs = json.loads((folder / "history_refs.json").read_bytes())
@@ -664,6 +714,7 @@ def command(argv, runs, cfg, rules):
         *(digest(Path(file)) for file in (__file__, history.__file__, feedback_loop.__file__,
                                          experience.__file__, opportunity.__file__)),
     ])
+    args.skills = skill_manifest()
     if args.max_iters > 1 or args.test_cmd or args.op_lab:
         return _run_feedback_loop(run, cfg, args, plan, plan_sha, task, refs)
     return _dispatch(run, cfg, args, plan_sha, prompt, refs)

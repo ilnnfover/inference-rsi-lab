@@ -403,3 +403,63 @@ class CodingTest(unittest.TestCase):
             hub._write_atomic(path, dict(data, binding_sha256=hub.canonical_sha256(data)))
             self.assertEqual(self.invoke("report")["stages"][0]["failure_analysis"],
                              [{"source": "notes/prior", "category": expected}])
+
+    def test_skill_manifest_binds_relative_digests_without_backfilling_legacy(self):
+        self.invoke("design")
+        self.assertNotIn("skills", self.invoke("report")["stages"][0])
+
+        skill_dir = self.root / ".agents/skills/ascend-inference-loop"
+        ref_file = skill_dir / "references/token-mismatch.md"
+        ref_file.parent.mkdir(parents=True)
+        skill_md = skill_dir / "SKILL.md"
+        skill_md.write_text("skill body v1", encoding="utf-8")
+        ref_file.write_text("ref body v1", encoding="utf-8")
+
+        self.invoke("code1")
+        stages = self.invoke("report")["stages"]
+        self.assertNotIn("skills", stages[0])
+        first = stages[1]["skills"]
+        expected_files = {
+            "ascend-inference-loop/SKILL.md": digest(skill_md),
+            "ascend-inference-loop/references/token-mismatch.md": digest(ref_file),
+        }
+        self.assertEqual(first["files"], expected_files)
+        self.assertEqual(first["manifest_sha256"], hub.canonical_sha256(expected_files))
+        raw_record = (self.records / "code1/record.json").read_text(encoding="utf-8")
+        self.assertNotIn(str(self.root), raw_record)
+        self.assertNotIn("skill body v1", raw_record)
+
+        self.invoke("code2")
+        self.assertEqual(self.invoke("report")["stages"][2]["skills"], first)
+
+        ref_file.write_text("ref body v2", encoding="utf-8")
+        self.invoke("code3")
+        updated = self.invoke("report")["stages"][3]["skills"]
+        self.assertNotEqual(updated["manifest_sha256"], first["manifest_sha256"])
+        self.assertEqual(updated["files"]["ascend-inference-loop/references/token-mismatch.md"], digest(ref_file))
+
+        # Editing the skill tree never alters already-saved receipts.
+        self.assertEqual(self.invoke("report")["stages"][1]["skills"], first)
+
+        # Tampered manifest digest or unsafe path is rejected on read.
+        path = self.records / "code1/record.json"
+        original = path.read_bytes()
+        for bad_skills in (
+            dict(first, manifest_sha256="0" * 64),
+            {"manifest_sha256": hub.canonical_sha256({"../escape.md": "a" * 64}),
+             "files": {"../escape.md": "a" * 64}},
+        ):
+            data = lab.read(path)
+            data.pop("binding_sha256")
+            data["skills"] = bad_skills
+            hub._write_atomic(path, dict(data, binding_sha256=hub.canonical_sha256(data)))
+            with self.assertRaisesRegex(ValueError, "Skill"):
+                self.invoke("report")
+        path.write_bytes(original)
+
+        # Symlinks inside .agents/skills/ are refused.
+        outside = self.root / "outside.md"
+        outside.write_text("outside", encoding="utf-8")
+        (skill_dir / "link.md").symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "符号链接"):
+            coding.skill_manifest()

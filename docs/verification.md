@@ -91,7 +91,7 @@ python lab.py agent d01 assess [--baseline runs/confirmed] [--choice backup] [--
 
 ### 从重复失败生成本地草稿
 
-`agent d01 report` 的每个阶段新增 `failure_analysis`。对每条来源分别报告 `omitted`（合法候选未进入提示）、`ignored`（明确忽略）、`adopted_failed`（采纳后该尝试仍失败）或 `insufficient`（证据不足）。这些是观察，不能据此判定失败原因。回执的可选字段 `candidate_sources` 保存当时检索去重后的来源编号列表，`policy_sha256` 标识模型、推理强度、工具脚本和策略代码。旧回执仍可核对已送达的取舍，缺少候选记录时不倒推遗漏。
+`agent d01 report` 的每个阶段新增 `failure_analysis`。对每条来源分别报告 `omitted`（合法候选未进入提示）、`ignored`（明确忽略）、`adopted_failed`（采纳后该尝试仍失败）或 `insufficient`（证据不足）。这些是观察，不能据此判定失败原因。回执的可选字段 `candidate_sources` 保存当时检索去重后的来源编号列表，`policy_sha256` 标识模型、推理强度、工具脚本和策略代码，`skills` 另行记录 `.agents/skills/` 下各相对路径的 SHA256 与清单摘要 `manifest_sha256`（不存全文、不泄露绝对路径）。旧回执仍可核对已送达的取舍，缺少候选或 Skill 记录时不从当前工作树倒推或回填。
 
 如已人工确认某个编码阶段对应本轮实际补丁，**在计时前**可把该阶段的 `record_sha256` 写入本轮 `change.json` 的可选字段 `agent_record_sha256`。例如下列命令输出可粘贴进对象的字段。无法确认时省略，严禁修改已冻结的记录。
 
