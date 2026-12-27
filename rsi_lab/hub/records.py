@@ -267,8 +267,7 @@ def _bound_execution(record, scope):
                              record["runtime_versions"], record["workload_sha256"]])
 
 
-def verification_execution(plan, record):
-    """Bind only additional scope fields to the verification and its original plan."""
+def _verified_scope(plan, record):
     scope = experiment_scope.scope(plan)
     declared = _declared_scope(record)
     if any(scope[k] is not None and scope[k] != v for k, v in declared.items()):
@@ -277,6 +276,23 @@ def verification_execution(plan, record):
         return {}  # Historical callers with no measured node cannot certify the device group.
     if plan["node"].get("agent_id") != record["verifier"]["agent_id"]:
         raise ValueError("复验计划与验证者身份不一致")
+    if (plan.get("devices") != record["devices"]
+            or canonical_sha256(plan["environment"]) != record["environment_sha256"]
+            or plan["environment"]["runtime"].get("versions", {}) != record["runtime_versions"]
+            or workload_sha256(plan) != record["workload_sha256"]):
+        raise ValueError("本机计划与复验工况冲突")
+    return scope
+
+
+def verification_execution(plan, record):
+    """New plans use evidence.save's exact JSON format. Legacy reads verify the original bytes."""
+    scope = _verified_scope(plan, record)
+    if not scope:
+        return {}
+    saved = json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    if hashlib.sha256(saved.encode()).hexdigest() != record["evidence_digests"]["files"].get("plan.json"):
+        raise ValueError("新复验工况与计划摘要不符")
+    declared = _declared_scope(record)
     return dict(schema_version=5, execution={k: v for k, v in scope.items() if k not in declared},
                 execution_sha256=_bound_execution(record, scope))
 
@@ -304,12 +320,9 @@ def verification_scope(record, base, *, runs_dir=None):
     plan = json.loads(raw)
     if review_parent(run, plan):
         return {}
-    if (plan.get("verification_of") != record["submission_id"] or plan.get("devices") != record["devices"]
-            or canonical_sha256(plan["environment"]) != record["environment_sha256"]
-            or workload_sha256(plan) != record["workload_sha256"]):
-        raise ValueError("本机计划与复验工况冲突")
-    extra = verification_execution(plan, record)
-    return dict(_declared_scope(record), **extra["execution"]) if extra else {}
+    if plan.get("verification_of") != record["submission_id"]:
+        raise ValueError("本机计划与复验提交编号冲突")
+    return _verified_scope(plan, record)
 
 
 def validate_verification_record(record, submission):

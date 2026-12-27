@@ -128,7 +128,9 @@ class MultiAgentFixture(HubFixture):
                         submission_patch_sha256=sub["patch_sha256"])
             plan["environment"].update(commit=sub["base_commit"], host_commit=sub["host_commit"])
             verifier = plan["node"]
-            files["plan.json"] = hub.canonical_sha256(plan)
+            snapshot = self.root / f"{name}-plan.json"
+            save(snapshot, plan)
+            files["plan.json"] = digest(snapshot)
         hub.record_verification(
             sub, verify_id=name, run_id=name, verifier=verifier,
             plan=plan,

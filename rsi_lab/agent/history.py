@@ -275,6 +275,7 @@ def _pairable(plan, sub, hardware, record, rank, current_run):
 
 def _measurements(plan, base, context, *, design=False, current_run=None, manifests):
     phase = plan["phase"]
+    runs = experience.observation_store(base)
     for path in (base / "submissions").glob("*/submission.json"):
         try:
             sub = json.loads(path.read_text())
@@ -297,7 +298,7 @@ def _measurements(plan, base, context, *, design=False, current_run=None, manife
                     group = ""
                     if record and result[0] != COUNTEREXAMPLE:
                         try:
-                            prior = hub.verification_scope(record, base)
+                            prior = hub.verification_scope(record, base, runs_dir=runs)
                             group, result[4] = _conditions(plan, prior, result[4])
                         except INVALID:
                             continue

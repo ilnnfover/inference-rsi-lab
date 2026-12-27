@@ -117,6 +117,20 @@ class VerificationScope(MultiAgentFixture):
         self.budget("inspect")
         self.assertEqual(pipeline.confirmation_plan("gdn", None, "0,1", audit=True)["planned_starts"], 0)
 
+    def test_legacy_history_honors_configured_local_runs(self):
+        self.noise("self", own=True, cards=("0", "5"))
+        for path in (self.hub_root / "verifications").glob("*.json"):
+            record = lab.read(path)
+            record["schema_version"] = 4
+            record.pop("execution")
+            record.pop("execution_sha256")
+            hub._write_atomic(path, record)
+        self.runs = self.runs.rename(self.root / "elsewhere")
+        with patch.object(hub, "ROOT", self.hub_root.parent), patch.object(
+            experience.node, "load_config", return_value={"runs_dir": str(self.runs)}
+        ):
+            self.both_groups()
+
     def test_bad_execution_aborts_before_publishing(self):
         files = self.first["evidence_digests"]["files"]
         plan = lab.read(self.runs / "independent/plan.json")
@@ -125,6 +139,19 @@ class VerificationScope(MultiAgentFixture):
         with self.assertRaisesRegex(ValueError, "dtype"):
             hub.record_verification(
                 self.sub, verify_id="bad", run_id="bad", verifier=plan["node"], plan=plan,
+                result=lab.read(self.runs / "independent/result.json"),
+                manifest_sha256=files["manifest.json"], result_sha256=files["result.json"],
+                evidence_digests=self.first["evidence_digests"])
+        self.assertEqual(lab.evidence_files(self.hub_root), before)
+
+    def test_fresh_execution_cannot_change_a_sealed_mapping(self):
+        files = self.first["evidence_digests"]["files"]
+        plan = lab.read(self.runs / "independent/plan.json")
+        plan["environment"]["runtime"]["logical_to_physical"] = {"0": "6", "1": "7"}
+        before = lab.evidence_files(self.hub_root)
+        with self.assertRaisesRegex(ValueError, "计划摘要"):
+            hub.record_verification(
+                self.sub, verify_id="moved", run_id="moved", verifier=plan["node"], plan=plan,
                 result=lab.read(self.runs / "independent/result.json"),
                 manifest_sha256=files["manifest.json"], result_sha256=files["result.json"],
                 evidence_digests=self.first["evidence_digests"])

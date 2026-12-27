@@ -320,14 +320,17 @@ def _quick(base, common, case, workload, proof, patch, recommendation):
     )
 
 
-def observations(base, phase):
+def observation_store(base: Path) -> Path:
+    """Only the main local Hub uses this machine's configured runs directory."""
     if ".local-hubs" in base.parts:
-        store = base
-    elif base == hub.ROOT / "hub":
-        store = Path(node.load_config()["runs_dir"])
-    else:
-        store = base.parent / "runs"
-    folder = store / ".experience"
+        return base
+    if base == hub.ROOT / "hub":
+        return Path(node.load_config()["runs_dir"])
+    return base.parent / "runs"
+
+
+def observations(base, phase):
+    folder = observation_store(base) / ".experience"
     if folder.is_symlink():
         return
     for path in folder.glob("*.json"):
