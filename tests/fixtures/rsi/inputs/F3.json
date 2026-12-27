@@ -1,0 +1,37 @@
+{
+  "task": "核查 MoE 测试套件失败。",
+  "plan": {
+    "phase": "prefill",
+    "primary": "ttft_s",
+    "batch": 1,
+    "input_len": 1,
+    "output_len": 1,
+    "rounds": 3,
+    "blocks": 1,
+    "noise_floor": 0.01,
+    "mode": "live",
+    "environment": {
+      "replay_only": true
+    }
+  },
+  "tests": [
+    {
+      "passed": false,
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_s": 3.21,
+      "output_tail": "E   RuntimeError: Ascend config is not initialized. Please call init_ascend_config first.\nE   RuntimeError: Ascend config is not initialized. Please call init_ascend_config first.\nFAILED tests/ut/ops/test_fused_moe.py::test_unquantized_apply_builds_current_fused_experts_input[MoECommType.ALLGATHER]\nFAILED tests/ut/ops/test_fused_moe.py::test_unquantized_apply_builds_current_fused_experts_input[MoECommType.FUSED_MC2]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_select_experts_validates_router_logits\nFAILED tests/ut/ops/test_fused_moe.py::test_routing_replay_captures_logical_ids_before_ascend_mapping\nFAILED tests/ut/ops/test_fused_moe.py::test_routing_replay_disabled_keeps_ascend_routing_unchanged\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[False-False-False]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[False-False-True]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[False-True-False]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[False-True-True]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[True-False-False]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[True-False-True]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[True-True-False]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[True-True-True]\n13 failed, 111 passed, 14 warnings in 3.21s"
+    },
+    {
+      "passed": false,
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_s": 2.41,
+      "output_tail": "E   RuntimeError: Ascend config is not initialized. Please call init_ascend_config first.\nE   RuntimeError: Ascend config is not initialized. Please call init_ascend_config first.\nFAILED tests/ut/ops/test_fused_moe.py::test_unquantized_apply_builds_current_fused_experts_input[MoECommType.ALLGATHER]\nFAILED tests/ut/ops/test_fused_moe.py::test_unquantized_apply_builds_current_fused_experts_input[MoECommType.FUSED_MC2]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_select_experts_validates_router_logits\nFAILED tests/ut/ops/test_fused_moe.py::test_routing_replay_captures_logical_ids_before_ascend_mapping\nFAILED tests/ut/ops/test_fused_moe.py::test_routing_replay_disabled_keeps_ascend_routing_unchanged\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[False-False-False]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[False-False-True]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[False-True-False]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[False-True-True]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[True-False-False]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[True-False-True]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[True-True-False]\nFAILED tests/ut/ops/test_fused_moe.py::test_routed_experts_forward_impl_runs_current_flow[True-True-True]\n13 failed, 71 passed, 14 warnings in 2.41s"
+    }
+  ],
+  "attempts": [
+    "历史答复缺失。",
+    "历史答复缺失。"
+  ]
+}

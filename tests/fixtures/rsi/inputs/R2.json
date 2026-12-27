@@ -1,0 +1,164 @@
+{
+  "task": "长输入的单流 MoE 调度，查找同阶段的已有风险。",
+  "plan": {
+    "phase": "prefill",
+    "batch": 1,
+    "input_len": 4115,
+    "output_len": 1,
+    "primary": "ttft_s",
+    "rounds": 15,
+    "blocks": 1,
+    "noise_floor": 0.01,
+    "mode": "live",
+    "node": {
+      "hardware_tag": "Ascend910B2"
+    },
+    "environment": {
+      "commit": "cc93adbada71c0d82d10d2da93d39533bac34787",
+      "host_commit": "7125ca980c36f4084b3c9825508769553bdecbcd"
+    },
+    "task_id": "T1"
+  },
+  "diagnosis": {
+    "method": "single-stream-moe-dispatch",
+    "target": "vllm_ascend/ops/fused_moe/fused_moe.py"
+  },
+  "profile": {
+    "ranks": {
+      "0": {
+        "top": [
+          {
+            "op_type": "GroupedMatmul"
+          },
+          {
+            "op_type": "ChunkGatedDeltaRule"
+          },
+          {
+            "op_type": "MatMulV3"
+          },
+          {
+            "op_type": "AddRmsNormBias"
+          },
+          {
+            "op_type": "MatMulV2"
+          }
+        ]
+      },
+      "1": {
+        "top": [
+          {
+            "op_type": "GroupedMatmul"
+          },
+          {
+            "op_type": "ChunkGatedDeltaRule"
+          },
+          {
+            "op_type": "MatMulV3"
+          },
+          {
+            "op_type": "AddRmsNormBias"
+          },
+          {
+            "op_type": "MatMulV2"
+          }
+        ]
+      }
+    }
+  },
+  "pool": {
+    "tasks/T1.json": {
+      "phase": "prefill",
+      "method": "single-stream-moe-dispatch",
+      "target": "vllm_ascend/ops/fused_moe/fused_moe.py",
+      "workload": {
+        "phase": "prefill",
+        "batch": 1,
+        "input_len": 4115,
+        "output_len": 1,
+        "decode_steps": null,
+        "primary": "ttft_s",
+        "rounds": 15,
+        "blocks": 1,
+        "noise_floor": 0.01
+      },
+      "workload_locked": true,
+      "confirmation": {
+        "blocks": 2,
+        "rounds": 15,
+        "noise_floor": 0.01
+      },
+      "task_id": "T1",
+      "baseline_commit": "cc93adbada71c0d82d10d2da93d39533bac34787",
+      "host_commit": "7125ca980c36f4084b3c9825508769553bdecbcd",
+      "workload_sha256": "45f4835efdd036b34c78c6d7d0033a86b94e7f1607100131569224077023bca5"
+    },
+    "notes/N4.json": {
+      "target": "vllm_ascend/ops/fused_moe/",
+      "kind": "dead_end",
+      "tags": [
+        "ep2",
+        "hccs",
+        "moe",
+        "prefill"
+      ],
+      "phase": "prefill",
+      "created_at": "2026-12-14T05:39:56.719312+00:00",
+      "title": "2x910B2 勿盲目开启 EP2（enable_expert_parallel=True）：Prefill 通信量暴涨 8 倍",
+      "body": "8192 个 token、top-8，按 50% 跨卡路由估算 AllToAll 流量。",
+      "note_id": "N4"
+    },
+    "notes/N5.json": {
+      "target": "vllm_ascend/ops/fused_moe/shared_experts.py",
+      "kind": "dead_end",
+      "tags": [
+        "decode",
+        "dismissed-opportunity",
+        "moe",
+        "multistream",
+        "overlap",
+        "prefill",
+        "shared-expert"
+      ],
+      "phase": "decode",
+      "created_at": "2026-12-15T02:52:44.592539+00:00",
+      "title": "双流并行共享专家与路由",
+      "body": "Decode 开启双流重叠时首次回放计算图即出现访问错误。",
+      "note_id": "N5"
+    },
+    "notes/N6.json": {
+      "target": "vllm_ascend/ops/fused_moe/routed_experts.py",
+      "kind": "dead_end",
+      "tags": [
+        "bf16",
+        "dismissed-opportunity",
+        "fractal-nz",
+        "moe",
+        "prefill",
+        "qwen35"
+      ],
+      "phase": "prefill",
+      "created_at": "2026-12-15T03:26:00.164474+00:00",
+      "title": "[Dismissed] Prefill 3D MoE BF16 权重转 FRACTAL_NZ（跨阶段验证 qwen35_bf16_weight_nz）",
+      "body": "Prefill，batch=32，输入 1024，TTFT 中位变化处于噪声内。",
+      "note_id": "N6"
+    },
+    "notes/N7.json": {
+      "target": "vllm_ascend/distributed/device_communicators/npu_communicator.py",
+      "kind": "bottleneck",
+      "tags": [
+        "allreduce",
+        "collective",
+        "launch",
+        "prefill"
+      ],
+      "phase": "prefill",
+      "created_at": "2026-12-16T14:47:23.917125+00:00",
+      "title": "P2 最慢步的额外时间集中在第 81 次 AllReduce 及对端 Add 下发之前",
+      "body": "Prefill，32×1024，5 轮，对齐 20 个逻辑步，逐卡复查通信与下发。",
+      "note_id": "N7"
+    }
+  },
+  "change": {
+    "flag": "qwen35_moe_single_stream"
+  }
+}

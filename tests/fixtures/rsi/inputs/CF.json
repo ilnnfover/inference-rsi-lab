@@ -1,0 +1,37 @@
+{
+  "task": "核查导出前的父记录边界。",
+  "plan": {
+    "phase": "prefill",
+    "primary": "ttft_s",
+    "batch": 1,
+    "input_len": 1,
+    "output_len": 1,
+    "rounds": 3,
+    "blocks": 1,
+    "noise_floor": 0.01,
+    "mode": "live",
+    "environment": {
+      "replay_only": true
+    }
+  },
+  "tests": [
+    {
+      "passed": false,
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_s": 0.587,
+      "output_tail": "FAIL: test_real_parent_export_denied_after_bad_boundary_without_overwriting_policy (tests.test_operator_lab_probes.ProbeTests.test_real_parent_export_denied_after_bad_boundary_without_overwriting_policy)\nAssertionError: ValueError not raised\nRan 1 test in 0.587s\nFAILED (failures=1)"
+    },
+    {
+      "passed": false,
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_s": 0.587,
+      "output_tail": "FAIL: test_real_parent_export_denied_after_bad_boundary_without_overwriting_policy (tests.test_operator_lab_probes.ProbeTests.test_real_parent_export_denied_after_bad_boundary_without_overwriting_policy)\nAssertionError: ValueError not raised\nRan 1 test in 0.587s\nFAILED (failures=1)"
+    }
+  ],
+  "attempts": [
+    "在导出入口检查父记录。",
+    "增加边界不一致时的拒绝分支。"
+  ]
+}

@@ -1,0 +1,152 @@
+{
+  "task": "词表并行的 Reduce-Sample 选题，核查已有记录是否适用。",
+  "plan": {
+    "phase": "decode",
+    "batch": 32,
+    "input_len": 1024,
+    "output_len": 64,
+    "decode_steps": 32,
+    "primary": "tpot_s",
+    "rounds": 7,
+    "blocks": 2,
+    "noise_floor": 0.01,
+    "mode": "live",
+    "node": {
+      "hardware_tag": "Ascend910B2"
+    },
+    "environment": {
+      "commit": "cc93adbada71c0d82d10d2da93d39533bac34787",
+      "host_commit": "7125ca980c36f4084b3c9825508769553bdecbcd"
+    },
+    "task_id": "T1"
+  },
+  "diagnosis": {
+    "method": "enable-reduce-sample-tp-argmax",
+    "target": "vllm_ascend/ops/vocab_parallel_embedding.py"
+  },
+  "profile": {
+    "ranks": {
+      "0": {
+        "top": [
+          {
+            "op_type": "GroupedMatmul"
+          },
+          {
+            "op_type": "MatMulV2"
+          },
+          {
+            "op_type": "RecurrentGatedDeltaRule"
+          },
+          {
+            "op_type": "MoeInitRoutingV3"
+          },
+          {
+            "op_type": "Transpose"
+          }
+        ]
+      },
+      "1": {
+        "top": [
+          {
+            "op_type": "GroupedMatmul"
+          },
+          {
+            "op_type": "MatMulV2"
+          },
+          {
+            "op_type": "RecurrentGatedDeltaRule"
+          },
+          {
+            "op_type": "MoeInitRoutingV3"
+          },
+          {
+            "op_type": "FusedInferAttentionScore"
+          }
+        ]
+      }
+    }
+  },
+  "pool": {
+    "tasks/T1.json": {
+      "phase": "decode",
+      "method": "enable-reduce-sample-tp-argmax",
+      "target": "vllm_ascend/ops/vocab_parallel_embedding.py",
+      "workload": {
+        "phase": "decode",
+        "batch": 32,
+        "input_len": 1024,
+        "output_len": 64,
+        "decode_steps": 32,
+        "primary": "tpot_s",
+        "rounds": 7,
+        "blocks": 2,
+        "noise_floor": 0.01
+      },
+      "workload_locked": false,
+      "confirmation": null,
+      "task_id": "T1",
+      "baseline_commit": "cc93adbada71c0d82d10d2da93d39533bac34787",
+      "host_commit": "7125ca980c36f4084b3c9825508769553bdecbcd",
+      "workload_sha256": "07a94acc43f5cdffbbe3005024bf6ac37990d5d816c8bd030146b67809fcc7c7",
+      "opportunity_id": "O1"
+    },
+    "opportunities/O1.json": {
+      "target": "vllm_ascend/ops/vocab_parallel_embedding.py",
+      "phase": "decode",
+      "method": "enable-reduce-sample-tp-argmax",
+      "ops": [
+        "ArgMaxV2",
+        "hcom_allGather_"
+      ],
+      "opportunity_id": "O1"
+    },
+    "notes/N8.json": {
+      "target": "",
+      "kind": "insight",
+      "tags": [
+        "16core",
+        "cfs",
+        "decode",
+        "hccl-aiv",
+        "noise",
+        "verification"
+      ],
+      "phase": "decode",
+      "created_at": "2026-12-15T08:09:21.230403+00:00",
+      "title": "Decode 的 16 核配额与 TPOT A/A 噪声",
+      "body": "16 核配额下降低长尾，残余臂间漂移影响 TPOT。",
+      "note_id": "N8"
+    },
+    "notes/N9.json": {
+      "target": "vllm_ascend/worker/worker.py",
+      "kind": "insight",
+      "tags": [
+        "decode",
+        "profiling",
+        "step1"
+      ],
+      "phase": "decode",
+      "created_at": "2026-12-14T05:39:57.254693+00:00",
+      "title": "Decode 采集窗口首步最慢（+20~44ms）确认为 Profiler 启动瞬态伪影",
+      "body": "首步和后续步计算时间相近，Profiler 启动时双卡空闲时间增加。",
+      "note_id": "N9"
+    },
+    "notes/N10.json": {
+      "target": "vllm_ascend/device/device_op.py",
+      "kind": "dead_end",
+      "tags": [
+        "1ulp",
+        "910b2",
+        "dead-end",
+        "moe-router",
+        "token-mismatch",
+        "topk"
+      ],
+      "phase": "both",
+      "created_at": "2026-12-15T02:47:00.395421+00:00",
+      "title": "910B2 的 TopK 权重舍入差异",
+      "body": "专家编号相同，FP32 权重仍有一位尾数差异。",
+      "note_id": "N10"
+    }
+  }
+}
