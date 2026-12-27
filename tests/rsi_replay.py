@@ -68,13 +68,23 @@ def validate(row, data):
                     and (nonempty(item) if path.endswith(".patch") else isinstance(item, dict)),
                     f"{name} invalid history item")
             if row["sample"] == "history" and isinstance(item, dict):
-                for k in ("created_at", "submitted_at", "verified_at"):
+                for k in ("created_at", "updated_at", "submitted_at", "verified_at"):
                     if k in item:
                         require(dt.datetime.fromisoformat(item[k]) <= cutoff, f"{name} future record")
-        sources = {k.removesuffix(".json") for k in data["pool"]}
+        sources = {k.removesuffix(".json") for k in data["pool"]
+                   if re.fullmatch(r"(?:notes|verifications)/[^/]+\.json", k)}
+        sources.update(k.removesuffix("/submission.json") for k in data["pool"]
+                       if re.fullmatch(r"submissions/[^/]+/submission\.json", k))
         require(all(isinstance(row[k], list) and set(row[k]) <= sources for k in ("required", "context"))
                 and (not row["trigger"] or row["required"]), f"{name} bad reference labels")
-        return {data["diagnosis"]["target"]}
+        # run_query may override diagnosis.target with change.target.
+        targets = [data["diagnosis"]["target"]]
+        if "change" in data:
+            require(isinstance(data["change"], dict), f"{name} invalid change")
+            if target := data["change"].get("target"):
+                require(nonempty(target), f"{name} invalid target")
+                targets.append(target)
+        return {target.strip().removeprefix("vllm_ascend/") for target in targets}
     require(data.keys() == {"task", "plan", "tests", "attempts"}
             and isinstance(data["tests"], list) and 1 <= len(data["tests"]) <= 2
             and isinstance(data["attempts"], list) and all(map(nonempty, data["attempts"]))
@@ -277,9 +287,13 @@ def feedback(row, data, outputs, problems):
             if i == 1:
                 continue
             tail = data["tests"][i - 2]["output_tail"]
-            if tail not in body:
+            notice, marker, quoted = body.partition("\n```text\n")
+            # At the feedback limit the handoff keeps the exact suffix, prefixed by an ellipsis.
+            room = 3000 - len(notice) - len(marker) - len("\n```")
+            if i == target and "尝试与来源" in notice and len(tail) > room > 1:
+                tail = "…" + tail[-(room - 1):]
+            if not marker or quoted != tail + "\n```":
                 problems.append("latest evidence lost")
-            notice = body.replace(tail, "")
             # A quoted attempt is not the feedback loop's own diagnosis.
             diagnosis = notice.partition("- 尝试与来源")[0]
             excluded += int(any(x in diagnosis for x in ("排除", "已证伪", "根因确定", "已修复")))

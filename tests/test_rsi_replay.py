@@ -54,6 +54,43 @@ class RsiReplay(unittest.TestCase):
         self.save(row | {"seen": False}, data)
         self.assertEqual(replay.cases(self.extra)[-1][0]["group"], "holdout")
 
+    def test_target_alias_cannot_move_a_regression_to_holdout(self):
+        row, data = self.extra_case("R1")
+        row.update(family="new-family", sources=["new-source"])
+        data["diagnosis"]["target"] = "ops/fused_moe/token_dispatcher.py"
+        self.save(row, data)
+        with self.assertRaisesRegex(ValueError, "group overlap"):
+            replay.cases(self.extra)
+        data["diagnosis"]["target"] = "ops/other.py"
+        self.save(row, data)
+        self.assertEqual(replay.cases(self.extra)[-1][0]["group"], "holdout")
+
+    def test_long_feedback_preserves_only_the_budgeted_tail(self):
+        row, raw = next(pair for pair in replay.cases() if pair[0]["id"] == "CF")
+        data = json.loads(raw)
+        for test in data["tests"]:
+            test["output_tail"] = "z" * 2440 + "\n" + test["output_tail"]
+        output = replay.run_arm(self.tree, json.dumps(data).encode())["output"]
+        last = output["prompts"][-1]
+        self.assertIn("…zzz", last["text"])
+        self.assertFalse(replay.score(row, data, output, output)["problems"])
+        last["text"] = last["text"].replace("…zzz", "…zXz")
+        self.assertIn("latest evidence lost", replay.score(row, data, output, output)["problems"])
+
+    def test_history_cutoff_applies_to_edited_notes(self):
+        row, raw = next(pair for pair in replay.cases() if pair[0]["id"] == "R1")
+        data = json.loads(raw)
+        data["pool"]["notes/N2.json"]["updated_at"] = "2099-01-01T00:00:00Z"
+        with self.assertRaisesRegex(ValueError, "future record"):
+            replay.validate(row, data)
+
+    def test_reference_labels_use_history_source_names(self):
+        row, raw = next(pair for pair in replay.cases() if pair[0]["id"] == "CR")
+        data = json.loads(raw)
+        replay.validate(row | {"context": ["submissions/S3"]}, data)
+        with self.assertRaisesRegex(ValueError, "bad reference labels"):
+            replay.validate(row | {"context": ["submissions/S3/submission"]}, data)
+
     def test_missing_inputs_label_leak_and_version_mismatch_are_rejected(self):
         row, data = self.extra_case("R1")
         for field in ("plan", "pool"):
