@@ -36,8 +36,8 @@ class VerificationScope(MultiAgentFixture):
         save(run / "plan.json", plan)
         save(run / "result.json", result)
         save(run / "review.json", dict(flag=sub["flag"], target=sub["target"]))
-        files = {"candidate.patch": sub["patch_sha256"], "result.json": digest(run / "result.json"),
-                 "plan.json": digest(run / "plan.json")}
+        shutil.copyfile(self.hub_root / "submissions/gdn/candidate.patch", run / "candidate.patch")
+        files = lab.evidence_files(run)
         save(run / "manifest.json", files)
         files["manifest.json"] = digest(run / "manifest.json")
         experience.remember(run, result=result)
