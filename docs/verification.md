@@ -105,6 +105,21 @@ print(json.dumps({"agent_record_sha256": stage["record_sha256"]}))'
 - **收益判定**：波动带取各 OFF/OFF 及 R0/R1 逐轮倍率偏离 1 的 P95 与 `--noise-floor`（默认 1%）的较大值。任一指标超带退化记 `regression`；主指标在带内记 `within_noise`；跨对方向不一致记 `needs_retest`；全对正向过带且无超限退化记 `review_signal`（`sign_test_p` 仅作诊断参考，严禁按结果追加组数）。
 - **证据完整性**：`inputs.json` 固定原始采集与分析，`manifest.json` 递归记录全目录 SHA256，复核拒绝缺失、篡改或符号链接。
 
+### 只读解释 Decode 噪声
+
+在本机运行以下命令，传入已完成的 Decode 实验目录。第二条命令仅用合成数据回放正反例。
+
+```bash
+python -m rsi_lab.pipeline.decode_noise runs/<复验编号>
+python -m unittest tests.test_decode_noise
+```
+
+首行按冻结计划展示父提交、宿主和验证身份。核对卡组、负载和启动配置后，再读正式判定和每组校准的 P95。轮次从 1 开始，正负号表示右侧耗时相对左侧的变化，P95 取绝对偏差。空补丁的首个 OFF 为 R0，旧协议的 OFF 对照为 AA0/AA1。并列来源分别解释，下限主导或并列时不分摊。
+
+工具只对已核对的 worker 版本且每次启动都有预热及各轮暂停、恢复日志的多请求记录估算阶段。首 token 错开、全员活跃和收尾的带符号贡献之和等于该来源的 P95（舍入前），仅解释本次门槛。中段收益和噪声单独重算，参考一致性警告保留原判定。命中、步数和算子归因仍需另有证据。末行提示按来源给出排查方向。
+
+命令不占卡、不写入。共用起点或重叠区间缺证时只解释整体指标。输出分歧、原件校验失败或正式配对不完整时非零退出，不报告收益。
+
 ## 归因与复盘
 
 `verify-submission` 获得 `review_signal` 后自动保留工作区，由同一复验者在原机器完成双卡 L4 归因（如原命令覆盖了身份，需通过 `RSI_AGENT_ID` / `RSI_MODEL_*` / `RSI_AGENT_HARNESS` 保持一致）：
