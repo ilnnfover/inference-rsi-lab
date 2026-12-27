@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 
 from rsi_lab.core import experiment_scope, node
+from rsi_lab.core.evidence import candidate as _is_candidate_arm
+from rsi_lab.core.evidence import schedule as _arm_schedule
 from rsi_lab.core.graphs import DEFAULT as _GRAPH_DEFAULT
 from rsi_lab.core.graphs import compact_sizes as _compact_graph_sizes
 from rsi_lab.core.workload import WORKLOAD_KEYS as WORKLOAD_KEYS
@@ -376,11 +378,67 @@ def validate_verification_record(record, submission):
             raise ValueError(f"验证记录 {record['verify_id']} 的 Serving Smoke 补丁摘要与提交不一致")
 
 
-def _failed(v):
-    return (bool(v.get("mismatches_count"))
-            or v.get("verdict") in ("reject_tokens", "regression", "patch_regression", "patch_tokens")
-            or v.get("attribution_verdict") in ("correctness_failed", "not_activated")
-            or (v.get("serving_smoke") or {}).get("status") == "fail")
+_HARD_VERDICTS = ("reject_tokens", "regression", "patch_regression", "patch_tokens")
+_INSTABILITY_VERDICTS = ("unstable_reference", "unstable_baseline")
+
+
+def _expected_mismatch_verdict(stopped_at, protocol, blocks):
+    if (
+        not isinstance(stopped_at, str)
+        or protocol not in ("legacy", "patch", "switch")
+        or type(blocks) is not int
+        or blocks < 1
+    ):
+        return None
+    try:
+        arms = _arm_schedule(blocks, protocol)
+    except ValueError:
+        return None
+    if stopped_at not in arms[1:]:
+        return None
+    if _is_candidate_arm(stopped_at):
+        return "reject_tokens"
+    if stopped_at == "R1":
+        return "unstable_reference"
+    if stopped_at == "AA0" or (protocol == "patch" and stopped_at == "00-0-B0"):
+        return "patch_tokens"
+    return "unstable_baseline"
+
+
+def classify_result(record, *, protocol=None, blocks=None, action=None):
+    """Classify a run/verification record as ok, baseline_instability, or candidate_failure.
+
+    Fail closed: candidate hard vetoes always win, and missing, unknown, or
+    contradictory mismatch evidence falls back to candidate_failure.
+    """
+    if not isinstance(record, dict) or not record:
+        return "ok"
+    verdict = record.get("verdict")
+    if (
+        verdict in _HARD_VERDICTS
+        or record.get("attribution_verdict") in ("correctness_failed", "not_activated")
+        or (record.get("serving_smoke") or {}).get("status") == "fail"
+    ):
+        return "candidate_failure"
+    mismatches = record.get("mismatches_count")
+    if verdict in _INSTABILITY_VERDICTS:
+        if type(mismatches) is not int or mismatches <= 0:
+            return "candidate_failure"
+        proto = protocol if protocol is not None else record.get("protocol")
+        if (action == "reuse" and proto == "patch") or (action not in (None, "reuse") and proto == "switch"):
+            return "candidate_failure"
+        if blocks is None:
+            blocks = (record.get("workload") or {}).get("blocks")
+        if _expected_mismatch_verdict(record.get("stopped_at"), proto, blocks) == verdict:
+            return "baseline_instability"
+        return "candidate_failure"
+    if mismatches:
+        return "candidate_failure"
+    return "ok"
+
+
+def _failed(v, *, protocol=None, blocks=None, action=None):
+    return classify_result(v, protocol=protocol, blocks=blocks, action=action) == "candidate_failure"
 
 
 def _opportunity_key(opp):

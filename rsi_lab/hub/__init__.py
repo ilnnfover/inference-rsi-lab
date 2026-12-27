@@ -62,6 +62,7 @@ from rsi_lab.hub.records import assert_workload_matches as assert_workload_match
 from rsi_lab.hub.records import canonical_bytes as canonical_bytes
 from rsi_lab.hub.records import canonical_sha256 as canonical_sha256
 from rsi_lab.hub.records import canonical_workload as canonical_workload
+from rsi_lab.hub.records import classify_result as classify_result
 from rsi_lab.hub.records import collect_evidence_digests as collect_evidence_digests
 from rsi_lab.hub.records import confirmation as confirmation
 from rsi_lab.hub.records import development_verdict as development_verdict
@@ -302,7 +303,7 @@ def _assessment(sub, records, task, base, runs_dir):
         return evaluate_submission(checked, records, task, hub_root=base, runs_dir=runs_dir)
     except (ValueError, KeyError, TypeError, OSError, OverflowError):
         return {"stage": "inspect", "gains": [], "signals": [], "confirmed": [], "screening": None,
-                "failures": ["invalid_evidence"]}
+                "failures": ["invalid_evidence"], "instabilities": []}
 
 
 class _HubSnapshot:

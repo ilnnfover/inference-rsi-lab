@@ -34,16 +34,17 @@ def _verification_decision(sub, task, assessment, latest, leased, alerts, verifi
     stage = inactive_reason(task, sid, latest) or assessment["stage"]
     if stage == "promote" and task["status"] == "promoted":
         stage = "promoted"
+    instabilities = assessment.get("instabilities", [])
     if stage not in ("closed", "superseded", "revise") and not assessment["failures"]:
         if alerts:
             stage = "inspect" if any("integrity_error" in a for a in alerts) else "inspect_tokens"
-        elif leased:
+        elif leased and not instabilities:
             stage = "verifying"
     eligible = stage in ("verify", "retest") or (
         independent and stage in ("attest_self", "promote_self", "self_verified"))
     return {"stage": stage, "protocol": formal_protocol(sub.get("action")), "independent": independent,
-            "eligible": eligible and not assessment["failures"],
-            "failures": assessment["failures"], "token_alerts": alerts,
+            "eligible": eligible and not assessment["failures"] and not instabilities,
+            "failures": assessment["failures"], "instabilities": instabilities, "token_alerts": alerts,
             "screening": assessment["screening"],
             "latest_independent": assessment.get("latest_independent")}
 
@@ -115,6 +116,7 @@ def build_board(snapshot, *, claims, leases, alerts):
             budget = confirmation_budget(status, workload)
         actions.append({"task_id": s["task_id"], "submission_id": sid, "stage": stage,
                         "screening": screening, "priority": priority, "failures": status["failures"],
+                        "instabilities": status["instabilities"],
                         "token_alerts": status["token_alerts"], "latest_independent": status["latest_independent"],
                         **budget})
         if budget["recommendation"] == "confirm" and stage != "retest":

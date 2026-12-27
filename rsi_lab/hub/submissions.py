@@ -21,7 +21,7 @@ def _plan_workload(hub, plan, decode_steps=None):
 
 
 def _result_metrics(result):
-    return {
+    metrics = {
         "gains": result.get("gains"),
         "median": result.get("median"),
         "noise": result.get("noise"),
@@ -31,6 +31,9 @@ def _result_metrics(result):
         "mismatches_count": len(result.get("mismatches", [])),
         "requests": result.get("requests"),
     }
+    if result.get("stopped_at"):
+        metrics["stopped_at"] = result["stopped_at"]
+    return metrics
 
 
 def _submission_documents(hub, run, task_id, patch_bytes):
@@ -84,6 +87,8 @@ def _verified_evidence(hub, run, change, patch_sha, validate_run_fn):
         "primary": res.get("primary"),
         **_result_metrics(res),
     }
+    if res.get("stopped_at"):
+        dev_result["protocol"] = hub._read_json(run / "plan.json").get("protocol", "legacy")
     if (run / "attribution.json").is_file():
         dev_result["attribution_verdict"] = hub._read_json(run / "attribution.json").get("verdict")
         dev_result["attribution_sha256"] = hub.digest(run / "attribution.json")
@@ -364,6 +369,8 @@ def record_verification(
     }
     if attribution_verdict is not None and not attribution_sha256:
         raise ValueError("记录 L4 归因时必须提供 attribution_sha256")
+    if result.get("stopped_at"):
+        record["protocol"] = plan.get("protocol", "legacy")
     record.update(verification_execution(plan, record))
     hub.validate_verification_record(record, submission)
     hub.save(path, record)
@@ -476,9 +483,10 @@ def compare_task(task_id, hub_root=None):
                 "stage": assessment["stage"],
                 "verification_level": assessment["verification_level"],
                 "failures": assessment["failures"],
+                "instabilities": assessment["instabilities"],
                 "independent_review_signals": len(assessment["signals"]),
                 "independent_verified_faster": len(confirmed),
-                "independent_failures": sum(hub._failed(v) for v in indep),
+                "independent_failures": sum(hub._failed(v, action=sub.get("action")) for v in indep),
                 "median_independent_gain": statistics.median(gains) if gains else None,
                 "gain_samples": len(gains),
                 "verifications": [
