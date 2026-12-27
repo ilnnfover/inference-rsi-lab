@@ -49,6 +49,15 @@ class BaselineInstabilityClassification(MultiAgentFixture):
         tokens = (1, 9) if arm in self.mismatch_arms else (1, 2)
         write_arm(run / f"{arm}.jsonl", tpot=0.9 if candidate(arm) else 1.0, tokens=tokens)
 
+    def _patch_candidate(self, name, *, workload=None):
+        target = "ops/gdn.py"
+        hub.create_task(name, title=name, phase="decode", mode="solo", target=target)
+        hub.claim_task(name, author=node.identity(self.node_cfg))
+        ws = node.prepare_workspace(name, catalog.read("baseline"), cfg=self.node_cfg, seed_repo=self.seed_engine)
+        flag = f"VLLM_HUST_{name.upper().replace('-', '_')}"
+        self._make_dev_run(name, ws, flag, target, name, f"# {flag}\n", workload=workload)
+        return lab.submit_run(name, task_id=name, submission_id=name, engine=ws, pre_verify=True)
+
     def _reuse_candidate(self, name="switch-cand"):
         flag = "VLLM_HUST_REUSE_CHECK"
         row = dict(id=name, flags=[flag], method="existing", target="ops/gdn.py", phase="decode")
@@ -99,7 +108,7 @@ class BaselineInstabilityClassification(MultiAgentFixture):
 
     def test_real_verify_submission_four_injection_scenarios_on_patch_and_switch(self):
         # 1. Interrupted launch produces invalid_experiment and 0 formal records.
-        sub_crash = self._candidate("crash", workload={"blocks": 1})
+        sub_crash = self._patch_candidate("crash", workload={"blocks": 1})
         self.crash_arms = {"00-0-B0"}
         with self.assertRaisesRegex(RuntimeError, "simulated crash"):
             self._verify("crash", "v-crash")
@@ -108,7 +117,7 @@ class BaselineInstabilityClassification(MultiAgentFixture):
         self.assertIn("invalid_experiment", (self.runs / "v-crash/failures.jsonl").read_text())
 
         # 2. Only R1 differs from R0 -> unstable_reference, quarantined in inspect (not revise).
-        sub_r1 = self._candidate("r1-drift", workload={"blocks": 1})
+        sub_r1 = self._patch_candidate("r1-drift", workload={"blocks": 1})
         self.mismatch_arms = {"R1"}
         rec_r1 = self._verify("r1-drift", "v-r1")
         self.assertEqual(rec_r1["verdict"], "unstable_reference")
@@ -124,8 +133,8 @@ class BaselineInstabilityClassification(MultiAgentFixture):
         self.assertEqual(pipeline.confirmation_plan("r1-drift", None, "0,1")["planned_starts"], 0)
         self.assertEqual(pipeline.confirmation_plan("r1-drift", None, "0,1", audit=True)["planned_starts"], 0)
 
-        # 3. Subsequent B0 differs from R0 (patch and switch) -> unstable_baseline, quarantined in inspect.
-        self._candidate("b0-drift", workload={"blocks": 1})
+        # 3. Subsequent B0 differs from R0 (patch) -> unstable_baseline, quarantined in inspect.
+        self._patch_candidate("b0-drift", workload={"blocks": 1})
         self.mismatch_arms = {"00-1-B0"}
         rec_b0 = self._verify("b0-drift", "v-b0")
         self.assertEqual(rec_b0["verdict"], "unstable_baseline")
@@ -135,24 +144,13 @@ class BaselineInstabilityClassification(MultiAgentFixture):
         self.assertEqual(hub.compare_task("b0-drift")["leaderboard"][0]["failures"], [])
         self.assertEqual(hub.compare_task("b0-drift")["leaderboard"][0]["instabilities"], ["v-b0:unstable_baseline"])
 
-        self._reuse_candidate("sw-drift")
-        rec_sw = self._verify("sw-drift", "v-sw")
-        self.assertEqual(rec_sw["verdict"], "unstable_baseline")
-        self.assertEqual(rec_sw["stopped_at"], "00-1-B0")
-        self.assertEqual(rec_sw["protocol"], "switch")
-        sw_row = hub.compare_task("sw-drift")["leaderboard"][0]
-        self.assertEqual(sw_row["stage"], "inspect")
-        self.assertEqual(sw_row["failures"], [])
-        self.assertEqual(sw_row["instabilities"], ["v-sw:unstable_baseline"])
-        self.assertEqual(pipeline.confirmation_plan("sw-drift", None, "0,1")["planned_starts"], 0)
-
         # 4. Candidate B1 mismatch or first patch OFF mismatch -> hard veto revise.
         for name, arm, expected_verdict in (
             ("cand-b1", "00-0-B1", "reject_tokens"),
             ("first-off", "00-0-B0", "patch_tokens"),
         ):
             with self.subTest(name=name):
-                self._candidate(name, workload={"blocks": 1})
+                self._patch_candidate(name, workload={"blocks": 1})
                 self.mismatch_arms = {arm}
                 rec = self._verify(name, f"v-{name}")
                 self.assertEqual(rec["verdict"], expected_verdict)
@@ -163,15 +161,28 @@ class BaselineInstabilityClassification(MultiAgentFixture):
                 self.assertEqual(row["instabilities"], [])
                 self.assertEqual(row["independent_failures"], 1)
                 self.assertEqual(pipeline.confirmation_plan(name, None, "0,1")["planned_starts"], 0)
+
+        # 5. Switch protocol subsequent B0 drift -> unstable_baseline, quarantined in inspect.
+        self._reuse_candidate("sw-drift")
+        self.mismatch_arms = {"00-1-B0"}
+        rec_sw = self._verify("sw-drift", "v-sw")
+        self.assertEqual(rec_sw["verdict"], "unstable_baseline")
+        self.assertEqual(rec_sw["stopped_at"], "00-1-B0")
+        self.assertEqual(rec_sw["protocol"], "switch")
+        sw_row = hub.compare_task("sw-drift")["leaderboard"][0]
+        self.assertEqual(sw_row["stage"], "inspect")
+        self.assertEqual(sw_row["failures"], [])
+        self.assertEqual(sw_row["instabilities"], ["v-sw:unstable_baseline"])
+        self.assertEqual(pipeline.confirmation_plan("sw-drift", None, "0,1")["planned_starts"], 0)
         self.assertEqual(sub_crash["submission_id"], "crash")
         self.assertEqual(sub_r1["submission_id"], "r1-drift")
 
     def test_quarantine_blocks_all_gates_even_with_majority_verified_faster_votes(self):
-        sub = self._candidate("guarded", workload={"blocks": 1})
-        self._verification(sub, "ok1", "review_signal", hit=True, gain=0.1)
-        self._verification(sub, "ok2", "review_signal", hit=True, gain=0.1)
+        sub = self._patch_candidate("guarded", workload={"blocks": 1})
         self.mismatch_arms = {"R1"}
         self._verify("guarded", "v-r1", agent="verifier3")
+        self._verification(sub, "ok1", "review_signal", hit=True, gain=0.1)
+        self._verification(sub, "ok2", "review_signal", hit=True, gain=0.1)
 
         board = hub.board(runs_dir=self.runs)
         action = next(a for a in board["submission_actions"] if a["submission_id"] == "guarded")
@@ -199,7 +210,7 @@ class BaselineInstabilityClassification(MultiAgentFixture):
             lab._preflight_verification("guarded", run_name="manual-recheck", recheck_reason="retry")
 
     def test_hard_failures_always_override_instability_and_counterexample_stays_binding(self):
-        sub = self._candidate("priority", workload={"blocks": 1})
+        sub = self._patch_candidate("priority", workload={"blocks": 1})
         self.mismatch_arms = {"R1"}
         self._verify("priority", "v-r1")
         self.assertEqual(hub.compare_task("priority")["leaderboard"][0]["stage"], "inspect")
@@ -212,7 +223,7 @@ class BaselineInstabilityClassification(MultiAgentFixture):
         self.assertIn("v-r1:unstable_reference", row["instabilities"])
 
         # Cross-submission counterexample cannot be cleared by new run name, recheck_reason or audit.
-        sub2 = self._candidate("ce-cand", workload={"blocks": 1})
+        sub2 = self._patch_candidate("ce-cand", workload={"blocks": 1})
         self.mismatch_arms = {"R1"}
         self._verify("ce-cand", "v-ce-r1")
         hub.add_note(
@@ -286,7 +297,7 @@ class BaselineInstabilityClassification(MultiAgentFixture):
         self.assertEqual(hub.classify_result(forged, blocks=2, action="new"), "candidate_failure")
 
         # Normal independent verified_faster candidate still promotes cleanly.
-        good = self._candidate("good-cand", workload={"blocks": 1})
+        good = self._patch_candidate("good-cand", workload={"blocks": 1})
         self._verification(good, "v-good", "review_signal", hit=True, gain=0.1)
         promoted = hub.promote_submission("good-cand", runs_dir=self.runs)
         self.assertEqual(promoted["task"], "good-cand")
