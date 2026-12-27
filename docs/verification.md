@@ -87,6 +87,8 @@ python lab.py agent d01 assess [--baseline runs/confirmed] [--choice backup] [--
 
 - `learn d01 --draft` 汇总 `history_refs` 与 `agent_decisions`；人工补充每条决策的 `outcome`（`supported` / `neutral` / `misleading` / `inconclusive`）以及至多一项 `improvement`（`tool` / `workflow` / `rule`），复核脱敏后运行 `python lab.py learn d01 --save-review` 写入 Hub `decision` 笔记（不修改原实验结论，共享诊断规则仍用 `learn --rule`）。
 
+复查和重复失败提案按 [R0 实测工况](experiment-scope.md) 分组，另核对轮数、区组数、噪声下限及计划中的测量协议。换节点、换物理卡或调换 rank 都会分组。任一方缺少必要字段时只保留观察。复查还要求双方的计划和结果通过清单校验，复查条件一致且后续实验启动时间更晚，才标记 `comparable=true`。工况冲突或原件摘要不符会阻止保存。
+
 ### 从重复失败生成本地草稿
 
 `agent d01 report` 的每个阶段新增 `failure_analysis`。对每条来源分别报告 `omitted`（合法候选未进入提示）、`ignored`（明确忽略）、`adopted_failed`（采纳后该尝试仍失败）或 `insufficient`（证据不足）。这些是观察，不能据此判定失败原因。回执的可选字段 `candidate_sources` 保存当时检索去重后的来源编号列表，`policy_sha256` 标识模型、推理强度、工具脚本和策略代码。旧回执仍可核对已送达的取舍，缺少候选记录时不倒推遗漏。
