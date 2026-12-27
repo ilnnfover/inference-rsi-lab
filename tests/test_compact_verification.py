@@ -15,9 +15,11 @@ class CompactVerification(MultiAgentFixture):
     def setUp(self):
         super().setUp()
         self._use_local_lab()
-        runtime = dict(node=node.identity(self.node_cfg), extensions={}, versions={}, pin=catalog.read("baseline"),
+        runtime = dict(node=node.identity(self.node_cfg), extensions={}, versions={},
                        logical_to_physical={"0": "0", "1": "1"})
-        self.enterContext(patch.object(lab, "doctor", return_value=runtime))
+        # upstream() may advance the fixture after setUp, just as doctor reads the current pin.
+        self.enterContext(patch.object(lab, "doctor", side_effect=lambda **_: dict(
+            runtime, pin=catalog.read("baseline"))))
         self.launch = self.enterContext(patch.object(lab, "execute", side_effect=self.measure))
         self.factor = {}
         self.run_dir = self.runs / "formal"

@@ -6,6 +6,7 @@ import statistics as stats
 
 from rsi_lab import hub
 from rsi_lab.agent import experience, history
+from rsi_lab.core import experiment_scope
 from rsi_lab.core.evidence import (
     batch_timing,
     digest,
@@ -15,6 +16,7 @@ from rsi_lab.core.evidence import (
     validate_files,
 )
 from rsi_lab.paths import ROOT
+from rsi_lab.runs import review_parent
 
 PRIORS = ROOT / "priors"
 GOAL = 0.05
@@ -100,37 +102,36 @@ def context(plan):
 
 def runtime_digest(plan):
     """Keep local paths and raw runtime details out of prompts and evidence bindings."""
-    env = plan.get("environment", {})
-    runtime = env.get("runtime", {})
-    return hub.canonical_sha256({
-        "scenario": hub.scenario(plan),
-        "context": context(plan),
-        "plan": {k: plan.get(k) for k in ("engine", "baseline", "profile_runtime")},
-        "environment": {k: env.get(k) for k in ("local_parent", "model_files", "weights_stat", "runner", "launcher")},
-        "runtime": {k: runtime.get(k) for k in ("versions", "extensions")},
-    })
+    current = experiment_scope.scope(plan)
+    return hub.canonical_sha256({k: current[k] for k in experiment_scope.R0_FIELDS})
+
+
+def _compare(plan, other):
+    if plan.get("mode") != "live" or other.get("mode") != "live":
+        return dict(matched=False, differences=["mode"], missing=[])
+    return experiment_scope.compare(experiment_scope.scope(plan), experiment_scope.scope(other))
 
 
 def compatible(plan, other):
-    """A missing runtime fingerprint on both sides does not establish compatibility."""
-    env = plan.get("environment", {})
-    settings = plan.get("profile_runtime") or {}
-    identity = context(plan)
-    return (plan.get("mode") == other.get("mode") == "live"
-            and all(identity[k] for k in ("base", "host", "hardware", "model_sha256"))
-            and bool(env.get("weights_stat") and env.get("runtime", {}).get("versions"))
-            and bool(settings.get("inherited_sha256"))
-            and "runtime_env_sha256" in settings and "vllm_plugins" in settings
-            and runtime_digest(plan) == runtime_digest(other))
+    """Use exactly the native R0 conditions for forecast calibration."""
+    return _compare(plan, other)["matched"]
 
 
 def reference(folder, plan):
     """Only native R0 from a completed, compatible run. Profiled request timing is not R0."""
+    if folder.is_symlink():
+        raise ValueError("原生 R0 目录不能使用符号链接")
+    parent = plan.get("environment", {}).get("local_parent")
+    if (folder / "scope.json").exists() and review_parent(folder, {}) != parent:
+        raise ValueError("原生 R0 的父工作区不匹配 (parent)")
     manifest = read(folder / "manifest.json")
-    validate_files(folder, {name: manifest[name] for name in ("plan.json", "R0.jsonl")})
+    validate_files(folder, {"plan.json": manifest["plan.json"]})
     other = read(folder / "plan.json")
-    if not compatible(plan, other):
-        raise ValueError("原生 R0 的模型、环境或负载不匹配")
+    review_parent(folder, other)
+    diff = _compare(plan, other)
+    if not diff["matched"]:
+        raise ValueError(f"原生 R0 工况不匹配，差异 {diff['differences']}，缺证 {diff['missing']}")
+    validate_files(folder, {"R0.jsonl": manifest["R0.jsonl"]})
     result, _ = local_result(folder, other)
     if result.get("baseline_check", {}).get("verdict") != "within_noise":
         raise ValueError("原生对照未通过同源检查")
@@ -291,6 +292,8 @@ def assess(run, plan, case, reference_dir=None, forecasts=()):
         ranks, sources = profile_cost(run, read(path), plan, case["ops"])
     rates = roofline(key, ops, case, need)
     binding = _binding(case, key, plan, hits)
+    if (case.get("trial") is not None or case.get("proof") is not None) and not compatible(plan, plan):
+        raise ValueError("局部实测和复核须有完整工况")
     trial = trial_evidence(case, binding)
     prediction = case.get("predicted_pct")
     # Only explicit reviewer evidence can assert an upper bound or exact duplication.

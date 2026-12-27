@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,7 @@ from rsi_lab import hub
 from rsi_lab.agent import coding
 from rsi_lab.agent import opportunity as value
 from rsi_lab.core.evidence import digest, save
+from tests.scope_fixture import plan_for
 from tools.matrix.fit_moe_rates import fit
 
 
@@ -19,13 +21,7 @@ class ValueTest(unittest.TestCase):
         self.run.mkdir()
         self.ref = self.root / "reference"
         self.ref.mkdir()
-        self.plan = dict(mode="live", phase="decode", primary="tpot_s", batch=2, input_len=4, output_len=5,
-                         blocks=2, rounds=3, decode_steps=2, noise_floor=.01, node=dict(hardware_tag="910B"),
-                         profile_runtime=dict(runtime_env_sha256="env", inherited_sha256="switches", vllm_plugins="p"),
-                         environment=dict(commit="base", host_commit="host", model_files={"config.json": "hash"},
-                                          weights_stat={"model.safetensors": [100, 123]},
-                                          runtime=dict(versions={"torch": "v1"}, extensions={"kernel.so": "sha"})),
-                         engine=dict(dtype="bf16", tensor_parallel_size=2, enable_expert_parallel=False))
+        self.plan = plan_for()
         self.case = dict(target="ops/m.py", method="native", ops=["GMM"], mechanism="parts", flag="f",
                          retry_when="lower overhead", changed="", shape="x", bottleneck="write",
                          predicted_pct=7, covered_intervals=2)
@@ -48,6 +44,55 @@ class ValueTest(unittest.TestCase):
 
     def assess(self, **kwargs):
         return value.assess(self.run, self.plan, dict(self.case, **kwargs))
+
+    def test_cross_device_matrix_filters_before_recency(self):
+        newer = self.root / "newer"
+        shutil.copytree(self.ref, newer)
+        changed = plan_for(("0", "5"))
+        hub._write_atomic(newer / "plan.json", changed)
+        rows = (newer / "R0.jsonl").read_text().replace('"prompt_sha256": "p"', '"prompt_sha256": "other"')
+        (newer / "R0.jsonl").write_text(rows)
+        hub._write_atomic(newer / "manifest.json",
+                          {p.name: digest(p) for p in newer.iterdir() if p.name != "manifest.json"})
+        os.utime(self.ref / "R0.jsonl", (1, 1))
+        for plan, good, bad in ((self.plan, self.ref, newer), (changed, newer, self.ref)):
+            with self.subTest(expected=good.name):
+                ref = value.reference(good, plan)
+                self.assertEqual(value.baseline(self.run, plan, None), ref)
+                self.assertEqual(ref["sha256"], digest(good / "R0.jsonl"))
+                with self.assertRaisesRegex(ValueError, "physical"):
+                    value.reference(bad, plan)
+        self.plan = plan_for(("4", "3"))
+        self.assertEqual(self.assess()["reason"], "missing_matched_r0")
+        self.plan["environment"]["runtime"].pop("logical_to_physical")
+        self.write_ref()
+        d = self.assess()
+        self.assertEqual(d["reason"], "missing_matched_r0")
+        self.assertIsNone(d["required_ms_per_hit"])
+        with self.assertRaisesRegex(ValueError, "physical"):
+            value.reference(self.ref, self.plan)
+
+    def test_trial_and_parent_cannot_bypass_scope(self):
+        binding = self.assess()["binding"]
+        trial = dict(binding, pairs_ms=[[10, 5]] * 15, exact=True, activated=True)
+        self.assertEqual(self.assess(trial=trial)["decision"], "implement")
+        self.plan = plan_for(("0", "5"))
+        self.write_ref()
+        with self.assertRaisesRegex(ValueError, "工况"):
+            self.assess(trial=trial)
+        self.plan["environment"]["local_parent"] = "new"
+        self.assertEqual(self.assess()["reason"], "missing_matched_r0")
+        self.write_ref()
+        self.assertIsNotNone(self.assess()["baseline"])
+        self.plan["baseline"]["env"]["VLLM_HUST_SWITCH"] = "0"
+        self.assertEqual(self.assess()["reason"], "missing_matched_r0")
+
+    def test_private_parent_boundary_precedes_loading_evidence(self):
+        save(self.ref / "scope.json", {"local_parent": "private"})
+        with patch.object(value, "read", side_effect=AssertionError("unexpected private read")):
+            self.assertIsNone(value.baseline(self.run, self.plan, None))
+            with self.assertRaisesRegex(ValueError, "parent"):
+                value.baseline(self.run, self.plan, self.ref)
 
     def test_coverage_and_per_rank_operator_totals_are_soft(self):
         save(self.run / "profile.json", dict(alignment=dict(status="anchored", matched_steps=2),
@@ -201,6 +246,17 @@ class ValueTest(unittest.TestCase):
         with patch.object(coding, "_observations", return_value=[obs]):
             self.assertEqual(invoke("report")["stages"][-1]["forecast"]["error_pp"], -9)
             self.assertEqual(next_case()["adjusted_pct"], -2)
+            receipt = self.root / ".coding/run/code/record.json"
+            original = value.read(receipt)
+            legacy = value.read(receipt)
+            legacy.pop("binding_sha256")
+            legacy["assessment"]["binding"]["runtime_sha256"] = "a" * 64
+            hub._write_atomic(receipt, dict(legacy, binding_sha256=hub.canonical_sha256(legacy)))
+            self.assertEqual(invoke("report")["stages"][-1]["forecast"]["error_pp"], -9)
+            self.assertEqual(next_case()["prior_count"], 0)
+            hub._write_atomic(receipt, original)
+            hub._write_atomic(peer / "plan.json", plan_for(("0", "5")))
+            self.assertEqual(next_case()["prior_count"], 0)
             hub._write_atomic(peer / "plan.json", dict(self.plan, baseline={"different": True}))
             self.assertEqual(next_case()["prior_count"], 0)
             hub._write_atomic(peer / "plan.json", self.plan)

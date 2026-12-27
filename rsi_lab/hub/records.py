@@ -4,20 +4,24 @@ These helpers use explicit paths or values and never select the active Hub.
 """
 
 import datetime as dt
+import hashlib
 import json
 import math
 import re
+import sys
 from pathlib import Path
 
-from rsi_lab.core import node
+from rsi_lab.core import experiment_scope, node
 from rsi_lab.core.graphs import DEFAULT as _GRAPH_DEFAULT
 from rsi_lab.core.graphs import compact_sizes as _compact_graph_sizes
 from rsi_lab.core.workload import WORKLOAD_KEYS as WORKLOAD_KEYS
 from rsi_lab.core.workload import canonical_bytes as canonical_bytes
 from rsi_lab.core.workload import canonical_sha256 as canonical_sha256
 from rsi_lab.core.workload import canonical_workload as canonical_workload
+from rsi_lab.core.workload import scenario as scenario
 from rsi_lab.core.workload import workload_sha256 as workload_sha256
-from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, digest
+from rsi_lab.paths import ROOT
+from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, digest, review_parent
 
 OPP_PRIORITIES = ("high", "medium", "low")
 SUBMISSION_DOCUMENTS = ("diagnosis", "change", "review")
@@ -39,12 +43,6 @@ def _iter_json(directory):
     if not directory.is_dir():
         return []
     return [(_read_json(p), p) for p in sorted(directory.glob("*.json"))]
-
-
-def scenario(workload):
-    """Identity of the inference problem. Keep the full hash for immutable run evidence."""
-    wl = canonical_workload(workload)
-    return {k: v for k, v in wl.items() if k not in ("blocks", "rounds", "noise_floor")}
 
 
 def confirmation(workload, settings=None):
@@ -253,6 +251,90 @@ def validate_serving_smoke(smoke):
         raise ValueError("Serving Smoke 存在 token 不一致时状态必须为 fail")
 
 
+def _declared_scope(record):
+    return {
+        "node": record["verifier"]["node_id"], "hardware": record["hardware_tag"],
+        "base": record["base_commit"], "host": record["host_commit"],
+        "candidate": record["patch_sha256"], "workload": canonical_sha256(scenario(record["workload"])),
+    }
+
+
+def _bound_execution(record, scope):
+    plan_sha = record["evidence_digests"]["files"].get("plan.json")
+    if (not isinstance(plan_sha, str) or not re.fullmatch("[0-9a-f]{64}", plan_sha)
+            or record["hardware_tag"] != record["verifier"].get("hardware_tag")):
+        raise ValueError("复验工况缺少计划摘要或硬件不一致")
+    experiment_scope.validate(scope)
+    return canonical_sha256([scope, plan_sha, record["environment_sha256"], record["devices"],
+                             record["runtime_versions"], record["workload_sha256"]])
+
+
+def _verified_scope(plan, record):
+    scope = experiment_scope.scope(plan)
+    declared = _declared_scope(record)
+    if any(scope[k] is not None and scope[k] != v for k, v in declared.items()):
+        raise ValueError("复验工况与提交、验证者或负载不一致")
+    if not all(scope[k] for k in declared):
+        return {}  # Historical callers with no measured node cannot certify the device group.
+    if plan["node"].get("agent_id") != record["verifier"]["agent_id"]:
+        raise ValueError("复验计划与验证者身份不一致")
+    if (plan.get("devices") != record["devices"]
+            or canonical_sha256(plan["environment"]) != record["environment_sha256"]
+            or plan["environment"]["runtime"].get("versions", {}) != record["runtime_versions"]
+            or workload_sha256(plan) != record["workload_sha256"]):
+        raise ValueError("本机计划与复验工况冲突")
+    return scope
+
+
+def verification_execution(plan, record):
+    """New plans use evidence.save's exact JSON format. Legacy reads verify the original bytes."""
+    scope = _verified_scope(plan, record)
+    if not scope:
+        return {}
+    saved = json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    if hashlib.sha256(saved.encode()).hexdigest() != record["evidence_digests"]["files"].get("plan.json"):
+        raise ValueError("新复验工况与计划摘要不符")
+    declared = _declared_scope(record)
+    return dict(schema_version=5, execution={k: v for k, v in scope.items() if k not in declared},
+                execution_sha256=_bound_execution(record, scope))
+
+
+def _default_runs_dir(base: Path) -> Path:
+    hub_mod = sys.modules.get("rsi_lab.hub")
+    root = hub_mod.ROOT if hub_mod is not None else ROOT
+    if base == root / "hub":
+        return Path(node.load_config()["runs_dir"])
+    return base.parent / "runs"
+
+
+def verification_scope(record, base, *, runs_dir=None):
+    """Read a validated verification. Never infer an old mapping from today's node."""
+    if "execution" in record:
+        return dict(_declared_scope(record), **record["execution"])
+    files = (record.get("evidence_digests") or {}).get("files", {})
+    if not files.get("plan.json") or ".local-hubs" in base.parts:
+        return {}
+    runs = Path(runs_dir) if runs_dir is not None else _default_runs_dir(base)
+    run = runs / node.sanitize_id(record["run_id"], "run")
+    plan_path = run / "plan.json"
+    if (runs.is_symlink() or run.is_symlink() or plan_path.is_symlink() or not plan_path.is_file()
+            or ((run / "scope.json").exists() and review_parent(run, {}))):
+        return {}
+    # Another node may have used the same run name. Require the original bytes.
+    raw = plan_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != files["plan.json"]:
+        manifest = run / "manifest.json"
+        if manifest.is_file() and not manifest.is_symlink() and digest(manifest) == files.get("manifest.json"):
+            raise ValueError("复验原件的计划摘要不一致")
+        return {}
+    plan = json.loads(raw)
+    if review_parent(run, plan):
+        return {}
+    if plan.get("verification_of") != record["submission_id"]:
+        raise ValueError("本机计划与复验提交编号冲突")
+    return _verified_scope(plan, record)
+
+
 def validate_verification_record(record, submission):
     if record["submission_id"] != submission["submission_id"]:
         raise ValueError("验证记录与提交编号不匹配")
@@ -280,6 +362,13 @@ def validate_verification_record(record, submission):
             raise ValueError(f"验证记录 {record['verify_id']} 的证据摘要链不完整或不一致")
         if record.get("attribution_verdict") is not None and not record.get("attribution_sha256"):
             raise ValueError(f"验证记录 {record['verify_id']} 缺少 L4 归因摘要 attribution_sha256")
+    if record.get("schema_version", 1) >= 5 or "execution" in record or "execution_sha256" in record:
+        extra = record.get("execution")
+        declared = _declared_scope(record)
+        if (record.get("schema_version") != 5 or not isinstance(extra, dict)
+                or extra.keys() & declared.keys()
+                or record.get("execution_sha256") != _bound_execution(record, dict(declared, **extra))):
+            raise ValueError("复验工况摘要不一致")
     if record.get("serving_smoke") is not None:
         smoke = record["serving_smoke"]
         validate_serving_smoke(smoke)

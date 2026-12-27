@@ -298,7 +298,7 @@ class Promotion(MultiAgentFixture):
         self._use_local_lab()
         sub = self._candidate("gdn", workload={"blocks": 1})
         for i in range(4):
-            self._verification(sub, f"n{i}", "within_noise", gain=-0.006)
+            self._verification(sub, f"n{i}", "within_noise", gain=-0.006, cards=("3", "4"))
             plan = pipeline.confirmation_plan("gdn", None, "0,1")
             self.assertEqual(plan["stage"], "retest" if i == 0 else "paused")
             self.assertEqual(plan["planned_starts"], 0)
@@ -310,7 +310,7 @@ class Promotion(MultiAgentFixture):
         action, = hub.explore()["suggested_next_actions"]
         self.assertEqual(action["action"], "inspect")
         records = hub.list_verifications("gdn")
-        other = dict(records[-1], devices="2,3")
+        other = dict(records[-1], devices="2,3", execution=dict(records[-1]["execution"], physical=["0", "5"]))
         self.assertFalse(hub._repeated_noise([records[-2], other]))
         with self.assertRaisesRegex(ValueError, "paused"):
             lab._preflight_verification("gdn", run_name="automatic")

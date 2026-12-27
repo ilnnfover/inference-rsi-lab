@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from rsi_lab.core import catalog, node
+from rsi_lab.hub.records import verification_execution
 
 
 def _hub():
@@ -363,6 +364,8 @@ def record_verification(
     }
     if attribution_verdict is not None and not attribution_sha256:
         raise ValueError("记录 L4 归因时必须提供 attribution_sha256")
+    record.update(verification_execution(plan, record))
+    hub.validate_verification_record(record, submission)
     hub.save(path, record)
     hub.refresh_existing_report(sid, base)
     return record

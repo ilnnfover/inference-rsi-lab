@@ -4,7 +4,7 @@ import math
 import sys
 from pathlib import Path
 
-from rsi_lab.core import catalog, node
+from rsi_lab.core import catalog, experiment_scope, node
 from rsi_lab.core.evidence import _above_noise
 
 
@@ -27,19 +27,23 @@ def _measured(record, primary):
     )
 
 
-def _repeated_noise(samples):
+def _repeated_noise(samples, *, hub_root=None, runs_dir=None):
+    """None means the last two neutral samples lack evidence to decide repetition."""
     if len(samples) < 2:
         return False
-    # A workspace path changes each run, so environment_sha256 is not a stable machine key.
     a, b = sorted(samples, key=lambda v: (v["verified_at"], v["verify_id"]))[-2:]
-    return (a["verdict"] == b["verdict"] == "within_noise"
-            and a["verifier"]["node_id"] == b["verifier"]["node_id"]
-            and all(a.get(k) == b.get(k) for k in (
-                "workload_sha256", "hardware_tag", "devices", "runtime_versions"
-            )))
+    if (a["verdict"] != "within_noise" or b["verdict"] != "within_noise"
+            or a["workload_sha256"] != b["workload_sha256"]):
+        return False
+    hub = _hub()
+    base = Path(hub_root or hub.HUB)
+    scopes = [hub.verification_scope(row, base, runs_dir=runs_dir) for row in (a, b)]
+    comparison = experiment_scope.compare(*scopes, repeat=True)
+    return None if comparison["missing"] else comparison["matched"]
 
 
-def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, formal_workload=None):
+def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, formal_workload=None,
+                        runs_dir=None):
     """One evidence gate for ranking, promotion, planning and attribution of credit."""
     hub = _hub()
     hub.assert_workload_matches(task, sub["workload"], context="提交")
@@ -97,10 +101,14 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, 
         stage = "self_verified" if task.get("promoted_submission") == sub["submission_id"] else "promote_self"
     elif any(not v.get("attribution_verdict") for v in signals):
         stage = "attest" if independent else "attest_self"
-    elif hub._repeated_noise(samples):
-        stage = "paused"
     else:
-        stage = "retest" if any(v["independent"] for v in records) else "verify"
+        repeated = hub._repeated_noise(samples, hub_root=hub_root, runs_dir=runs_dir)
+        if repeated is None:
+            stage = "inspect"
+        elif repeated:
+            stage = "paused"
+        else:
+            stage = "retest" if any(v["independent"] for v in records) else "verify"
     return {
         "stage": stage,
         "failures": failures,
@@ -124,7 +132,9 @@ def promotion_evidence(
     sub, patch = hub.load_submission(submission_id, base)
     task = hub.get_task(sub["task_id"], base)
     records = hub.list_verifications(submission_id=submission_id, hub_root=base)
-    result = hub.evaluate_submission(sub, records, task, allow_self=allow_self, hub_root=base)
+    result = hub.evaluate_submission(
+        sub, records, task, allow_self=allow_self, hub_root=base, runs_dir=runs_dir
+    )
     if result["failures"]:
         raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {result['failures']}，禁止晋升，请复核")
     if result["stage"] in ("inspect", "paused"):
@@ -363,7 +373,7 @@ def verification_status(
     if assessment is None:
         assessment = hub.evaluate_submission(
             sub, hub.list_verifications(sid, hub_root=base), task,
-            hub_root=base, formal_workload=formal_workload,
+            hub_root=base, formal_workload=formal_workload, runs_dir=runs_dir,
         )
     latest = hub.latest_submissions(hub.list_submissions(task["task_id"], base))
     current = hub.active_verifications(base).get(sid)

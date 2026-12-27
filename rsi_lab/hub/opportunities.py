@@ -448,9 +448,9 @@ def board(hub_root=None, *, runs_dir=None):
     """Situational awareness across all servers, opportunities, tasks, claims, conflicts, and Mode C queue."""
     hub = _hub()
     base = Path(hub_root) if hub_root else hub.HUB
-    snapshot = hub._HubSnapshot(base)
     if runs_dir is None and hub_root is not None:
         runs_dir = base.parent / "runs"
+    snapshot = hub._HubSnapshot(base, runs_dir=runs_dir)
     return hub_views.build_board(
         snapshot,
         claims=hub.list_claims(hub_root=base),

@@ -6,11 +6,13 @@
 | --- | --- | --- |
 | 新增参数、帮助文本或互斥选项 | [rsi_lab/lab/cli.py](rsi_lab/lab/cli.py) 定义参数，[lab.py](lab.py) 分派命令、选择工作区并运行实验 | [命令解析和分派](tests/test_lab_cli.py) |
 | 修改任务协作或认领 | [rsi_lab/hub/__init__.py](rsi_lab/hub/__init__.py) 与 [rsi_lab/hub/claims.py](rsi_lab/hub/claims.py) 管理任务和认领，[rsi_lab/core/node.py](rsi_lab/core/node.py) 管理本机工作区和设备锁 | [认领与复验工作区](tests/test_multiagent_claims.py)、[工作区隔离](tests/test_multiagent_workspaces.py)、[独立状态仓](tests/test_state_repo.py) |
+| 比较历史实验工况 | [experiment_scope.py](rsi_lab/core/experiment_scope.py) 从已校验计划提取按 TP rank 排列的物理卡、运行标识和摘要，供选题、历史和复验比较。纯函数不读设备，缺证列为未知，冲突时报错，无落盘 | [离线对照](tests/test_experiment_scope.py)、[逐例预期](docs/experiment-scope.md) |
 | 检查提交、负载和证据 | [rsi_lab/hub/records.py](rsi_lab/hub/records.py) 定义记录格式和核心摘要校验，[rsi_lab/core/evidence.py](rsi_lab/core/evidence.py) 处理逐臂结果 | [提交、复验和晋升](tests/test_multiagent.py) |
 | 观察 B0 调度与推荐采集工况 | [ScheduleWorker](rsi_lab/core/step_worker.py) 在诊断服务 rank 0 新建本地 JSONL（单调时间 ns、长度 token），中断保留现场。[schedule_report](tools/matrix/schedule_report.py) 只读完整日志，输出分布和预览，非法输入非零退出 | [调度与推荐](tests/test_schedule_report.py) |
 | [解释 Decode 噪声](docs/verification.md#只读解释-decode-噪声) | [decode_noise.py](rsi_lab/pipeline/decode_noise.py) 独立命令复用 `lab.validate_result`，按冻结的逐轮秒数打印 TPOT 门槛及阶段贡献（百分点）。成功或失败都不写原件或 Hub | [合成复验](tests/test_decode_noise.py) |
 | 复算双卡逐步热点 | [step_hotspots.py](rsi_lab/core/step_hotspots.py) 只读校验采集目录中的对齐记录和 CSV（μs），输出 JSON 或供 [analyst.py](rsi_lab/agent/analyst.py) 摘要引用。失败不写实验目录 | [离线复算与两个提示入口](tests/test_step_hotspots.py) |
 | 核对单行 MoE 开关的适用范围 | [RouteWorker](tools/probes/moe_route.py) 只在独立诊断进程逐卡新建 JSONL，每步记录 token 数、物理行和分支次数。中断保留现场。[moe_scope](rsi_lab/pipeline/moe_scope.py) 只读原件，缺证时输出 `keep_disabled`，不写 Hub。参见[复现步骤](docs/moe-scope.md) | [探针](tests/test_moe_route.py)、[范围核对](tests/test_moe_scope.py) |
+| 保留经验适用条件 | [experience.py](rsi_lab/agent/experience.py) 在原有本机摘要中记录实际工况和来源。[progress.py](rsi_lab/agent/progress.py) 供 [learn --draft](docs/verification.md#在本机恢复实验和复盘) 新建草稿，保留人工编辑和原件，失败不覆盖旧稿 | [工况和事实](tests/test_experience_scope.py)、[写入恢复](tests/test_rsi.py) |
 | 复盘编码失败 | [proposals.py](rsi_lab/agent/proposals.py) 供 `coding.report` 与 `progress.draft_lesson` 根据绑定回执和本地清单分类，按不同任务与补丁去重。只返回建议，由 `progress` 在原工作区原子更新草稿。证据不足不提案，写入失败保留原稿 | [调用记录](tests/test_coding.py)、[复盘](tests/test_rsi.py) |
 | [回放检索和编码反馈](docs/rsi-replay.md) | 独立复核者运行 [rsi_replay.py](tests/rsi_replay.py)，在临时目录从本地 Git 和脱敏样例生成新旧提示，输出逐例 JSON 和耗时（秒）。失败保留停止依据及未执行项，不写 Hub | [隔离、复算与停止](tests/test_rsi_replay.py) |
 | 调整看板视图 | [rsi_lab/hub/views.py](rsi_lab/hub/views.py) 生成任务看板和后续建议 | [查询隔离](tests/test_hub_views.py) |

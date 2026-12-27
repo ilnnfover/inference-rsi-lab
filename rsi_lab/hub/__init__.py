@@ -71,6 +71,7 @@ from rsi_lab.hub.records import validate_review_record as validate_review_record
 from rsi_lab.hub.records import validate_serving_smoke as validate_serving_smoke
 from rsi_lab.hub.records import validate_submission_change as validate_submission_change
 from rsi_lab.hub.records import validate_verification_record as validate_verification_record
+from rsi_lab.hub.records import verification_scope as verification_scope
 from rsi_lab.hub.records import workload_sha256 as workload_sha256
 from rsi_lab.hub.submissions import _counterexamples as _counterexamples
 from rsi_lab.hub.submissions import _patch_scope as _patch_scope
@@ -294,11 +295,11 @@ def refresh_existing_report(submission_id: str, base: Path) -> dict | None:
     )
 
 
-def _assessment(sub, records, task, base):
+def _assessment(sub, records, task, base, runs_dir):
     try:
         # Pending candidates already influence the queue, even before a first verification.
         checked, _ = load_submission(sub["submission_id"], base)
-        return evaluate_submission(checked, records, task, hub_root=base)
+        return evaluate_submission(checked, records, task, hub_root=base, runs_dir=runs_dir)
     except (ValueError, KeyError, TypeError, OSError, OverflowError):
         return {"stage": "inspect", "gains": [], "signals": [], "confirmed": [], "screening": None,
                 "failures": ["invalid_evidence"]}
@@ -307,8 +308,9 @@ def _assessment(sub, records, task, base):
 class _HubSnapshot:
     """Load and index the records shared by one board or capability report."""
 
-    def __init__(self, base):
+    def __init__(self, base, *, runs_dir=None):
         self.base = base
+        self.runs_dir = runs_dir
         self.opportunities = list_opportunities(base)
         self.tasks = list_tasks(base)
         self.notes = list_notes(base)
@@ -322,7 +324,7 @@ class _HubSnapshot:
     def assess(self, sub):
         task = self.tasks_by_id.get(sub["task_id"], {})
         records = self.verifications_by_sub.get(sub["submission_id"], [])
-        return _assessment(sub, records, task, self.base)
+        return _assessment(sub, records, task, self.base, self.runs_dir)
 
 
 _REGION_ALERTS_PROVIDER = None

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from rsi_lab import hub
 from rsi_lab.agent import experience
-from rsi_lab.core import catalog
+from rsi_lab.core import catalog, experiment_scope
 
 LIMIT = 240
 # Reserve 0..7 for the original phase, hotspot and file tie-breakers.
@@ -227,10 +227,27 @@ def _score(plan, item, context):
     return score + int(same_case) * 2 + int(bool(same_machine)) + int(same_base)
 
 
-def _key(item):
-    # A Quick copy and an attested verification of that same build occupy one slot.
+def _key(item, group=""):
+    # Keep the strongest result for a build only within one measured execution.
     return (item["base_commit"], item["host_commit"], item["patch_sha256"], item["flag"],
-            item.get("hardware_tag"), hub.canonical_sha256(item["workload"]))
+            item.get("hardware_tag"), hub.canonical_sha256(item["workload"]), group)
+
+
+def _conditions(plan, prior, text):
+    if not prior:
+        return "", ("工况未知 " + text)[:LIMIT]
+    experiment_scope.validate(prior)
+    comparison = experiment_scope.compare(experiment_scope.scope(plan), prior)
+    cards = "/".join(prior.get("physical") or [])
+    group = ""
+    if all(prior.get(k) for k in experiment_scope.R0_FIELDS):
+        group = hub.canonical_sha256({k: prior[k] for k in experiment_scope.R0_FIELDS})
+    label = "同工况" if comparison["matched"] else "工况未知"
+    if comparison["differences"]:
+        label = "异工况"
+    difference = ",".join(comparison["differences"])
+    missing = "缺证" if comparison["missing"] else ""
+    return group, " ".join(filter(None, (label, cards, difference, missing, text)))[:LIMIT]
 
 
 def _pairable(plan, sub, hardware, record, rank, current_run):
@@ -256,8 +273,9 @@ def _pairable(plan, sub, hardware, record, rank, current_run):
             and record.get("hardware_tag") == hardware and hub.confirmation_signal(record))
 
 
-def _measurements(plan, base, context, *, design=False, current_run=None):
+def _measurements(plan, base, context, *, design=False, current_run=None, manifests):
     phase = plan["phase"]
+    runs = experience.observation_store(base)
     for path in (base / "submissions").glob("*/submission.json"):
         try:
             sub = json.loads(path.read_text())
@@ -277,12 +295,22 @@ def _measurements(plan, base, context, *, design=False, current_run=None):
                 score = _score(plan, item, context)
                 if score and isinstance(result[1], str):
                     scoped = design and _pairable(plan, sub, hardware, record, result[0], current_run)
-                    yield (score + 6, *result, _key(item), _family(item["flag"]), scoped)
+                    group = ""
+                    if record and result[0] != COUNTEREXAMPLE:
+                        try:
+                            prior = hub.verification_scope(record, base, runs_dir=runs)
+                            group, result[4] = _conditions(plan, prior, result[4])
+                        except INVALID:
+                            continue
+                        # Unknown cards do not establish that two observations share a group.
+                        group = group or record["manifest_sha256"]
+                        manifests.add(record["manifest_sha256"])
+                    yield (score + 6, *result, _key(item, group), _family(item["flag"]), scoped)
         except INVALID:  # Invalid or incomplete history must not prevent a new capture.
             continue
 
 
-def _observations(plan, base, context, current_run):
+def _observations(plan, base, context, current_run, manifests=()):
     for key, row in experience.observations(base, plan["phase"]):
         try:
             if current_run and row["run"] == current_run:
@@ -295,7 +323,6 @@ def _observations(plan, base, context, current_run):
             rank = 0
             if row["stage"] == "failure":
                 text = f"执行失败 {case} {row['operation']} {row['verdict']}，无性能结论"
-                identity = ("failure", key)
             elif row["stage"] == "quick":
                 text = f"Quick 预筛 {case} {wl['primary']} {row['verdict']} {row['recommendation']}"
                 if row["verdict"] == "screen" and row["gain_vs_R0"] is not None:
@@ -303,12 +330,12 @@ def _observations(plan, base, context, current_run):
                 elif row["mismatches_count"]:
                     rank = 4
                     text += f" mismatches={row['mismatches_count']}"
-                identity = _key(row)
             elif row["stage"] == "measurement":
+                if row["evidence_sha256"] in manifests:
+                    continue
                 sub = dict(row, author={"hardware_tag": row["hardware_tag"]})
                 failed, text = _summary(sub, row, "本机测量", wl)
                 rank = 4 if failed else 2
-                identity = _key(row)
             else:
                 continue
             if row["stage"] != "measurement":
@@ -329,6 +356,12 @@ def _observations(plan, base, context, current_run):
                         text += f" 算子实验[{label}] {min(gains):+.2%} 至 {max(gains):+.2%}（仅局部）"
                     else:
                         text += f" 算子实验[{label}]（仅局部）"
+            group = ""
+            if row.get("applies_when"):
+                group, text = _conditions(plan, row["applies_when"], text)
+            if row["stage"] == "measurement" and not group:
+                group = row["evidence_sha256"]
+            identity = ("failure", key) if row["stage"] == "failure" else _key(row, group)
             yield (score + 5, rank, row["recorded_at"], bool(row.get("attribution_verdict")),
                    "experience/" + key, text[:LIMIT], identity, _family(row["flag"]), False)
         except INVALID:
@@ -432,22 +465,26 @@ def references(plan, profile, hub_root, rules, *, limit=3, current_run=None,
     base = Path(hub_root) if hub_root else hub.HUB
     matches = []
     builds = {}
+    manifests = set()
     local = _context(plan, profile, base)
+    measurements, observations = [], []
     for origin in experience.sources(base, plan):
         context = local if origin == base else _context(plan, profile, origin)
         skip = current_run if origin == base else None
-        # Keep one result per build/scenario across replicas. A counterexample
-        # outranks even a more recent successful timing from another copy.
-        measurements = _measurements(plan, origin, context, design=design, current_run=skip)
-        for rows in (measurements, _observations(plan, origin, context, skip)):
-            for score, rank, when, attested, src, text, key, family, scoped in rows:
-                priority = (rank, when, attested, score)
-                if key not in builds or priority > builds[key][0]:
-                    # A counterexample or failure applies to one specific patch.
-                    # Keep it even if a faster build has the same switch.
-                    group = "" if rank >= 4 or key[0] == "failure" else family
-                    builds[key] = (priority, (score, rank, when, src, text, group), scoped)
+        measurements.append(_measurements(plan, origin, context, design=design, current_run=skip,
+                                           manifests=manifests))
+        observations.append(_observations(plan, origin, context, skip, manifests))
         matches.extend(_notes(phase, origin, context, skip))
+    # Visit all Hub records before local summaries so replicas share the same manifest set.
+    for rows in (*measurements, *observations):
+        for score, rank, when, attested, src, text, key, family, scoped in rows:
+            priority = (rank, when, attested, score)
+            if key not in builds or priority > builds[key][0]:
+                # A counterexample or failure applies to one specific patch.
+                group = "" if rank >= 4 or key[0] == "failure" else family
+                if group and key[-1]:
+                    group += "/" + key[-1]
+                builds[key] = (priority, (score, rank, when, src, text, group), scoped)
     matches.extend(match for _, match, _ in builds.values())
     patterns = _patterns(local)
     for path in rules.glob("*.md"):
@@ -473,6 +510,8 @@ def references(plan, profile, hub_root, rules, *, limit=3, current_run=None,
         selected[src] = match
         if family:
             families.add(family)
+            # A Quick screen or note with no scope cannot displace a measured group.
+            families.add(family.partition("/")[0])
         if len(selected) == limit and not with_candidates:
             break
     top = list(selected.values())[:limit]

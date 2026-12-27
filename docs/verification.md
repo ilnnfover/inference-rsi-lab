@@ -53,6 +53,13 @@ python lab.py learn d01 --draft # 提取实测/失败/归因摘要到 runs/.draf
 
 - 进程耗时以 `<arm>.timing.json` 与 `<arm>.command.json`（`process_s`）为准；中断的正式计时必须新建编号重测，禁止拼接。
 
+本机经验和新草稿用 `applies_when` 保存[工况](experiment-scope.md)，用 `workload` 列出实际负载。Quick 每个场景单记。物理卡、父版本、启用组合或负载变化时，旧收益只供复查。新草稿还保留以下信息，重复生成时保留人工编辑，原有草稿无需迁移。
+
+- `fact_vs_hypothesis` 分列正式判定、数值测试声明、B1 配置、双卡归因和待证实的机制。未知项为 `null`。例如合成的 #142 迁移样例从 32 × 1024 → 128 改为 8 × 4115 → 64，旧实验的 `enabled=true`、`hit=null` 与 `within_noise` 只说明配置开启、缺少命中证据且该次收益在噪声内。另采热点仍需核对本轮是否出现。
+- `invalidated_when` 提醒缺证和重查条件。选题理由只取与变更绑定、开关相同的回执，仍需人工核对。`source_sha256` 保留本机来源摘要。新字段不自动发布，不影响晋升。
+
+运行 `python -m unittest tests.test_experience_scope` 离线复查[合成样例](../tests/test_experience_scope.py)，无需模型和设备。
+
 ### 给 Astra 的选题和编码提示注入经验
 
 ```bash
@@ -73,6 +80,7 @@ python lab.py agent d01 assess [--baseline runs/confirmed] [--choice backup] [--
 ```
 
 - 只读不启模型：自动匹配同源实机 R0 基线，按 `output_len - 1` 间隔估算目标降幅预算（默认覆盖 H 个间隔需净省超过 `R0_ms × 0.05 × (output_len - 1) / H`），结合 `priors/failures.json` 与 `priors/hardware.json` 输出 `implement` / `probe` / `reject` 建议。
+- [工况比较](experiment-scope.md)按 TP rank 核对节点和实际用卡。自动匹配先排除异组或缺证的 R0，再选最近原件。指定 `--baseline` 时会列出不匹配项。没有匹配时返回 `missing_matched_r0`，不估算阈值。历史预测和新试验绑定沿用同一工况范围。
 - `probe` 时编码仅做最小验证，实测配对样本（≥15 对）达标后再进入完整实现；人工复核给出严格上界 `proof` 确认无空间时 `reject` 跳过编码。`agent report` 会持续记录预测误差供后续校准参考。
 
 ### 可选的历史决策和研发改进

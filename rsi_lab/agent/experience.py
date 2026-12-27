@@ -9,8 +9,9 @@ import tempfile
 from pathlib import Path
 
 from rsi_lab import hub
-from rsi_lab.core import node
-from rsi_lab.core.evidence import digest
+from rsi_lab.core import experiment_scope, node
+from rsi_lab.core.evidence import digest, local_attribution, validate_files
+from rsi_lab.runs import review_parent
 
 INVALID = (OSError, ValueError, LookupError, TypeError, AttributeError, OverflowError)
 SHA = re.compile("[0-9a-f]{64}")
@@ -37,6 +38,8 @@ def sources(base, plan):
 
 
 def _read(file):
+    if file.is_symlink():
+        raise ValueError("经验来源不能使用符号链接")
     return json.loads(file.read_bytes()) if file.is_file() else {}
 
 
@@ -49,11 +52,76 @@ def _identifier(value):
     return value if isinstance(value, str) and re.fullmatch(r"[\w.-]{1,128}", value) else ""
 
 
+def _brief(value):
+    """Only short statements, never arbitrary logs, request arrays or local paths."""
+    if (isinstance(value, str) and re.fullmatch(r"[\w .,，。；、()（）%<=>+-]{1,120}", value)
+            and not re.search(r"token|trace|密钥", value, re.I)):
+        return value.strip() or None
+
+
+def target_path(target: str) -> str:
+    """Return a relative source label, or an empty string for an unsafe path."""
+    target = target.removeprefix("vllm_ascend/")
+    if not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", target) or ".." in target.split("/"):
+        return ""
+    return target
+
+
+def lesson(run: Path, plan: dict, *, records=(), measurement=True) -> dict:
+    """Describe only this run. A separately profiled hotspot cannot prove a timed hit."""
+    manifest = _read(run / "manifest.json") if measurement else {}
+    names = ("plan.json", "result.json", "change.json", "diagnosis.json", "profile.json",
+             "review.json", "candidate.patch", "arms.json")
+    if any((run / k).is_symlink() for k in (*names, "attribution.json", "failures.jsonl")):
+        raise ValueError("复盘来源不能使用符号链接")
+    if manifest:
+        validate_files(run, {k: manifest[k] for k in names if k in manifest})
+        if "plan.json" not in manifest or ("result.json" not in manifest and (run / "result.json").exists()):
+            raise ValueError("实验计划或结果未绑定")
+        sources = {"manifest.json": digest(run / "manifest.json")}
+    else:
+        sources = {k: digest(run / k) for k in ("plan.json", "diagnosis.json", "failures.jsonl")
+                   if (run / k).is_file()}
+    diagnosis = _read(run / "diagnosis.json") if "diagnosis.json" in (manifest or sources) else {}
+    result = _read(run / "result.json") if "result.json" in manifest else {}
+    change = _read(run / "change.json") if "change.json" in manifest else {}
+    flag = change.get("flag")
+    enabled = hit = None
+    if flag and "arms.json" in manifest:
+        on = _read(run / "arms.json")["B1"]
+        if on["env"].get(flag) in ("0", "1"):
+            enabled = on["env"][flag] == "1"
+        elif type(on["additional_config"].get(flag)) is bool:
+            enabled = on["additional_config"][flag]
+    if result and flag and (run / "attribution.json").is_file():
+        _, hit = local_attribution(run, result)
+        sources["attribution.json"] = digest(run / "attribution.json")
+    trigger = ["物理卡、父基线、配置或负载变化时重新核对"]
+    if hit is not True:
+        trigger.append("逐卡命中未知" if hit is None else "核查未命中及回退条件")
+    if result.get("verdict") == "within_noise":
+        trigger.append("本轮在噪声内，重试需有新证据或条件变化")
+    hypothesis = _brief(diagnosis.get("hypothesis"))
+    for record in records:
+        choice = record.get("selection") or {}
+        if (flag and record["record_sha256"] == change.get("agent_record_sha256")
+                and choice.get("flag") == flag):
+            sources["record.json"] = record["record_sha256"]
+            hypothesis = _brief(choice.get("bottleneck")) or hypothesis
+            if retry := _brief(choice.get("retry_when")):
+                trigger.append("选题待核对 " + retry)
+    if reason := _brief(plan.get("recheck_reason")):
+        trigger.append("本轮复查理由 " + reason)
+    passed = change.get("numerical_passed")
+    facts = dict(measurement=_identifier(result.get("verdict")) or None,
+                 numerical_passed=passed if type(passed) is bool else None, enabled=enabled, hit=hit,
+                 profile="另采，仅作线索" if "profile.json" in manifest else None,
+                 hypothesis=hypothesis)
+    return dict(fact_vs_hypothesis=facts, invalidated_when=trigger, source_sha256=sources)
+
+
 def _metadata(run, plan):
     review = _read(run / "review.json")
-    target = review.get("target", "").removeprefix("vllm_ascend/")
-    if not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", target) or ".." in target.split("/"):
-        target = ""
     profile = _read(run / "profile.json")
     ops = {
         _identifier(op.get("op_type"))
@@ -69,7 +137,8 @@ def _metadata(run, plan):
         "host_commit": env["host_commit"],
         "model_config_sha256": model_key(plan),
         "hardware_tag": _identifier(plan.get("node", {}).get("hardware_tag")),
-        "target": target,
+        "target": target_path(review.get("target", "")),
+        "applies_when": experiment_scope.scope(plan),
         "flag": _identifier(review.get("flag")),
         "method": _identifier(review.get("method")),
         "hot_ops": sorted(ops - {""}),
@@ -119,7 +188,7 @@ def remember(
             or run.is_symlink()
             or not env.get("commit")
             or not env.get("host_commit")
-            or env.get("local_parent") != parent
+            or review_parent(run, plan) != parent
         ):
             return
         # Keep summaries out of Git, even in a bare-bones verification clone.
@@ -129,6 +198,7 @@ def remember(
             if ".local-hubs" not in base.parts:
                 return
         common = _metadata(run, plan)
+        common.update(lesson(run, plan, measurement=result is not None))
         if failure:
             stage, category, exc = failure
             if re.search(r"\boom\b|out of memory|显存不足", str(exc), re.IGNORECASE):
@@ -146,7 +216,17 @@ def remember(
             )
         elif pipeline:
             trial, report, candidate = pipeline
+            if trial.is_symlink() or (trial / "manifest.json").is_symlink():
+                return
             proof = digest(trial / "manifest.json")
+            if "candidates" in report:
+                index = report["candidates"].index(candidate)
+                name = f"candidate-{index}/plan.json"
+                validate_files(trial, {name: _read(trial / "manifest.json")[name]})
+                actual = _read(trial / name)
+                if review_parent((trial / name).parent, actual) != parent:
+                    return
+                common["applies_when"] = experiment_scope.scope(actual)
             for case, workload in zip(candidate["cases"], report["workloads"], strict=True):
                 meta = dict(common, trial=node.sanitize_id(trial.name))
                 replay = candidate.get("replay", {})
@@ -169,17 +249,26 @@ def remember(
                 _quick(base, meta, case, workload, proof, candidate["patch_sha256"], candidate["recommendation"])
         elif quick:
             folder, pair = quick
+            actual = _read(folder / "plan.json") or plan
+            if folder.is_symlink() or review_parent(folder, actual) != parent:
+                return
+            if (folder / "plan.json").is_file():
+                common["source_sha256"]["quick/plan.json"] = digest(folder / "plan.json")
+            common["applies_when"] = experiment_scope.scope(actual)
             _quick(
                 base,
                 dict(common, trial=node.sanitize_id(folder.name)),
                 pair,
-                plan,
+                actual,
                 digest(folder / "quick.json"),
                 digest(folder / "candidate.patch"),
                 "",
             )
         else:
             manifest = _read(run / "manifest.json")
+            if (result != _read(run / "result.json")
+                    or attribution and attribution != _read(run / "attribution.json").get("verdict")):
+                raise ValueError("测量或归因与原件不符")
             primary = plan["primary"]
             row = dict(
                 common,
@@ -211,12 +300,16 @@ def _quick(base, common, case, workload, proof, patch, recommendation):
     gain = case.get("gain_vs_R0") if verdict == "screen" else None
     if gain is not None and not math.isfinite(gain):
         raise ValueError("无效 Quick 增益")
+    scenario = hub.scenario(workload)
+    scope = dict(common["applies_when"], workload=hub.canonical_sha256(scenario),
+                 candidate=patch, protocol=None)
     _write(
         base,
         dict(
             common,
             stage="quick",
-            workload=hub.scenario(workload),
+            workload=scenario,
+            applies_when=scope,
             patch_sha256=patch,
             verdict=verdict,
             mismatches_count=mismatches,
@@ -227,14 +320,17 @@ def _quick(base, common, case, workload, proof, patch, recommendation):
     )
 
 
-def observations(base, phase):
+def observation_store(base: Path) -> Path:
+    """Only the main local Hub uses this machine's configured runs directory."""
     if ".local-hubs" in base.parts:
-        store = base
-    elif base == hub.ROOT / "hub":
-        store = Path(node.load_config()["runs_dir"])
-    else:
-        store = base.parent / "runs"
-    folder = store / ".experience"
+        return base
+    if base == hub.ROOT / "hub":
+        return Path(node.load_config()["runs_dir"])
+    return base.parent / "runs"
+
+
+def observations(base, phase):
+    folder = observation_store(base) / ".experience"
     if folder.is_symlink():
         return
     for path in folder.glob("*.json"):
