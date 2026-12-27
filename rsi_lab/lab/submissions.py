@@ -155,7 +155,8 @@ def _preflight_verification(submission_id, *, recheck_reason=None, **kwargs):
     if recheck_reason is not None and (not recheck_reason.strip() or not kwargs.get("run_name")):
         raise ValueError("人工复测须指定新的 --run 和非空 --recheck-reason")
     manual = (recheck_reason and status["stage"] in ("paused", "inspect")
-              and not status["failures"] and not status["token_alerts"]
+              and not status["failures"] and not status.get("instabilities")
+              and not status["token_alerts"]
               and not status["observations"] and not status["audit"])
     if manual:
         return (*inputs, status)

@@ -50,16 +50,24 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, 
     if sub["base_commit"] != task["baseline_commit"] or sub["host_commit"] != task["host_commit"]:
         raise ValueError("提交和任务基线不一致")
     failures = hub._counterexamples(sub, Path(hub_root) if hub_root else hub.HUB)
-    if hub._failed(sub.get("dev_result") or {}):
+    instabilities = []
+    dev = sub.get("dev_result") or {}
+    dev_kind = hub.classify_result(dev, blocks=sub["workload"]["blocks"], action=sub.get("action"))
+    if dev_kind == "candidate_failure":
         failures.append("dev_result")
+    elif dev_kind == "baseline_instability":
+        instabilities.append(f"dev_result:{dev['verdict']}")
     primary = sub["workload"]["primary"]
     samples = []
     for v in records:
         hub.validate_verification_record(v, sub)
         if hub.scenario(v["workload"]) != hub.scenario(sub["workload"]):
             raise ValueError("复验场景与提交不一致")
-        if hub._failed(v):
+        kind = hub.classify_result(v, blocks=v["workload"]["blocks"], action=sub.get("action"))
+        if kind == "candidate_failure":
             failures.append(v["verify_id"])
+        elif kind == "baseline_instability":
+            instabilities.append(f"{v['verify_id']}:{v['verdict']}")
         # A historical screen still vetoes on failure, but cannot vote for promotion.
         if (task.get("workload_locked") and v["workload_sha256"] == task["workload_sha256"]
                 and v["workload"] != hub.confirmation(task["workload"], task.get("confirmation"))):
@@ -92,6 +100,8 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, 
     level = None
     if failures:
         stage = "revise"
+    elif instabilities:
+        stage = "inspect"
     elif hits and len(signals) * 2 <= len(voting):
         stage = "inspect"
     elif hits and independent:
@@ -112,6 +122,7 @@ def evaluate_submission(sub, records, task, *, allow_self=False, hub_root=None, 
     return {
         "stage": stage,
         "failures": failures,
+        "instabilities": instabilities,
         "screening": hub._screening(sub),
         "signals": [v for v in signals if v["independent"] or allow_self],
         "verification_level": level,
@@ -137,6 +148,8 @@ def promotion_evidence(
     )
     if result["failures"]:
         raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {result['failures']}，禁止晋升，请复核")
+    if result.get("instabilities"):
+        raise ValueError(f"提交 {submission_id} 存在基线或关闭路径失稳隔离记录 {result['instabilities']}，禁止晋升，请复核")
     if result["stage"] in ("inspect", "paused"):
         raise ValueError(f"提交 {submission_id} 未满足晋升门槛，请复核全部复验结果及归因")
     passing = result["confirmed" if require_l4 else "signals"]

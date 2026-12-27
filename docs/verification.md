@@ -111,7 +111,7 @@ print(json.dumps({"agent_record_sha256": stage["record_sha256"]}))'
 | 空补丁开关复验 `switch` | `ABBA × n`（首 A 记 R0） | `4n` | 仅 OFF/OFF 噪声带 |
 | 开发验证 / 组合重测 | `R0 · AA0 · AA1 · R1 · ABBA × n` | `4n + 4` | `AA0/R0`、`AA1/R1` 双对核验 |
 
-- **输出一致性**：逐轮与 R0 比对输入摘要和逐请求 token，任何分歧立即中止（`reject_tokens` / `patch_tokens` / `unstable_reference` / `unstable_baseline`）。
+- **输出一致性**：逐轮与 R0 比对输入摘要和逐请求 token，任何分歧立即中止（`reject_tokens` / `patch_tokens` / `unstable_reference` / `unstable_baseline`）。其中可核对 `stopped_at` 与测量协议的 `unstable_reference` / `unstable_baseline` 归入隔离阻断态（`inspect`，禁止投票、晋升和自动/手动复测，不将基线失稳归咎为候选代码 `revise`）；候选硬失败始终优先，旧记录缺少 `stopped_at` 时保持保守失败。
 - **收益判定**：波动带取各 OFF/OFF 及 R0/R1 逐轮倍率偏离 1 的 P95 与 `--noise-floor`（默认 1%）的较大值。任一指标超带退化记 `regression`；主指标在带内记 `within_noise`；跨对方向不一致记 `needs_retest`；全对正向过带且无超限退化记 `review_signal`（`sign_test_p` 仅作诊断参考，严禁按结果追加组数）。
 - **证据完整性**：`inputs.json` 固定原始采集与分析，`manifest.json` 递归记录全目录 SHA256，复核拒绝缺失、篡改或符号链接。
 
