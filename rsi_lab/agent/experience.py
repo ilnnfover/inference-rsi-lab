@@ -103,7 +103,7 @@ def lesson(run: Path, plan: dict, *, records=(), measurement=True) -> dict:
         trigger.append("本轮在噪声内，重试需有新证据或条件变化")
     hypothesis = _brief(diagnosis.get("hypothesis"))
     for record in records:
-        choice = record.get("selection", {})
+        choice = record.get("selection") or {}
         if (flag and record["record_sha256"] == change.get("agent_record_sha256")
                 and choice.get("flag") == flag):
             sources["record.json"] = record["record_sha256"]

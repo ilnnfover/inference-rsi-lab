@@ -132,7 +132,9 @@ def promotion_evidence(
     sub, patch = hub.load_submission(submission_id, base)
     task = hub.get_task(sub["task_id"], base)
     records = hub.list_verifications(submission_id=submission_id, hub_root=base)
-    result = hub.evaluate_submission(sub, records, task, allow_self=allow_self, hub_root=base)
+    result = hub.evaluate_submission(
+        sub, records, task, allow_self=allow_self, hub_root=base, runs_dir=runs_dir
+    )
     if result["failures"]:
         raise ValueError(f"提交 {submission_id} 存在失败或未命中记录 {result['failures']}，禁止晋升，请复核")
     if result["stage"] in ("inspect", "paused"):

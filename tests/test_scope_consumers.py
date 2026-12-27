@@ -130,6 +130,8 @@ class VerificationScope(MultiAgentFixture):
             experience.node, "load_config", return_value={"runs_dir": str(self.runs)}
         ):
             self.both_groups()
+            self.assertEqual(hub.compare_task("gdn")["leaderboard"][0]["stage"], "retest")
+            self.assertEqual(hub.board()["submission_actions"][0]["stage"], "retest")
 
     def test_bad_execution_aborts_before_publishing(self):
         files = self.first["evidence_digests"]["files"]

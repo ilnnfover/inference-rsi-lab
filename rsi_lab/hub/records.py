@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 from pathlib import Path
 
 from rsi_lab.core import experiment_scope, node
@@ -19,6 +20,7 @@ from rsi_lab.core.workload import canonical_sha256 as canonical_sha256
 from rsi_lab.core.workload import canonical_workload as canonical_workload
 from rsi_lab.core.workload import scenario as scenario
 from rsi_lab.core.workload import workload_sha256 as workload_sha256
+from rsi_lab.paths import ROOT
 from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, digest, review_parent
 
 OPP_PRIORITIES = ("high", "medium", "low")
@@ -297,6 +299,14 @@ def verification_execution(plan, record):
                 execution_sha256=_bound_execution(record, scope))
 
 
+def _default_runs_dir(base: Path) -> Path:
+    hub_mod = sys.modules.get("rsi_lab.hub")
+    root = hub_mod.ROOT if hub_mod is not None else ROOT
+    if base == root / "hub":
+        return Path(node.load_config()["runs_dir"])
+    return base.parent / "runs"
+
+
 def verification_scope(record, base, *, runs_dir=None):
     """Read a validated verification. Never infer an old mapping from today's node."""
     if "execution" in record:
@@ -304,7 +314,7 @@ def verification_scope(record, base, *, runs_dir=None):
     files = (record.get("evidence_digests") or {}).get("files", {})
     if not files.get("plan.json") or ".local-hubs" in base.parts:
         return {}
-    runs = Path(runs_dir or base.parent / "runs")
+    runs = Path(runs_dir) if runs_dir is not None else _default_runs_dir(base)
     run = runs / node.sanitize_id(record["run_id"], "run")
     plan_path = run / "plan.json"
     if (runs.is_symlink() or run.is_symlink() or plan_path.is_symlink() or not plan_path.is_file()
