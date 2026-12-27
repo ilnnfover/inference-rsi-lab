@@ -53,6 +53,13 @@ python lab.py learn d01 --draft # 提取实测/失败/归因摘要到 runs/.draf
 
 - 进程耗时以 `<arm>.timing.json` 与 `<arm>.command.json`（`process_s`）为准；中断的正式计时必须新建编号重测，禁止拼接。
 
+本机经验和新草稿用 `applies_when` 保存[工况](experiment-scope.md)，用 `workload` 列出实际负载。Quick 每个场景单记。物理卡、父版本、启用组合或负载变化时，旧收益只供复查。新草稿还保留以下信息，重复生成时保留人工编辑，原有草稿无需迁移。
+
+- `fact_vs_hypothesis` 分列正式判定、数值测试声明、B1 配置、双卡归因和待证实的机制。未知项为 `null`。例如合成的 #142 迁移样例从 32 × 1024 → 128 改为 8 × 4115 → 64，旧实验的 `enabled=true`、`hit=null` 与 `within_noise` 只说明配置开启、缺少命中证据且该次收益在噪声内。另采热点仍需核对本轮是否出现。
+- `invalidated_when` 提醒缺证和重查条件。选题理由只取与变更绑定、开关相同的回执，仍需人工核对。`source_sha256` 保留本机来源摘要。新字段不自动发布，不影响晋升。
+
+运行 `python -m unittest tests.test_experience_scope` 离线复查[合成样例](../tests/test_experience_scope.py)，无需模型和设备。
+
 ### 给 Astra 的选题和编码提示注入经验
 
 ```bash

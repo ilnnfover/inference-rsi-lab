@@ -8,7 +8,7 @@ from pathlib import Path
 
 from rsi_lab import hub
 from rsi_lab.agent import coding, experience, proposals
-from rsi_lab.core import node
+from rsi_lab.core import experiment_scope, node
 from rsi_lab.core.evidence import (
     MIN_CONFIRM_BLOCKS,
     confirmation_signal,
@@ -621,17 +621,21 @@ def draft_lesson(run, parent=None):
     if run.is_symlink() or (run / "plan.json").is_symlink():
         raise ValueError("实验归属不能使用符号链接")
     plan = _read(run / "plan.json")
-    if (run.parent / ".coding" / run.name).exists() and _review_parent(run, plan) != parent:
+    # Legacy failures before plan creation had no scope marker or parent.
+    marker = run / "scope.json"
+    known = parent or plan.get("environment") or marker.exists() or marker.is_symlink()
+    if (known or (run.parent / ".coding" / run.name).exists()) and _review_parent(run, plan) != parent:
         raise ValueError("复盘须在原实验的本机父工作区执行")
     records = coding.analyzed_receipts(run, plan)
     agent_decisions = coding.choices(records)
+    lesson = experience.lesson(run, plan, records=records)
     dest = run.parent / ".drafts" / f"{run.name}.json"
     if dest.is_symlink() or dest.parent.is_symlink():
         raise ValueError("复盘草稿不能使用符号链接")
     dest.parent.mkdir(exist_ok=True)
     with node._workspace_lock(dest.parent, exclusive=True):
         existing = dest.exists()
-        draft = _read(dest) if existing else _new_draft(run, plan, agent_decisions)
+        draft = _read(dest) if existing else _new_draft(run, plan, agent_decisions, lesson)
         rows = draft.get("agent_decisions", [])
         seen = {(row["stage"], row["source"]) for row in rows}
         additions = [row for row in agent_decisions if (row["stage"], row["source"]) not in seen]
@@ -650,7 +654,7 @@ def draft_lesson(run, parent=None):
     return dest
 
 
-def _new_draft(run, plan, agent_decisions):
+def _new_draft(run, plan, agent_decisions, lesson):
     diagnosis = _read(run / "diagnosis.json")
     result = _read(run / "result.json")
     change = _read(run / "change.json")
@@ -678,13 +682,16 @@ def _new_draft(run, plan, agent_decisions):
             kind = "execution_error"
         facts.append({"kind": kind, "stage": error.get("stage"), "source": "failures.jsonl"})
     sources = history_refs(run)
-    if not facts and not sources and not agent_decisions:
+    if not facts and not sources and not agent_decisions and not diagnosis.get("hypothesis"):
         raise ValueError("没有可复盘的结果或失败记录")
     snapshots = {name for prompts in sources.values() for name in prompts}
+    scope = experiment_scope.scope(plan)
     return {
-        "run": run.name, "phase": plan.get("phase"), "target": diagnosis.get("target", ""),
-        "evidence_dir": str(run), "observations": facts, "cause": "",
-        "applies_when": "", "retry_when": "",
+        "run": run.name, "phase": plan.get("phase"),
+        "target": experience.target_path(diagnosis.get("target", "")),
+        "evidence_dir": f"runs/{run.name}", "observations": facts, "cause": "",
+        "applies_when": scope, "workload": hub.scenario(plan) if scope["workload"] else None,
+        "retry_when": "", **lesson,
         "history_sha256": {name: digest(run / name) for name in sorted(snapshots)},
         "history_refs": [
             {"source": src, "prompts": prompts, "action": "", "reason": "", "changed": "", "outcome": ""}
