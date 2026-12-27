@@ -181,8 +181,8 @@ class BaselineInstabilityClassification(MultiAgentFixture):
         sub = self._patch_candidate("guarded", workload={"blocks": 1})
         self.mismatch_arms = {"R1"}
         self._verify("guarded", "v-r1", agent="verifier3")
-        self._verification(sub, "ok1", "review_signal", hit=True, gain=0.1)
-        self._verification(sub, "ok2", "review_signal", hit=True, gain=0.1)
+        self._verification(sub, "ok1", "review_signal", hit="verified_faster", gain=0.1)
+        self._verification(sub, "ok2", "review_signal", hit="verified_faster", gain=0.1)
 
         board = hub.board(runs_dir=self.runs)
         action = next(a for a in board["submission_actions"] if a["submission_id"] == "guarded")
@@ -216,7 +216,7 @@ class BaselineInstabilityClassification(MultiAgentFixture):
         self.assertEqual(hub.compare_task("priority")["leaderboard"][0]["stage"], "inspect")
 
         # Hard failure from another verification or attribution overrides instability -> revise.
-        self._verification(sub, "hard-na", "review_signal", hit=False, gain=0.1)
+        self._verification(sub, "hard-na", "review_signal", hit="not_activated", gain=0.1)
         row = hub.compare_task("priority")["leaderboard"][0]
         self.assertEqual(row["stage"], "revise")
         self.assertIn("hard-na", row["failures"])
@@ -298,6 +298,6 @@ class BaselineInstabilityClassification(MultiAgentFixture):
 
         # Normal independent verified_faster candidate still promotes cleanly.
         good = self._patch_candidate("good-cand", workload={"blocks": 1})
-        self._verification(good, "v-good", "review_signal", hit=True, gain=0.1)
+        self._verification(good, "v-good", "review_signal", hit="verified_faster", gain=0.1)
         promoted = hub.promote_submission("good-cand", runs_dir=self.runs)
         self.assertEqual(promoted["task"], "good-cand")
