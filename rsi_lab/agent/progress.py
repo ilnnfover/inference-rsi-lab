@@ -408,22 +408,16 @@ def _agent_decisions(run, plan, draft):
     return decisions, sorted(refs)
 
 
-def _context(plan):
-    """Only compare fully identified live workloads. Never publish local paths."""
-    env = plan.get("environment", {})
-    runtime = env.get("runtime", {})
-    hardware = (plan.get("node") or runtime.get("node", {})).get("hardware_tag")
-    engine = dict(plan.get("engine", {}))
-    engine.pop("model", None)
-    if (plan.get("mode") != "live" or not hardware or not env.get("commit") or not env.get("host_commit")
-            or not runtime.get("versions") or not engine or not env.get("model_files")):
+def _context(plan: dict) -> str | None:
+    """Require the R0 execution settings and full measurement design, allowing different patches."""
+    if plan.get("mode") != "live":
         return None
-    try:
-        workload = hub.canonical_workload(plan)
-    except (ValueError, KeyError, TypeError):
+    scope = experiment_scope.scope(plan)
+    settings = {key: scope[key] for key in experiment_scope.R0_FIELDS}
+    if not all(settings.values()):
         return None
-    return hub.canonical_sha256([hardware, env["commit"], env["host_commit"], runtime["versions"],
-                                 env["model_files"], env.get("weights_stat"), engine, plan.get("baseline"), workload])
+    # Development plans can omit protocol. Still compare rounds, blocks and noise floor.
+    return hub.canonical_sha256([settings, hub.canonical_workload(plan), scope["protocol"]])
 
 
 def _proof(run, plan):
@@ -501,7 +495,7 @@ def _improvement(run, draft, context, parent):
             raise ValueError("复查必须在相同父工作区")
         proof = _proof(other, plan)
         start, later = _started(run), _started(other)
-        comparable = bool(context and context == other_context and check["condition"] == item["condition"]
+        comparable = bool(proof and context and context == other_context and check["condition"] == item["condition"]
                           and start is not None and later is not None and start < later)
         followups.append(dict(check, evidence=proof, context=other_context, comparable=comparable))
     return dict(item, followups=followups)
@@ -519,7 +513,7 @@ def save_review(run, author, parent=None):
     decisions = _decisions(run, draft, bool(proof))
     agent_decisions, agent_refs = _agent_decisions(run, plan, draft)
     context = _context(plan)
-    improvement = _improvement(run, draft, context, parent)
+    improvement = _improvement(run, draft, context if proof else None, parent)
     if not decisions and not agent_decisions and not improvement:
         raise ValueError("没有需要保存的决策或改进")
     # A change template exists as soon as profiling finishes, even before any test.
@@ -602,6 +596,9 @@ def _peers(run, plan, parent, context):
             path = run.parent / ".drafts" / f"{peer.name}.json"
             if path.is_symlink():
                 continue
+            records = coding.analyzed_receipts(peer, other)
+            if not records:
+                continue
             prior = _read(path)
             if "proposal_key" in prior:
                 key = prior["proposal_key"]
@@ -609,8 +606,7 @@ def _peers(run, plan, parent, context):
                     continue
                 yield key, None
             if isinstance(other.get("task_id"), str) and other["task_id"].strip() not in ("", task.strip()):
-                if records := coding.analyzed_receipts(peer, other):
-                    yield None, records[-1]
+                yield None, records[-1]
         except experience.INVALID:
             # A damaged or incomplete peer is never evidence for this draft.
             continue

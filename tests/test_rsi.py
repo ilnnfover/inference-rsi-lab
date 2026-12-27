@@ -10,6 +10,7 @@ from rsi_lab import hub
 from rsi_lab.agent import analyst, progress
 from rsi_lab.core import node
 from rsi_lab.core.evidence import digest, evidence_files, save, schedule
+from tests.scope_fixture import plan_for
 
 
 class ReviewTests(unittest.TestCase):
@@ -28,16 +29,12 @@ class ReviewTests(unittest.TestCase):
         self.model.assert_not_called()
         self.devices.assert_not_called()
 
-    def campaign(self, name, *, day=1, batch=1, history=False):
+    def campaign(self, name, *, day=1, batch=1, history=False, plan=None):
         path = self.runs / name
         path.mkdir(parents=True)
-        save(path / "plan.json", {
-            "mode": "live", "node": node.identity(lab.NODE_CFG), "phase": "prefill",
-            "batch": batch, "input_len": 32, "output_len": 1, "rounds": 3, "blocks": 2,
-            "noise_floor": 0.01, "primary": "ttft_s", "engine": {"tensor_parallel_size": 2},
-            "environment": {"commit": "engine", "host_commit": "host", "model_files": {"config": "sha"},
-                            "runtime": {"versions": {"torch": "v1"}}},
-        })
+        plan = plan or plan_for()
+        plan.update(phase="prefill", batch=batch, input_len=32, output_len=1, decode_steps=None, primary="ttft_s")
+        save(path / "plan.json", plan)
         save(path / "profile.command.json", {"start": f"2026-01-{day:02d}T00:00:00+00:00"})
         if history:
             save(path / "profile.json", {"raw": "raw"})
@@ -199,6 +196,7 @@ class ReviewTests(unittest.TestCase):
         def check(evidence=None):
             saved = lab.read(self.cli("--save-review"))
             self.assertNotIn("private", json.dumps(saved))
+            self.assertFalse(saved["rsi"]["improvement"]["followups"][0]["comparable"])
             if evidence:
                 ref = saved["rsi"]["failure_evidence"]
                 self.assertTrue(ref.startswith(f"runs/first/{evidence}#"))
@@ -251,6 +249,66 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不同"):
             self.cli("--save-review")
 
+    def followups(self, *names):
+        path, draft = self.improvement()
+        item = draft["improvement"]
+        item["followups"] = [dict(run=name, condition=item["condition"], outcome="effective",
+                                  observation="已复查") for name in names]
+        hub._write_atomic(path, draft)
+        return lab.read(self.cli("--save-review"))["rsi"]["improvement"]["followups"]
+
+    def test_followups_compare_full_measured_conditions(self):
+        same = plan_for(agent="different")
+        same["environment"]["source"] = "/new/workspace"
+        same["engine"]["model"] = "/new/mount"
+        same["submission_patch_sha256"] = "b" * 64
+        parent = plan_for()
+        parent["environment"]["runtime"]["pin"] = {"version": "v2"}
+        legacy = plan_for()
+        legacy["environment"]["runtime"].pop("logical_to_physical")
+        cases = dict(same=same, swapped=plan_for(("0", "5")), reversed=plan_for(("4", "3")),
+                     node=plan_for(node="node-b"), parent=parent, legacy=legacy,
+                     config=dict(plan_for(), baseline=dict(env={}, additional_config={})),
+                     rounds=dict(plan_for(), rounds=5), blocks=dict(plan_for(), blocks=3),
+                     noise=dict(plan_for(), noise_floor=0.02), protocol=dict(plan_for(), protocol="switch"))
+        for name, plan in cases.items():
+            self.campaign(name, day=2, plan=plan)
+        self.campaign("early")
+        pending = self.campaign("pending", day=2)
+        (pending / "manifest.json").unlink()
+        rows = self.followups(*cases, "early", "pending")
+        self.assertEqual([row["run"] for row in rows if row["comparable"]], ["same"])
+        self.assertEqual(len(rows), len(cases) + 2)
+        self.assertNotIn("/new/", json.dumps(rows))
+        self.run = self.campaign("old", plan=legacy)
+        rows = self.followups("same", "legacy")
+        self.assertTrue(all(not row["comparable"] and row["evidence"] for row in rows))
+
+    def test_development_without_protocol_still_compares_measurement_settings(self):
+        plan = plan_for()
+        plan.pop("protocol")
+        self.run = self.campaign("dev", plan=plan)
+        self.campaign("same", day=2, plan=plan)
+        self.campaign("more", day=2, plan=dict(plan, rounds=5))
+        rows = self.followups("same", "more")
+        self.assertEqual([row["comparable"] for row in rows], [True, False])
+
+    def test_conflicting_and_tampered_followups_do_not_overwrite_review(self):
+        self.campaign("valid", day=2)
+        self.followups("valid")
+        note = self.cli("--save-review")
+        before = note.read_bytes()
+        conflict = plan_for()
+        conflict["node"]["node_id"] = "other"
+        self.campaign("conflict", day=2, plan=conflict)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.followups("valid", "conflict")
+        damaged = self.campaign("damaged", day=2)
+        (damaged / "plan.json").write_text((self.run / "plan.json").read_text() + " ")
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            self.followups("valid", "damaged")
+        self.assertEqual(note.read_bytes(), before)
+
     def test_untrusted_fields_and_tampered_results(self):
         path, draft = self.improvement()
         draft["improvement"]["stage"] = "effective"
@@ -274,8 +332,8 @@ class ReviewTests(unittest.TestCase):
             self.cli("--save-review")
 
     def failed_attempt(self, name, *, task=None, candidate=None, action="ignored", batch=1,
-                       parent=None, policy="a", source="notes/warning"):
-        run = self.campaign(name, batch=batch)
+                       parent=None, policy="a", source="notes/warning", plan=None):
+        run = self.campaign(name, batch=batch, plan=plan)
         plan = lab.read(run / "plan.json")
         plan["task_id"] = task or name
         if parent:
@@ -326,6 +384,44 @@ class ReviewTests(unittest.TestCase):
             item["stage"] = stage
             hub._write_atomic(path, draft)
             self.assertFalse(lab.read(progress.draft_lesson(self.failed_attempt(stage)))["improvement"]["stage"])
+
+    def test_proposals_and_previous_keys_are_isolated_by_physical_group(self):
+        self.run = self.failed_attempt("first-a")
+        legacy = plan_for()
+        legacy["environment"]["runtime"].pop("logical_to_physical")
+        self.failed_attempt("old", plan=legacy)
+        self.failed_attempt("other-node", plan=plan_for(node="node-b"))
+        self.failed_attempt("other-order", plan=plan_for(("4", "3")))
+        self.failed_attempt("first-b", plan=plan_for(("0", "5")))
+        self.assertFalse(lab.read(self.cli("--draft"))["improvement"]["stage"])
+        self.run = self.failed_attempt("second-old", plan=legacy)
+        self.assertFalse(lab.read(self.cli("--draft"))["improvement"]["stage"])
+        keys = set()
+        for group, cards in (("a", ("3", "4")), ("b", ("0", "5"))):
+            self.run = self.failed_attempt(f"second-{group}", plan=plan_for(cards, agent="new"))
+            draft = lab.read(self.cli("--draft"))
+            self.assertEqual({row["run"] for row in draft["proposal_evidence"]},
+                             {f"first-{group}", f"second-{group}"})
+            keys.add(draft["proposal_key"])
+            self.run = self.failed_attempt(f"third-{group}", plan=plan_for(cards))
+            self.assertFalse(lab.read(self.cli("--draft"))["improvement"]["stage"])
+        self.assertEqual(len(keys), 2)
+
+    def test_pre_scope_withdrawal_remains_local_to_its_measured_group(self):
+        self.failed_attempt("prior")
+        self.run = self.failed_attempt("original")
+        path = self.cli("--draft")
+        draft = lab.read(path)
+        # Frozen key from 56ea45d for these two failed attempts.
+        draft["proposal_key"] = "bb76247569a0805f4bfd849bc90ee5e89c6e501dd1c77ffb862d3c29923c6577"
+        draft["improvement"].update(stage="withdrawn", proposal="manual")
+        hub._write_atomic(path, draft)
+        self.run = self.failed_attempt("later")
+        self.assertFalse(lab.read(self.cli("--draft"))["improvement"]["stage"])
+        self.failed_attempt("first-b", plan=plan_for(("0", "5")))
+        self.run = self.failed_attempt("second-b", plan=plan_for(("0", "5")))
+        self.assertEqual(lab.read(self.cli("--draft"))["improvement"]["stage"], "proposed")
+        self.assertEqual(lab.read(path), draft)
 
     def test_malformed_proposal_key_does_not_supply_a_second_failure(self):
         self.run = self.failed_attempt("current")

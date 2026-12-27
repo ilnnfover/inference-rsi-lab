@@ -72,6 +72,15 @@ def _issues(record):
     return [row for row in record["failure_analysis"] if row["category"] in ACTIONS]
 
 
+def _legacy_context(plan: dict) -> str:
+    """Recognize pre-#216 keys only after peers passed the full execution comparison."""
+    env = plan["environment"]
+    engine = {key: value for key, value in plan["engine"].items() if key != "model"}
+    return hub.canonical_sha256([plan["node"]["hardware_tag"], env["commit"], env["host_commit"],
+                                 env["runtime"]["versions"], env["model_files"], env["weights_stat"],
+                                 engine, plan["baseline"], hub.canonical_workload(plan)])
+
+
 def suggest(current, *, plan, parent, context, peers):
     """Return at most one local template across comparable runs and their prior drafts."""
     if not context or not (issues := _issues(current)):
@@ -79,6 +88,7 @@ def suggest(current, *, plan, parent, context, peers):
     policy = current["policy_sha256"]
     previous = set()
     suggestion = None
+    legacy_key = None
     for key, other in peers:
         if key:
             previous.add(key)
@@ -90,6 +100,7 @@ def suggest(current, *, plan, parent, context, peers):
             if issue not in matches:
                 continue
             problem, proposal = ACTIONS[issue["category"]]
+            legacy_key = hub.canonical_sha256([parent, _legacy_context(plan), policy, issue, proposal])
             suggestion = dict(
                 proposal_key=hub.canonical_sha256([parent, context, policy, issue, proposal]),
                 proposal_evidence=[other["failure_evidence"], current["failure_evidence"]],
@@ -103,6 +114,6 @@ def suggest(current, *, plan, parent, context, peers):
                 ),
             )
             break
-    if suggestion and suggestion["proposal_key"] not in previous:
+    if suggestion and previous.isdisjoint((suggestion["proposal_key"], legacy_key)):
         return suggestion
     return None
