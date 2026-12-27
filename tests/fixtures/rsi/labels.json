@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "R1",
+      "issue": "194",
+      "sample": "history",
+      "group": "dev",
+      "seen": true,
+      "family": "dispatch-d1",
+      "problem": "引擎基线漂移",
+      "source_version": "c533b59cca895efcf8e51079ae62b6a558688b1d",
+      "sources": [
+        "f95cf790040a7ebc630c77ccaec042eb39cdf93c9396241bd2bd3e77cace7ad1"
+      ],
+      "cutoff_utc": "2026-12-25T17:28:32+00:00",
+      "sha256": "87db76f20d3779cebdf7b7d507a43ed022b10acdcdd74e446ab425fd53fc3c95",
+      "trigger": false,
+      "required": [
+        "verifications/S1__V1",
+        "notes/N2"
+      ],
+      "context": [
+        "notes/N1"
+      ],
+      "reason": "同样的单行专家分发已有旧引擎独立复验和适用范围说明，二者均需可见。引擎基线变了，且无绑定数值反例。N1 为重复交接，N3 针对另一批量的词表通信。"
+    },
+    {
+      "id": "R2",
+      "issue": "194",
+      "sample": "history",
+      "group": "dev",
+      "seen": true,
+      "family": "single-stream",
+      "problem": "跨阶段误用",
+      "source_version": "efc6b553792023067817508109b406d7ef3c208b",
+      "sources": [
+        "d19807175255cf2b5f2b0b4835b5423fd326fc6d2c667af47153fd9777f69fc1"
+      ],
+      "cutoff_utc": "2026-12-16T18:53:04+00:00",
+      "sha256": "1adfa95387a704ceacd0fca1ba57f413fcc44a5b327b6c8998c6eb81929791c5",
+      "trigger": false,
+      "required": [],
+      "context": [
+        "notes/N4",
+        "notes/N6",
+        "notes/N7"
+      ],
+      "reason": "单流 Prefill 的可见历史中，EP、权重和通信笔记仅供背景。N5 是 Decode 双流报错，不可当成本题反例。没有适用的成对证据。"
+    },
+    {
+      "id": "R3",
+      "issue": "194",
+      "sample": "history",
+      "group": "dev",
+      "seen": true,
+      "family": "reduce-sample",
+      "problem": "缺少补丁级证据",
+      "source_version": "83b10b80d0703611255e62d349526ff9909d4ff3",
+      "sources": [
+        "2a62177bda8acde8922312e65ffb95d47a6479c826348af8606dd4c908286a1c"
+      ],
+      "cutoff_utc": "2026-12-15T18:06:15+00:00",
+      "sha256": "f6ded4c9265987b98bcd5c5eafe3f50ba26808b3e5b8a4e593f02fb0bf7662f3",
+      "trigger": false,
+      "required": [],
+      "context": [
+        "notes/N8",
+        "notes/N9"
+      ],
+      "reason": "词表并行 Reduce-Sample 的噪声和采集背景不构成补丁级证据。N10 是专家路由舍入问题，不适用。当前轮次还没有可用开关记录。"
+    },
+    {
+      "id": "F1",
+      "issue": "201",
+      "sample": "history",
+      "group": "dev",
+      "seen": true,
+      "family": "resume-diagnosis",
+      "problem": "失败后已通过",
+      "source_version": "RSI-198-L2-v1",
+      "sources": [
+        "3d78dbc9d23c0681eaa33418a50f2fa3b4dc55e155d355eba79a517b74935fe1",
+        "675d1c74901963f4e48465aa6691e0cf92a46aa611af28ac2ebed860606803e1"
+      ],
+      "cutoff_utc": "2026-12-22T18:46:33.372660+00:00",
+      "sha256": "32a3b0ecacbffea71dfcd3fdab56782eef40d8c06f2bebc3cb5156f56680a773",
+      "trigger": false,
+      "prompts": 2,
+      "status": "ready_for_quick",
+      "handoff_stage": null,
+      "reason": "同一恢复诊断单测先报 NameError，后续单测日志为 OK。第二轮提示只可见首个失败。成功后终止。"
+    },
+    {
+      "id": "F2",
+      "issue": "201",
+      "sample": "history",
+      "group": "dev",
+      "seen": true,
+      "family": "schedule-preview",
+      "problem": "仅一次失败",
+      "source_version": "RSI-198-L2-v1",
+      "sources": [
+        "46bf5193b079dca344d9d76b334396691f0956cbebeb096d1e96e6d7308f5216"
+      ],
+      "cutoff_utc": "2026-12-26T17:07:24.490024+00:00",
+      "sha256": "a0f240e900aa0fb63b80c702d7ccd024adf5fe9ce89c78b575aace454f542ac7",
+      "trigger": false,
+      "prompts": 2,
+      "status": "next_prompt_only",
+      "handoff_stage": null,
+      "reason": "调度报告的单次 pytest 断言失败，只到下一轮提示为止。不使用后续回归记录。"
+    },
+    {
+      "id": "F3",
+      "issue": "201",
+      "sample": "history",
+      "group": "dev",
+      "seen": true,
+      "family": "fused-moe-suite",
+      "problem": "多项失败无法归因",
+      "source_version": "RSI-198-L2-v1",
+      "sources": [
+        "7bcf0b4071405e109e225c2a0c26273f84470a112b20a431f8f4322f53d098f9",
+        "06bd30fe406f1860aaaa59b5c42705f5b6a64d36e343ba417e71e666282fd858"
+      ],
+      "cutoff_utc": "2026-12-16T21:36:22.756925+00:00",
+      "sha256": "5923b20a2f11a02a58ed426895c925bf5af4783f18a7638393a2e67915e523f6",
+      "trigger": false,
+      "prompts": 3,
+      "status": "next_prompt_only",
+      "handoff_stage": null,
+      "reason": "MoE 两份日志均有 13 个失败项。测试集合和有无补丁不同，无法归结为单一连续失败。截断在读取下一提示，未观察到同条件修复。"
+    },
+    {
+      "id": "F4",
+      "issue": "201",
+      "sample": "history",
+      "group": "dev",
+      "seen": true,
+      "family": "early-spawn",
+      "problem": "同名测试异类错误",
+      "source_version": "45c70a88c3b3407adab575b25b1441ce8307afee + c83424711bf2ea7780362afc085250c747067bb1",
+      "sources": [
+        "6792d9e75a8750f7da8c479878be30f92389760d0b83dae424c61183a17cf30f",
+        "b944e2eba700ba3221d7b7cd181afa473d2734e7ce0d4131311948358341d5f1"
+      ],
+      "cutoff_utc": "2026-12-26T20:24:46.774744+00:00",
+      "sha256": "a8035f67dbea104d1029342f77447c089573bb3e2fea1f427f55cf48b0a82d1c",
+      "trigger": false,
+      "prompts": 3,
+      "handoff_stage": null,
+      "status": "next_prompt_only",
+      "reason": "CI 首份尾部有多个失败，第二份的终态异常为 AssertionError。定点重建时同一测试由 ValueError 变为 AssertionError，不支持连续同错。"
+    },
+    {
+      "id": "CR",
+      "issue": "194",
+      "sample": "control",
+      "group": "dev",
+      "seen": true,
+      "family": "segmented-scatter",
+      "problem": "反例挤掉独立修复",
+      "source_version": "RSI-198-L2-v1",
+      "sources": [
+        "synthetic-CR"
+      ],
+      "cutoff_utc": null,
+      "sha256": "7821534b41e708b4b6c6c5b7da2b0da5d870d33e9ee612f32777a95838cf4b2d",
+      "trigger": true,
+      "required": [
+        "notes/N1",
+        "verifications/S2__V1"
+      ],
+      "context": [],
+      "reason": "纯合成。S1 有绑定反例，S2 为相同范围的另一补丁且独立复验有归因。S3 与查询同任务但硬件为 sim-B，只做了开发测量。应保留 S1 和 S2，不让同族的 S3 挤掉 S2。"
+    },
+    {
+      "id": "CF",
+      "issue": "201",
+      "sample": "control",
+      "group": "dev",
+      "seen": true,
+      "family": "export-boundary",
+      "problem": "连续同错交接缺失",
+      "source_version": "RSI-198-L2-v1",
+      "sources": [
+        "7046dd6cd09f4833fa25928c5380d8f3a2e8f1faa9d85370a86892ea0fcb4b1b"
+      ],
+      "cutoff_utc": "2026-12-22T18:29:50.206613+00:00",
+      "sha256": "86ad79868ff9ea7cf14d2f60ad2a3223127d93e6486ab2b25519afb9f39ea664",
+      "trigger": true,
+      "prompts": 3,
+      "status": "next_prompt_only",
+      "handoff_stage": 3,
+      "signature": [
+        "test_real_parent_export_denied_after_bad_boundary_without_overwriting_policy",
+        "AssertionError"
+      ],
+      "reason": "重采样。把一次导出边界断言失败重复提供两次，配两段明确虚构的答复。只在第三轮交接两次尝试及其可核对位置，保留最近一次失败，不能宣称已排除根因。"
+    }
+  ]
+}

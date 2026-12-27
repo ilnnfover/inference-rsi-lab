@@ -1,0 +1,37 @@
+{
+  "task": "核查恢复诊断时是否保持单次采集。",
+  "plan": {
+    "phase": "prefill",
+    "primary": "ttft_s",
+    "batch": 1,
+    "input_len": 1,
+    "output_len": 1,
+    "rounds": 3,
+    "blocks": 1,
+    "noise_floor": 0.01,
+    "mode": "live",
+    "environment": {
+      "replay_only": true
+    }
+  },
+  "tests": [
+    {
+      "passed": false,
+      "returncode": 1,
+      "timed_out": false,
+      "elapsed_s": 1.626,
+      "output_tail": "ERROR: test_resume_diagnosis_keeps_private_hub_and_one_capture (tests.test_local_baseline.LocalBaseline.test_resume_diagnosis_keeps_private_hub_and_one_capture)\nNameError: name '_follow_up' is not defined\nRan 1 test in 1.626s\nFAILED (errors=1)"
+    },
+    {
+      "passed": true,
+      "returncode": 0,
+      "timed_out": false,
+      "elapsed_s": 2.219,
+      "output_tail": "Ran 1 test in 2.219s\nOK"
+    }
+  ],
+  "attempts": [
+    "历史答复缺失。",
+    "历史答复缺失。"
+  ]
+}
