@@ -1,5 +1,6 @@
 """Compare archived execution conditions without consulting the current machine."""
 
+import re
 from typing import Any
 
 from rsi_lab.core.workload import WORKLOAD_KEYS, canonical_sha256, canonical_workload, scenario
@@ -55,6 +56,10 @@ def scope(plan: dict[str, Any]) -> dict[str, Any]:
     for key in ("node_id", "hardware_tag"):
         if declared.get(key) and measured.get(key) and declared[key] != measured[key]:
             raise ValueError(f"计划与运行时工况冲突 {key}")
+    pin = runtime.get("pin") or {}
+    for key, commit in (("development", "commit"), ("host", "host_commit")):
+        if pin.get(key) and env.get(commit) and pin[key] != env[commit]:
+            raise ValueError(f"基线与实测工况冲突 {commit}")
     extras = {k: v for k, v in engine.items() if k not in ("model", "dtype", *_GRAPH, *_PARALLEL)}
     workload = protocol = None
     # A partial historical query may contain only a phase.
@@ -70,7 +75,7 @@ def scope(plan: dict[str, Any]) -> dict[str, Any]:
         "base": env.get("commit"),
         "host": env.get("host_commit"),
         # Absence of local_parent in a full snapshot denotes the shared baseline.
-        "parent": canonical_sha256(env.get("local_parent")) if env.get("commit") else None,
+        "parent": canonical_sha256([env.get("local_parent"), pin.get("version")]) if env.get("commit") else None,
         "baseline": _fingerprint(plan.get("baseline") or {}, ("env", "additional_config")),
         "model": (_fingerprint(env, ("model_files", "weights_stat"))
                   if env.get("model_files", {}).get("config.json") and env.get("weights_stat") else None),
@@ -83,6 +88,24 @@ def scope(plan: dict[str, Any]) -> dict[str, Any]:
         "candidate": plan.get("submission_patch_sha256"),
         "protocol": protocol,
     }
+
+
+def validate(value: dict) -> None:
+    """Reject malformed or nonpublic scope fields before sharing or quoting them."""
+    if not isinstance(value, dict) or set(value) != set(REPEAT_FIELDS):
+        raise ValueError("工况字段不完整或包含未知字段")
+    for key, item in value.items():
+        if item is None:
+            continue
+        if key == "physical":
+            valid = (isinstance(item, list) and len(item) == 2 and item[0] != item[1]
+                     and all(isinstance(d, str) and re.fullmatch(r"0|[1-9][0-9]{0,4}", d) for d in item))
+        else:
+            public = key in ("node", "hardware", "base", "host", "dtype")
+            pattern = r"[A-Za-z0-9_.-]{1,128}" if public else r"[0-9a-f]{64}"
+            valid = isinstance(item, str) and re.fullmatch(pattern, item)
+        if not valid:
+            raise ValueError(f"无效工况字段 {key}")
 
 
 def compare(current: dict, previous: dict, *, repeat: bool = False) -> dict:

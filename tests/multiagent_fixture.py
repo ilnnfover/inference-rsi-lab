@@ -7,6 +7,7 @@ from rsi_lab import hub
 from rsi_lab.core import catalog, node
 from rsi_lab.core.evidence import candidate, digest, save, schedule
 from tests.hub_fixture import HubFixture, register_env_switch, write_arm
+from tests.scope_fixture import plan_for
 from tools.quick import quick_submissions
 
 GRAPH = dict(cudagraph_mode="FULL_AND_PIECEWISE", cudagraph_capture_sizes=[1, 2, 16],
@@ -118,11 +119,18 @@ class MultiAgentFixture(HubFixture):
         self._make_dev_run(name, ws, flag, target, name, f"# {flag}\n", workload=workload)
         return lab.submit_run(name, task_id=name, submission_id=name, engine=ws, pre_verify=True)
 
-    def _verification(self, sub, name, verdict="review_signal", hit=None, gain=0.1, *, blocks=None):
+    def _verification(self, sub, name, verdict="review_signal", hit=None, gain=0.1, *, blocks=None, cards=None):
         files = {"candidate.patch": sub["patch_sha256"], "manifest.json": "a" * 64, "result.json": "b" * 64}
         plan = hub.confirmation(sub["workload"], {"blocks": blocks})
+        verifier = {"node_id": "b", "agent_id": "verifier"}
+        if cards:
+            plan = dict(plan_for(cards, node="b", agent="verifier"), **plan,
+                        submission_patch_sha256=sub["patch_sha256"])
+            plan["environment"].update(commit=sub["base_commit"], host_commit=sub["host_commit"])
+            verifier = plan["node"]
+            files["plan.json"] = hub.canonical_sha256(plan)
         hub.record_verification(
-            sub, verify_id=name, run_id=name, verifier={"node_id": "b", "agent_id": "verifier"},
+            sub, verify_id=name, run_id=name, verifier=verifier,
             plan=plan,
             result={"verdict": verdict, "sign_test_p": 0.5 ** plan["blocks"],
                     "block_gains": [gain] * plan["blocks"], "gains": {"tpot_s": gain}},

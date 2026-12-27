@@ -11,7 +11,7 @@ from rsi_lab import hub
 from rsi_lab.agent import experience
 from rsi_lab.core import experiment_scope
 from rsi_lab.core.evidence import digest, evidence_files, save
-from tests.test_experiment_scope import plan_for
+from tests.scope_fixture import plan_for
 
 FLAG = "VLLM_HUST_GDN_DECODE_PREPROCESS"
 

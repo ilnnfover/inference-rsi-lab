@@ -509,13 +509,18 @@ def _prior_forecasts(run, plan, case):
         if peer == run or folder.is_symlink() or peer.is_symlink() or not (peer / "attribution.json").is_file():
             continue
         try:
+            if (peer / "scope.json").exists() and review_parent(peer, {}) != review_parent(run, plan):
+                continue
             other = opportunity.read(peer / "plan.json")
             if (not opportunity.compatible(plan, other)
                     or review_parent(peer, other) != review_parent(run, plan)):
                 continue
             for record in report(peer, other)["stages"]:
                 f = record.get("forecast")
-                if (f and f["patch_sha256"] not in seen
+                # Legacy assessments remain readable but did not bind the physical ranks.
+                binding = record.get("assessment", {}).get("binding", {})
+                if (f and binding.get("runtime_sha256") == opportunity.runtime_digest(other)
+                        and f["patch_sha256"] not in seen
                         and all(f[k] == case.get(k) for k in ("target", "mechanism", "shape"))):
                     seen.add(f["patch_sha256"])
                     yield f
