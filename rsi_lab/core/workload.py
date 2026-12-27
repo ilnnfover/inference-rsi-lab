@@ -79,3 +79,9 @@ def canonical_workload(data: dict[str, Any]) -> dict[str, Any]:
 def workload_sha256(workload: dict[str, Any]) -> str:
     """Return the canonical SHA-256 identity of a normalized workload."""
     return canonical_sha256(canonical_workload(workload))
+
+
+def scenario(workload: dict[str, Any]) -> dict[str, Any]:
+    """Identity of the inference problem. Keep the full hash for immutable run evidence."""
+    wl = canonical_workload(workload)
+    return {k: v for k, v in wl.items() if k not in ("blocks", "rounds", "noise_floor")}

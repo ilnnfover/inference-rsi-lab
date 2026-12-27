@@ -16,6 +16,7 @@ from rsi_lab.core.workload import WORKLOAD_KEYS as WORKLOAD_KEYS
 from rsi_lab.core.workload import canonical_bytes as canonical_bytes
 from rsi_lab.core.workload import canonical_sha256 as canonical_sha256
 from rsi_lab.core.workload import canonical_workload as canonical_workload
+from rsi_lab.core.workload import scenario as scenario
 from rsi_lab.core.workload import workload_sha256 as workload_sha256
 from rsi_lab.runs import MIN_CONFIRM_BLOCKS, SCREEN_BLOCKS, digest
 
@@ -39,12 +40,6 @@ def _iter_json(directory):
     if not directory.is_dir():
         return []
     return [(_read_json(p), p) for p in sorted(directory.glob("*.json"))]
-
-
-def scenario(workload):
-    """Identity of the inference problem. Keep the full hash for immutable run evidence."""
-    wl = canonical_workload(workload)
-    return {k: v for k, v in wl.items() if k not in ("blocks", "rounds", "noise_floor")}
 
 
 def confirmation(workload, settings=None):

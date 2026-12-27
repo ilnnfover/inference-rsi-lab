@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | 新增参数、帮助文本或互斥选项 | [rsi_lab/lab/cli.py](rsi_lab/lab/cli.py) 定义参数，[lab.py](lab.py) 分派命令、选择工作区并运行实验 | [命令解析和分派](tests/test_lab_cli.py) |
 | 修改任务协作或认领 | [rsi_lab/hub/__init__.py](rsi_lab/hub/__init__.py) 与 [rsi_lab/hub/claims.py](rsi_lab/hub/claims.py) 管理任务和认领，[rsi_lab/core/node.py](rsi_lab/core/node.py) 管理本机工作区和设备锁 | [认领与复验工作区](tests/test_multiagent_claims.py)、[工作区隔离](tests/test_multiagent_workspaces.py)、[独立状态仓](tests/test_state_repo.py) |
+| 比较历史实验工况 | [experiment_scope.py](rsi_lab/core/experiment_scope.py) 从已校验计划提取按 TP rank 排列的物理卡、运行标识和摘要，供选题、历史和复验比较。纯函数不读设备，缺证列为未知，冲突时报错，无落盘 | [离线对照](tests/test_experiment_scope.py)、[逐例预期](docs/experiment-scope.md) |
 | 检查提交、负载和证据 | [rsi_lab/hub/records.py](rsi_lab/hub/records.py) 定义记录格式和核心摘要校验，[rsi_lab/core/evidence.py](rsi_lab/core/evidence.py) 处理逐臂结果 | [提交、复验和晋升](tests/test_multiagent.py) |
 | 观察 B0 调度与推荐采集工况 | [ScheduleWorker](rsi_lab/core/step_worker.py) 在诊断服务 rank 0 新建本地 JSONL（单调时间 ns、长度 token），中断保留现场。[schedule_report](tools/matrix/schedule_report.py) 只读完整日志，输出分布和预览，非法输入非零退出 | [调度与推荐](tests/test_schedule_report.py) |
 | [解释 Decode 噪声](docs/verification.md#只读解释-decode-噪声) | [decode_noise.py](rsi_lab/pipeline/decode_noise.py) 独立命令复用 `lab.validate_result`，按冻结的逐轮秒数打印 TPOT 门槛及阶段贡献（百分点）。成功或失败都不写原件或 Hub | [合成复验](tests/test_decode_noise.py) |
