@@ -48,7 +48,9 @@ def skill_manifest(skills_root: Path | None = None) -> dict | None:
         files[path.relative_to(root).as_posix()] = digest(path)
     if not files:
         return None
-    return {"manifest_sha256": hub.canonical_sha256(files), "files": files}
+    manifest = {"manifest_sha256": hub.canonical_sha256(files), "files": files}
+    _validate_skills(manifest)
+    return manifest
 
 
 def _validate_skills(value: object) -> None:
@@ -272,6 +274,7 @@ def _execute(run, root, cfg, args, plan_sha, prompt, refs):
         folder = Path(tmp).resolve()
         (folder / "prompt.md").write_bytes(prompt.encode())
         save(folder / "history_refs.json", refs)
+        skills = skill_manifest()
         reply = _invoke(folder, args.stage, prompt.encode(), args.study, args.timeout)
         _check(reply, refs, design=args.stage.startswith("design"))
         (folder / "answer.txt").write_text(reply["answer"])
@@ -294,8 +297,8 @@ def _execute(run, root, cfg, args, plan_sha, prompt, refs):
             record["selection"] = args.selection
         if args.assessment:
             record["assessment"] = args.assessment
-        if getattr(args, "skills", None):
-            record["skills"] = args.skills
+        if skills is not None:
+            record["skills"] = skills
         save(folder / "record.json", dict(record, binding_sha256=hub.canonical_sha256(record)))
         folder.rename(dest)
     result = {"stage": args.stage, "answer": str(dest / "answer.txt"), "decisions": reply["decisions"]}
@@ -714,7 +717,6 @@ def command(argv, runs, cfg, rules):
         *(digest(Path(file)) for file in (__file__, history.__file__, feedback_loop.__file__,
                                          experience.__file__, opportunity.__file__)),
     ])
-    args.skills = skill_manifest()
     if args.max_iters > 1 or args.test_cmd or args.op_lab:
         return _run_feedback_loop(run, cfg, args, plan, plan_sha, task, refs)
     return _dispatch(run, cfg, args, plan_sha, prompt, refs)

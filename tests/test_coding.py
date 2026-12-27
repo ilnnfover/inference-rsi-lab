@@ -463,3 +463,42 @@ class CodingTest(unittest.TestCase):
         (skill_dir / "link.md").symlink_to(outside)
         with self.assertRaisesRegex(ValueError, "符号链接"):
             coding.skill_manifest()
+
+    def test_feedback_loop_binds_skill_version_at_each_invocation(self):
+        skill = self.root / ".agents/skills/example/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("v1")
+        before = digest(skill)
+        invoke = coding._invoke
+
+        def invoke_and_edit(folder, stage, *args):
+            reply = invoke(folder, stage, *args)
+            if stage == "code1":
+                skill.write_text("v2")
+            return reply
+
+        failed = dict(passed=False, returncode=1, timed_out=False, elapsed_s=1, output_tail="failed")
+        with (
+            patch.object(coding, "_invoke", side_effect=invoke_and_edit),
+            patch.object(coding, "_run_test_cmd", side_effect=[failed, {"passed": True}]),
+        ):
+            self.invoke("code", "--max-iters", "2", "--test-cmd", "stub")
+
+        stages = self.invoke("report")["stages"]
+        self.assertNotEqual(before, digest(skill))
+        self.assertEqual({s["stage"]: s["skills"]["files"]["example/SKILL.md"] for s in stages},
+                         {"code1": before, "code2": digest(skill)})
+
+    def test_invalid_skill_path_fails_before_invocation_and_allows_retry(self):
+        invalid = self.root / ".agents/skills/example" / r"bad\ref.md"
+        invalid.parent.mkdir(parents=True)
+        invalid.write_text("reference")
+        with self.assertRaisesRegex(ValueError, "Skill"):
+            self.invoke("design")
+        self.assertFalse(self.echo.exists())
+        self.assertFalse((self.records / "design").exists())
+
+        valid = invalid.rename(invalid.with_name("ref.md"))
+        self.invoke("design")
+        files = self.invoke("report")["stages"][0]["skills"]["files"]
+        self.assertEqual(files, {"example/ref.md": digest(valid)})
