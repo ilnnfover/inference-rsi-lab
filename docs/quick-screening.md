@@ -61,15 +61,25 @@ python -m tools.quick.quick_submissions --devices 0,1 [--fast-start] [--compact-
 
 ## 按固定场景复测已有优化（Region Screen）
 
-在相同顺序的固定矩阵场景上横向筛查多个提交或上游开关，自动检测跨场景 token 分歧并触发 `inspect_tokens` 告警：
+先排除当前服务无法触发的分支，再按服务负载选点。用相同顺序的固定场景筛查多个提交或上游开关。跨场景 token 分歧会触发 `inspect_tokens` 告警。
 
 ```bash
 python -m tools.quick.region_screen --devices 0,1 --cases P1 P2 P3 D1 D4 [--compact-text] \
-  --submission <sub_id> --switch <upstream_id> [--execute]
+  [--submission <sub_id>] [--switch <upstream_id>] [--workspace <父工作区>] [--execute]
 python -m tools.quick.region_report runs/.regions/trial-<id>
 # 仅在排查确认非候选原因后解除告警
 python -m tools.quick.region_report runs/.regions/trial-<id> --resolve <flag> --reason "<复核证据>"
 ```
+
+至少指定一个提交或开关。例如，`v1` 已启用 GDN Decode 预处理时，先运行以下预览，核对 `parent` 中的工作区、引擎和宿主提交、已启用项及开关摘要。
+
+```bash
+python -m tools.quick.region_screen --workspace v1 --devices 0,1 --cases D1 D4 --switch gdn-unpack
+```
+
+预览不占卡。加 `--execute` 后本例启动 3 次。R0/R1 都保留父版本的 GDN Decode 预处理，候选臂在此基础上仅增加 `gdn-unpack`。离线报告保留同一 `parent`，历史批次缺该字段时显示 `null`。
+
+`--workspace` 指定干净的只读父工作区。本机私有版本只读取自己的提交，共享版本核对共享清单。指定的工作区缺失、基线不匹配或开关已启用时停止。切回原始版本可显式指定由 `lab.py workspace create` 新建的根基线工作区。省略参数时继承[本机选定的研发父版本](profiling.md#选择本机研发父版本)，从未选定时使用仓库根基线。
 
 ## 核算 Quick 的成本和漏检风险
 

@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import lab
 from rsi_lab import hub
 from rsi_lab.agent import analyst
+from tests.hub_fixture import private_profile_parent
 from tests.test_matrix_report import MatrixFixture
 from tools.matrix import matrix_discover as discovery
 from tools.matrix import matrix_report as report
@@ -60,6 +61,17 @@ class MatrixDiscovery(MatrixFixture):
         data = report.build("sample")
         self.folder = report.write(data)
         return discovery.discover(data, self.folder, **kwargs)
+
+    def test_selected_default_blocks_unbound_matrix_before_discovery(self):
+        private_profile_parent(self)
+        lab._main(["workspace", "select", "v1"])
+        with patch.object(hub, "list_opportunities") as lookup:
+            for flags in ([], ["--execute"]):
+                with self.assertRaisesRegex(ValueError, "父版本"):
+                    discovery.main(["sample", *flags])
+            lookup.assert_not_called()
+        self.cli.assert_not_called()
+        self.assertEqual(len(report.build("sample")["cases"]), 2)
 
     def test_local_two_pass_dedup_rank_and_retain_provenance(self):
         second = dict(self.item, opportunity_id="other", method="fusion", hypothesis="reduce launches")

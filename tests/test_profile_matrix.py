@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 import lab
 import worker
 from rsi_lab.core import alignment, dynamic_workload
+from tests.hub_fixture import private_profile_parent
 from tools.matrix import profile_matrix as matrix
 
 
@@ -36,6 +37,23 @@ class Matrix(unittest.TestCase):
         self.assertTrue(all(r["output_len"] == 128 and r["decode_steps"] == 32 for r in rows[3:10]))
         self.assertEqual([(r["case"], r["batch"], r["request_count"]) for r in rows[10:]],
                          [("M1", 16, 16), ("M2", 32, 96)])
+
+    def test_invalid_default_stops_matrix_before_cache_and_launch(self):
+        private_profile_parent(self)
+        lab._main(["workspace", "select", "v1"])
+        choice = self.root / ".profile-parent/current.json"
+        with patch.object(lab, "execute") as execute, patch.object(lab.profile_reuse, "select") as select:
+            for contents in ("{}", "{", None):
+                if contents is None:
+                    choice.unlink()
+                else:
+                    choice.write_text(contents)
+                for flags in ([], ["--execute"]):
+                    with self.assertRaisesRegex(ValueError, "默认父版本"):
+                        matrix.main(["bad", "--cases", "P1", "M1", "--reuse-profile", *flags])
+            select.assert_not_called()
+            execute.assert_not_called()
+        self.assertFalse((self.root / ".matrix").exists())
 
     def test_reject_invalid_or_colliding_plans_before_launch(self):
         with patch.object(lab, "execute") as execute:
@@ -140,7 +158,11 @@ class Matrix(unittest.TestCase):
                 matrix_runner.restore_capture(self.root, run, captured)
 
     def test_fixed_cases_use_normal_profile_and_isolate_measurements(self):
+        private_profile_parent(self, "ws-trial")
+        lab._main(["workspace", "select", "ws-trial"])
+
         def execute(folder, arm, plan, *, source=None):
+            self.assertEqual(lab.NODE_CFG["local_parent"], "ws-trial")
             self.assertEqual(plan["devices"], "2,3")
             self.assertEqual(set(lab.node.inspect_locks(self.root / ".locks")), {"2", "3"})
             lab.save(folder / f"{arm}.graph.json", {"cudagraph_mode": "FULL_AND_PIECEWISE"})
@@ -168,11 +190,9 @@ class Matrix(unittest.TestCase):
 
         with (
             patch.object(lab, "execute", side_effect=execute) as launch,
-            patch.object(lab, "_select_workspace") as select,
             patch.object(lab, "handoff", side_effect=[None, RuntimeError("export"), None]),
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab.catalog, "audit", return_value=[]),
-            patch.object(lab, "git", return_value=b""),
             patch.object(lab, "reference_source", side_effect=lambda _: contextlib.nullcontext(self.root / "clean")),
         ):
             with self.assertRaisesRegex(RuntimeError, "export"):
@@ -186,7 +206,7 @@ class Matrix(unittest.TestCase):
             matrix.main(["trial", "--execute", "--resume"])
             self.assertEqual([c.args[1] for c in launch.call_args_list], ["profile", "R0", "profile", "R0", "R0"])
             self.assertEqual(len(list((self.root / ".matrix/trial").glob("interrupted-*/trial-D6"))), 1)
-            select.assert_called_with("ws-trial")
+            self.assertNotIn("local_parent", lab.NODE_CFG)
         root = self.root / ".matrix/trial"
         for case in ("P2", "D6"):
             run = self.root / f"trial-{case}"
@@ -373,7 +393,11 @@ class Matrix(unittest.TestCase):
         self.assertEqual(results["ttft_s"]["p95"], 1.95)
 
     def test_dynamic_archive_keeps_missing_coverage_visible_and_uses_r0(self):
+        private_profile_parent(self, "ws-dynamic")
+        lab._main(["workspace", "select", "ws-dynamic"])
+
         def launch(run, arm, plan, *, source=None):
+            self.assertEqual(lab.NODE_CFG["local_parent"], "ws-dynamic")
             self.assertEqual(set(lab.node.inspect_locks(self.root / ".locks")), {"0", "1"})
             lab.save(run / f"{arm}.graph.json", {"cudagraph_mode": "FULL_AND_PIECEWISE"})
             # Profile latency must not enter the independent baseline summary.
@@ -403,18 +427,21 @@ class Matrix(unittest.TestCase):
 
         with (
             patch.object(lab, "execute", side_effect=launch) as execute,
-            patch.object(lab, "_select_workspace") as select,
-            patch.object(lab, "git", return_value=b""),
             patch.object(lab, "snapshot", return_value={}),
             patch.object(lab, "reference_source", return_value=contextlib.nullcontext(self.root / "clean")),
         ):
-            matrix.main(["diag", "--cases", "M1", "--execute", "--csv", "--devices", "0,1", "--reuse-profile",
-                         "--workspace", "ws-dynamic"])
-            select.assert_called_once_with("ws-dynamic")
+            matrix.main(["diag", "--cases", "M1", "--execute", "--csv", "--devices", "0,1", "--reuse-profile"])
+            self.assertNotIn("local_parent", lab.NODE_CFG)
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 matrix.main(["diag", "--resume"])
-            self.assertEqual(json.loads(out.getvalue())["planned_engine_starts"], 0)
+            preview = json.loads(out.getvalue())
+            self.assertEqual(preview["planned_engine_starts"], 0)
+            self.assertEqual(preview["parent"]["workspace"], "ws-dynamic")
             matrix.main(["diag", "--resume", "--execute"])
+            lab.node.workspace_engine("base", lab.NODE_CFG).joinpath(".git").mkdir(parents=True)
+            lab._main(["workspace", "select", "base"])
+            with self.assertRaisesRegex(ValueError, "原矩阵"):
+                matrix.main(["diag", "--resume", "--execute"])
         self.assertEqual([c.args[1] for c in execute.call_args_list], ["profile", "R0"])
         root = self.root / ".matrix/diag"
         self.assertEqual(lab.read(root / "diag-M1/plan.json")["workspace"], "ws-dynamic")

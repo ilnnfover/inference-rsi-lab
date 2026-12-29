@@ -1,8 +1,10 @@
 import hashlib
+import io
 import json
+import shutil
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ from unittest.mock import patch
 import lab
 from rsi_lab import hub
 from rsi_lab.core import catalog, node
+from tests.hub_fixture import private_profile_parent
 from tools.quick import quick_graphs, region_report, region_screen
 from tools.quick import quick_submissions as quick
 
@@ -27,7 +30,8 @@ class RegionTests(unittest.TestCase):
         self.bad_graph = False
         self.clean = self.root / "clean"
         self.engines = []
-        cfg = dict(lab.NODE_CFG, runtime_env=str(self.env), locks_dir=self.root / "locks")
+        cfg = dict(lab.NODE_CFG, runtime_env=str(self.env), locks_dir=self.root / "locks",
+                   workspaces_dir=self.root / "workspaces")
         self.enterContext(patch.multiple(
             lab, RUNS=self.root, NODE_CFG=cfg, snapshot=self.snapshot, execute=self.execute,
             reference_source=lambda *a, **kw: nullcontext(self.clean), git=lambda *a: b""))
@@ -42,7 +46,8 @@ class RegionTests(unittest.TestCase):
 
     def snapshot(self, plan, *, engine):
         pin = catalog.read("baseline")
-        return {"commit": pin["development"], "host_commit": pin["host"], "source": str(engine),
+        return {**({"local_parent": lab.NODE_CFG["local_parent"]} if lab.NODE_CFG.get("local_parent") else {}),
+                "commit": pin["development"], "host_commit": pin["host"], "source": str(engine),
                 "registry": catalog.fingerprint(), "registry_files": catalog.registry_snapshot()}
 
     def execute(self, folder, arm, plan, *, source, engine):
@@ -82,6 +87,127 @@ class RegionTests(unittest.TestCase):
         result = region_screen.screen([], switches, cases, "0,1", execute=True, **options)
         self.assertFalse(node._HELD_LOCKS)
         return Path(result["trial"])
+
+    def cli(self, *options):
+        args = ["region_screen", "--devices", "0,1", "--cases", "D1", "--switch", "gdn-unpack", *options]
+        with patch("sys.argv", args), redirect_stdout(io.StringIO()) as out:
+            region_screen.main()
+        return json.loads(out.getvalue()[out.getvalue().index("{"):])
+
+    def test_default_parent_is_scoped_and_replacement_fails_before_launch(self):
+        parent = private_profile_parent(self)
+        self.assertEqual(self.cli()["parent"]["source"], "initial")
+        lab._main(["workspace", "select", "v1"])
+        (parent.parent / "notes.txt").touch()
+        plan = self.cli()
+        self.assertEqual(plan["parent"]["source"], "default")
+        self.assertEqual(plan["parent"]["workspace"], "v1")
+        result = self.cli("--execute")
+        self.assertEqual(lab.read(Path(result["trial"]) / "batch.json"), plan)
+        node.workspace_engine("base", lab.NODE_CFG).joinpath(".git").mkdir(parents=True)
+        self.assertEqual(self.cli("--workspace", "base")["parent"]["enabled"], [])
+        self.assertEqual(self.cli(), plan)
+        overlay = parent / ".git/registry"
+        overlay.rename(parent / ".git/missing")
+        with self.assertRaisesRegex(ValueError, "工作区"):
+            self.cli("--execute")
+        (parent / ".git/missing").rename(overlay)
+        previous = parent.parent.rename(self.root / "previous")
+        shutil.copytree(previous, parent.parent)
+        with self.assertRaisesRegex(ValueError, "变化"):
+            self.cli("--execute")
+        lab._main(["workspace", "select", "base"])
+        self.assertEqual(self.cli()["parent"]["enabled"], [])
+
+    def test_cli_workspace_inherits_controls_and_candidate(self):
+        parent = private_profile_parent(self)
+        previous = lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB
+        options = ["--workspace", "v1", "--compact-text"]
+        preview = self.cli(*options)
+        self.assertEqual(preview["parent"]["workspace"], "v1")
+        self.assertEqual(preview["parent"]["enabled"], ["gdn-decode-preprocess"])
+        self.assertFalse((self.root / ".local-hubs").exists())
+        self.assertFalse((self.root / "locks").exists())
+        self.assertFalse(self.engines)
+        result = self.cli(*options, "--execute")
+        root = Path(result["trial"])
+        self.assertEqual(node.temporary_workspace.call_args.kwargs["seed_repo"], parent)
+        self.assertEqual(lab.read(root / "batch.json"), preview)
+        self.assertEqual(region_report.report(root)["parent"], preview["parent"])
+        a = "VLLM_HUST_GDN_DECODE_PREPROCESS"
+        b = "VLLM_HUST_GDN_UNPACK_FUSED"
+        for arm in ("R0", "R1"):
+            control = lab.read(root / f"baseline/{arm}.settings.json")
+            self.assertEqual(control, preview["baseline"])
+            self.assertEqual((control["env"][a], control["env"][b]), ("1", "0"))
+        candidate = lab.read(root / "candidate-00/00-0-B1.settings.json")
+        self.assertEqual(candidate, dict(control, env={**control["env"], b: "1"}))
+        self.assertEqual((lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB), previous)
+        legacy = self.cli()
+        self.assertEqual(legacy["parent"]["enabled"], [])
+        self.assertNotEqual(legacy["parent"]["switches_sha256"], preview["parent"]["switches_sha256"])
+        node.workspace_engine("base", lab.NODE_CFG).joinpath(".git").mkdir(parents=True)
+        self.assertEqual(self.cli("--workspace", "base")["baseline"], legacy["baseline"])
+
+    def test_invalid_workspace_or_submission_never_launches(self):
+        parent = private_profile_parent(self)
+        previous = lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB
+        for ws in ("absent", ""):
+            with self.assertRaises(ValueError):
+                self.cli("--workspace", ws, "--execute")
+        with self.assertRaisesRegex(ValueError, "开关"):
+            self.cli("--workspace", "v1", "--switch", "gdn-decode-preprocess", "--execute")
+        stale = dict(schema_version=3, task_id="task", base_commit="old")
+        pin = catalog.read("baseline")
+        task = dict(baseline_commit=pin["development"], host_commit=pin["host"])
+        with (patch.object(hub, "load_submission", return_value=(stale, None)),
+              patch.object(hub, "get_task", return_value=task),
+              self.assertRaisesRegex(ValueError, "基线")):
+            self.cli("--workspace", "v1", "--submission", "old", "--execute")
+        overlay = parent / ".git/registry"
+        (overlay / "baseline.json").write_text(json.dumps(catalog.read("baseline")))
+        with self.assertRaisesRegex(ValueError, "开关"):
+            self.cli("--workspace", "v1", "--execute")
+        overlay.rename(parent / ".git/missing")
+        with self.assertRaisesRegex(ValueError, "工作区"):
+            self.cli("--workspace", "v1", "--execute")
+        self.assertEqual((lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB), previous)
+        self.assertFalse(self.engines)
+        self.assertFalse(self.calls)
+
+    def test_measurement_failure_restores_parent_and_releases_devices(self):
+        engine = private_profile_parent(self)
+        before = lab.evidence_files(engine.parent)
+        previous = lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB
+        with patch.object(lab, "execute", side_effect=RuntimeError("stop")), self.assertRaisesRegex(RuntimeError, "stop"):
+            self.cli("--workspace", "v1", "--execute")
+        self.assertEqual(lab.evidence_files(engine.parent), before)
+        self.assertEqual((lab.ENGINE, lab.NODE_CFG, catalog.REGISTRY, hub.HUB), previous)
+        self.assertFalse(node._HELD_LOCKS)
+        self.assertFalse(list((self.root / ".regions").glob("*/manifest.json")))
+
+    def test_report_rejects_crossed_parent_and_reads_legacy_archive(self):
+        root = self.trial()
+        parent = self.cli()["parent"]
+        for name in ("baseline/plan.json", "candidate-00/plan.json", "batch.json", "summary.json"):
+            path = root / name
+            data = lab.read(path)
+            data.pop("parent")
+            path.write_text(json.dumps(data))
+        manifest = root / "manifest.json"
+        manifest.unlink()
+        lab.save(manifest, lab.evidence_files(root))
+        self.assertIsNone(region_report.report(root)["parent"])
+        private_profile_parent(self)
+        other = self.cli("--workspace", "v1")["parent"]
+        self.assertEqual(parent["engine_commit"], other["engine_commit"])
+        for name in ("baseline/plan.json", "candidate-00/plan.json", "batch.json", "summary.json"):
+            path = root / name
+            path.write_text(json.dumps(dict(lab.read(path), parent=other)))
+        manifest.unlink()
+        lab.save(manifest, lab.evidence_files(root))
+        with self.assertRaisesRegex(ValueError, "父版本"):
+            region_report.report(root)
 
     def test_preview_checks_before_workspaces(self):
         batch = region_screen.screen([], ["gdn-decode-preprocess"], ["P2", "D4"], "0,1")

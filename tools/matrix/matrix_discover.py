@@ -135,11 +135,20 @@ def consolidate(program, folder, findings, comparisons, existing, maximum):
 
 
 def discover(report, folder, *, per_case=3, maximum=5):
+    spec = lab.read(lab.RUNS / ".matrix" / report["prefix"] / "matrix.json")
+    with lab.profile_parent(None, resume=spec.get("workspace"), discover=True) as parent:
+        lab.captured_parent(spec, parent)
+        if folder is None:
+            ready = [name for name, case in report["cases"].items() if not case["analysis_blocker"]]
+            skipped = {k: v["analysis_blocker"] for k, v in report["cases"].items() if v["analysis_blocker"]}
+            return dict(parent=parent, cases=ready, skipped=skipped, missing_cases=report["missing_cases"],
+                        max_calls=len(ready) + int(bool(ready)), publish=False)
+        return _discover(report, folder, per_case, maximum)
+
+
+def _discover(report, folder, per_case, maximum):
     program = analyst.binary()
     root = folder.parent
-    spec = lab.read(root / "matrix.json")
-    if spec.get("workspace"):
-        lab._select_workspace(spec["workspace"])
     existing = hub.list_opportunities()
     known = [[x["opportunity_id"], x["status"], *method_key(x)] for x in existing]
     author = analyst.msagent_identity()
@@ -182,10 +191,7 @@ def main(argv=None):
         parser.error("--max 必须为正数")
     report = matrix_report.build(args.prefix)
     if not args.execute:
-        ready = [name for name, case in report["cases"].items() if not case["analysis_blocker"]]
-        skipped = {name: case["analysis_blocker"] for name, case in report["cases"].items() if case["analysis_blocker"]}
-        print(encode(dict(cases=ready, skipped=skipped, missing_cases=report["missing_cases"],
-                          max_calls=len(ready) + int(bool(ready)), publish=False)))
+        print(encode(discover(report, None)))
         return
     folder = matrix_report.write(report)
     print(folder, flush=True)

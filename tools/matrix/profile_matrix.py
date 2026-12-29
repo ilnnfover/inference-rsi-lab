@@ -169,16 +169,14 @@ def dynamic_observation(run, row, reference=None):
     return result
 
 
-def dynamic_capture(run, row, engine, devices, workspace=None, *, reuse_r0=False):
+def dynamic_capture(run, row, engine, devices, parent, *, reuse_r0=False):
     lab._create_run(run)
     with lab.record_failure(run, "dynamic_profile"):
-        if workspace:
-            lab._select_workspace(workspace)
-        plan = dict(row, mode="dynamic_profile", devices=devices, engine=engine,
+        plan = dict(row, parent=parent, mode="dynamic_profile", devices=devices, engine=engine,
                     profile_runtime=lab.profile_reuse.runtime_settings(lab.NODE_CFG),
                     baseline=lab.catalog.switches(), node=node.identity(lab.NODE_CFG))
-        if workspace:
-            plan["workspace"] = workspace
+        if parent["workspace"]:
+            plan["workspace"] = parent["workspace"]
         plan["environment"] = lab.snapshot(plan)
         save(run / "plan.json", plan)
         frozen = {"plan.json": digest(run / "plan.json")}
@@ -221,13 +219,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     from tools.matrix import matrix_runner
 
-    spec = matrix_runner.specification(args)
-    plans = spec["plans"]
-    if not args.execute:
+    engine = lab.engine_config()
+    plans = scenarios(args.prefix, args.cases or [*FIXED, *DYNAMIC], engine)
+    old = matrix_runner.previous(args)
+    with lab.profile_parent(args.workspace, resume=old.get("workspace")) as parent:
+        spec = matrix_runner.specification(args, engine, plans, old, parent)
+        if args.execute:
+            print(json.dumps({"parent": parent}), flush=True)
+            return matrix_runner.execute(args.prefix, spec, resume=args.resume)
         if spec.get("reuse_profile") or spec["reuse_r0"]:
             sources, starts = matrix_runner.preview_sources(args.prefix, spec, args.resume)
-        for row in plans:
-            preview = dict(row)
+        for row in spec["plans"]:
+            preview = dict(row, parent=parent)
             if spec["reuse_r0"]:
                 preview.update(reuse_r0=True)
             if spec.get("reuse_profile") or spec["reuse_r0"]:
@@ -237,9 +240,6 @@ def main(argv=None):
                 preview.update(request_count=len(requests), lengths=sorted({r["input_len"] for r in requests}),
                                budgets=sorted({r["max_tokens"] for r in requests}))
             print(json.dumps(preview))
-        return
-
-    matrix_runner.execute(args.prefix, spec, resume=args.resume)
 
 
 if __name__ == "__main__":

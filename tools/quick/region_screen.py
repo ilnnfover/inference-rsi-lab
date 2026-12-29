@@ -53,7 +53,13 @@ def candidates(ids, switches):
     return entries, pin
 
 
-def screen(ids, switches, cases, devices, execute=False, *, compact_text=False):
+def screen(ids, switches, cases, devices, execute=False, *, compact_text=False, workspace=None):
+    """Bind the same read-only parent for planning, both controls and every candidate."""
+    with lab.profile_parent(workspace) as parent:
+        return _screen(ids, switches, cases, devices, execute, compact_text, parent)
+
+
+def _screen(ids, switches, cases, devices, execute, compact_text, parent):
     device_ids = lab._parse_tp2_devices(devices)
     engine = lab.engine_config()
     matrix = workloads(cases, engine)
@@ -68,6 +74,7 @@ def screen(ids, switches, cases, devices, execute=False, *, compact_text=False):
         "baseline": catalog.switches(), "workloads": matrix, "candidates": [e for e, _ in entries],
         "engine_starts": len(entries) + 2, "shared_baseline": True, "comparisons": len(entries) * len(matrix),
     }
+    batch["parent"] = parent
     if compact_text:
         batch.update(fast_start=True, quick_compile_cache=False,
                      compact_graphs=engine["compilation_config"]["cudagraph_capture_sizes"])
@@ -80,6 +87,7 @@ def screen(ids, switches, cases, devices, execute=False, *, compact_text=False):
     print(folder, flush=True)
     common = {
         "mode": "live", "quick": True, "region_screen": True, "node": lab.node.identity(cfg),
+        "parent": batch["parent"],
         "devices": devices, "engine": engine, "baseline": batch["baseline"], "sweep": folder.name,
         "screen_script_sha256": lab.digest(Path(quick.__file__)),
         "region_script_sha256": lab.digest(Path(__file__)),
@@ -120,7 +128,7 @@ def screen(ids, switches, cases, devices, execute=False, *, compact_text=False):
         lab.save(folder / "summary.json", dict(batch, **lab.read(folder / "cost.json"),
                                                 pair_wall_s=wall, graph_sha256=graphs, rows=rows))
         lab.save(folder / "manifest.json", lab.evidence_files(folder))
-    return {"trial": str(folder), "engine_starts": batch["engine_starts"], "total_card_minutes": elapsed / 30}
+    return {"trial": str(folder), "parent": parent, "engine_starts": batch["engine_starts"], "total_card_minutes": elapsed / 30}
 
 
 def main():
@@ -128,13 +136,14 @@ def main():
     parser.add_argument("--submission", action="append", default=[])
     parser.add_argument("--switch", action="append", default=[], help="registry/upstream.json 中的优化编号")
     parser.add_argument("--devices", required=True)
+    parser.add_argument("--workspace", help="指定只读父工作区，省略时沿用当前基线")
     parser.add_argument("--cases", nargs="+", choices=profile_matrix.FIXED, required=True)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--compact-text", action="store_true",
                         help="固定纯文本预筛使用按需加载、无磁盘编译缓存和按负载精简的图档位")
     args = parser.parse_args()
     result = screen(args.submission, args.switch, args.cases, args.devices, args.execute,
-                    compact_text=args.compact_text)
+                    compact_text=args.compact_text, workspace=args.workspace)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

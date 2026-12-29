@@ -15,6 +15,7 @@ from unittest.mock import patch
 import lab
 import worker
 from rsi_lab.core import node
+from tests.hub_fixture import private_profile_parent
 from tools.matrix import matrix_report, profile_matrix
 from tools.quick import quick_graphs
 
@@ -121,6 +122,70 @@ class Reuse(unittest.TestCase):
     def profile(self, name, *args):
         return lab._main(["profile", name, "--csv", "--batch", "1", *args])
 
+    def test_default_bound_before_profile_and_reuse(self):
+        parent = private_profile_parent(self)
+        self.profile("original")
+        lab._main(["workspace", "select", "v1"])
+        args = ["--preview", "--reuse-profile", "auto"]
+        self.assertIsNone(self.profile("new", *args)[0]["profile_source"])
+        self.profile("v1run")
+        preview, = self.profile("new", *args)
+        self.assertEqual(preview["profile_source"]["run"], "v1run")
+        self.assertEqual(preview["parent"], lab.read(self.root / "v1run/plan.json")["parent"])
+        self.assertEqual(lab.read(self.root / "v1run/scope.json")["local_parent"], "v1")
+        node.workspace_engine("base", lab.NODE_CFG).joinpath(".git").mkdir(parents=True)
+        original, = self.profile("new", *args, "--workspace", "base")
+        self.assertEqual(original["profile_source"]["run"], "original")
+        self.assertEqual(self.profile("new", *args)[0], preview)
+        with lab.local_parent("v1"), patch.object(lab.profile_reuse, "select") as select:
+            with self.assertRaisesRegex(ValueError, "其他父"):
+                self.profile("bad", "--task", "same-id", "--workspace", "base", *args)
+            select.assert_not_called()
+        parent.parent.rename(self.root / "gone")
+        with patch.object(lab.profile_reuse, "select") as select:
+            for options in ([], args, ["--reuse-profile", "v1run"]):
+                with self.assertRaisesRegex(ValueError, "工作区"):
+                    self.profile("bad", *options)
+            select.assert_not_called()
+        self.assertFalse((self.root / "bad").exists())
+
+    def test_discovery_uses_only_current_parent_and_its_hub(self):
+        engine = private_profile_parent(self)
+        node.workspace_engine("base", lab.NODE_CFG).joinpath(".git").mkdir(parents=True)
+        self.profile("control")
+        original_hub = lab.hub.HUB
+        legacy = self.root / "legacy"
+        legacy.mkdir()
+        with patch.object(lab.analyst, "discover", return_value={}) as discover:
+            lab._main(["opp", "discover", "legacy", "--no-publish"])
+            discover.assert_called_once()
+            discover.reset_mock()
+            lab._main(["workspace", "select", "v1"])
+            for command in (["opp", "discover", "legacy"], ["opp", "discover", "control"],
+                            ["opp", "discover", "control", "--workspace", "base"],
+                            ["analyze", "foreign", "--raw", str(lab.EXAMPLE), "--discover"],
+                            ["profile", "other", "--discover", "--workspace", "base", "--reuse-profile", "auto"]):
+                with self.subTest(command=command), self.assertRaisesRegex(ValueError, "父版本"):
+                    lab._main(command)
+            discover.assert_not_called()
+            self.assertFalse((self.root / "foreign").exists())
+            self.assertFalse((self.root / "other").exists())
+
+            def check_hub(run, selected, **kwargs):
+                self.assertEqual(selected, engine)
+                self.assertEqual(lab.hub.HUB.parent, self.root / ".local-hubs/v1")
+                return {}
+
+            discover.side_effect = check_hub
+            with patch.dict(self.env, local_parent="v1"):
+                self.profile("bound")
+            lab._main(["opp", "discover", "bound"])
+            self.assertEqual(lab.hub.HUB, original_hub)
+            (self.root / "bound/profile.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "变化"):
+                lab._main(["opp", "discover", "bound"])
+            discover.assert_called_once()
+
     def test_gdn_meta_requires_bound_pair_and_rejects_legacy_or_modified_raw(self):
         args = ["--phase", "decode", "--input-len", "8", "--decode-steps", "1"]
         self.profile("old", *args)
@@ -218,6 +283,24 @@ class Reuse(unittest.TestCase):
                 "--reuse-profile",
                 "first-kv32",
             )
+
+    def test_private_capture_requires_matching_parent_and_switches(self):
+        enabled = lab.catalog.switches("VLLM_HUST_GDN_DECODE_PREPROCESS", True)
+        with patch.dict(self.env, local_parent="v1"), patch.object(lab.catalog, "switches", return_value=enabled):
+            self.profile("v1-source")
+            hit, = self.profile("new", "--preview", "--reuse-profile", "auto")
+            self.assertEqual(hit["profile_source"]["run"], "v1-source")
+        # Hold commit and registry fixed. Vary only parent selection or effective switches.
+        for key, context in (("local_parent", patch.object(lab.catalog, "switches", return_value=enabled)),
+                             ("baseline", patch.dict(self.env, local_parent="v1"))):
+            with self.subTest(key=key), context:
+                miss, = self.profile("new", "--preview", "--reuse-profile", "auto")
+                self.assertIsNone(miss["profile_source"])
+                self.assertIn(key, miss["skipped"]["v1-source"])
+                with self.assertRaisesRegex(ValueError, key):
+                    self.profile("new", "--reuse-profile", "v1-source")
+        self.assertEqual(self.launch.call_count, 1)
+        self.assertFalse((self.root / "new").exists())
 
     def test_named_reuse_fails_closed_and_default_is_fresh(self):
         self.profile("source")

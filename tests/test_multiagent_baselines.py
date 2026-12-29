@@ -37,6 +37,15 @@ class PrivateBaselines(MultiAgentFixture):
         local("task", "create", "second", "--title", "second", "--phase", "decode",
               "--input-len", "32", "--output-len", "2", "--decode-steps", "1", "--batch", "1", "--rounds", "3")
         local("task", "claim", "second")
+        lab._main(["workspace", "select", "v1"])
+        preview, = lab._main(["profile", "dev2", "--task", "second", "--use-task-workload", "--preview"])
+        self.assertEqual(preview["parent"]["workspace"], "v1")
+        self.assertEqual(hub.HUB, self.hub_root)
+        with self.assertRaisesRegex(ValueError, "未找到任务"):
+            hub.get_task("second")
+        explicit, = lab._main(["profile", "dev2", "--task", "second", "--use-task-workload",
+                               "--preview", "--workspace", "v1"])
+        self.assertEqual(explicit["parent"], dict(preview["parent"], source="explicit"))
         with lab.local_parent("v1"):
             self.assertEqual(catalog.switches(), lab.read(a / "arms.json")["B1"])
             pkg = lab.ENGINE / "vllm_ascend"

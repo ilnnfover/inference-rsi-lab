@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 import sys
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType
 
@@ -85,9 +85,11 @@ from rsi_lab.lab.workspace import _read_version as _read_version
 from rsi_lab.lab.workspace import (
     _select_workspace,
     local_parent,
+    profile_parent,
 )
 from rsi_lab.lab.workspace import _version_path as _version_path
 from rsi_lab.lab.workspace import advance_baseline as advance_baseline
+from rsi_lab.lab.workspace import captured_parent as captured_parent
 from rsi_lab.lab.workspace import checkout_baseline as checkout_baseline
 from rsi_lab.lab.workspace import combine as combine
 
@@ -170,7 +172,7 @@ def main():
         _print_json(result)
 
 
-def _main(argv, *, capture_only=False, preview_retry=None):
+def _main(argv, *, capture_only=False, preview_retry=None, matrix_parent=None):
     if argv[:1] == ["agent"]:
         from rsi_lab.agent import coding
         _print_json(coding.command(argv[1:], RUNS, NODE_CFG, SKILL / "references"))
@@ -219,15 +221,18 @@ def _main(argv, *, capture_only=False, preview_retry=None):
     if args.cmd == "next":
         _print_json(progress.next_runs(RUNS, args.name, NODE_CFG["locks_dir"], hub.list_verifications(), cfg=NODE_CFG))
         return
-    if args.preview and args.workspace:
-        global ENGINE
-        previous = ENGINE, catalog.REGISTRY
-        try:
-            with ExitStack() as stack:
-                _select_workspace(args.workspace, preview_stack=stack)
+    if args.cmd == "profile" or (args.cmd == "analyze" and args.discover):
+        # Fixed matrix rows already hold their parent lock for the whole matrix.
+        scope = nullcontext(matrix_parent) if matrix_parent else profile_parent(args.workspace, discover=args.discover)
+        with scope as parent:
+            if args.cmd == "analyze":
+                captured_parent({}, parent)  # Imported data is not bound to a selected parent.
                 return _run_command(parser, args, capture_only)
-        finally:
-            ENGINE, catalog.REGISTRY = previous
+            args.workspace = parent["workspace"]
+            args.parent = parent
+            if not (matrix_parent or args.preview or args.reuse_profile):
+                print(json.dumps({"parent": parent}), flush=True)
+            return _run_command(parser, args, capture_only)
     if args.workspace:
         _select_workspace(args.workspace)
     return _run_command(parser, args, capture_only)

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from rsi_lab import hub
@@ -384,3 +384,84 @@ def _select_workspace(workspace, *, preview_stack=None):
     catalog.REGISTRY = overlay
     if pin.get("version") and hub.canonical_sha256(catalog.switches()) != recipe["switches_sha256"]:
         raise ValueError("工作区开关与共享基线不一致")
+
+
+def parent_info(workspace, pin, baseline, source=None):
+    info = dict(workspace=workspace, version=pin.get("version"), enabled=pin["enabled"],
+                engine_commit=pin["development"], host_commit=pin["host"],
+                switches_sha256=hub.canonical_sha256(baseline))
+    if source is not None:
+        info["source"] = source
+    return info
+
+
+def captured_parent(record, parent):
+    """Match the measured version independent of how it was selected."""
+    saved = record.get("parent")
+    if saved is None and parent["source"] == "initial":
+        return None  # Legacy C0 captures had no explicit parent.
+    if not isinstance(saved, dict) or dict(parent, source=saved.get("source")) != saved:
+        raise ValueError("原矩阵或采集未绑定当前父版本，请重新采集")
+    return saved
+
+
+def _bind_profile_workspace(workspace, stack):
+    lab = _lab()
+    engine = node.workspace_engine(workspace, lab.NODE_CFG)
+    if not (engine / ".git").is_dir() or engine.is_symlink():
+        raise ValueError(f"工作区不存在或缺少引擎仓库: {workspace}")
+    stack.enter_context(node.workspace_guard(engine, lab.NODE_CFG))
+    # Use the same read-only registry for preview and execution.
+    lab._select_workspace(workspace, preview_stack=stack)
+    pin = catalog.read("baseline")
+    source = engine.parent / "baseline-source.json"
+    if not pin.get("version") and ((engine / ".git/registry").exists() or source.exists()):
+        stack.enter_context(local_parent(workspace))
+    elif (lab.git(engine, "rev-parse", "HEAD").decode().strip() != pin["development"]
+          or lab.git(lab.HOST, "rev-parse", "HEAD").decode().strip() != pin["host"]):
+        raise ValueError("工作区源码或宿主与基线提交不一致")
+    if any(lab.git(repo, "status", "--porcelain").strip() for repo in (engine, lab.HOST)):
+        raise ValueError("请使用干净的父工作区与宿主")
+    # The same recipe can reproduce the same commit under a recycled name.
+    stat = (source if source.is_file() else engine).stat()
+    return dict(path=str(engine), checkout=[stat.st_dev, engine.stat().st_ino, stat.st_ino, stat.st_ctime_ns],
+                source_sha256=lab.digest(source) if source.is_file() else None)
+
+
+@contextmanager
+def profile_parent(workspace, *, select=False, resume=None, discover=False):
+    """Resolve one local diagnostic parent before tasks, caches or device leases."""
+    lab = _lab()
+    path = lab.RUNS / ".profile-parent/current.json"
+    saved = None
+    source = "explicit"
+    if workspace is None:
+        workspace = lab.NODE_CFG.get("local_parent")
+    if (workspace is None or discover) and os.path.lexists(path.parent):
+        if path.parent.is_symlink() or not path.is_file() or path.is_symlink():
+            raise ValueError("本机默认父版本记录丢失或无效，请重新选择工作区")
+        try:
+            saved = lab.read(path)
+        except ValueError as exc:
+            raise ValueError("本机默认父版本记录损坏，请重新选择工作区") from exc
+        if not isinstance(saved, dict) or not isinstance(saved.get("workspace"), str):
+            raise ValueError("本机默认父版本记录损坏，请重新选择工作区")
+        if workspace is not None and workspace != saved["workspace"]:
+            raise ValueError("选题只能使用本机当前父版本，请单独运行对照")
+        workspace, source = saved["workspace"], "default" if workspace is None else "explicit"
+    if workspace is None:
+        workspace, source = resume, "resume" if resume else "initial"
+    previous = lab.ENGINE, catalog.REGISTRY
+    try:
+        with ExitStack() as stack:
+            checkout = _bind_profile_workspace(workspace, stack) if workspace is not None else {}
+            parent = parent_info(workspace, catalog.read("baseline"), catalog.switches())
+            if select or saved is not None:
+                record = dict(parent, **checkout)
+                if select:
+                    hub._write_atomic(path, record)
+                elif saved != record:
+                    raise ValueError("本机默认父工作区或来源已变化，请重新核验并选择")
+            yield dict(parent, source=source)
+    finally:
+        lab.ENGINE, catalog.REGISTRY = previous

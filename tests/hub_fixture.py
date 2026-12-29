@@ -14,6 +14,35 @@ from rsi_lab.core.evidence import save
 _SEED_TEMPLATE = None
 
 
+def private_profile_parent(test, name="v1"):
+    from unittest.mock import patch
+
+    import lab
+    from rsi_lab import hub
+    from rsi_lab.core import catalog
+
+    test.enterContext(patch.dict(lab.NODE_CFG, workspaces_dir=test.root / "workspaces"))
+    # Intentionally reuse the same Git commit to isolate the switch difference.
+    pin = dict(catalog.read("baseline"), enabled=["gdn-decode-preprocess"], version=None)
+    engine = node.workspace_engine(name, lab.NODE_CFG)
+    overlay = engine / ".git/registry"
+    overlay.mkdir(parents=True)
+    for filename, data in catalog.registry_snapshot().items():
+        (overlay / filename).write_text(data)
+    (overlay / "baseline.json").write_text(json.dumps(pin))
+    with patch.object(catalog, "REGISTRY", overlay):
+        source = dict(pin, switches_sha256=hub.canonical_sha256(catalog.switches()))
+    lab.save(engine.parent / "baseline-source.json", {"source": source})
+
+    def git(repo, *args):
+        if args == ("rev-parse", "HEAD"):
+            return pin["host" if repo == lab.HOST else "development"].encode()
+        return b""
+
+    test.enterContext(patch.object(lab, "git", git))
+    return engine
+
+
 def init_git_repo(path, files):
     path.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)

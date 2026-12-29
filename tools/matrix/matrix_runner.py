@@ -12,23 +12,23 @@ from rsi_lab.core.evidence import digest, evidence_files, matching_graphs, save,
 from tools.matrix import profile_matrix as matrix
 
 
-def specification(args):
-    engine = lab.engine_config()
-    cases = args.cases or [*matrix.FIXED, *matrix.DYNAMIC]
-    plans = matrix.scenarios(args.prefix, cases, engine)
-    if args.resume:
-        root = lab.RUNS / ".matrix" / args.prefix
-        old = lab.read(root / "matrix.json")
-        if root.is_symlink() or old.get("runner_version") != 1:
-            raise ValueError("旧矩阵仅支持离线报告，请使用新编号")
-        validate_files(root, {"matrix.json": lab.read(root / "matrix.sha256.json")})
-        if args.cases is None:
-            plans = matrix.scenarios(args.prefix, [r["case"] for r in old["plans"]], engine)
-    else:
-        old = {}
+def previous(args):
+    if not args.resume:
+        return {}
+    root = lab.RUNS / ".matrix" / args.prefix
+    old = lab.read(root / "matrix.json")
+    if root.is_symlink() or old.get("runner_version") != 1:
+        raise ValueError("旧矩阵仅支持离线报告，请使用新编号")
+    validate_files(root, {"matrix.json": lab.read(root / "matrix.sha256.json")})
+    return old
+
+
+def specification(args, engine, plans, old, parent):
+    if old and args.cases is None:
+        plans = matrix.scenarios(args.prefix, [r["case"] for r in old["plans"]], engine)
     spec = dict(engine=engine, plans=plans, devices=args.devices or old.get(
         "devices", os.getenv("ASCEND_RT_VISIBLE_DEVICES", "0,1")),
-        workspace=args.workspace or old.get("workspace"), csv=args.csv or old.get("csv", False),
+        workspace=parent["workspace"], parent=parent, csv=args.csv or old.get("csv", False),
         reuse_r0=args.reuse_r0 or old.get("reuse_r0", False), runner_version=1,
         profile_runtime=lab.profile_reuse.runtime_settings(lab.NODE_CFG),
         runner_sha256=digest(Path(matrix.__file__)), stages_sha256=digest(Path(__file__)),
@@ -37,6 +37,8 @@ def specification(args):
         spec["reuse_profile"] = True
     if old and old.get("profile_runtime") != spec["profile_runtime"]:
         raise ValueError("矩阵采集运行环境、插件或继承的环境变量与原计划不一致")
+    if old:
+        spec["parent"] = lab.captured_parent(old, parent)
     if old and spec != old:
         raise ValueError("场景、顺序、设备、工作区或代码与原矩阵不一致")
     if spec["reuse_r0"] and engine.get("enable_prefix_caching", True):
@@ -68,7 +70,8 @@ def preview_sources(prefix, spec, resume):
             starts += 1 if spec["reuse_r0"] else 2
         elif spec.get("reuse_profile"):
             retry = run_path(root, row) if status == "retry" else None
-            item, = lab._main([*profile_args(row, spec), "--preview"], preview_retry=retry)
+            item, = lab._main([*profile_args(row, spec), "--preview"], preview_retry=retry,
+                              matrix_parent=spec["parent"])
             sources[case] = {"profile_source": item["profile_source"]}
             starts += item["planned_engine_starts"]
         else:
@@ -176,10 +179,10 @@ def capture(root, spec, row):
             if status == "retry":
                 archive(root, run)
             if dynamic:
-                matrix.dynamic_capture(run, row, spec["engine"], spec["devices"], spec["workspace"],
+                matrix.dynamic_capture(run, row, spec["engine"], spec["devices"], spec["parent"],
                                        reuse_r0=spec["reuse_r0"])
             else:
-                lab._main(profile_args(row, spec), capture_only=True)
+                lab._main(profile_args(row, spec), capture_only=True, matrix_parent=spec["parent"])
             lab.hub._write_atomic(raw, evidence_files(run))
     with stage(root, case, "analysis"):
         if dynamic:
@@ -316,8 +319,6 @@ def execute(prefix, spec, *, resume):
         if resume:
             if lab.read(root / "matrix.json") != spec:
                 raise ValueError("矩阵计划已变化")
-            if spec["workspace"]:
-                lab._select_workspace(spec["workspace"])
             for row in rows:
                 if (root / "progress" / row["case"] / "ready.json").is_file():
                     check_source(lab.read(run_path(root, row) / "plan.json"))

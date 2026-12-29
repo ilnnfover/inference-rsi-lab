@@ -154,7 +154,7 @@ python lab.py checkout-baseline v2 --workspace review-v2
 python lab.py verify-submission sub-on-v2 --workspace review-v2 --devices 0,1
 ```
 
-发布下一代版本时加 `--from-workspace base-v2 --workspace base-v3 --share v3`；省略 `--workspace` 即回退仓库原始研发基线。
+发布下一代版本时加 `--from-workspace base-v2 --workspace base-v3 --share v3`。发布不会改变[本机采集默认版本](profiling.md#选择本机研发父版本)。
 
 ## 在本机基线上连续优化
 
