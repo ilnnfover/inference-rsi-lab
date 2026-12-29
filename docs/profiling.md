@@ -47,6 +47,25 @@ python tools/check_msagent.py
 - 无 `--probe` 仅检查本地 CLI 与配置（`installed` / `unverified`）；加 `--probe` 枚举 `analyze_op_statistic` 并通过 `search_docs` 查询 `aclnnGroupedMatmul` 确认 `available`。
 - 离线或内网环境可在 `${MSAGENT_HOME:-$HOME/.msagent}/config/config.mcp.json` 将 `ascend-doc-mcp` 的 `enabled` 设为 `false`，不影响本地 `msprof-mcp` 或 `analyze --csv`。切勿把模型密钥写入仓库。
 
+## 选择本机研发父版本
+
+从未选定时沿用初始 C₀。用 [advance-baseline](collaboration.md#直接复用单开关独立复验) 创建已验证的工作区后，显式选择一次。普通采集、采集复用、固定与动态矩阵及区域预筛都先核对该工作区。预览的 `parent` 列出来源、工作区、版本、提交和实际开关摘要。
+
+```bash
+python lab.py workspace select next01
+python lab.py profile d-next --phase decode --kv-lens 1024 --reuse-profile auto --preview
+python -m tools.matrix.profile_matrix check-next --cases D1 M1
+python -m tools.quick.region_screen --devices 0,1 --cases D1 --switch gdn-unpack
+
+# 一次性 C₀ 对照。下一次省略工作区仍使用 next01
+python lab.py workspace create control0
+python lab.py profile d-control --workspace control0 --phase decode --kv-lens 1024 --preview
+```
+
+`parent.source` 中 `initial` 表示初始 C₀，`default` 表示本机选择，`explicit` 表示本次显式指定。未设默认时，恢复已有矩阵可沿用原工作区（`resume`）。恢复矩阵、`opp discover` 和 `matrix_discover` 都会核对父版本。选定版本后，其他版本的对照和 `analyze` 导入的未绑定数据只能单独分析，不能附加 `--discover` 直接选题。未绑定的旧矩阵仍可用 `matrix_report` 离线查看。
+
+选择只保存在本机 `runs/.profile-parent/current.json`，不会随晋升、测试或一次性指定而切换。记录损坏、工作区消失或同名重建时，核对后重新执行 `workspace select`。持久回到根工作区用 `python lab.py workspace select control0`。任务、提交、晋升和状态仓命令保持原有用法，私有任务仍在 [local 工作区](collaboration.md#在本机基线上连续优化) 内管理。
+
 ## 新实验
 
 用 `npu-smi info -m` 确认空闲逻辑卡号（`ASCEND_RT_VISIBLE_DEVICES`），从干净引擎和宿主工作树开始：
@@ -127,3 +146,24 @@ python -m tools.matrix.matrix_discover sweep01 --per-case 3 --max 5 --execute
 
 - `--reuse-r0` 将全部固定场景的无插桩 R0 合并到一次干净进程内串行计时（12 项由 24 次降至 13 次启动），场景间校验 KV 释放；仅供诊断，正式验证保持独立进程。
 - `matrix_report` 校验全部清单摘要并从原始 R0 复算指标（均值/P95/P99、两卡算子占比与 Stage 差）；`matrix_discover` 默认预览，加 `--execute` 才调用 msAgent 归并根因，不自动发布共享机会。
+
+## 本机选定版本的实机检查
+
+使用完全隔离的 runs 和 Hub 副本。选择一个干净、所有开关关闭的 `ctl224-c0`，省略工作区参数运行默认矩阵。该检查只证明实际工作区绑定和复用逻辑，未验证晋升后的 C₁。实测矩阵 `n224-real-select` 采用 4 次采集和 1 次共享 R0，较四个独立对照节省 3 次启动。五个进程共 59.722 卡分钟。复算四个场景的共享对照清单 SHA-256 前缀均为 `c014e6e717dd`。
+
+| 工况 | 记录的步 | 与共享 R0 核对输出 |
+| --- | --- | --- |
+| D3，16×1024 | 32 步 Decode | 16/16 一致 |
+| D7，16×4096 | 32 步 Decode | 16/16 一致 |
+| P3，8×4096 | 20 步 Prefill | 40/40 一致 |
+| M1，动态 | 1 步 Prefill，3 步混批，44 步 Decode | 15/16 一致。请求 13 同为 4096 输入，分别于 112、93 个输出 token 后停止。保留未知，不用于验收 |
+
+原始 D3 在默认选择和显式工作区两种复用预览中均命中同一采集，inputs.json 摘要前缀为 `313b3fc97a39`，预计新增引擎均为 0。随后按编号实际复用该 D3 原件，重验清单与记录来源通过，新增启动 0。复制该真实选择记录后，分别只改开关摘要和检出标识，常规采集、矩阵和区域预筛的三种预览全部拒绝失效记录。显式选择 C₀ 不改默认记录。另用隔离的失效、损坏、同名重建及开关不同案例确认预览会阻断或拒用旧缓存。真实 C₀ → C₁ 的新热点和回滚仍待合格项。
+
+以下命令假定已建好隔离的 ctl224-c0。选择命令会写入本机默认工作区。先预览矩阵，确认后在矩阵命令末尾加 `--execute` 运行。第三条命令用于矩阵完成后检查复用。编号需未被使用。
+
+```bash
+python lab.py workspace select ctl224-c0
+python -m tools.matrix.profile_matrix n224-real-select --cases D3 D7 P3 M1 --devices 0,1 --csv --reuse-profile --reuse-r0
+python lab.py profile n224-reuse-selected-d3 --phase decode --batch 16 --input-len 1024 --output-len 128 --decode-steps 32 --devices 0,1 --reuse-profile auto --csv --preview
+```

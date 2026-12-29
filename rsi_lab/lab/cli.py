@@ -87,6 +87,7 @@ def _add_node_commands(sub):
     p_wsc = ws_sub.add_parser("create", help="创建干净基线工作区")
     p_wsc.add_argument("name")
     p_wsc.add_argument("--replace", action="store_true")
+    ws_sub.add_parser("select", help="选定本机默认研发父版本，仅用于采集和区域预筛").add_argument("name")
     ws_sub.add_parser("list", help="列出本机隔离工作区")
     p_wsr = ws_sub.add_parser("remove", help="删除隔离工作区")
     p_wsr.add_argument("name")

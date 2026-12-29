@@ -29,6 +29,9 @@ def _dispatch_hub(argv):
     args = lab.hub_parser().parse_args(argv)
     if lab.NODE_CFG.get("local_parent"):
         _local_options(args)
+    if args.cmd == "opp" and args.action == "discover":
+        with lab.profile_parent(args.workspace, discover=True) as parent:
+            return _discover(lab, args, parent)
     if args.cmd == "submit" and args.from_quick:
         run = lab.RUNS / node.sanitize_id(args.run_name, "run")
         original = lab.read(run / "plan.json").get("workspace")
@@ -68,6 +71,9 @@ def _workspace(lab, args):
             seed_repo=lab.ENGINE if (lab.ENGINE / ".git").exists() else None, replace=args.replace,
         )
         lab._print_json({"workspace": args.name, "engine": str(engine)})
+    elif args.action == "select":
+        with lab.profile_parent(args.name, select=True) as parent:
+            lab._print_json(parent)
     elif args.action == "list":
         lab._print_json(node.list_workspaces(lab.NODE_CFG))
     elif args.action == "remove":
@@ -145,8 +151,17 @@ def _claim(lab, args):
     )
 
 
-def _discover(lab, args):
-    engine = node.workspace_engine(args.workspace, lab.NODE_CFG) if args.workspace else lab.ENGINE
+def _discover(lab, args, parent):
+    run = lab.RUNS / node.sanitize_id(args.run_name, "run")
+    plan = lab.read(run / "plan.json") if (run / "plan.json").is_file() else {}
+    bound = lab.captured_parent(plan, parent)
+    scoped = bool(plan.get("environment")) or (run / "scope.json").exists()
+    if run.is_symlink() or (scoped and lab.progress._review_parent(run, plan) != lab.NODE_CFG.get("local_parent")):
+        raise ValueError("采集与当前父版本归属不一致")
+    if bound:
+        inputs = lab.read(run / "inputs.json")
+        lab.validate_files(run, {name: inputs[name] for name in ("plan.json", "profile.json")})
+        lab.profile_reuse.check_binding(run, plan)
     if args.model_name or args.agent_harness:
         author = lab._ident_from_args(args)
     else:
@@ -155,7 +170,7 @@ def _discover(lab, args):
             model_provider=args.model_provider, model_name=args.model_name,
         )
     lab._print_json(analyst.discover(
-        lab.RUNS / args.run_name, engine, max_opportunities=args.max_opps,
+        run, lab.ENGINE, max_opportunities=args.max_opps,
         publish=not args.no_publish, author=author,
     ))
 
@@ -177,8 +192,6 @@ def _opportunity(lab, args):
                 lab.read(args.file), run_dir=lab.RUNS / args.run if args.run else None,
                 author=lab._ident_from_args(args),
             ))
-        case "discover":
-            _discover(lab, args)
         case "list":
             lab._print_json(hub.list_opportunities(
                 status=args.status, phase=args.phase, priority=args.priority,

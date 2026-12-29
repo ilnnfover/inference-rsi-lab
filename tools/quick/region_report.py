@@ -10,6 +10,7 @@ from pathlib import Path
 import lab
 from rsi_lab import hub
 from rsi_lab.core import catalog
+from rsi_lab.lab.workspace import parent_info
 from tools.quick import quick_graphs, quick_value, region_screen
 from tools.quick import quick_submissions as quick
 
@@ -121,6 +122,10 @@ def report(root):
     if (pin["development"] != plan["environment"]["commit"] or pin["host"] != plan["environment"]["host_commit"]
             or plan["baseline"] != catalog.switches(registry=registry)):
         raise ValueError("注册表与基线不匹配")
+    parent = plan.get("parent")
+    if parent != batch.get("parent") or (parent is not None and parent != parent_info(
+            plan["environment"].get("local_parent", parent["workspace"]), pin, plan["baseline"], parent.get("source"))):
+        raise ValueError("归档父版本与实测基线不一致")
     groups = [root / f"candidate-{i:02d}" for i in range(len(entries))]
     billing = quick_value.cost(root, summary, [base, *groups], batch["devices"])
     compact = check_startup(batch, plan)
@@ -150,7 +155,7 @@ def report(root):
         results.append(dict(entry, cases=cases, inspect_tokens=mismatch, priority_cases=priority))
     if observations != summary["rows"]:
         raise ValueError("场景摘要与原始记录复算不一致")
-    return dict(trial=root.name, scope="region_screen", acceptance_passed=None, default_on=False,
+    return dict(trial=root.name, parent=parent, scope="region_screen", acceptance_passed=None, default_on=False,
                 manifest_sha256=lab.digest(root / "manifest.json"), engine_commit=pin["development"],
                 host_commit=pin["host"], compact_text=compact, graph=lab.read(base / "R0.graph.json"), workloads=matrix,
                 candidates=results, comparisons=batch["comparisons"], billing=billing, **cost)

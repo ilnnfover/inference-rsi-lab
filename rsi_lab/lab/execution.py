@@ -319,6 +319,8 @@ def _profile_plan(args):
             plan["task_id"] = args.task
         if getattr(args, "workspace", None):
             plan["workspace"] = args.workspace
+        if getattr(args, "parent", None):
+            plan["parent"] = args.parent
         plan.update(_decode_options(plan, args))
         if lab.git(lab.ENGINE, "status", "--porcelain").strip():
             raise ValueError("请从干净的引擎提交开始 Profiling")
@@ -354,7 +356,7 @@ def _plan_profile_request(args):
     if source:
         plan["profile_source"] = source
     preview = {"run": args.name, "phase": args.phase, "input_len": plan["input_len"], "profile_source": source,
-               "planned_engine_starts": int(not source), "skipped": skipped}
+               "planned_engine_starts": int(not source), "skipped": skipped, "parent": args.parent}
     if not args.preview:
         print(json.dumps(preview, ensure_ascii=False), flush=True)
     return plan, preview

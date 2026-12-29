@@ -38,7 +38,7 @@ python lab.py inventory
 [基线清单](registry/baseline.json) 固定当前 `based/split-batch-baseline` 开发提交、宿主 vLLM 提交与 Triton Ascend 版本（实际锁定值以 `registry/baseline.json` 和 `python lab.py doctor` 输出为准，分支后续前移不会改变既有实验）。B0 与 B1 使用同一候选构建。
 
 - [setup-engine.sh](setup-engine.sh) 准备独立的 engine/，复用 va-partial 的原生扩展和版本文件。已安装包可能仍显示旧提交。doctor 检查源码 HEAD、登记标识、依赖和扩展哈希。运行时兼容性仍需双卡验证，编译型改动须匹配重建。可用 ASCEND_QWEN_SOURCE 指向另一份同提交源码。
-- [upstream.json](registry/upstream.json) 登记上游开关、内部条件分派和诊断路径。以当前分支的 `python lab.py inventory` 输出为准。初始 enabled 为空，可选优化均关闭。清单区分源码存在、配置启用、运行命中和性能验证。后两项为空表示尚无验证证据。
+- [upstream.json](registry/upstream.json) 登记上游开关、内部条件分派和诊断路径。以当前分支的 `python lab.py inventory` 输出为准。初始 enabled 为空，可选优化均关闭。[选定本机研发父版本](docs/profiling.md#选择本机研发父版本)后，常规采集和预筛继承其开关。清单区分源码存在、配置启用、运行命中和性能验证。后两项为空表示尚无验证证据。
 - 动态晋升与淘汰台账（`local.json`、`rejected.json`）在独立状态仓模式下保存在状态仓 `hub/registry/`（详见 [独立状态仓指南](docs/state-repo.md)），未启用独立状态仓时回退代码仓 [local.json](registry/local.json) 与 [rejected.json](registry/rejected.json)。查重覆盖开关、方法和文件，语义重复仍需复查调用链。修改清单需另开实验编号。
 
 ## 2. 采集与解释双卡数据

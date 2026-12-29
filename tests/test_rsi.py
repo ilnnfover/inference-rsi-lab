@@ -10,6 +10,7 @@ from rsi_lab import hub
 from rsi_lab.agent import analyst, progress
 from rsi_lab.core import node
 from rsi_lab.core.evidence import digest, evidence_files, save, schedule
+from tests.hub_fixture import private_profile_parent
 from tests.scope_fixture import plan_for
 
 
@@ -99,8 +100,10 @@ class ReviewTests(unittest.TestCase):
 
     def test_failure_before_plan_stays_in_original_hub(self):
         self.run = self.runs / "early"
-        private = self.runs / ".local-hubs" / "v1" / "commit"
-        with patch.dict(lab.NODE_CFG, local_parent="v1"), patch.object(hub, "HUB", private):
+        engine = private_profile_parent(self)
+        commit = lab.read(engine.parent / "baseline-source.json")["source"]["development"]
+        private = self.runs / ".local-hubs" / "v1" / commit
+        with lab.local_parent("v1"):
             with patch("sys.stdout", new_callable=io.StringIO), self.assertRaisesRegex(ValueError, "batch"):
                 lab._main(["profile", "early", "--batch", "0"])
             self.assertFalse((self.run / "plan.json").exists())

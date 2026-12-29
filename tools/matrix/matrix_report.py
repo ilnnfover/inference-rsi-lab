@@ -115,6 +115,7 @@ def case_report(root, spec, row):
     plan = lab.read(run / "plan.json")
     workload = {k: v for k, v in row.items() if k not in ("case", "run")}
     if (any(plan.get(k) != v for k, v in workload.items()) or plan["engine"] != spec["engine"]
+            or plan.get("parent") != spec.get("parent")
             or plan["devices"] != spec["devices"] or plan.get("workspace") != spec.get("workspace")):
         raise ValueError(f"{case} 实验计划与矩阵不一致")
     aligned = lab.read(run / "alignment.json")
