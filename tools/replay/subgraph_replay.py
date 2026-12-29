@@ -1,6 +1,5 @@
 """Replay a single aligned Qwen3.5 TP2 step on synthetic tensors, without a model."""
 import argparse
-import csv
 import json
 import math
 import statistics
@@ -10,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import lab
+from tools.operator_lab.sources import kernel_rows
 from tools.replay import operator_replay
 
 WORKER = Path(__file__).with_name("subgraph_replay_worker.py")
@@ -19,15 +19,13 @@ ROPE = "split_qkv_rmsnorm_mrope_kernel"
 BF = "DT_BF16"
 
 
-def trace(path, rank, step, kernels):
+def trace(path, rank, step, kernels, *, plan=None):
     result = {}
     with path.open(encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
+        for row in kernel_rows(f, rank, plan):
             name = row["Type"]
             if row["Step Id"] != step or name not in kernels:
                 continue
-            if row["Device_id"] != rank:
-                raise ValueError("算子所在设备与采集 rank 不一致")
             signature = {k: row[k].strip('"') for k in (
                 "Input Shapes", "Input Data Types", "Input Formats", "Output Shapes", "Output Data Types")}
             signature["stride"] = row.get("Input Strides") or None
@@ -122,7 +120,7 @@ def extract(profile, ops, step):
     targets = {"gdn": {gdn: 30}, "rmsnorm": {"AddRmsNormBias": 80}, "moe_router": {"MoeGatingTopK": 40},
                "rope": {ROPE: 10, FIA: 10}, "attention": {FIA: 10}}
     kernels = {key: count for op in ops for key, count in targets[op].items()}
-    left, right = (trace(profile / paths[r], r, pair["ranks"][r]["step"], kernels) for r in ("0", "1"))
+    left, right = (trace(profile / paths[r], r, pair["ranks"][r]["step"], kernels, plan=plan) for r in ("0", "1"))
     if left != right:
         raise ValueError("双卡算子形状、dtype 或调用次数不一致")
     cases = [workload(op, anchor, graph["cudagraph_capture_sizes"], left) for op in ops]

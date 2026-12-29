@@ -1,7 +1,6 @@
 """Shadow-only replay of the BF16 TP2 MM-AllReduce subgraph from aligned traces."""
 
 import argparse
-import csv
 import math
 import os
 import re
@@ -24,19 +23,18 @@ FLAGS = {"VLLM_HUST_MM_ALLREDUCE_FUSED", "qwen35_mm_allreduce_fused"}
 PROJECTIONS_PER_STEP = 40
 
 
-def trace_counts(path, rank, steps):
+def trace_counts(path, rank, steps, *, plan=None):
     """Match only adjacent kernels in the same model and profiler step."""
     counts = Counter()
     prev = None
     with path.open(encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
+        for row in _lab_sources.kernel_rows(f, rank, plan):
             mm, prev = prev, row
             if not mm or mm["Type"] not in ("MatMulV2", "MatMulV3") or row["Type"] != "hcom_allReduce_":
                 continue
             step = mm["Step Id"]
             if (step not in steps or row["Step Id"] != step or not mm["Model ID"].isdecimal()
-                    or mm["Model ID"] != row["Model ID"]
-                    or mm["Device_id"] != rank or row["Device_id"] != rank):
+                    or mm["Model ID"] != row["Model ID"]):
                 continue
             match = re.fullmatch(r"(\d+),2048;2048,2048", mm["Input Shapes"].strip('"'))
             if (not match or mm["Input Formats"] != "ND;ND" or mm["Input Data Types"] != "DT_BF16;DT_BF16"
@@ -61,7 +59,7 @@ def extract(profile, sub):
             or env["commit"] != sub["base_commit"] or env["host_commit"] != sub["host_commit"]
             or lab.hub.workload_sha256(plan) != sub["workload_sha256"]):
         raise ValueError("采集基线或负载与提交不符")
-    left, right = (trace_counts(profile / paths[r], r, steps[r]) for r in ("0", "1"))
+    left, right = (trace_counts(profile / paths[r], r, steps[r], plan=plan) for r in ("0", "1"))
     if left != right or len(left) != len(pairs) or any(len(v) != len(pairs) for v in steps.values()):
         raise ValueError("MM-AllReduce 形状、调用次数或逻辑步不匹配，请转整机验证")
     observed = []

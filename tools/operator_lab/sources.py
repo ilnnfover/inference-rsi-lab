@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import csv
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import lab
 from rsi_lab.core import alignment, profile_reuse
@@ -26,6 +28,39 @@ class LoadedProfile:
     pairs: list[dict[str, Any]]
     context_sig: dict[str, Any]
     gdn_meta: list[dict[str, Any]] | None = None
+
+
+def kernel_rows(stream: TextIO, rank: str, plan: dict | None) -> Iterator[dict[str, str]]:
+    """The profiler reports the logical device selected by ASCEND_RT_VISIBLE_DEVICES."""
+    # Legacy captures without a device order only support their original rank == device.
+    plan = plan or {}
+    order = plan.get("devices", "0,1")
+    if rank not in ("0", "1") or not isinstance(order, str):
+        raise ValueError("TP2 采集卡号无效")
+    devices = lab._parse_tp2_devices(order)
+    mapping = plan.get("environment", {}).get("runtime", {}).get("logical_to_physical")
+    if mapping is not None:
+        physical = [mapping.get(d) for d in devices]
+        if not all(isinstance(d, str) and d.isdecimal() for d in physical) or len(set(physical)) != 2:
+            raise ValueError("TP2 采集卡号与物理映射不符")
+    expected = devices[int(rank)]
+    reader = csv.DictReader(stream)
+    if (reader.fieldnames or []).count("Device_id") != 1:
+        raise ValueError("采集缺少唯一的 Device_id 列")
+    for row in reader:
+        if row.get("Device_id") != expected:
+            raise ValueError(f"TP2 rank {rank} 第 {reader.line_num} 行 Device_id 与采集逻辑卡 {expected} 不符")
+        yield row
+
+
+def capture_plan(profile: Path, files: dict[str, str]) -> dict:
+    """Read a manifest-validated plan and cross-check the recorded launch if available."""
+    plan = lab.read(profile / "plan.json")
+    if "profile.command.json" in files:
+        command = lab.read(profile / "profile.command.json")
+        if command.get("exit_code") != 0 or not plan.get("devices") or command.get("devices") != plan["devices"]:
+            raise ValueError("TP2 采集启动记录与计划设备顺序不一致")
+    return plan
 
 
 def _rank_paths(manifest):
@@ -59,12 +94,13 @@ def profile_inputs(profile: Path) -> tuple[dict, dict, dict, dict, dict, list]:
     manifest = lab.read(profile / "inputs.json")
     paths = _rank_paths(manifest)
     files = {k: manifest[k] for k in ("plan.json", "alignment.json", *paths.values())}
-    if "profile.graph.json" in manifest:
-        files["profile.graph.json"] = manifest["profile.graph.json"]
+    for name in ("profile.graph.json", "profile.command.json"):
+        if name in manifest:
+            files[name] = manifest[name]
     files.update({name: manifest[name] for name in profile_reuse.GDN_FILES if name in manifest})
     files["inputs.json"] = manifest_sha
     validate_files(profile, files)
-    plan = lab.read(profile / "plan.json")
+    plan = capture_plan(profile, files)
     aligned = lab.read(profile / "alignment.json")
     graph = (
         lab.read(profile / "profile.graph.json")

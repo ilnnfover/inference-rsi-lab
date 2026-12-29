@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from rsi_lab.core.evidence import digest
 from tools.operator_lab import artifacts, runner, service, sources
+from tools.operator_lab.adapters import get_adapter
 from tools.operator_lab.workers import gdn_preprocess_worker as gw
 from tools.operator_lab.workers import mmar_lab_worker as mw
 from tools.replay import operator_replay as replay
@@ -40,6 +41,9 @@ def _make_profile(
     chain: str = "baseline",
     phase: str = "decode",
     dynamic: bool = False,
+    devices: str | None = None,
+    csv_devices: str = "0,1",
+    extra_device: str | None = None,
 ) -> Path:
     prof = root / name
     prof.mkdir(parents=True, exist_ok=True)
@@ -72,6 +76,9 @@ def _make_profile(
         },
         "node": {"hardware_tag": hardware_tag},
     }
+    if devices is not None:
+        plan["devices"] = devices
+        plan["environment"]["runtime"] = {"logical_to_physical": {"0": "0", "1": "3", "2": "5", "3": "6"}}
     if dynamic:
         plan["dynamic"] = True
 
@@ -144,6 +151,10 @@ def _make_profile(
                 }
             )
             rows.append({"Step Id": "1", "Device_id": r, "Model ID": "2135", "Stream ID": "1", "Type": "hcom_allReduce_"})
+        for row in rows:
+            row["Device_id"] = csv_devices.split(",")[int(r)]
+        if extra_device is not None and r == "0":
+            rows.append({"Step Id": "2", "Type": "Other", "Device_id": extra_device})
         _write_csv(prof / rel, rows)
         manifest[rel] = digest(prof / rel)
 
@@ -187,6 +198,42 @@ for wl in bp["workloads"]:
 
 
 class S2Tests(unittest.TestCase):
+    def test_device_order_matches_both_adapters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for order in ("0,1", "2,3", "3,2"):
+                p = _make_profile(Path(tmp), order, devices=order, csv_devices=order)
+                profiles, _ = sources.load_profiles([p])
+                for op, count in (("gdn_decode_preprocess", 1), ("mm_allreduce", 40)):
+                    with self.subTest(order=order, op=op):
+                        result = get_adapter(op).extract_workloads(profiles, context_id="test")
+                        self.assertEqual(result.diagnostics["total_business_calls"], count)
+
+    def test_device_order_rejects_wrong_missing_and_mixed_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, (order, actual, extra) in enumerate((
+                ("2,3", "3,2", None), ("2,3", "5,6", None), ("2,3", "0,1", None),
+                ("0,1", "0,1", "1"), ("0,1", "0,1", ""), (None, "2,3", None),
+                ("2,2", "0,1", None), ("0", "0,1", None), ("0,9", "0,9", None),
+            )):
+                p = _make_profile(Path(tmp), str(index), devices=order, csv_devices=actual, extra_device=extra)
+                for op in ("gdn_decode_preprocess", "mm_allreduce"):
+                    with self.subTest(index=index, op=op), self.assertRaisesRegex(ValueError, "Device_id|TP2"):
+                        profiles, _ = sources.load_profiles([p])
+                        get_adapter(op).extract_workloads(profiles, context_id="test")
+
+    def test_device_order_requires_matching_bound_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _make_profile(Path(tmp), "p", devices="2,3", csv_devices="2,3")
+            command = artifacts.save_json(p / "profile.command.json", {"devices": "3,2", "exit_code": 0})
+            manifest = artifacts.load_json(p / "inputs.json")
+            manifest[command.name] = digest(command)
+            artifacts.save_json(p / "inputs.json", manifest)
+            with self.assertRaisesRegex(ValueError, "TP2"):
+                sources.profile_inputs(p)
+            artifacts.save_json(command, {"devices": "2,3", "exit_code": 0})
+            with self.assertRaisesRegex(ValueError, "profile.command.json"):
+                sources.profile_inputs(p)
+
     def test_a1_operator_replay_delegates_to_sources_and_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
             prof = _make_profile(Path(tmp), "p1")

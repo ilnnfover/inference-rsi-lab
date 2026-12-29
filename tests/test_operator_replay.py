@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import lab
+from tools.matrix import matrix_report
 from tools.replay import operator_replay as replay
 from tools.replay import subgraph_replay as subgraphs
 
@@ -77,6 +78,7 @@ class TraceTests(unittest.TestCase):
             self.addCleanup(mocker.stop)
 
     def test_subgraph_prefill_preserves_state_context_and_rejects_rank_drift(self):
+        self.plan["devices"] = "2,3"
         self.plan["engine"]["model"] = "qwen"
         self.plan["environment"]["model_files"] = {"config.json": "model"}
         kwargs = {"Type": "ChunkGatedDeltaRule",
@@ -127,7 +129,7 @@ class TraceTests(unittest.TestCase):
         mm = {
             "Step Id": str(3 + int(rank)),
             "Model ID": "9",
-            "Device_id": rank,
+            "Device_id": self.plan.get("devices", "0,1").split(",")[int(rank)],
             "Type": "MatMulV2" if rows == 32 else "MatMulV3",
             "Input Formats": "ND;ND",
             "Input Shapes": f'"{rows},2048;2048,2048"',
@@ -159,6 +161,23 @@ class TraceTests(unittest.TestCase):
         lab.save(self.profile / "plan.json", self.plan)
         lab.save(self.profile / "alignment.json", alignment)
         lab.save(self.profile / "inputs.json", lab.evidence_files(self.profile))
+
+    def test_device_order_matrix_report(self):
+        self.plan["devices"] = "2,3"
+        for rank in self.anchors:
+            self.kernels(rank)
+        self.save()
+        files = lab.read(self.profile / "inputs.json")
+        pairs = lab.read(self.profile / "alignment.json")["pairs"]
+        result = matrix_report.projection_padding(self.profile, files, pairs)
+        self.assertEqual(result["padded_rows"], 2048)
+
+    def test_device_order_legacy_replay(self):
+        self.plan["devices"] = "3,2"
+        for rank in self.anchors:
+            self.kernels(rank)
+        self.save()
+        self.assertEqual(replay.extract(self.profile, self.sub)["steps"][0]["calls"], 40)
 
     def test_padded_rows_no_device_or_workspace_for_extraction(self):
         for rank in self.anchors:
