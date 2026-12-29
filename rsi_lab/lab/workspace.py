@@ -10,7 +10,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from rsi_lab import hub
-from rsi_lab.core import catalog, node, profile_reuse
+from rsi_lab.core import catalog, node, profile_reuse, service_review
 from rsi_lab.core.evidence import check_measurement_arms
 
 
@@ -70,7 +70,7 @@ def _apply_combination(engine, parts, patches):
     return lab.git(engine, "diff", "--binary", "HEAD")
 
 
-def _single_proof(lab, run, plan, part, hub_root):
+def _single_proof(lab, run, plan, part, hub_root, devices, trial_pair):
     sid = part["id"]
     _, _, passing, _ = hub.promotion_evidence(sid, hub_root, runs_dir=lab.RUNS)
     registered = catalog.promotions()[sid]["verifications"]
@@ -90,9 +90,10 @@ def _single_proof(lab, run, plan, part, hub_root):
             or part["patch_sha256"] != manifest["candidate.patch"]
             or lab.read(run / "change.json")["numerical_passed"] is not True):
         raise ValueError("复验或归因与晋升记录不一致")
-    current = dict(plan, environment=lab.snapshot(plan), engine=lab.engine_config(),
+    current = dict(plan, devices=devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"),
+                   environment=lab.snapshot(plan), engine=lab.engine_config(),
                    profile_runtime=profile_reuse.runtime_settings(lab.NODE_CFG), node=node.identity(lab.NODE_CFG))
-    if not profile_reuse.same_execution(plan, current):
+    if not profile_reuse.same_execution(plan, current, trial_pair=trial_pair):
         raise ValueError("复验环境、设备或模型已变化")
     check_measurement_arms(run, plan, lab.read(run / "arms.json"), manifest)
     return lab.read(path)["evidence"]
@@ -100,20 +101,25 @@ def _single_proof(lab, run, plan, part, hub_root):
 
 def _single_reuse(lab, part, wl, devices, hub_root):
     registered = catalog.promotions()[part["id"]]["verifications"]
+    failure = None
     for v in reversed(hub.list_verifications(part["id"], hub_root)):
-        if (not v["independent"] or v["verify_id"] not in registered or v["devices"] != devices
-                or v["workload_sha256"] != hub.workload_sha256(wl)
-                or v["verifier"]["node_id"] != lab.NODE_CFG["node_id"]):
+        if (not v["independent"] or v["verify_id"] not in registered
+                or v["workload_sha256"] != hub.workload_sha256(wl)):
             continue
         run = lab.RUNS / node.sanitize_id(v["run_id"], "run")
         if not (run / "attribution.json").is_file():
             continue
         try:
-            _baseline_inputs(lab, run, [], hub_root, local_only=True)
+            _baseline_inputs(lab, run, [], hub_root, local_only=True, devices=devices)
         except (OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
-            raise ValueError(f"不能复用 {run.name}，请检查原件或显式 --remeasure 重测：{exc}") from exc
+            if failure is None:
+                failure = (run.name, exc)
+            continue
         return {"reuse_run": run.name, "engine_starts": 0, "manifest_sha256": v["manifest_sha256"],
                 "next": "advance-baseline", "acceptance_passed": None}
+    if failure is not None:
+        name, exc = failure
+        raise ValueError(f"不能复用 {name}，请检查原件或显式 --remeasure 重测：{exc}") from exc
     return None
 
 
@@ -150,7 +156,7 @@ def combine(ids, run_name, devices=None, *, hub_root=None, remeasure=False):
         return lab._measure_candidate(run, plan, engine, patch)
 
 
-def _baseline_inputs(lab, run, evidence, hub_root, *, local_only):
+def _baseline_inputs(lab, run, evidence, hub_root, *, local_only, devices=None, trial_pair=None):
     result = lab.validate_result(run)
     plan = lab.read(run / "plan.json")
     sid = plan.get("verification_of")
@@ -170,7 +176,7 @@ def _baseline_inputs(lab, run, evidence, hub_root, *, local_only):
         raise ValueError("组合未通过验证或基线已变化")
     saved = None
     if sid:
-        saved = _single_proof(lab, run, plan, parts[0], hub_root)
+        saved = _single_proof(lab, run, plan, parts[0], hub_root, devices, trial_pair)
         if not evidence:
             evidence = [run / "attribution.json"]
     elif plan["combination"] != parts or plan["environment"]["registry"] != catalog.fingerprint():
@@ -197,11 +203,67 @@ def _baseline_attributions(lab, run, result, flags, evidence, saved):
     return records
 
 
-def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub_root=None):
+def _service_physical_pair(service):
+    devices = service.get("devices")
+    if not isinstance(devices, dict) or len(devices) != 2:
+        raise ValueError("服务计划缺少双卡物理映射")
+    order = service.get("device_order")
+    if order is not None:
+        ranks = order.split(",") if isinstance(order, str) else list(order)
+        if len(ranks) != 2 or len(set(ranks)) != 2 or any(r not in devices for r in ranks):
+            raise ValueError("服务计划设备顺序与映射不符")
+        cards = [devices[r] for r in ranks]
+    else:
+        cards = list(devices.values())
+    if len(set(cards)) != 2 or not all(isinstance(d, str) and d.isdecimal() for d in cards):
+        raise ValueError("服务计划双卡物理映射无效")
+    return cards
+
+
+def _trial_service(lab, run, directory):
+    """Bind a reviewed, switch-only service experiment to its independent ABBA proof."""
+    plan = lab.read(run / "plan.json")
+    arms = lab.read(run / "arms.json")
+    service = lab.read(directory / "plan.json")
+    report = lab.read(directory / "report.json")
+    result = service_review.review(service, report)
+    candidate = result["candidate"]
+    runtime = plan["environment"]["runtime"]
+    physical = _service_physical_pair(service)
+    if (not plan.get("verification_of") or plan.get("protocol") != "switch"
+            or service["verify_id"] != run.name or service["formal_plan_sha256"] != lab.digest(run / "plan.json")
+            or service["arms"] != {"R0": arms["B0"], candidate: arms["B1"], "R1": arms["B0"]}
+            or service["parent"] != runtime["pin"] or service["extensions"] != runtime["extensions"]
+            or service["identity"]["hardware_tag"] != plan["node"]["hardware_tag"]
+            or service["device_map_checked"] is not True or not result["trial_performance"]):
+        raise ValueError("试用需同一单开关的复验、服务对照与达标的主指标")
+    for index, arm in enumerate(service["order"]):
+        root = directory / node.sanitize_id(arm, "服务臂")
+        greedy = lab.read(root / "greedy-match.json")
+        status = lab.read(root / "status.json")
+        if (greedy["all_equal"] is not True or greedy["n"] != 16 or greedy["mismatches"]
+                or status["drained"] is not True or status["session_gone"] is not True):
+            raise ValueError("服务输出不一致或未完成排空")
+        if index:
+            expected = dict.fromkeys(service["order"][:index], [])
+            for task in ("mmlu", "text-gate", "image-gate"):
+                if lab.read(root / f"{task}-delta.json")["changed_lanes"] != expected:
+                    raise ValueError(f"{task} 服务短测分歧")
+    return dict(service_plan_sha256=lab.digest(directory / "plan.json"),
+                service_report_sha256=lab.digest(directory / "report.json"),
+                physical=physical, diagnosis=result["diagnosis"],
+                acceptance_passed=None)
+
+
+def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub_root=None, trial_service=None):
     lab = _lab()
     if not confirm:
         raise ValueError("需人工确认 --confirm")
-    parts, arms, records = _baseline_inputs(lab, run, evidence, hub_root, local_only=share is None)
+    if trial_service is not None and share is not None:
+        raise ValueError("试用基线仅限本机，不可共享")
+    trial = _trial_service(lab, run, trial_service) if trial_service is not None else None
+    parts, arms, records = _baseline_inputs(lab, run, evidence, hub_root, local_only=share is None,
+                                          trial_pair=trial["physical"] if trial else None)
     plan = lab.read(run / "plan.json")
     recipe = {
         "version": share,
@@ -215,6 +277,8 @@ def advance_baseline(run, workspace, evidence, *, confirm=False, share=None, hub
         "switches_sha256": hub.canonical_sha256(arms["B1"]),
         "attribution_sha256": hub.canonical_sha256(records),
     }
+    if trial:
+        recipe["trial"] = trial
     return lab._materialize(workspace, [recipe], hub_root, publish=share, evidence=records)
 
 

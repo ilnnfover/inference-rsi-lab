@@ -285,6 +285,25 @@ class ProfileCapture(MultiAgentFixture):
                 l4_capture.capture(run)
             execute.assert_not_called()
 
+    def test_gdn_switch_requires_current_parent_and_bound_empty_patch(self):
+        from tools.matrix import gdn_prefill_l4 as gdn
+
+        run = self.runs / "switch"
+        run.mkdir()
+        (run / "candidate.patch").write_bytes(b"")
+        save(run / "change.json", {"action": "reuse"})
+        plan = dict(protocol="switch", devices="0,2",
+                    engine=dict(dtype="bfloat16", tensor_parallel_size=2, enable_prefix_caching=False,
+                                max_num_batched_tokens=8192, model=str(run)),
+                    environment=dict(commit="parent", runtime={"logical_to_physical": {"0": "0", "2": "3"}}))
+        record = dict(flag=gdn.F, patch_sha256=gdn.sha(b""), base_commit="parent")
+        with patch.object(gdn.catalog, "read", return_value={"development": "parent"}):
+            for change in [dict(base_commit="other"), dict(flag="other"), dict(patch_sha256="bad")]:
+                with self.subTest(change=change), patch.object(
+                        gdn, "_formal_inputs", return_value=(plan, {}, record | change, {}, True)
+                ), self.assertRaisesRegex(ValueError, "空补丁"):
+                    gdn.original(run)
+
     def test_gdn_combo_requires_exact_norm_shapes_and_dtypes(self):
         from tools.matrix import gdn_prefill_l4 as gdn
 

@@ -315,6 +315,8 @@ class CompactVerification(MultiAgentFixture):
         lab.attest(self.run_dir, proof)
         hub.promote_submission("existing")
         self.launch.reset_mock()
+        with self.assertRaisesRegex(ValueError, "本机"):
+            lab.advance_baseline(self.run_dir, "trial", [], confirm=True, trial_service=self.run_dir, share="v2")
         result = lab.advance_baseline(self.run_dir, "switch", [], confirm=True)
         self.assertEqual(result["enabled"], ["existing"])
         self.launch.assert_not_called()
