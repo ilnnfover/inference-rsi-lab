@@ -1,11 +1,42 @@
 import json
 import unittest
 
-from rsi_lab.core import experiment_scope
+from rsi_lab.core import experiment_scope, profile_reuse
 from tests.scope_fixture import plan_for
 
 
 class ScopeTest(unittest.TestCase):
+    def test_portable_abba_keeps_rank_order_and_execution_conditions(self):
+        old, new = plan_for(), plan_for(node="node-b")
+        for plan in (old, new):
+            plan["profile_rounds"] = 1
+            plan["environment"].update(registry="old", code={
+                "worker.py": "w", "step_worker.py": "s", "alignment.py": "a"})
+            plan["environment"]["runtime"]["pin"] = {"development": "base"}
+        new["devices"] = "0,2"
+        runtime = new["environment"]["runtime"]
+        runtime["logical_to_physical"] = {"0": "3", "1": "7", "2": "4"}
+        self.assertTrue(profile_reuse.same_execution(old, new))
+        self.assertNotEqual(profile_reuse._capture_key(old), profile_reuse._capture_key(new))
+        for devices in ("2,0", "0,1"):
+            self.assertFalse(profile_reuse.same_execution(old, dict(new, devices=devices)))
+        other = dict(new, devices="0,1")
+        self.assertTrue(profile_reuse.same_execution(old, other, trial_pair=["3", "7"]))
+        self.assertFalse(profile_reuse.same_execution(old, other, trial_pair=["7", "3"]))
+        for obj, field, value in (
+            (runtime, "versions", {"torch": "v2"}), (runtime, "extensions", {}),
+            (new["engine"], "tensor_parallel_size", 4), (new["engine"], "compilation_config", {}),
+            (new["environment"], "weights_stat", {}), (new, "batch", 16),
+            (new, "profile_runtime", None),
+        ):
+            original = obj[field]
+            obj[field] = value
+            self.assertFalse(profile_reuse.same_execution(old, new), field)
+            self.assertFalse(profile_reuse.same_execution(old, new, trial_pair=["3", "4"]), field)
+            obj[field] = original
+        old["profile_runtime"] = new["profile_runtime"] = None
+        self.assertFalse(profile_reuse.same_execution(old, new))
+
     def test_identity_and_paths_are_not_execution_settings(self):
         left = experiment_scope.scope(plan_for())
         other = plan_for(agent="agent-b")

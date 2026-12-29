@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 import worker
-from rsi_lab.core import node
+from rsi_lab.core import experiment_scope, node
 from rsi_lab.core.alignment import validate_capture
 from rsi_lab.core.evidence import digest, evidence_files, validate_files
 from rsi_lab.core.graphs import check_resolved
@@ -82,11 +82,26 @@ def _capture_key(plan):
     }
 
 
-def same_execution(original, current):
+def same_execution(original, current, *, trial_pair=None):
     """Promotion changes the local registry. Compare effective switches and measured runtime instead."""
     before, after = _capture_key(original), _capture_key(current)
     for key in (before, after):
         del key["registry"]
+    if before == after and trial_pair is None:
+        return True
+    # Only independent, promoted ABBA proofs reach this comparison. Raw captures
+    # retain their exact key. Logical device ordinals can change across leases.
+    for key, plan in ((before, original), (after, current)):
+        scope = experiment_scope.scope(plan)
+        if not all(scope[field] for field in experiment_scope.R0_FIELDS):
+            return False
+        key["physical"] = scope["physical"]
+        del key["devices"], key["logical_to_physical"], key["node"]["node_id"]
+    if trial_pair is not None:
+        # Local trial only. The service measurement must cover the actual destination pair.
+        if after["physical"] != trial_pair:
+            return False
+        del before["physical"], after["physical"]
     return before == after
 
 

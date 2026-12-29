@@ -259,6 +259,7 @@ def _add_submission_commands(sub):
     advance.add_argument("--workspace", required=True)
     advance.add_argument("--evidence", nargs="+", type=Path, default=[], help="组合必填。独立复验默认读取原归因")
     advance.add_argument("--confirm", action="store_true")
+    advance.add_argument("--trial-service", type=Path, help="仅本机试用已有单开关，指定已复核的 C8 服务目录")
     advance.add_argument("--share", metavar="VERSION", help="在 hub/baselines 创建可共享清单")
     advance.add_argument("--from-workspace", help="组合实测所用的父版本工作区")
     checkout = sub.add_parser("checkout-baseline", help="在新工作区重建指定版本，保留原基线")

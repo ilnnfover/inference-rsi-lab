@@ -11,7 +11,7 @@ from pathlib import Path
 
 import lab
 import worker
-from rsi_lab.core import alignment, evidence, node
+from rsi_lab.core import alignment, catalog, evidence, node
 from rsi_lab.core.evidence import digest, table
 from tools.matrix import l4_capture
 
@@ -83,8 +83,15 @@ def original(run):
     mapping = env["runtime"]["logical_to_physical"]
     _require(len({mapping[d] for d in devices}) == 2, 'len({mapping[d] for d in devices}) == 2')
     patch = (run / "candidate.patch").read_bytes()
-    for k in (*EXCLUSIVE, GATHER):
-        _require(f"+def {k}(".encode() in patch, 'f"+def {k}(".encode() in patch')
+    if not patch and "combination" not in p:
+        _require(p.get("protocol") == "switch" and rec["flag"] == F
+                 and read(run / "change.json")["action"] == "reuse"
+                 and rec["patch_sha256"] == sha(patch)
+                 and rec["base_commit"] == env["commit"] == catalog.read("baseline")["development"],
+                 "空补丁必须绑定当前基线的独立 A3 开关复验")
+    else:
+        for k in (*EXCLUSIVE, GATHER):
+            _require(f"+def {k}(".encode() in patch, 'f"+def {k}(".encode() in patch')
     config = Path(eng["model"]) / "config.json"
     _require(digest(config) == env["model_files"]["config.json"], 'digest(config) == env["model_files"]["config.json"]')
     cfg = read(config)["text_config"]
@@ -148,9 +155,10 @@ def capture(root, arm, p, settings, rec, prompt, reference):
         _require(a["kv_lengths"] == [0] * 8 and a["spec_tokens"] == 0 and a["graph"] == "FULL_AND_PIECEWISE", 'a["kv_lengths"] == [0] * 8 and a["spec_tokens"] == 0 and a["graph"] == "FULL_AND_PIECEW...')
     steps = {}
     for rank in RANKS:
+        logical = p["devices"].split(",")[int(rank)]
         (f,) = raw.glob(f"*_tp{rank}_*rank{rank}_*/ASCEND_PROFILER_OUTPUT/step_trace_time.csv")
         steps[rank] = f
-        _require([(x["Device_id"], x["Step"]) for x in table(f)] == [(rank, k) for k in anchors[rank]], '[(x["Device_id"], x["Step"]) for x in table(f)] == [(rank, k) for k in anchors[rank]]')
+        _require([(x["Device_id"], x["Step"]) for x in table(f)] == [(logical, k) for k in anchors[rank]], '[(x["Device_id"], x["Step"]) for x in table(f)] == [(logical, k) for k in anchors[rank]]')
         _require(read(raw / f"skipped-{rank}.json") == {"empty": 1}, 'read(raw / f"skipped-{rank}.json") == {"empty": 1}')
         info = read(f.parents[1] / f"profiler_info_{rank}.json")
         _require(info["rank_id"] == int(rank) and info["cann_version"] == "9.1.0", 'info["rank_id"] == int(rank) and info["cann_version"] == "9.1.0"')
@@ -180,7 +188,7 @@ def tensor(x, ins, outs, itype, otype):
     ), x)
 
 
-def crosscheck(directory, rank, rows):
+def crosscheck(directory, rank, rows, logical):
     # Use the device task, never CPU launch counts or the name alone.
     trace = json.loads((directory / "trace_view.json").read_bytes(), parse_float=D)
     markers = [x for x in trace if x["name"].startswith("ProfilerStep#")]
@@ -197,13 +205,13 @@ def crosscheck(directory, rank, rows):
     for i, t in enumerate(table(directory / "task_time.csv"), 2):
         if t["kernel_type"] in cores:
             k = (t["stream_id"], t["task_id"], D(t["task_start(us)"]))
-            _require(k not in tasks and t["Device_id"] == rank, 'k not in tasks and t["Device_id"] == rank')
+            _require(k not in tasks and t["Device_id"] == logical, 'k not in tasks and t["Device_id"] == logical')
             tasks[k] = (i, t)
     counts, total = Counter(), defaultdict(D)
     max_delta = D(0)
     for j, x in enumerate(rows, 2):
         x["line"] = j
-        _require(x["Device_id"] == rank, 'x["Device_id"] == rank')
+        _require(x["Device_id"] == logical, 'x["Device_id"] == logical')
         if x["Accelerator Core"] == "COMMUNICATION":
             continue
         k = (x["Stream ID"], x["Task ID"], D(x["Start Time(us)"]))
@@ -228,7 +236,7 @@ def crosscheck(directory, rank, rows):
     stats = table(directory / "op_statistic.csv")
     _require(counts == {x["OP Type"]: int(x["Count"]) for x in stats}, 'counts == {x["OP Type"]: int(x["Count"]) for x in stats}')
     for x in stats:
-        _require(x["Device_id"] == rank, 'x["Device_id"] == rank')
+        _require(x["Device_id"] == logical, 'x["Device_id"] == logical')
         _require(abs(total[x["OP Type"]] - D(x["Total Time(us)"])) <= D("0.0005"), x)
     ops = Counter(x["Name"] for x in table(directory / "operator_details.csv"))
     _require(ops["vllm::qwen_gdn_attention_core"] == ops["npu::npu_chunk_gated_delta_rule"] == counts[CORE], 'ops["vllm::qwen_gdn_attention_core"] == ops["npu::npu_chunk_gated_delta_rule"] == count...')
@@ -390,7 +398,8 @@ def rank_arm(root, arm, rank, anchors, step_path, layers, *, combination):
         )
     ]
     rows = table(base / "kernel_details.csv")
-    checks = crosscheck(base, rank, rows)
+    logical = read(d / "plan.json")["devices"].split(",")[int(rank)]
+    checks = crosscheck(base, rank, rows, logical)
     _require(all(D(x["Start Time(us)"]) <= D(y["Start Time(us)"]) for x, y in itertools.pairwise(rows)), 'all(D(x["Start Time(us)"]) <= D(y["Start Time(us)"]) for x, y in itertools.pairwise(rows))')
     _require({x["Step Id"] for x in rows} == set(anchors) | {""}, '{x["Step Id"] for x in rows} == set(anchors) | {""}')
     nonstep = Counter((x["Type"], shape(x)) for x in rows if not x["Step Id"])
@@ -531,6 +540,10 @@ def build(run):
     _require(read(root / "captured.json") == {k: digest(root / k / "inputs.json") for k in ARMS}, 'read(root / "captured.json") == {k: digest(root / k / "inputs.json") for k in ARMS}')
     p, arms, rec, result, layers, prompt, ref, numerical_passed = original(run)
     p, shape_basis = _capture_source(root, p)
+    # Current switch-only captures expose the same explicit Z layout as combinations.
+    recorded_z = "combination" in p or rec["patch_sha256"] == sha(b"")
+    if recorded_z:
+        shape_basis = "RMS inputs and output are recorded in the kernel CSV."
     for arm in ARMS:
         l4_capture.check_graph(run, root / arm)
     captures = {arm: capture(root, arm, p, arms[arm], rec, prompt, ref) for arm in ARMS}
@@ -588,7 +601,7 @@ def build(run):
             "generator_sha256": digest(Path(__file__)),
         }
         for arm, (anc, paths, _) in captures.items():
-            final[arm] = rank_arm(root, arm, rank, anc[rank], paths[rank], layers, combination="combination" in p)
+            final[arm] = rank_arm(root, arm, rank, anc[rank], paths[rank], layers, combination=recorded_z)
         b0, b1 = (final[arm]["totals"] for arm in ARMS)
         _require(b0["hits"] == 0 and b0["original"] == b0["expected"] == b1["expected"] == b1["hits"], 'b0["hits"] == 0 and b0["original"] == b0["expected"] == b1["expected"] == b1["hits"]')
         _require(b1["fallback"] == 0, 'b1["fallback"] == 0')

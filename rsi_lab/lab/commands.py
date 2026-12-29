@@ -334,7 +334,7 @@ def _verify_submission(lab, args):
 def _advance(lab, args):
     run = lab.RUNS / node.sanitize_id(args.run, "run")
     lab._print_json(lab.advance_baseline(
-        run, args.workspace, args.evidence, confirm=args.confirm, share=args.share,
+        run, args.workspace, args.evidence, confirm=args.confirm, share=args.share, trial_service=args.trial_service,
     ))
 
 

@@ -70,10 +70,17 @@ def check_measurement_arms(run: Path, plan: dict, arms: dict, manifest: dict) ->
     clean = reference.get("source") if isinstance(reference, dict) else None
     if not isinstance(clean, str) or not clean or clean == env["source"]:
         raise ValueError("基线必须使用独立的干净源码")
+    # Independent ABBA archives may come from another lab checkout. Its clean
+    # reference checkout and launcher must be siblings, and both launchers match.
+    launcher = ROOT / "launch.sh"
+    if Path(clean).name.startswith(".engine-ref-") and Path(clean).parent != ROOT:
+        launcher = Path(clean).parent / "launch.sh"
+        if not launcher.is_file() or digest(launcher) != digest(ROOT / "launch.sh"):
+            raise ValueError("原实验启动脚本与当前版本不一致")
     graphs = []
     for label in plan["order"]:
         reference = label in ("R0", "R1")
-        check_launch(run, label, plan, clean_source=clean if reference else None)
+        check_launch(run, label, plan, clean_source=clean if reference else None, launcher=launcher)
         key = "reference" if reference else "B1" if candidate(label) else "B0"
         if json.loads((run / f"{label}.settings.json").read_bytes()) != arms[key]:
             raise ValueError(f"{label} 的实测配置或来源不符")
@@ -83,10 +90,11 @@ def check_measurement_arms(run: Path, plan: dict, arms: dict, manifest: dict) ->
         raise ValueError("实测配置与计划不符或逐臂实测图不一致")
 
 
-def check_launch(run: Path, label: str, plan: dict, *, clean_source: str | None = None) -> None:
+def check_launch(run: Path, label: str, plan: dict, *, clean_source: str | None = None,
+                 launcher: Path | None = None) -> None:
     """Require an exact local timing or profile receipt. Raise ValueError on a binding mismatch."""
     env = plan["environment"]
-    launcher = ROOT / "launch.sh"
+    launcher = launcher or ROOT / "launch.sh"
     command = json.loads((run / f"{label}.command.json").read_bytes())
     expected = {
         "cmd": ["bash", str(launcher), str(run), label],
