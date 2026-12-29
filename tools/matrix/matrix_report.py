@@ -12,6 +12,7 @@ from rsi_lab import hub
 from rsi_lab.core import alignment
 from rsi_lab.core.evidence import digest, matching_graphs, save, validate_files
 from tools.matrix import profile_matrix as matrix
+from tools.operator_lab.sources import capture_plan
 from tools.replay import operator_replay
 
 # These are observations on different workloads, never speedups of a patch.
@@ -54,14 +55,18 @@ def projection_padding(run, manifest, pairs):
             paths[match[1]] = name
     if set(paths) != {"0", "1"}:
         return None
-    validate_files(run, {name: manifest[name] for name in paths.values()})
+    files = {name: manifest[name] for name in ("plan.json", *paths.values())}
+    if "profile.command.json" in manifest:
+        files["profile.command.json"] = manifest["profile.command.json"]
+    validate_files(run, files)
+    plan = capture_plan(run, files)
     counts = []
     for rank, name in paths.items():
         steps = {p["ranks"][rank]["step"]: p["ranks"][rank]["anchor"] for p in pairs}
         if len(steps) != len(pairs):
             return None
         try:
-            counts.append(operator_replay.trace_counts(run / name, rank, steps))
+            counts.append(operator_replay.trace_counts(run / name, rank, steps, plan=plan))
         except (KeyError, csv.Error, UnicodeError):
             return None
     if counts[0] != counts[1] or len(counts[0]) != len(pairs):

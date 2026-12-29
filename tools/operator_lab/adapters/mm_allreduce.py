@@ -2,51 +2,16 @@
 
 from __future__ import annotations
 
-import csv
-import re
-from collections import Counter
 from pathlib import Path
 from typing import Any
+
+from tools.replay.operator_replay import PROJECTIONS_PER_STEP, trace_counts
 
 from ..contracts import BASELINE_VARIANT_ID, make_case_id, make_route_key, make_variant_id
 from ..sources import LoadedProfile
 from .base import ExtractionResult
 
-PROJECTIONS_PER_STEP = 40
 FLAG = "qwen35_mm_allreduce_fused"
-
-
-def trace_counts(path: Path, rank: str, steps: dict[str, Any]) -> Counter[tuple[str, int]]:
-    """Match only adjacent MatMulV2/V3 -> hcom_allReduce_ kernels on same model/step."""
-    counts: Counter[tuple[str, int]] = Counter()
-    prev = None
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
-            mm, prev = prev, row
-            if not mm or mm["Type"] not in ("MatMulV2", "MatMulV3") or row["Type"] != "hcom_allReduce_":
-                continue
-            step = mm["Step Id"]
-            if (
-                step not in steps
-                or row["Step Id"] != step
-                or not mm["Model ID"].isdecimal()
-                or mm["Model ID"] != row["Model ID"]
-                or mm["Device_id"] != rank
-                or row["Device_id"] != rank
-            ):
-                continue
-            match = re.fullmatch(r"(\d+),2048;2048,2048", mm["Input Shapes"].strip('"'))
-            if (
-                not match
-                or mm["Input Formats"] != "ND;ND"
-                or mm["Input Data Types"] != "DT_BF16;DT_BF16"
-                or mm["Output Formats"] != "ND"
-                or mm["Output Data Types"] != "DT_BF16"
-                or mm["Output Shapes"].strip('"') != f"{match[1]},2048"
-            ):
-                continue
-            counts[(steps[step]["logical_step"], int(match[1]))] += 1
-    return counts
 
 
 class MmAllReduceAdapter:
@@ -69,7 +34,7 @@ class MmAllReduceAdapter:
 
         for prof in profiles:
             sizes = prof.graph["cudagraph_capture_sizes"]
-            left, right = (trace_counts(prof.path / prof.paths[r], r, prof.steps[r]) for r in ("0", "1"))
+            left, right = (trace_counts(prof.path / prof.paths[r], r, prof.steps[r], plan=prof.plan) for r in ("0", "1"))
             if left != right or len(left) != len(prof.pairs) or any(len(v) != len(prof.pairs) for v in prof.steps.values()):
                 raise ValueError("MM-AllReduce 形状、调用次数或逻辑步不匹配，请转整机验证")
             for pair in prof.pairs:

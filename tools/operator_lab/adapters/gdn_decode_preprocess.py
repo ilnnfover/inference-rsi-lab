@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import csv
 import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from ..contracts import BASELINE_VARIANT_ID, make_case_id, make_route_key, make_variant_id
-from ..sources import LoadedProfile
+from ..sources import LoadedProfile, kernel_rows
 from .base import ExtractionResult
 
 FLAG = "qwen35_gdn_decode_preprocess"
@@ -42,7 +41,9 @@ def _classify_chain(mid_rows: list[dict[str, str]]) -> str:
     return "other_chain"
 
 
-def scan_gdn_decode_rank(path: Path, rank: str, steps: dict[str, Any]) -> list[dict[str, Any]]:
+def scan_gdn_decode_rank(
+    path: Path, rank: str, steps: dict[str, Any], *, plan: dict | None = None,
+) -> list[dict[str, Any]]:
     """Single-pass scan matching CausalConv1d -> RecurrentGatedDeltaRule on same stream/step/model.
 
     Intermediate Triton rows may carry Model ID 4294967295 and are collected without
@@ -52,9 +53,9 @@ def scan_gdn_decode_rank(path: Path, rank: str, steps: dict[str, Any]) -> list[d
     pending: dict[tuple[str, str], dict[str, Any]] = {}
 
     with path.open(encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
+        for row in kernel_rows(f, rank, plan):
             step = row.get("Step Id", "")
-            if step not in steps or row.get("Device_id") != rank:
+            if step not in steps:
                 continue
             stream_key = (step, row.get("Stream ID", ""))
             ktype = row.get("Type", "")
@@ -218,7 +219,7 @@ def _decode_case(profile, step, sig, context_id, allow_derived_layout):
 def _profile_windows(prof, chain_counts):
     if prof.plan.get("phase") != "decode":
         raise ValueError(f"gdn_decode_preprocess 仅支持 decode 采集，收到 {prof.name} phase={prof.plan.get('phase')!r}")
-    w0, w1 = [scan_gdn_decode_rank(prof.path / prof.paths[r], r, prof.steps[r]) for r in ("0", "1")]
+    w0, w1 = [scan_gdn_decode_rank(prof.path / prof.paths[r], r, prof.steps[r], plan=prof.plan) for r in ("0", "1")]
     if not w0 and not w1:
         raise ValueError("双卡均缺少 GDN 预处理窗口（未在对齐步中发现）")
     s0 = _pair_step_summary(w0)
