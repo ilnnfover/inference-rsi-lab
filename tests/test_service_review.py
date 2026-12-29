@@ -4,9 +4,10 @@ import copy
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import lab
-from rsi_lab.lab.workspace import _trial_service
+from rsi_lab.lab.workspace import _service_physical_pair, _single_reuse, _trial_service
 from tools.matrix.service_review import review
 
 
@@ -136,3 +137,47 @@ class ServiceReviewTest(unittest.TestCase):
         del a["R1"]
         with self.assertRaises(ValueError):
             review(self.plan, self.report)
+
+    def test_service_physical_pair_validates_shape_and_honors_device_order(self):
+        self.assertEqual(_service_physical_pair({"devices": {"0": "2", "1": "5"}}), ["2", "5"])
+        self.assertEqual(
+            _service_physical_pair({"devices": {"0": "2", "2": "5"}, "device_order": "2,0"}),
+            ["5", "2"],
+        )
+        for bad in (
+            {},
+            {"devices": ["2", "5"]},
+            {"devices": {"0": "2", "1": "2"}},
+            {"devices": {"0": "2", "1": "bad"}},
+            {"devices": {"0": "2", "1": "5"}, "device_order": "0,9"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _service_physical_pair(bad)
+
+    def test_single_reuse_falls_back_to_older_matching_verification(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for name in ("v-old", "v-new"):
+            (root / name).mkdir()
+            (root / name / "attribution.json").write_text("{}")
+        wl = {"phase": "decode", "batch": 8, "input_len": 4096, "output_len": 256, "decode_steps": 64,
+              "primary": "tpot_s", "blocks": 2, "rounds": 4, "noise_floor": 0.01}
+        wl_sha = lab.hub.workload_sha256(wl)
+        verifications = [
+            {"independent": True, "verify_id": "v-old", "run_id": "v-old", "workload_sha256": wl_sha, "manifest_sha256": "m1"},
+            {"independent": True, "verify_id": "v-new", "run_id": "v-new", "workload_sha256": wl_sha, "manifest_sha256": "m2"},
+        ]
+
+        def fake_inputs(_lab, run, *_args, **_kwargs):
+            if run.name == "v-new":
+                raise ValueError("复验环境、设备或模型已变化")
+            return ([], {}, {})
+
+        with (
+            patch.object(lab, "RUNS", root),
+            patch.object(lab.catalog, "promotions", return_value={"sub1": {"verifications": ["v-old", "v-new"]}}),
+            patch.object(lab.hub, "list_verifications", return_value=verifications),
+            patch("rsi_lab.lab.workspace._baseline_inputs", side_effect=fake_inputs),
+        ):
+            reused = _single_reuse(lab, {"id": "sub1"}, wl, "0,1", root)
+            self.assertEqual(reused["reuse_run"], "v-old")
+            self.assertEqual(reused["manifest_sha256"], "m1")

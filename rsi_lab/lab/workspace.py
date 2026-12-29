@@ -101,6 +101,7 @@ def _single_proof(lab, run, plan, part, hub_root, devices, trial_pair):
 
 def _single_reuse(lab, part, wl, devices, hub_root):
     registered = catalog.promotions()[part["id"]]["verifications"]
+    failure = None
     for v in reversed(hub.list_verifications(part["id"], hub_root)):
         if (not v["independent"] or v["verify_id"] not in registered
                 or v["workload_sha256"] != hub.workload_sha256(wl)):
@@ -111,9 +112,14 @@ def _single_reuse(lab, part, wl, devices, hub_root):
         try:
             _baseline_inputs(lab, run, [], hub_root, local_only=True, devices=devices)
         except (OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
-            raise ValueError(f"不能复用 {run.name}，请检查原件或显式 --remeasure 重测：{exc}") from exc
+            if failure is None:
+                failure = (run.name, exc)
+            continue
         return {"reuse_run": run.name, "engine_starts": 0, "manifest_sha256": v["manifest_sha256"],
                 "next": "advance-baseline", "acceptance_passed": None}
+    if failure is not None:
+        name, exc = failure
+        raise ValueError(f"不能复用 {name}，请检查原件或显式 --remeasure 重测：{exc}") from exc
     return None
 
 
@@ -197,6 +203,23 @@ def _baseline_attributions(lab, run, result, flags, evidence, saved):
     return records
 
 
+def _service_physical_pair(service):
+    devices = service.get("devices")
+    if not isinstance(devices, dict) or len(devices) != 2:
+        raise ValueError("服务计划缺少双卡物理映射")
+    order = service.get("device_order")
+    if order is not None:
+        ranks = order.split(",") if isinstance(order, str) else list(order)
+        if len(ranks) != 2 or len(set(ranks)) != 2 or any(r not in devices for r in ranks):
+            raise ValueError("服务计划设备顺序与映射不符")
+        cards = [devices[r] for r in ranks]
+    else:
+        cards = list(devices.values())
+    if len(set(cards)) != 2 or not all(isinstance(d, str) and d.isdecimal() for d in cards):
+        raise ValueError("服务计划双卡物理映射无效")
+    return cards
+
+
 def _trial_service(lab, run, directory):
     """Bind a reviewed, switch-only service experiment to its independent ABBA proof."""
     plan = lab.read(run / "plan.json")
@@ -206,6 +229,7 @@ def _trial_service(lab, run, directory):
     result = service_review.review(service, report)
     candidate = result["candidate"]
     runtime = plan["environment"]["runtime"]
+    physical = _service_physical_pair(service)
     if (not plan.get("verification_of") or plan.get("protocol") != "switch"
             or service["verify_id"] != run.name or service["formal_plan_sha256"] != lab.digest(run / "plan.json")
             or service["arms"] != {"R0": arms["B0"], candidate: arms["B1"], "R1": arms["B0"]}
@@ -227,7 +251,7 @@ def _trial_service(lab, run, directory):
                     raise ValueError(f"{task} 服务短测分歧")
     return dict(service_plan_sha256=lab.digest(directory / "plan.json"),
                 service_report_sha256=lab.digest(directory / "report.json"),
-                physical=list(service["devices"].values()), diagnosis=result["diagnosis"],
+                physical=physical, diagnosis=result["diagnosis"],
                 acceptance_passed=None)
 
 
