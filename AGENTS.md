@@ -83,6 +83,8 @@ python lab.py workspace create <ws_id>
 | 独立验证 / 归因 `verify-submission` / `attest` / `report refresh` | `hub/verifications/*.json`、刷新的 `report.json` 与 `REPORT.md` |
 | 晋升与复盘 `task promote [--push]` / `note add` / `learn --share-note` | 状态仓 `hub/registry/{local,rejected}.json`、`hub/tasks/*.json`、`hub/notes/*.json`；代码仓仅在合入上游升基线时更新 `registry/{baseline,upstream}.json` 及 `.agents/skills/ascend-inference-loop/references/*.md` |
 
+**基线晋级交付**　每次实际晋级（含本机试用）必须按[模板](docs/baselines/TEMPLATE.md)撰写独立报告并更新[演进表](docs/baselines/README.md)。用功能名说明变化，分开记录固定调度和动态服务证据、未决风险及回退验证。
+
 共享基线只用 `advance-baseline --confirm --share <version>` 从已验证组合或已晋升单项的独立复验原件创建，提交并推送 `hub/baselines/<version>.json`。请保留一个干净的只读基准工作区供 `verify-submission`、`combine` 与 `--from-workspace` 使用；每个具体开发任务先执行 `checkout-baseline <version> --workspace <ws-task>` 建出独立开发工作区后再认领和改代码。不推送引擎、原始测量或工作区。详见 [README](README.md#在下一台服务器继续研发)。
 
 ### 代码仓 PR 合并前防回归守卫（多 Agent 并发必查）

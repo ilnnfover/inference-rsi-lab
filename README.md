@@ -6,6 +6,7 @@
 
 | 当前任务 | 操作指南 |
 | --- | --- |
+| 了解每次基线为何晋级、有哪些风险、如何回退 | [晋级报告总览](docs/baselines/README.md)、[新报告模板](docs/baselines/TEMPLATE.md) |
 | 检查 msAgent、采集 Prefill 或 Decode、比较多个场景 | [双卡采集与分析](docs/profiling.md) |
 | 回放算子、筛选补丁、核算启动成本 | [Quick 预筛](docs/quick-screening.md) |
 | 独立复验、排查中断、逐卡归因、记录经验 | [验证与复盘](docs/verification.md) |

@@ -5,6 +5,8 @@ description: 用双卡 Ascend Profiling 证据驱动 vllm-ascend 单开关诊断
 
 在 inference-rsi-lab 按 AGENTS.md 协作。开轮前先执行 `python lab.py sync --pull`、`python lab.py board` 与 `python lab.py explore`，检索 `registry/`、`hub/` 与 `references/` 中与阶段、算子或失败类型相符的条目，避免重复踩坑。
 
+每次晋级基线（含本机试用）须按[模板](../../../docs/baselines/TEMPLATE.md)交付独立报告并更新[基线演进表](../../../docs/baselines/README.md)，按 AGENTS.md 的晋级要求复核。
+
 已配置证据仓库时，先运行 `python lab.py evidence sync`，从 `explore` 的 `split_batch` 查看交付状态和历史工况。复测时在 review 说明环境、负载或实现差异。完成实机单项验证与所需归因后，运行 `python lab.py evidence export <run>` 和 `python lab.py evidence check <run>` 生成并复核本机预览。目标仓库公开，禁止自动发布。只有用户明确授权公开该记录，才按 README 核对摘要并创建草稿 PR。保留失败结果，不回填服务或 MOD 标签。
 
 已晋升的宿主候选如需交付，在正式复验节点按 README 的「将已晋升的优化交给宿主与 Split-Batch」执行 `host export/check <复验编号>`，复核默认关闭和回退路径。宿主代码与 Split-Batch 证据须分别获得公开授权。新建证据 PR 前用 `evidence accept <实验编号> --venv <独立测试环境>` 在预览快照执行 Split-Batch 检查。用 `--host-pr <编号>` 关联核验过的代码树。可用 `--serving-run <采集目录>` 只读复核已登记算子的服务采集，保留各负载的退化结果。禁止自动发布、合并或据此标记服务验收通过。
