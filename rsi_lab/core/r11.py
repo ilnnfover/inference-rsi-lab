@@ -246,11 +246,9 @@ def identity(folder, *, config=None, capture_port=None):
             official.insert(-2, plugin)
         if plugins != official:
             raise ValueError("R11 官方插件顺序或组成不匹配")
-        if (
-            env.get(flag, "0") not in ("0", "1")
-            or (env.get(flag) == "1" and not candidate)
-            or env.get(flag + "_KILL", "0") != "0"
-        ):
+        if candidate and (env.get(flag) not in ("0", "1") or env.get(flag + "_KILL", "0") != "0"):
+            raise ValueError("候选开关缺失或冲突")
+        if not candidate and env.get(FLAG) == "1" and not any(m["flag"] == FLAG for m in stack):
             raise ValueError("插件缺包或开关冲突")
         mod = candidate
         if mod and mod["id"] == GATE:
@@ -268,7 +266,7 @@ def identity(folder, *, config=None, capture_port=None):
             environment_sha256=canonical_sha256(stable_env(env)),
             plugins=effective,
             mod=mod,
-            enabled=env.get(flag) == "1",
+            enabled=bool(candidate and env.get(flag) == "1"),
         )
     except (OSError, ConfigError, KeyError, IndexError, TypeError, BadZipFile, ValueError) as exc:
         raise ValueError(f"R11 工作区校验失败: {exc}") from exc

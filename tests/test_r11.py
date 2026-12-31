@@ -413,3 +413,13 @@ def test_second_wheel(workspace, runner):
     assert result["matched"]["1"][0]["saved_us"] == 5
     assert result["fallback"]["1"][0]["saved_us"] == 0
     assert result["service_gain"] is None
+
+
+def test_verified_gate_is_not_a_disabled_candidate(workspace):
+    path = workspace / "gate/r11.json"
+    data = lab.read(path)
+    wheel = {k: data.pop(k) for k in ("wheel", "plugin")}
+    write(path, dict(data, verified=[wheel]))
+    runtime = r11.identity(path.parent)
+    assert runtime["verified"][0]["id"] == r11.GATE
+    assert not runtime["mod"] and not runtime["enabled"]

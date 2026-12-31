@@ -103,6 +103,7 @@ def profile(folder, run):
     if (
         any(e["op"] == kernel for rank in ranks.values() for e in rank[key])
         and not runtime["enabled"]
+        and not (not rule and any(m["id"] == r11.GATE for m in runtime.get("verified", [])))
     ):
         raise ValueError("关闭组意外命中候选内核")
     if legacy:

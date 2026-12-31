@@ -96,7 +96,9 @@ def main():
         if candidate["flag"] in env or env.get(candidate["flag"] + "_KILL", "0") != "0":
             parser.error("Conflicting candidate switch")
         env["VLLM_PLUGINS"] += "," + candidate["plugin"]
-    env[candidate["flag"] if candidate else FLAG] = "1" if args.enable else "0"
+        env[candidate["flag"]] = "1" if args.enable else "0"
+    elif not any(m["flag"] == FLAG for m in stack):
+        env[FLAG] = "0"
     cmd = [
         cfg["python"],
         str(scripts / "serve_frozen.py"),
