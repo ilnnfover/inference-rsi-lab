@@ -7,8 +7,9 @@ from contextlib import contextmanager
 import lab
 from lab import read
 from rsi_lab import hub
-from rsi_lab.core import alignment, catalog, evidence, node
+from rsi_lab.core import alignment, catalog, evidence, node, profile_reuse
 from rsi_lab.core.evidence import digest, save
+from rsi_lab.core.profile_reuse import l4_plan as profile_plan
 
 
 def bound_result(run):
@@ -121,20 +122,6 @@ def check_source(run, plan, rec, engine):
     return arms
 
 
-def profile_plan(plan, rec, arm, settings):
-    return dict(
-        plan,
-        baseline=settings,
-        profile_rounds=1,
-        sweep="l4-" + rec["run_id"],
-        capture_for=rec["run_id"],
-        activation_arm=arm,
-        purpose="only post-measurement per-rank attribution, never an ABBA sample",
-        original_manifest_sha256=rec["manifest_sha256"],
-        original_result_sha256=rec["result_sha256"],
-    )
-
-
 def check_round(ref, trial, plan):
     if not (
         trial["prompt_sha256"] == ref["prompt_sha256"]
@@ -157,7 +144,9 @@ def check_graph(run, path):
 
 def capture(run):
     plan, rec, _ = bound_measurement(run)
-    if (plan["node"] != node.identity(lab.NODE_CFG)
+    identity = node.identity(lab.NODE_CFG)
+    private = plan["environment"].get("local_parent") and "verification_of" in plan
+    if ((not private and plan["node"] != identity)
             or ("combination" not in plan and rec["attribution_verdict"] is not None)):
         raise ValueError("请由原独立复验者或原组合实验者在归因前执行")
     sid = rec["submission_id"]
@@ -169,6 +158,11 @@ def capture(run):
     if root.exists() or root.is_symlink():
         raise FileExistsError(f"已有归因采集目录 {root}")
     with capture_workspace(plan) as (engine, active):
+        if private:
+            profile_reuse.check_runtime(plan, lab.NODE_CFG)
+            snapshot = lab.snapshot(plan, engine=engine)
+            if plan["node"] != identity or snapshot != plan["environment"]:
+                active = profile_reuse.local_capture_plan(plan, identity, snapshot)
         _capture_pair(run, root, active, rec, engine)
     if bound_measurement(run)[:2] != (plan, rec):
         raise ValueError("采集期间原始正式测量已改变")
@@ -226,4 +220,10 @@ def _capture_pair(run, root, plan, rec, engine):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=node.sanitize_id)
-    capture(lab.RUNS / parser.parse_args().run)
+    run = lab.RUNS / parser.parse_args().run
+    parent = read(run / "plan.json")["environment"].get("local_parent")
+    if parent:
+        with lab.local_parent(node.sanitize_id(parent)):
+            capture(run)
+    else:
+        capture(run)

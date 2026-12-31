@@ -8,7 +8,7 @@ from pathlib import Path
 import worker
 from rsi_lab.core import experiment_scope, node
 from rsi_lab.core.alignment import validate_capture
-from rsi_lab.core.evidence import digest, evidence_files, validate_files
+from rsi_lab.core.evidence import digest, evidence_files, matching_graphs, validate_files
 from rsi_lab.core.graphs import check_resolved
 
 GDN_FILES = ("raw/gdn-meta-0.json", "raw/gdn-meta-1.json")
@@ -279,3 +279,86 @@ def materialize(run, plan):
         with (run / name).open("xb") as out:
             out.write((source / name).read_bytes())
     validate_files(run, {k: files[k] for k in names})
+
+
+def local_capture_plan(plan, identity, environment):
+    """Allow the original verifier to finish untimed L4 on a new private lease."""
+    old = plan["environment"]
+    previous, active = old["runtime"], environment["runtime"]
+    expected = dict(plan["node"], node_id=identity["node_id"])
+    if "identity_key" in expected:
+        expected["identity_key"] = node.format_identity_key(expected)
+    if (not old.get("local_parent") or not plan.get("verification_of")
+            or identity != expected
+            or active["node"] != identity or previous["node"] != plan["node"]
+            or environment != dict(old, runtime=dict(previous, **{
+                key: active[key] for key in ("node", "devices", "logical_to_physical")
+            }))):
+        raise ValueError("本机归因只允许原验证者更换节点和卡对")
+    current = dict(plan, node=identity, environment=environment)
+    pair = experiment_scope.scope(current)["physical"]
+    if not pair or not same_execution(plan, current, trial_pair=pair):
+        raise ValueError("归因设备或运行条件不兼容")
+    return current
+
+
+def l4_plan(plan, rec, arm, settings):
+    return dict(
+        plan,
+        baseline=settings,
+        profile_rounds=1,
+        sweep="l4-" + rec["run_id"],
+        capture_for=rec["run_id"],
+        activation_arm=arm,
+        purpose="only post-measurement per-rank attribution, never an ABBA sample",
+        original_manifest_sha256=rec["manifest_sha256"],
+        original_result_sha256=rec["result_sha256"],
+    )
+
+
+def local_l4_pair(run, plan, rec, arms, checksum, current):
+    """Bind a private trial to both untimed captures on the destination lease."""
+    root = run.parent / ".l4" / run.name
+    if root.is_symlink() or root.parent.is_symlink():
+        raise ValueError("归因目录不可重定向")
+    validate_files(root, {"captured.json": checksum})
+    captures = _read(root / "captured.json")
+    if set(captures) != {"B0", "B1"}:
+        raise ValueError("换卡归因需要两组采集")
+    active = None
+    for arm in ("B0", "B1"):
+        path = root / arm
+        if path.is_symlink():
+            raise ValueError("归因目录不可重定向")
+        validate_files(path, {"inputs.json": captures[arm]})
+        files = _read(path / "inputs.json")
+        if not {"plan.json", "profile.settings.json", "profile.graph.json", "crosscheck.json"} <= files.keys():
+            raise ValueError("换卡归因清单缺项")
+        validate_files(path, files)
+        q = _read(path / "plan.json")
+        if active is None:
+            active = local_capture_plan(plan, q["node"], q["environment"])
+        if (q != l4_plan(active, rec, arm, arms[arm])
+                or not matching_graphs(run / "R0.graph.json", path / "profile.graph.json")
+                or _read(path / "profile.settings.json") != arms[arm]
+                or _read(path / "crosscheck.json")["vs_R0"] != []):
+            raise ValueError("换卡归因与复验或开关不匹配")
+    if active["node"] != current["node"]:
+        raise ValueError("当前节点与归因不一致")
+    return experiment_scope.scope(active)["physical"]
+
+
+def bind_local_capture(run, plan, record, identity):
+    """Seal a relocated L4 before writing attribution. Keep same-device receipts unchanged."""
+    root = run.parent / ".l4" / run.name
+    if not root.exists() and "local_capture_sha256" not in record and identity == plan["node"]:
+        return record
+    checksum = digest(root / "captured.json")
+    if record.get("local_capture_sha256", checksum) != checksum:
+        raise ValueError("归因对应的采集清单已变化")
+    rec = dict(run_id=run.name, manifest_sha256=digest(run / "manifest.json"),
+               result_sha256=digest(run / "result.json"))
+    local_l4_pair(run, plan, rec, _read(run / "arms.json"), checksum, {"node": identity})
+    if _read(root / "B0/plan.json")["environment"] == plan["environment"]:
+        return record
+    return dict(record, local_capture_sha256=checksum)

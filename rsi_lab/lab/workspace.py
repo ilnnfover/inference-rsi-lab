@@ -70,7 +70,7 @@ def _apply_combination(engine, parts, patches):
     return lab.git(engine, "diff", "--binary", "HEAD")
 
 
-def _single_proof(lab, run, plan, part, hub_root, devices, trial_pair):
+def _single_proof(lab, run, plan, part, hub_root, devices, trial_pair, local_only):
     sid = part["id"]
     _, _, passing, _ = hub.promotion_evidence(sid, hub_root, runs_dir=lab.RUNS)
     registered = catalog.promotions()[sid]["verifications"]
@@ -93,10 +93,17 @@ def _single_proof(lab, run, plan, part, hub_root, devices, trial_pair):
     current = dict(plan, devices=devices or os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1"),
                    environment=lab.snapshot(plan), engine=lab.engine_config(),
                    profile_runtime=profile_reuse.runtime_settings(lab.NODE_CFG), node=node.identity(lab.NODE_CFG))
+    saved = lab.read(path)["evidence"]
+    if "local_capture_sha256" in saved:
+        if not local_only or trial_pair is not None:
+            raise ValueError("换卡归因仅支持本机独立试用")
+        trial_pair = profile_reuse.local_l4_pair(
+            run, plan, rec, lab.read(run / "arms.json"), saved["local_capture_sha256"], current
+        )
     if not profile_reuse.same_execution(plan, current, trial_pair=trial_pair):
         raise ValueError("复验环境、设备或模型已变化")
     check_measurement_arms(run, plan, lab.read(run / "arms.json"), manifest)
-    return lab.read(path)["evidence"]
+    return saved
 
 
 def _single_reuse(lab, part, wl, devices, hub_root):
@@ -176,7 +183,7 @@ def _baseline_inputs(lab, run, evidence, hub_root, *, local_only, devices=None, 
         raise ValueError("组合未通过验证或基线已变化")
     saved = None
     if sid:
-        saved = _single_proof(lab, run, plan, parts[0], hub_root, devices, trial_pair)
+        saved = _single_proof(lab, run, plan, parts[0], hub_root, devices, trial_pair, local_only)
         if not evidence:
             evidence = [run / "attribution.json"]
     elif plan["combination"] != parts or plan["environment"]["registry"] != catalog.fingerprint():
@@ -192,6 +199,8 @@ def _baseline_attributions(lab, run, result, flags, evidence, saved):
         if saved is not None:
             if file == run / "attribution.json":
                 record = record["evidence"]
+            elif "local_capture_sha256" in saved and "local_capture_sha256" not in record:
+                record = dict(record, local_capture_sha256=saved["local_capture_sha256"])
             if record != saved or len(evidence) != 1:
                 raise ValueError("需要独立复验原始归因")
         flag = record["flag"]

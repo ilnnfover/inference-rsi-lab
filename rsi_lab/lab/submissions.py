@@ -312,6 +312,8 @@ def attest(run, file, *, hub_root=None):
     change = lab.read(run / "change.json")
     if "flags" in change:
         raise ValueError("组合归因请使用 advance-baseline --evidence")
+    if parent and plan.get("verification_of"):
+        record = profile_reuse.bind_local_capture(run, plan, record, node.identity(lab.NODE_CFG))
     verdict = lab._attribution_verdict(run, file, result, record, change["flag"])
     path = run / "attribution.json"
     payload = {"verdict": verdict, "evidence": record, "acceptance_passed": None}
