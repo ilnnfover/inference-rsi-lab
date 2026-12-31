@@ -1,5 +1,6 @@
 """Isolated R11 runtime process, launched by operator_lab after evidence checks."""
 
+import itertools
 import json
 import statistics
 import sys
@@ -89,17 +90,22 @@ def check(path, rank, rows):
             torch.testing.assert_close(x, y, atol=0, rtol=0, equal_nan=True)
         torch.testing.assert_close(state, end_state, atol=0, rtol=0, equal_nan=True)
         graphs.append((graph, result))
-    begin, end = [torch.npu.Event(enable_timing=True) for _ in range(2)]
-    samples = [[], [], []]
-    for i in range(33):
-        for j in (0, 1, 2) if i % 2 else (2, 1, 0):
+    # Queue events together so host synchronization cannot dominate one short graph.
+    events = []
+    orders = list(itertools.permutations(range(3)))
+    for i in range(126):
+        for j in orders[i % len(orders)]:
+            begin, end = [torch.npu.Event(enable_timing=True) for _ in range(2)]
             state.copy_(initial)
             begin.record()
             graphs[j][0].replay()
             end.record()
-            end.synchronize()
-            if i >= 3:
-                samples[j].append(begin.elapsed_time(end) * 1000)
+            events.append((i, j, begin, end))
+    torch.npu.synchronize()
+    samples = [[], [], []]
+    for i, j, begin, end in events:
+        if i >= 6:
+            samples[j].append(begin.elapsed_time(end) * 1000)
     return dict(
         rank=rank,
         rows=rows,
@@ -123,6 +129,5 @@ if __name__ == "__main__":
     samples = []
     for rows in (24, 3):
         path = Path(sys.argv[1]) / f"rank{rank}-{rows}.safetensors"
-        if path.exists():
-            samples.append(check(path, rank, rows))
+        samples.append(check(path, rank, rows))
     print(json.dumps(samples))

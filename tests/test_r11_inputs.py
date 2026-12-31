@@ -10,10 +10,14 @@ from tools.operator_lab import r11_gdn
 def test_probe_files(tmp_path):
     for rank in (0, 1):
         (tmp_path / f"rank{rank}-24.safetensors").write_bytes(bytes([rank]))
+    with pytest.raises(ValueError):
+        r11_gdn.files(tmp_path)
+    for rank in (0, 1):
+        (tmp_path / f"rank{rank}-3.safetensors").touch()
     first = r11_gdn.files(tmp_path)
     (tmp_path / "rank0-24.safetensors").write_bytes(b"")
     assert r11_gdn.files(tmp_path) != first
-    (tmp_path / "rank0-3.safetensors").touch()
+    (tmp_path / "rank1-3.safetensors").unlink()
     with pytest.raises(ValueError):
         r11_gdn.files(tmp_path)
     (tmp_path / "rank1-3.safetensors").symlink_to(tmp_path / "rank0-3.safetensors")
@@ -39,7 +43,7 @@ def test_capture_only_on_second_batch(monkeypatch, tmp_path):
         return BytesIO(b"{}")
 
     monkeypatch.setattr(r11_window, "build_opener", lambda *args: SimpleNamespace(open=client))
-    monkeypatch.setattr(r11_window, "output", lambda *args: "ok")
+    monkeypatch.setattr(r11_window, "output", lambda *args, **kwargs: "ok")
     with pytest.raises(OSError, match="stop"):
         r11_window.run(8000, inputs=tmp_path)
     assert [flag for _, flag in calls] == [False, True]
@@ -64,7 +68,8 @@ def test_preview_and_binding(tmp_path, monkeypatch):
         r11_gdn.run(args)
     args.action = "replay"
     for rank in (0, 1):
-        (args.root / f"rank{rank}-24.safetensors").write_bytes(b"data")
+        for rows in (24, 3):
+            (args.root / f"rank{rank}-{rows}.safetensors").write_bytes(b"data")
     record = dict(
         files=r11_gdn.files(args.root),
         runtime=source,
@@ -80,6 +85,8 @@ def test_preview_and_binding(tmp_path, monkeypatch):
             mod["flag"]: "1",
             "ASCEND_RT_VISIBLE_DEVICES": "0,1",
         }
+        if folder == args.root:
+            env["VLLMHUST_ENGINE_LOCKS"] = "temporary"
         (folder / "runtime-environment.json").write_text(json.dumps(env))
     assert r11_gdn.run(args)["preview"]
     (args.root / "rank1-24.safetensors").write_bytes(b"changed")
@@ -91,4 +98,16 @@ def test_input_batches_only():
     batches = r11_window.input_batches()
     assert batches[:2] == r11_window.requests("short")
     assert len(batches[2]["prompt"]) == 1
+    assert batches[2]["max_tokens"] == 2
     assert batches[2]["prompt"][0] not in batches[1]["prompt"]
+
+
+def test_probe_single_short_output():
+    result = dict(
+        choices=[dict(index=0, text="x")],
+        model="hust-35b",
+        usage=dict(prompt_tokens=512, completion_tokens=2),
+    )
+    assert r11_window.output(result, count=1, tokens=2)
+    with pytest.raises(ValueError):
+        r11_window.output(result, count=1)

@@ -18,8 +18,6 @@ def files(root):
     result = {}
     for rows in (24, 3):
         names = [f"rank{rank}-{rows}.safetensors" for rank in (0, 1)]
-        if rows == 3 and not any((root / n).exists() for n in names):
-            continue
         for name in names:
             path = root / name
             if path.is_symlink() or not path.is_file():
@@ -75,6 +73,7 @@ def run(args):
         raise ValueError("R11 输入来源、宿主或摘要不匹配")
     env = lab.read(folder / "runtime-environment.json")
     before = lab.read(root / "runtime-environment.json")
+    before.pop("VLLMHUST_ENGINE_LOCKS", None)  # Added only by the live launcher, as in identity().
 
     def base(env, mod):
         stable = r11.stable_env(env)
