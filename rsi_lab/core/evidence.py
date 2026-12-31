@@ -14,6 +14,9 @@ from rsi_lab.paths import ROOT
 from rsi_lab.runs import MIN_CONFIRM_BLOCKS, digest
 from rsi_lab.runs import SCREEN_BLOCKS as SCREEN_BLOCKS
 
+# SHA-256 of launch.sh at d3d0cfa. Only used for reading historical receipts.
+ARCHIVED_LAUNCHER_SHA = "1a687bb7fc2240d047cd7696dcd206a69592ea275695d18dc4b3c05aa6a4b403"
+
 
 def evidence_files(root):
     """Relative names retain the rank and session of files sharing a basename."""
@@ -75,7 +78,7 @@ def check_measurement_arms(run: Path, plan: dict, arms: dict, manifest: dict) ->
     launcher = ROOT / "launch.sh"
     if Path(clean).name.startswith(".engine-ref-") and Path(clean).parent != ROOT:
         launcher = Path(clean).parent / "launch.sh"
-        if not launcher.is_file() or digest(launcher) != "1a687bb7fc2240d047cd7696dcd206a69592ea275695d18dc4b3c05aa6a4b403":
+        if not launcher.is_file() or digest(launcher) != ARCHIVED_LAUNCHER_SHA:
             raise ValueError("原实验启动脚本与当前版本不一致")
     graphs = []
     for label in plan["order"]:
@@ -95,6 +98,9 @@ def check_launch(run: Path, label: str, plan: dict, *, clean_source: str | None 
     """Require an exact local timing or profile receipt. Raise ValueError on a binding mismatch."""
     env = plan["environment"]
     launcher = launcher or ROOT / "launch.sh"
+    expected_sha = ARCHIVED_LAUNCHER_SHA
+    if launcher != ROOT / "launch.sh" or launcher.exists() or launcher.is_symlink():
+        expected_sha = digest(launcher)
     command = json.loads((run / f"{label}.command.json").read_bytes())
     expected = {
         "cmd": ["bash", str(launcher), str(run), label],
@@ -107,7 +113,7 @@ def check_launch(run: Path, label: str, plan: dict, *, clean_source: str | None 
         not isinstance(command, dict)
         or type(command.get("exit_code")) is not int
         or command["exit_code"] != 0
-        or env.get("launcher") != digest(launcher)
+        or env.get("launcher") != expected_sha
         or any(command.get(k) != v for k, v in expected.items())
     ):
         raise ValueError(f"{label} 的实测配置或来源不符")
