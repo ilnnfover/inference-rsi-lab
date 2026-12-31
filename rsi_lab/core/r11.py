@@ -93,18 +93,34 @@ def gate_identity(wheel, installed):
     return info
 
 
+def claim_resources(resources, claims):
+    # Same keys and modes as the R11 manager's reject_conflicting_plans.
+    for claim in claims:
+        key = claim["scope"], claim["resource"]
+        mode = claim["mode"]
+        if mode not in ("exclusive", "shared") or (
+            key in resources and (mode == "exclusive" or resources[key] == "exclusive")
+        ):
+            raise ValueError(f"资源冲突或未知模式 {key}")
+        resources[key] = mode
+
+
 def verified_stack(config):
     stack = []
-    resources = set()
-    if config.get("verified"):
+    resources = {}
+    if config.get("verified") or config.get("plugin"):
         sdk = Path(config["installation"]) / "sdk"
         from packaging.specifiers import SpecifierSet
 
-        host = _read(sdk.parent / "installation.json")["dependencies"]["metadata"]["vllm"]
+        if config.get("verified"):
+            host = _read(sdk.parent / "installation.json")["dependencies"]["metadata"]["vllm"]
         for path in (sdk / "mods").glob("*/*/vllm-hust-extension-v0.3.json"):
-            resources.update(c["resource"] for c in _read(path).get("resource_claims", []))
+            claim_resources(resources, _read(path).get("resource_claims", []))
         if config.get("plugin"):
-            resources.add("vllm-ascend.ops.fused-moe.shared-experts.part2")
+            claim_resources(
+                resources,
+                wheel_info(Path(config["wheel"]), Path(config["plugin"]))[3]["resource_claims"],
+            )
     for item in config.get("verified", []):
         info, plugin, flag, manifest = wheel_info(Path(item["wheel"]), Path(item["plugin"]))
         if (
@@ -113,10 +129,8 @@ def verified_stack(config):
             or not SpecifierSet(manifest["host"]["version_range"]).contains(host, prereleases=True)
         ):
             raise ValueError("已验证 MOD 与当前宿主不兼容")
-        claims = {c["resource"] for c in manifest["resource_claims"]}
         if (
-            claims & resources
-            or plugin == PLUGIN
+            plugin == PLUGIN
             or flag == FLAG
             or info["id"] == GATE
             or any(
@@ -124,7 +138,7 @@ def verified_stack(config):
             )
         ):
             raise ValueError("已验证组合存在重复插件、开关或资源冲突")
-        resources.update(claims)
+        claim_resources(resources, manifest["resource_claims"])
         stack.append(dict(info, plugin=plugin, flag=flag))
     return stack
 

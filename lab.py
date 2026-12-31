@@ -65,7 +65,7 @@ def _main(argv):
     ws = sub.add_parser("workspace", help="选择或检查本机 R11 组合")
     ws.add_argument("action", choices=["select", "show"])
     ws.add_argument("workspace", nargs="?")
-    sub.add_parser("r11", help="profile 采集或 screen 预筛")
+    sub.add_parser("r11", help="inspect 查重、profile 采集、screen 预筛")
     if argv[:1] == ["r11"]:
         result = r11_run.main(argv[1:])
     else:

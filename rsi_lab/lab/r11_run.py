@@ -113,7 +113,13 @@ def _capture(workspace, folder, run, env):
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
+    if argv[:1] == ["inspect"]:
+        from rsi_lab.lab import r11_inspect
+
+        return r11_inspect.main(argv[1:])
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="查重请用 r11 inspect 关键词 [--refresh]"
+    )
     parser.add_argument("action", choices=["profile", "screen"])
     parser.add_argument("run", type=Path)
     parser.add_argument("--workspace", help="默认继承当前 R11 工作区")
