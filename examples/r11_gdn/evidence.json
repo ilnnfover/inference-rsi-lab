@@ -125,5 +125,72 @@
       "sha256": "8cd351e260d3e6a308ac5820188f9e4b6236e32c5f20fbd74b58952c2bdacd1c"
     }
   },
-  "wheel_sha256": "05740f97e938b5025cda4d7e413e08ea4b503dd109d4ea2e8c84777f1cdd77b4"
+  "wheel_sha256": "05740f97e938b5025cda4d7e413e08ea4b503dd109d4ea2e8c84777f1cdd77b4",
+  "fixed_replay": {
+    "sha256": "c7dc4ffd9f3159343bce130b9129d8a378e890a32f6701aea29c0606cded6244",
+    "inputs": {
+      "rank0-24.safetensors": "29deccce472985e609ca9abbcfc137c5650aa90d2ddbd93aa6c6f61f7f70d429",
+      "rank0-3.safetensors": "ca60be9016b3f600663ea647abd8fe71e30ed0b80ba4a4c66d0f49ccdc5cbde3",
+      "rank1-24.safetensors": "488ef1cf38000d2609edf5d0212d6bbb99c63ba7010abf0c9ae47e40b8ecbb63",
+      "rank1-3.safetensors": "0ecac3110c86ac7f9dc38795d6c5b23f9627df473897d795564014190ce1d7b6"
+    },
+    "order": [
+      "native A",
+      "enabled",
+      "native B"
+    ],
+    "iterations_per_graph": 120,
+    "checks": [
+      "native vs recorded recurrent output",
+      "five outputs",
+      "recurrent output",
+      "referenced state"
+    ],
+    "samples": [
+      {
+        "rank": 0,
+        "rows": 24,
+        "live": 24,
+        "branch": "candidate",
+        "median_us": [
+          84.07,
+          83.85,
+          83.56
+        ]
+      },
+      {
+        "rank": 0,
+        "rows": 3,
+        "live": 3,
+        "branch": "fallback",
+        "median_us": [
+          77.21,
+          76.39,
+          76.47
+        ]
+      },
+      {
+        "rank": 1,
+        "rows": 24,
+        "live": 24,
+        "branch": "candidate",
+        "median_us": [
+          92.02,
+          89.21,
+          88.83
+        ]
+      },
+      {
+        "rank": 1,
+        "rows": 3,
+        "live": 3,
+        "branch": "fallback",
+        "median_us": [
+          81.24,
+          82.97,
+          81.78
+        ]
+      }
+    ]
+  }
 }
