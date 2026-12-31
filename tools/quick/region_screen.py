@@ -56,6 +56,8 @@ def candidates(ids, switches):
 def screen(ids, switches, cases, devices, execute=False, *, compact_text=False, workspace=None):
     """Bind the same read-only parent for planning, both controls and every candidate."""
     with lab.profile_parent(workspace) as parent:
+        if "r11" in parent:
+            raise ValueError("R11 不使用开发版区域预筛，请用 lab.py r11 screen")
         return _screen(ids, switches, cases, devices, execute, compact_text, parent)
 
 

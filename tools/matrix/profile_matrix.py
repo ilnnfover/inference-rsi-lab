@@ -223,6 +223,8 @@ def main(argv=None):
     plans = scenarios(args.prefix, args.cases or [*FIXED, *DYNAMIC], engine)
     old = matrix_runner.previous(args)
     with lab.profile_parent(args.workspace, resume=old.get("workspace")) as parent:
+        if "r11" in parent:
+            raise ValueError("R11 不使用开发版矩阵，请用 lab.py r11 profile 或 screen")
         spec = matrix_runner.specification(args, engine, plans, old, parent)
         if args.execute:
             print(json.dumps({"parent": parent}), flush=True)

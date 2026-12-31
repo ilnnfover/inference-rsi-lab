@@ -191,6 +191,10 @@ def _main(argv, *, capture_only=False, preview_retry=None, matrix_parent=None):
             parser.error("--limit 应为 1 到 100")
         _print_json(history.for_run(run, plan, SKILL / "references", limit=args.limit))
         return
+    if argv[:1] == ["r11"]:
+        from rsi_lab.lab.r11_run import main as run_r11
+
+        return _print_json(run_r11(argv[1:]))
     if argv[:1] == ["pipeline"]:
         return _pipeline().main(argv[1:])
     if argv and argv[0] in HUB_COMMANDS:
@@ -225,6 +229,15 @@ def _main(argv, *, capture_only=False, preview_retry=None, matrix_parent=None):
         # Fixed matrix rows already hold their parent lock for the whole matrix.
         scope = nullcontext(matrix_parent) if matrix_parent else profile_parent(args.workspace, discover=args.discover)
         with scope as parent:
+            if args.cmd == "profile" and "r11" in parent:
+                from rsi_lab.core import r11
+
+                if args.reuse_profile not in (None, "auto"):
+                    raise ValueError("R11 不能引用开发版采集")
+                plan = r11.preview(parent, not args.preview, phase=args.phase, batch=args.batch,
+                                   input_len=args.input_len, output_len=args.output_len,
+                                   kv_lens=args.kv_lens, devices=args.devices)
+                return [plan]
             if args.cmd == "analyze":
                 captured_parent({}, parent)  # Imported data is not bound to a selected parent.
                 return _run_command(parser, args, capture_only)

@@ -102,3 +102,7 @@ python lab.py delivery status <提交编号> --host-pr <宿主PR号> --evidence-
 在正式复验节点用 `handoff` 复核宿主 PR，生成本机 `.evidence/handoff/` 下的建档输入。按目标规范逐项复核，实测后填写数值护栏与命中，保留失败和未测项。将交接材料中的 `research_source` 写入算子 `evidence.json`，便于按补丁及复验清单精确回查 `registrations`，即使尚未在 Lab 映射也能识别。交接材料不写目标仓库。Lab 的 `mapped_operators` 按开关映射，可能包含其他版本的结果。
 
 两个 PR 合入后核实实际合并代码、目标算子归属和读取开关的位置。再按研发基线实际包含的源码调整登记、开关别名和证据映射，运行 `inventory`、`evidence lookup`、`explore`。回查不会修改基线、自动启用或判定服务与 MOD 验收。
+
+## 官方 R11 研究验证
+
+[共享专家门控插件示例](../examples/r11_gate/README.md)包含独立安装、工作区预览、两卡证据、回退和本地交接命令。

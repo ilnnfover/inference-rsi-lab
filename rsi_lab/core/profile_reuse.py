@@ -71,6 +71,7 @@ def _capture_key(plan):
         "decode_steps": plan.get("decode_steps"),
         "local_parent": env.get("local_parent"),
         "profile_runtime": plan.get("profile_runtime"),
+        "r11": (plan.get("parent") or {}).get("r11"),
         **{k: env[k] for k in ("commit", "host_commit", "registry", "model_files", "weights_stat", "runner", "launcher")},
         "capture_code": {
             "worker.py": _code_digest(env["code"], "worker.py"),

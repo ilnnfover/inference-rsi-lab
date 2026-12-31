@@ -733,13 +733,19 @@ def add_parser(sub):
     )
     status = audit.add_parser("status", help="按提交编号核对，传入 PR 编号时只读访问 GitHub")
     status.add_argument("submission_id")
+    status.add_argument("--r11", action="store_true", help="按 R11 工作区查看本地研究材料")
     status.add_argument("--host-pr", type=int)
     status.add_argument("--evidence-pr", type=int)
     handoff = audit.add_parser("handoff", help="根据正式复验和宿主 PR 生成本机建档材料")
     handoff.add_argument("run")
     handoff.add_argument("--rank-dir", type=Path)
-    handoff.add_argument("--host-pr", type=int, required=True)
-    handoff.add_argument("--operator", required=True)
+    handoff.add_argument("--host-pr", type=int)
+    handoff.add_argument("--operator")
+    handoff.add_argument("--r11", action="store_true", help="按 R11 工作区生成本地研究交接")
+
+    for action in (status, handoff):
+        action.add_argument("--screen", nargs=3, metavar=("CONTROL", "OFF_RUN", "ON_RUN"),
+                            help="R11 对照工作区及两份真实采集目录")
 
     commands = sub.add_parser("evidence", help="Split-Batch 研发证据").add_subparsers(
         dest="action", required=True
@@ -771,6 +777,34 @@ def add_parser(sub):
 def dispatch(args, config, runs, validate_result, engine):
     confirm = getattr(args, "confirm_public_sha256", None)
     if args.cmd == "delivery":
+        if getattr(args, "r11", False):
+            from rsi_lab.core import r11
+
+            if any(getattr(args, key, None) for key in ("host_pr", "operator", "rank_dir", "evidence_pr")):
+                raise ValueError("R11 研究记录不能关联宿主交付")
+            workspace = args.submission_id if args.action == "status" else args.run
+            folder = node.workspace_engine(workspace, config).parent
+            runtime = r11.identity(folder)
+            component = r11.component_evidence(runtime)
+            status = dict(workspace=workspace, runtime=runtime, status="research", promoted=False,
+                          component_evidence=component,
+                          report="examples/r11_gate/README.md", plan=str(folder / "launch-command.json"),
+                          next_step="复核 48 行回退，服务收益与质量仍需配对验证" if component
+                          else "没有相同配置的组件记录，请核对安装包与启动计划")
+            if getattr(args, "screen", None):
+                from rsi_lab.core.r11_trace import screen
+
+                control, before, after = args.screen
+                status["screen"] = screen(node.workspace_engine(control, config).parent, folder, before, after)
+            if args.action == "handoff":
+                status.update(source="examples/r11_gate/rsi_gate", config=str(folder / "r11.json"),
+                              activation="--plugin 与 --wheel 指定安装，--enable 显式启用",
+                              rollback="移除 --enable，用新输出目录重新启动并捕图")
+            return status
+        if getattr(args, "screen", None):
+            raise ValueError("--screen 仅用于 R11 研究交付")
+        if args.action == "handoff" and (not args.host_pr or not args.operator):
+            raise ValueError("宿主交接需要 --host-pr 和 --operator")
         if config.get("local_parent"):
             raise ValueError("私有基线不能关联公开交付")
         if args.action == "status":
