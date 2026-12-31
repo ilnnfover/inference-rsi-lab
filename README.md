@@ -28,6 +28,7 @@ python lab.py workspace select r11-off
 
 ## 常用资料
 
+- 第二个独立示例为 [GDN 四行预处理](examples/r11_gdn/README.md)，已完成双卡预筛，默认关闭。
 - [Operator Lab](docs/operator_lab/README.md)提供算子对拍、分块探索、计时和留出验证。
 - [历史经验](docs/baselines/lessons.md)记录 12 项优化的适用条件和反例。[归档索引](docs/baselines/README.md)保留旧入口和版本恢复方式。
 - [服务验收](docs/quality-gates.md)与[测量方法](docs/verification.md)说明局部收益的使用限制。

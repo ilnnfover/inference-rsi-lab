@@ -1,0 +1,10 @@
+{
+  "mod_id": "org.vllm-hust.rsi-r11-gdn",
+  "native": ["preprocess_kernel"],
+  "candidate": "rsi_gdn_four_rows_kernel",
+  "anchor": "CausalConv1d",
+  "successor": "fused_recurrent_gated_delta_rule_fwd_kernel",
+  "shape": "{n},4096",
+  "min_rows": 16,
+  "max_rows": 64
+}
