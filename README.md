@@ -20,6 +20,8 @@ python lab.py workspace select r11-off
 
 **离线使用**需 Python 3.12。运行 `python -m pip install -e '.[dev]'` 后可直接用 `python -m tools.operator_lab demo --out runs/demo` 体验算子实验，无需 NPU。真实采集要求匹配的 R11 安装、CANN 9.1.0、模型和两张可用卡。
 
+第二个独立示例为 [GDN 四行预处理](examples/r11_gdn/README.md)，默认关闭，尚待 NPU 验证。
+
 ## 本机记录
 
 无需注册、同步或常驻服务。默认工作区在 `workspaces/`，实验输出在 `runs/`，设备锁在 `.locks/`。可用 `RSI_WORKSPACES_DIR`、`RSI_RUNS_DIR` 和 `RSI_LOCKS_DIR` 调整。采集命令里的路径由你显式指定。不同副本并行使用同一组设备时应指定相同的锁目录。
