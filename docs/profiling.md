@@ -27,3 +27,21 @@ python lab.py r11 screen runs/control --candidate r11-on --candidate-run runs/tr
 - shape 匹配首个输入形状字段的完整文本，{n} 只捕获一个正整数。可用 anchor 指定同流紧邻前驱，改读其输出形状。successor 可限定同流紧邻后继。候选位置、行数或形状错误即停止。无法归因的原生末端单列，不能认作回退。
 - screen 加 --summary 查看简报。coverage 的分母仅为可归因的候选和原生事件。新候选的 unmatched_fallback 单列没有有效耗时对照的原生事件，不估算节省时间。fallback 只列有同形状对照的原生执行，不证明是哪个分派条件触发。schedule_changed 只反映观测到的形状计数变化。缺少形状、布局、状态或确定性证据时继续做组件验证。
 - 只用来源可信且已审查的 Wheel。读取预筛规则不导入插件，实际启动会在引擎进程执行插件代码。
+
+## 按需选择主力场景
+
+`profile` 和 `screen` 都接受 `--scenario`。按热点选择一个即可，省略时仍是 short。每个窗口各发一批预热和一批采集，每批 8 条合成文本请求。
+
+| 场景 | 输入 token / 条 | 输出 token / 条 | 观察重点 |
+|---|---:|---:|---|
+| short | 512 | 12 | 沿用已有轻量窗口 |
+| decode | 512 | 128 | 连续解码步骤 |
+| 4k | 4115 | 12 | 4K 附近预填充 |
+| 16k | 16407 | 12 | 长上下文分块与混批 |
+
+```bash
+python lab.py r11 profile runs/control-4k --scenario 4k --execute
+python lab.py r11 screen runs/control-4k --scenario 4k --candidate r11-on --candidate-run runs/trial-4k --execute --summary
+```
+
+不同场景用不同目录。非默认场景保存两批确定性请求的摘要，读取时重建并核验。交接从回执读取场景，不允许跨场景比较。这是单批热点采集，不能代替 60 秒预热、300 秒持续补位的服务验收。

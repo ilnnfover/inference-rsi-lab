@@ -30,15 +30,15 @@ def wait_ready(server, port):
     raise TimeoutError("R11 等待就绪超时")
 
 
-def capture(workspace, folder, run):
+def capture(workspace, folder, run, scenario="short"):
     env = lab.read(folder / "runtime-environment.json")
     devices = lab._parse_tp2_devices(env["ASCEND_RT_VISIBLE_DEVICES"])
     owner = dict(run=str(run), stage="r11")
     with node.acquire_devices(devices, owner, lab.NODE_CFG["locks_dir"]):
-        _capture(workspace, folder, run, env)
+        _capture(workspace, folder, run, env, scenario)
 
 
-def _capture(workspace, folder, run, env):
+def _capture(workspace, folder, run, env, scenario):
     runtime = r11.identity(folder)
     command = lab.read(folder / "launch-command.json")["command"]
     trace = Path(str(run) + "-traces")
@@ -73,7 +73,7 @@ def _capture(workspace, folder, run, env):
             wait_ready(server, port)
             if r11.identity(run, capture_port=command[command.index("--port") + 1]) != runtime:
                 raise ValueError("实际启动配置与选定工作区不同")
-            outputs = window.run(port)
+            outputs = window.run(port, scenario)
         finally:
             if server.poll() is None:
                 server.terminate()
@@ -105,7 +105,8 @@ def _capture(workspace, folder, run, env):
     ranks = r11_trace.traces(run, r11_trace.rule_for(folder, runtime))
     record = dict(
         runtime=runtime,
-        requests=[window.request(i) for i in (0, 1)],
+        scenario=scenario,
+        requests=window.requests(scenario),
         outputs=outputs,
         traces={r: v["sha256"] for r, v in ranks.items()},
     )
@@ -122,6 +123,9 @@ def main(argv):
     )
     parser.add_argument("action", choices=["profile", "screen"])
     parser.add_argument("run", type=Path)
+    parser.add_argument(
+        "--scenario", choices=window.SCENARIOS, default="short", help="单批诊断，默认 short"
+    )
     parser.add_argument("--workspace", help="默认继承当前 R11 工作区")
     parser.add_argument("--candidate", help="同一配置下启用候选的工作区")
     parser.add_argument("--candidate-run", type=Path)
@@ -148,19 +152,20 @@ def main(argv):
             r11_trace.check_pair(base, candidate)
             if args.execute and other.exists() != run.exists():
                 existing, source = (run, base) if run.exists() else (other, candidate)
-                if r11_trace.profile(source, existing)["historical"]:
+                if r11_trace.profile(source, existing, args.scenario)["historical"]:
                     raise ValueError("历史窗口只可成对复核，请提供另一份原始采集")
             if other == run:
                 parser.error("两组采集目录不能相同")
         if args.execute and not run.exists():
-            capture(parent["workspace"], base, run)
+            capture(parent["workspace"], base, run, args.scenario)
         if not pair:
-            return r11_trace.profile(base, run)
+            return r11_trace.profile(base, run, args.scenario)
         if args.execute and not other.exists():
-            capture(args.candidate, candidate, other)
-        result = r11_trace.screen(base, candidate, run, other)
+            capture(args.candidate, candidate, other, args.scenario)
+        result = r11_trace.screen(base, candidate, run, other, args.scenario)
         if args.summary:
             return dict(
+                scenario=args.scenario,
                 mod=result["candidate"]["runtime"]["mod"]["id"],
                 **{k: v for k, v in result.items() if k not in ("control", "candidate")},
                 unattributed={
