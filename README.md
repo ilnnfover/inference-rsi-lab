@@ -1,6 +1,6 @@
 # Qwen3.5 推理优化实验室
 
-以官方 R11 和本机选定的 MOD 组合作为对照，先定位热点，再验证一个候选。当前示例验证共享专家门控乘法。
+以官方 R11 和本机选定的 MOD 组合作为对照，先定位热点，再验证一个候选。可[接入单算子或同流融合候选](docs/profiling.md)，screen 加 --summary 查看简报。
 
 研发前运行 `python lab.py r11 inspect gdn --refresh`。首次联网只读官方 R11 清单、main 注册表和开放 PR 标题与正文，可设置 GH_TOKEN。后续去掉 --refresh 使用 runs 下的本机缓存。支持 --target 函数名或 --workspace 工作区。default、registered、open_pr 分别表示发行版收录、主线登记、开发中，均不能证明本机命中。结果还列出已选组合、历史摘要路径和优化经验。离线缺缓存或刷新失败时按提示人工复核。
 

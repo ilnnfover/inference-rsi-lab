@@ -34,7 +34,7 @@ pkg=$(mktemp -d)
 cp -r examples/r11_gate "$pkg/src"
 python -m pip wheel --no-deps --no-build-isolation "$pkg/src" -w "$pkg"
 python -m pip install --no-deps --no-compile -t "$pkg/lib" "$pkg"/*.whl
-base=(python -m examples.r11_gate.serve "$R11" --model "$MODEL" --physical-devices 1,2)
+base=(python -m rsi_lab.lab.r11_serve "$R11" --model "$MODEL" --physical-devices 1,2)
 # 已有验证过的独立 MOD 时，在三份计划中按同一顺序加入，可重复追加
 # base+=(--verified /path/verified.whl /path/installed)
 mod=(--plugin "$pkg/lib" --wheel "$pkg"/*.whl)

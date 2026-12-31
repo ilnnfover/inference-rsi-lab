@@ -39,7 +39,12 @@ def workspace(tmp_path, monkeypatch):
     write(sdk / "provenance/installed-files.json", {"base": "test"})
     write(
         sdk.parent / "installation.json",
-        dict(package_version="2026.11.26.11", release=r11.RELEASE, python="py"),
+        dict(
+            package_version="2026.11.26.11",
+            release=r11.RELEASE,
+            python="py",
+            dependencies={"metadata": {"vllm": "0.28.1.post1.dev143"}},
+        ),
     )
     command = [
         "py",
@@ -63,7 +68,9 @@ def workspace(tmp_path, monkeypatch):
         config = {"installation": str(sdk.parent)}
         if name == "gate":
             config.update(wheel=str(tmp_path / "gate.whl"), plugin=str(tmp_path / "plugin"))
-            plugins += "," + r11.PLUGIN
+            plugins = plugins.replace(
+                "hust_joint_packed,hust_state", r11.PLUGIN + ",hust_joint_packed,hust_state"
+            )
             with ZipFile(config["wheel"], "w") as wheel:
                 for path in Path("examples/r11_gate/rsi_gate").glob("*"):
                     if path.is_file():
@@ -342,3 +349,77 @@ def test_history_skips_raw_files_and_links(workspace):
     assert lab._main(["history", "stride"]) == ["sample/failures.jsonl"]
     with pytest.raises(ValueError):
         lab._main(["history", " "])
+
+
+def test_second_wheel(workspace, runner):
+    # The synthetic probe has a different ID, switch, operation and shape.
+    from rsi_lab.core.r11_trace import screen
+
+    wheel = workspace / "sample.whl"
+    rule = dict(
+        mod_id="org.test.sample",
+        native=["old"],
+        candidate="new",
+        min_rows=1,
+        max_rows=32,
+        shape="{n},64",
+    )
+    with ZipFile(workspace / "gate.whl") as src, ZipFile(wheel, "w") as dst:
+        for name in src.namelist():
+            body = src.read(name).decode()
+            for a, b in [
+                (r11.GATE, rule["mod_id"]),
+                (r11.PLUGIN, "sample_plugin"),
+                (r11.FLAG, "VLLM_HUST_SAMPLE"),
+                ("rsi_gate", "sample"),
+            ]:
+                name, body = name.replace(a, b), body.replace(a, b)
+            dst.writestr(name, body)
+        dst.writestr("sample/screen.json", json.dumps(rule))
+    with ZipFile(wheel) as src:
+        src.extractall(workspace / "installed")
+    for i, name in enumerate(["off", "on"]):
+        target = workspace / name
+        config = dict(
+            lab.read(workspace / "gate/r11.json"),
+            wheel=str(wheel),
+            plugin=str(workspace / "installed"),
+        )
+        write(target / "r11.json", config)
+        write(target / "launch-command.json", lab.read(workspace / "gate/launch-command.json"))
+        env = lab.read(workspace / "gate/runtime-environment.json")
+        del env[r11.FLAG]
+        env.update(
+            VLLM_PLUGINS=env["VLLM_PLUGINS"].replace(r11.PLUGIN, "sample_plugin"),
+            VLLM_HUST_SAMPLE=str(i),
+        )
+        write(target / "runtime-environment.json", env)
+        run = workspace / (name + "-run")
+        runner.capture(name, target, run)
+        for path in (workspace / (name + "-run-traces")).rglob("op_summary.csv"):
+            rank = path.parts[-3].split("_")[1][-1]
+            path.write_text(
+                "Device_id,Op Name,Input Shapes,Task Duration(us)\n"
+                + f'{rank},{"new" if i else "old"},"24,64",{4 if i else 9}\n'
+                + f'{rank},old,"512,64",8\n'
+            )
+        record = lab.read(run / "window.json")
+        record["traces"] = {k: v["sha256"] for k, v in runner.r11_trace.traces(run).items()}
+        write(run / "window.json", record)
+    result = screen(
+        workspace / "off", workspace / "on", workspace / "off-run", workspace / "on-run"
+    )
+    assert result["coverage"]["0"]["hit_fraction"] == 0.5
+    assert result["matched"]["1"][0]["saved_us"] == 5
+    assert result["fallback"]["1"][0]["saved_us"] == 0
+    assert result["service_gain"] is None
+
+
+def test_verified_gate_is_not_a_disabled_candidate(workspace):
+    path = workspace / "gate/r11.json"
+    data = lab.read(path)
+    wheel = {k: data.pop(k) for k in ("wheel", "plugin")}
+    write(path, dict(data, verified=[wheel]))
+    runtime = r11.identity(path.parent)
+    assert runtime["verified"][0]["id"] == r11.GATE
+    assert not runtime["mod"] and not runtime["enabled"]
