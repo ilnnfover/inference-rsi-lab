@@ -202,7 +202,7 @@ def runner(workspace, monkeypatch):
 
     monkeypatch.setattr(r11_run.subprocess, "Popen", launch)
     monkeypatch.setattr(r11_run, "wait_ready", lambda *a: None)
-    monkeypatch.setattr(r11_run.window, "run", lambda port: ["a" * 64, "b" * 64])
+    monkeypatch.setattr(r11_run.window, "run", lambda port, scenario: ["a" * 64, "b" * 64])
     lab._main(["workspace", "select", "base"])
     return r11_run
 
@@ -248,7 +248,7 @@ def test_reject_bad_pair(workspace, runner, bad):
 
 
 def test_failed_window_preserves_parent(workspace, runner, monkeypatch):
-    def fail(port):
+    def fail(port, scenario):
         raise ValueError("failed request")
 
     monkeypatch.setattr(runner.window, "run", fail)
@@ -423,3 +423,52 @@ def test_verified_gate_is_not_a_disabled_candidate(workspace):
     runtime = r11.identity(path.parent)
     assert runtime["verified"][0]["id"] == r11.GATE
     assert not runtime["mod"] and not runtime["enabled"]
+
+
+@pytest.mark.parametrize(
+    "name,length,tokens",
+    [("short", 512, 12), ("4k", 4115, 12), ("16k", 16407, 12), ("decode", 512, 128)],
+)
+def test_profile_scenario(workspace, runner, name, length, tokens):
+    payload = runner.window.request(1, name)
+    assert len(payload["prompt"]) == 8 and all(len(row) == length for row in payload["prompt"])
+    assert payload["max_tokens"] == tokens
+    result = dict(
+        model=payload["model"],
+        choices=[dict(index=i, text="abc") for i in range(8)],
+        usage=dict(prompt_tokens=8 * length, completion_tokens=8 * tokens),
+    )
+    runner.window.output(result, name)
+    result["usage"]["prompt_tokens"] -= 1
+    with pytest.raises(ValueError):
+        runner.window.output(result, name)
+    run = workspace / "profile"
+    cmd = ["profile", str(run), "--scenario", name]
+    assert runner.main([*cmd, "--execute"]) == runner.main(cmd)
+    with pytest.raises(ValueError, match="场景"):
+        runner.main(
+            [
+                "screen",
+                str(run),
+                "--candidate",
+                "gate",
+                "--candidate-run",
+                str(workspace / "trial"),
+                "--execute",
+                "--scenario",
+                "short" if name != "short" else "4k",
+            ]
+        )
+    assert not (workspace / "trial").exists()
+
+
+def test_do_not_compare_mixed_windows(workspace, runner):
+    a, b = workspace / "before", workspace / "after"
+    runner.capture("base", workspace / "base", a, "4k")
+    runner.capture("gate", workspace / "gate", b, "16k")
+    with pytest.raises(ValueError, match="场景"):
+        runner.r11_trace.screen(workspace / "base", workspace / "gate", a, b)
+    record = lab.read(a / "window.json")
+    write(a / "window.json", dict(record, scenario="decode"))
+    with pytest.raises(ValueError, match="证据"):
+        runner.main(["profile", str(a), "--scenario", "decode"])

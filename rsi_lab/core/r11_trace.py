@@ -73,7 +73,7 @@ def traces(run, rule=None):
     return result
 
 
-def profile(folder, run):
+def profile(folder, run, expected=None):
     run = Path(run).resolve()
     runtime = r11.identity(folder)
     cmd = read(folder / "launch-command.json")["command"]
@@ -81,6 +81,10 @@ def profile(folder, run):
     legacy = not record.exists()
     if legacy and not (run / "window-1.json").is_file():
         raise ValueError("采集未完成，保留失败现场。请使用新目录重试")
+    saved = {} if legacy else read(record)
+    scenario = saved.get("scenario", "short")
+    if scenario not in window.SCENARIOS or (expected and expected != scenario):
+        raise ValueError("请求场景与采集不一致")
     config = read(folder / "r11.json") if legacy else None
     measured = r11.identity(run, config=config, capture_port=cmd[cmd.index("--port") + 1])
     if runtime != measured:
@@ -120,24 +124,25 @@ def profile(folder, run):
         ):
             raise ValueError("历史采集未匹配归档，拒绝复用")
     else:
-        saved = read(record)
         hashes = saved["outputs"]
         if (
             saved["runtime"] != runtime
-            or saved["requests"] != [window.request(i) for i in (0, 1)]
+            or saved["requests"] != window.requests(scenario)
             or saved["traces"] != {r: v["sha256"] for r, v in ranks.items()}
             or len(hashes) != 2
             or not all(re.fullmatch("[a-f0-9]{64}", h) for h in hashes)
         ):
             raise ValueError("窗口或设备证据已变化")
+    length, generation = window.SCENARIOS[scenario]
     return dict(
+        **({"scenario": scenario} if scenario != "short" else {}),
         run=str(run),
         runtime=runtime,
         physical=mapping["physical_cards"],
         ranks=ranks,
         outputs=hashes,
         historical=legacy,
-        scope="合成请求 8×512，输出 12。设备热点按累计微秒排序，包含重叠。",
+        scope=f"合成请求 8×{length}，输出 {generation}。设备热点按累计微秒排序，包含重叠。",
     )
 
 
@@ -174,9 +179,10 @@ def check_pair(control, candidate):
         raise ValueError("除候选开关外，父组合或配置不同")
 
 
-def screen(control, candidate, before, after):
+def screen(control, candidate, before, after, expected=None):
     check_pair(control, candidate)
-    a, b = profile(control, before), profile(candidate, after)
+    a = profile(control, before, expected)
+    b = profile(candidate, after, a.get("scenario", "short"))
     if (
         a["physical"] != b["physical"]
         or a["outputs"] != b["outputs"]
