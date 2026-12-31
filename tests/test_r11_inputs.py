@@ -68,9 +68,9 @@ def test_preview_and_binding(tmp_path, monkeypatch):
     record = dict(
         files=r11_gdn.files(args.root),
         runtime=source,
-        outputs=["a" * 64, "b" * 64],
+        outputs=["a" * 64, "b" * 64, "c" * 64],
         port="8000",
-        requests=r11_window.requests("short"),
+        requests=r11_window.input_batches(),
         scenario="short",
     )
     (args.root / "inputs.json").write_text(json.dumps(record))
@@ -85,3 +85,10 @@ def test_preview_and_binding(tmp_path, monkeypatch):
     (args.root / "rank1-24.safetensors").write_bytes(b"changed")
     with pytest.raises(ValueError, match="摘要"):
         r11_gdn.run(args)
+
+
+def test_input_batches_only():
+    batches = r11_window.input_batches()
+    assert batches[:2] == r11_window.requests("short")
+    assert len(batches[2]["prompt"]) == 1
+    assert batches[2]["prompt"][0] not in batches[1]["prompt"]

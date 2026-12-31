@@ -67,8 +67,8 @@ def run(args):
         or source["mod"]["id"] != PROBE
         or parent(source) != parent(runtime)
         or data["scenario"] != "short"
-        or data["requests"] != r11_window.requests("short")
-        or len(data["outputs"]) != 2
+        or data["requests"] != r11_window.input_batches()
+        or len(data["outputs"]) != 3
         or not all(re.fullmatch("[a-f0-9]{64}", h) for h in data["outputs"])
         or files(root) != data["files"]
     ):

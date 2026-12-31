@@ -101,7 +101,7 @@ def _capture(workspace, folder, run, env, scenario, inputs):
                 runtime=runtime,
                 outputs=outputs,
                 scenario=scenario,
-                requests=window.requests(scenario),
+                requests=window.input_batches(),
             )
         for source in trace.glob("*/PROF_*"):
             if not list(source.rglob("op_summary*.csv")):

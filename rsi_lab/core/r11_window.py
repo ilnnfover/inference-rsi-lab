@@ -28,13 +28,19 @@ def requests(scenario):
     return hashlib.sha256(json.dumps(batches, sort_keys=True).encode()).hexdigest()
 
 
-def output(result, scenario="short"):
+def input_batches():
+    single = request(2)
+    single["prompt"] = single["prompt"][:1]
+    return [*requests("short"), single]
+
+
+def output(result, scenario="short", count=8):
     length, output_tokens = SCENARIOS[scenario]
     rows = sorted((c["index"], c["text"]) for c in result["choices"])
     if (
-        [row[0] for row in rows] != list(range(8))
-        or result["usage"]["prompt_tokens"] != 8 * length
-        or result["usage"]["completion_tokens"] != 8 * output_tokens
+        [row[0] for row in rows] != list(range(count))
+        or result["usage"]["prompt_tokens"] != count * length
+        or result["usage"]["completion_tokens"] != count * output_tokens
         or result["model"] != "hust-35b"
     ):
         raise ValueError("不完整的 R11 请求窗口")
@@ -53,14 +59,15 @@ def run(port, scenario="short", *, inputs=None):
         with build_opener(ProxyHandler({})).open(req, timeout=300) as response:
             return response.read()
 
-    for trial in range(2):
+    batches = input_batches() if inputs else [request(i, scenario) for i in range(2)]
+    for trial, payload in enumerate(batches):
         if trial and inputs:
             (inputs / "armed").touch(exist_ok=False)
         elif trial:
             post("start_profile")
         try:
-            result = json.loads(post("v1/completions", request(trial, scenario)))
-            hashes.append(output(result, scenario))
+            result = json.loads(post("v1/completions", payload))
+            hashes.append(output(result, scenario, len(payload["prompt"])))
         finally:
             if trial and inputs:
                 (inputs / "armed").unlink()
