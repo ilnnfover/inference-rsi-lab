@@ -30,6 +30,7 @@ def history(root: Path, query: str) -> list[str]:
     names = {
         "window.json",
         "screen.json",
+        "profile.json",
         "handoff.json",
         "result.json",
         "diagnosis.json",
