@@ -7,6 +7,7 @@ def report(args, config):
     workspace = args.workspace
     folder = node.workspace_engine(workspace, config).parent
     runtime = r11.identity(folder)
+    gate = runtime["mod"] and runtime["mod"]["id"] == r11.GATE
     component = r11.component_evidence(runtime)
     status = dict(
         workspace=workspace,
@@ -14,7 +15,7 @@ def report(args, config):
         status="research",
         promoted=False,
         component_evidence=component,
-        report="examples/r11_gate/README.md",
+        report="examples/r11_gate/README.md" if gate else None,
         plan=str(folder / "launch-command.json"),
         next_step="复核 48 行回退，服务收益与质量仍需配对验证"
         if component
@@ -29,7 +30,9 @@ def report(args, config):
         )
     if args.action == "handoff":
         status.update(
-            source="examples/r11_gate/rsi_gate",
+            source="examples/r11_gate/rsi_gate"
+            if gate
+            else r11._read(folder / "r11.json").get("wheel"),
             config=str(folder / "r11.json"),
             activation="--plugin 与 --wheel 指定安装，--enable 显式启用",
             rollback="移除 --enable，用新输出目录重新启动并捕图",

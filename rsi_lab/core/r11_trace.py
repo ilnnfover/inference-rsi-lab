@@ -8,21 +8,22 @@ import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from examples.r11_gate import window
 from rsi_lab.core import r11
+from rsi_lab.core import r11_window as window
+from rsi_lab.core.r11_screen import KERNEL as KERNEL
+from rsi_lab.core.r11_screen import NATIVE as NATIVE
+from rsi_lab.core.r11_screen import Events, gate, rule_for
 from rsi_lab.core.workload import canonical_sha256
 from rsi_lab.paths import ROOT
 from rsi_lab.runs import digest
-
-KERNEL = "_gate_mul_kernel"
-NATIVE = "aclnnMul_MulAiCore_Mul"
 
 
 def read(path):
     return json.loads(path.read_bytes())
 
 
-def rank_stats(path, rank):
+def rank_stats(path, rank, rule=None):
+    events = Events(rule) if rule else None
     total = Counter()
     times = defaultdict(list)
     previous = None
@@ -33,20 +34,18 @@ def rank_stats(path, rank):
             if row["Device_id"] != str(rank) or not math.isfinite(duration) or duration < 0:
                 raise ValueError("设备或耗时无效")
             total[op] += duration
-            shape = re.fullmatch(r'"?(\d+),1;\1,2048"?', row["Input Shapes"])
-            if op == KERNEL or (op == NATIVE and shape):
-                n = int(row["Block Num"] if op == KERNEL else shape[1])
-                if (
-                    not previous
-                    or not previous["Op Name"].startswith("aclnnSigmoid_")
-                    or previous["Input Shapes"].strip('"') != f"{n},1"
-                ):
-                    raise ValueError("门控事件缺少同形状 sigmoid，无法归因")
+            if events:
+                if result := events.observe(row, duration):
+                    n, name, us = result
+                    times[n, name].append(us)
+            elif n := gate(row, previous):
                 times[n, op].append(duration)
             previous = row
+    if events and events.pending:
+        raise ValueError("轨迹结尾缺少后继")
     if not total:
         raise ValueError("空设备轨迹")
-    return dict(
+    summary = dict(
         sha256=digest(path),
         hotspots_us=[(name, round(t, 3)) for name, t in total.most_common(10)],
         gate=[
@@ -55,8 +54,13 @@ def rank_stats(path, rank):
         ],
     )
 
+    if events:
+        summary["events"] = summary.pop("gate")
+        summary["unattributed_native"] = events.unknown
+    return summary
 
-def traces(run):
+
+def traces(run, rule=None):
     paths = sorted(Path(str(run) + "-traces").rglob("op_summary*.csv"))
     if len(paths) != 2:
         raise ValueError("需要且仅允许两个 Worker 的 op_summary")
@@ -65,7 +69,7 @@ def traces(run):
         match = re.search(r"_rank([01])_(\d+)_", path.relative_to(str(run) + "-traces").parts[0])
         if not match or match[1] in result:
             raise ValueError("Worker rank 缺失或重复")
-        result[match[1]] = dict(pid=int(match[2]), **rank_stats(path, match[1]))
+        result[match[1]] = dict(pid=int(match[2]), **rank_stats(path, match[1], rule))
     return result
 
 
@@ -90,9 +94,14 @@ def profile(folder, run):
         cards = mapping[k]
         if len(set(cards)) != 2 or len(cards) != 2 or ",".join(map(str, cards)) != env[key]:
             raise ValueError("两卡映射不匹配")
-    ranks = traces(run)
+    rule = rule_for(folder, runtime)
+    if legacy and rule:
+        raise ValueError("旧窗口只支持历史门控")
+    ranks = traces(run, rule)
+    key = "events" if rule else "gate"
+    kernel = rule["candidate"] if rule else KERNEL
     if (
-        any(e["op"] == KERNEL for rank in ranks.values() for e in rank["gate"])
+        any(e["op"] == kernel for rank in ranks.values() for e in rank[key])
         and not runtime["enabled"]
     ):
         raise ValueError("关闭组意外命中候选内核")
@@ -140,12 +149,18 @@ def check_pair(control, candidate):
         or a["mod"] not in (None, b["mod"])
         or (a["mod"] and a["plugins"] != b["plugins"])
     ):
-        raise ValueError("要求关闭组和同一门控候选的启用组")
+        raise ValueError("要求关闭组和同一候选的启用组")
+
+    if b["mod"]["id"] != r11.GATE and not a["mod"]:
+        raise ValueError("新候选需要同包关闭组")
+    rule_for(candidate, b)
 
     def base(folder, runtime):
         env = read(folder / "runtime-environment.json")
-        env.pop(r11.FLAG, None)
-        env["VLLM_PLUGINS"] = [p for p in env["VLLM_PLUGINS"].split(",") if p != r11.PLUGIN]
+        env.pop(b["mod"].get("flag", r11.FLAG), None)
+        env["VLLM_PLUGINS"] = [
+            p for p in env["VLLM_PLUGINS"].split(",") if p != b["mod"].get("plugin", r11.PLUGIN)
+        ]
         return {
             **runtime,
             "enabled": False,
@@ -167,22 +182,29 @@ def screen(control, candidate, before, after):
         or a["historical"] != b["historical"]
     ):
         raise ValueError("设备、采集来源或请求输出不一致")
+    rule = rule_for(candidate, b["runtime"])
+    key = "events" if rule else "gate"
+    kernel = rule["candidate"] if rule else KERNEL
+    coverage = {}
     comparisons = {}
     fallback = {}
     for rank in ("0", "1"):
-        off = a["ranks"][rank]["gate"]
-        on = b["ranks"][rank]["gate"]
-        if any(e["op"] == KERNEL and not 1 <= e["rows"] <= 32 for e in on):
+        off = a["ranks"][rank][key]
+        on = b["ranks"][rank][key]
+        if not rule and any(e["op"] == kernel and not 1 <= e["rows"] <= 32 for e in on):
             raise ValueError("候选越界命中")
-        if any(e["op"] == KERNEL for e in off) or not any(e["op"] == KERNEL for e in on):
+        if any(e["op"] == kernel for e in off) or not any(e["op"] == kernel for e in on):
             raise ValueError(f"rank {rank} 未验证关闭和真实命中")
+        hits = sum(e["count"] for e in on if e["op"] == kernel)
+        total = sum(e["count"] for e in on)
+        coverage[rank] = dict(hits=hits, attributed=total, hit_fraction=hits / total)
         ref = {e["rows"]: e for e in off}
         pairs = []
         fallback[rank] = []
         for event in on:
             other = ref.get(event["rows"])
             if other and other["median_us"] > 0 and event["median_us"] > 0:
-                target = pairs if event["op"] == KERNEL else fallback[rank]
+                target = pairs if event["op"] == kernel else fallback[rank]
                 target.append(
                     dict(
                         **event,
@@ -195,13 +217,14 @@ def screen(control, candidate, before, after):
             raise ValueError("没有同形状候选对照")
         comparisons[rank] = pairs
     return dict(
+        **({"coverage": coverage} if rule else {}),
         control=a,
         candidate=b,
         matched=comparisons,
         fallback=fallback,
         schedule_changed=any(
-            [(e["rows"], e["count"]) for e in a["ranks"][r]["gate"]]
-            != [(e["rows"], e["count"]) for e in b["ranks"][r]["gate"]]
+            [(e["rows"], e["count"]) for e in a["ranks"][r][key]]
+            != [(e["rows"], e["count"]) for e in b["ranks"][r][key]]
             for r in comparisons
         ),
         service_gain=None,

@@ -10,8 +10,8 @@ from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
 import lab
-from examples.r11_gate import window
 from rsi_lab.core import node, r11, r11_trace
+from rsi_lab.core import r11_window as window
 from rsi_lab.paths import ROOT
 
 
@@ -51,7 +51,7 @@ def _capture(workspace, folder, run, env):
     args = [
         sys.executable,
         "-m",
-        "examples.r11_gate.serve",
+        "rsi_lab.lab.r11_serve",
         "--workspace",
         workspace,
         "--devices",
@@ -102,7 +102,7 @@ def _capture(workspace, folder, run, env):
                     stdout=log,
                     stderr=subprocess.STDOUT,
                 )
-    ranks = r11_trace.traces(run)
+    ranks = r11_trace.traces(run, r11_trace.rule_for(folder, runtime))
     record = dict(
         runtime=runtime,
         requests=[window.request(i) for i in (0, 1)],
@@ -126,8 +126,11 @@ def main(argv):
     parser.add_argument("--candidate", help="同一配置下启用候选的工作区")
     parser.add_argument("--candidate-run", type=Path)
     parser.add_argument("--execute", action="store_true", help="只补采尚不存在的目录")
+    parser.add_argument("--summary", action="store_true", help="screen 仅返回简短的逐卡对照")
     args = parser.parse_args(argv)
     pair = args.action == "screen"
+    if args.summary and not pair:
+        parser.error("--summary 仅可用于 screen")
     if pair != (args.candidate is not None) or pair != (args.candidate_run is not None):
         parser.error("仅 screen 需要 --candidate 和 --candidate-run")
     with lab.profile_parent(args.workspace) as parent:
@@ -155,4 +158,14 @@ def main(argv):
             return r11_trace.profile(base, run)
         if args.execute and not other.exists():
             capture(args.candidate, candidate, other)
-        return r11_trace.screen(base, candidate, run, other)
+        result = r11_trace.screen(base, candidate, run, other)
+        if args.summary:
+            return dict(
+                mod=result["candidate"]["runtime"]["mod"]["id"],
+                **{k: v for k, v in result.items() if k not in ("control", "candidate")},
+                unattributed={
+                    r: s.get("unattributed_native", 0)
+                    for r, s in result["candidate"]["ranks"].items()
+                },
+            )
+        return result

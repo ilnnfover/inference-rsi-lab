@@ -105,42 +105,60 @@ def claim_resources(resources, claims):
         resources[key] = mode
 
 
-def verified_stack(config):
-    stack = []
-    resources = {}
-    if config.get("verified") or config.get("plugin"):
-        sdk = Path(config["installation"]) / "sdk"
-        from packaging.specifiers import SpecifierSet
+OFFICIAL = [
+    "ascend",
+    "ascend_model",
+    "ascend_model_loader",
+    "ascend_kv_connector",
+    "kv_materialization",
+    "hust_microflow_school028_fa",
+    "hust_joint_packed",
+    "hust_joint_packed",
+    "hust_state_page_copy",
+]
 
-        if config.get("verified"):
-            host = _read(sdk.parent / "installation.json")["dependencies"]["metadata"]["vllm"]
-        for path in (sdk / "mods").glob("*/*/vllm-hust-extension-v0.3.json"):
-            claim_resources(resources, _read(path).get("resource_claims", []))
-        if config.get("plugin"):
-            claim_resources(
-                resources,
-                wheel_info(Path(config["wheel"]), Path(config["plugin"]))[3]["resource_claims"],
-            )
-    for item in config.get("verified", []):
-        info, plugin, flag, manifest = wheel_info(Path(item["wheel"]), Path(item["plugin"]))
+
+def plugins_for(config):
+    """Validate the same isolated wheels before launch and on replay."""
+    from packaging.specifiers import SpecifierSet
+
+    if bool(config.get("wheel")) != bool(config.get("plugin")):
+        raise ValueError("需要配套的 Wheel 和安装目录")
+    items = list(config.get("verified", []))
+    if config.get("wheel"):
+        items.append(config)
+    if not items:
+        return [], None
+    sdk = Path(config["installation"]) / "sdk"
+    resources = {}
+    for path in (sdk / "mods").glob("*/*/vllm-hust-extension-v0.3.json"):
+        claim_resources(resources, _read(path).get("resource_claims", []))
+    stack = []
+    for item in items:
+        wheel, installed = Path(item["wheel"]), Path(item["plugin"])
+        info, plugin, flag, manifest = wheel_info(wheel, installed)
+        if info["id"] == GATE or plugin == PLUGIN or flag == FLAG:
+            gate_identity(wheel, installed)
+        host = _read(sdk.parent / "installation.json")["dependencies"]["metadata"]["vllm"]
         if (
             manifest["host"]["provider"] != "vllm"
             or manifest["host"]["name"] != "vllm"
             or not SpecifierSet(manifest["host"]["version_range"]).contains(host, prereleases=True)
         ):
-            raise ValueError("已验证 MOD 与当前宿主不兼容")
+            raise ValueError("MOD 与当前宿主不兼容")
         if (
-            plugin == PLUGIN
-            or flag == FLAG
-            or info["id"] == GATE
+            plugin in OFFICIAL
+            or plugin == "hust_m01_correction"
+            or flag in {"VLLM_HUST_EXT_CONFIG", "VLLM_HUST_PHYSICAL_DEVICES"}
             or any(
                 m["plugin"] == plugin or m["flag"] == flag or m["id"] == info["id"] for m in stack
             )
         ):
-            raise ValueError("已验证组合存在重复插件、开关或资源冲突")
+            raise ValueError("重复插件、开关或资源冲突")
         claim_resources(resources, manifest["resource_claims"])
         stack.append(dict(info, plugin=plugin, flag=flag))
-    return stack
+    candidate = stack.pop() if config.get("wheel") else None
+    return stack, candidate
 
 
 def stable_env(env):
@@ -215,39 +233,28 @@ def identity(folder, *, config=None, capture_port=None):
         ):
             raise ValueError("官方 Manager 配置已改变")
         plugins = env["VLLM_PLUGINS"].split(",")
-        official = [
-            "ascend",
-            "ascend_model",
-            "ascend_model_loader",
-            "ascend_kv_connector",
-            "kv_materialization",
-            "hust_microflow_school028_fa",
-            "hust_joint_packed",
-            "hust_joint_packed",
-            "hust_state_page_copy",
-        ]
-        stack = verified_stack(config)
-        if any(m["plugin"] in official or m["plugin"] == "hust_m01_correction" for m in stack):
-            raise ValueError("禁止覆盖官方插件")
+        official = OFFICIAL.copy()
+        stack, candidate = plugins_for(config)
+        plugin = candidate["plugin"] if candidate else PLUGIN
+        flag = candidate["flag"] if candidate else FLAG
         official[-2:-2] = [item["plugin"] for item in stack]
         if any(
             env.get(m["flag"]) != "1" or env.get(m["flag"] + "_KILL", "0") != "0" for m in stack
         ):
             raise ValueError("已验证 MOD 开关不一致")
-        if [p for p in plugins if p != PLUGIN] != official:
+        if candidate:
+            official.insert(-2, plugin)
+        if plugins != official:
             raise ValueError("R11 官方插件顺序或组成不匹配")
         if (
-            plugins.count(PLUGIN) != int("wheel" in config)
-            or env.get(FLAG, "0") not in ("0", "1")
-            or (env.get(FLAG) == "1" and PLUGIN not in plugins)
-            or env.get(FLAG + "_KILL", "0") != "0"
+            env.get(flag, "0") not in ("0", "1")
+            or (env.get(flag) == "1" and not candidate)
+            or env.get(flag + "_KILL", "0") != "0"
         ):
-            raise ValueError("门控插件缺包、重复或开关冲突")
-        mod = (
-            gate_identity(Path(config["wheel"]), Path(config["plugin"]))
-            if PLUGIN in plugins
-            else None
-        )
+            raise ValueError("插件缺包或开关冲突")
+        mod = candidate
+        if mod and mod["id"] == GATE:
+            mod = {k: v for k, v in mod.items() if k not in ("flag", "plugin")}
         # R11 exports the same packed-host name twice. The Manager removes the
         # duplicate and the corrected child replaces the original school plugin.
         effective = list(dict.fromkeys(plugins))
@@ -261,7 +268,7 @@ def identity(folder, *, config=None, capture_port=None):
             environment_sha256=canonical_sha256(stable_env(env)),
             plugins=effective,
             mod=mod,
-            enabled=env.get(FLAG) == "1",
+            enabled=env.get(flag) == "1",
         )
     except (OSError, ConfigError, KeyError, IndexError, TypeError, BadZipFile, ValueError) as exc:
         raise ValueError(f"R11 工作区校验失败: {exc}") from exc

@@ -14,3 +14,16 @@ python lab.py r11 screen runs/control --candidate r11-on --candidate-run runs/tr
 每组预热一批，采集一批 8 条合成请求，每条输入 512 token、输出 12 token。逐卡热点按累计耗时排序，有重叠，不能相加当作关键路径。预筛按相同行数比较中位耗时，检查实际内核命中、回退和输出文本摘要。分批变化见 `schedule_changed`，端到端服务收益保留为空。
 
 历史算子实验可单独用 [Operator Lab](operator_lab/README.md)复核。它的 build 需要有对齐记录的算子输入，不能将 R11 的窗口摘要直接当作这类输入。
+
+## 接入另一个独立 MOD
+
+用 `python -m rsi_lab.lab.r11_serve` 代替门控示例的启动入口。仍只接受 Manifest 0.3、一个通用插件入口和一个 VLLM_HUST_ 开关，无依赖服务、额外配置或扩展。两组必须使用同一个独立 Wheel 和安装目录，区别仅为 --enable。新候选把以下 screen.json 放进 Wheel 的顶层 Python 包，安装内容和包摘要随工作区校验。旧门控按原有 sigmoid 相邻规则回放。
+
+```json
+{"mod_id":"org.example.fused","native":["first","second"],"candidate":"fused_kernel","shape":"{n},64","min_rows":1,"max_rows":32}
+```
+
+- native 只有一项时比较单内核。多项要求连续、同流、有序且不重叠，计算首个开始至最后结束的时间（含间隙）。不能识别多流融合或推算整机收益。
+- shape 匹配首个输入形状字段的完整文本，{n} 只捕获一个正整数。可用 anchor 指定同流紧邻前驱，改读其输出形状。successor 可限定同流紧邻后继。候选位置、行数或形状错误即停止。无法归因的原生末端单列，不能认作回退。
+- screen 加 --summary 查看简报。coverage 的分母仅为可归因的候选和原生事件。fallback 只列有同形状对照的原生执行，不证明是哪个分派条件触发。schedule_changed 只反映观测到的形状计数变化。缺少形状、布局、状态或确定性证据时继续做组件验证。
+- 只用来源可信且已审查的 Wheel。读取预筛规则不导入插件，实际启动会在引擎进程执行插件代码。
