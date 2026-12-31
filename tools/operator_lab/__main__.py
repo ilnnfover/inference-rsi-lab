@@ -19,6 +19,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    gdn = sub.add_parser("r11-gdn", help="真实 GDN 输入和递归状态采集与回放")
+    gdn.add_argument("action",choices=("capture","replay"))
+    gdn.add_argument("root",type=Path)
+    gdn.add_argument("--workspace",required=True)
+    gdn.add_argument("--execute",action="store_true",help="默认仅预检，不启动设备")
+
     p_demo = sub.add_parser("demo", help="生成第 10.1 节确定性 CPU 演示实验")
     p_demo.add_argument("--out", type=Path, required=True)
 
@@ -74,7 +80,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == "demo":
+        if args.command == "r11-gdn":
+            from . import r11_gdn
+            result=r11_gdn.run(args)
+        elif args.command == "demo":
             result = service.create_demo(args.out)
         elif args.command == "build":
             ops = args.op[0] if len(args.op) == 1 else args.op
