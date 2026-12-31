@@ -33,6 +33,11 @@ jobs:
           git config --global user.email "ci-test@example.com"
       - name: Install pinned dev tooling
         run: pip install --quiet -e ".[dev]"
+      - name: Smoke-test the local CLI without shared state or NPU
+        run: |
+          python lab.py --help
+          python lab.py history gate
+          python -m tools.operator_lab demo --out "$RUNNER_TEMP/op-demo"
       - name: Run offline unit tests & layout guardrails
         run: pytest -n auto tests -q
       - name: Check Python lint rules (ruff)

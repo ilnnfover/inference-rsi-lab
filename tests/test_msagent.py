@@ -19,17 +19,15 @@ class BatchAgentTests(unittest.TestCase):
         src = self.engine / "vllm_ascend/ops"
         src.mkdir(parents=True)
         (src / "test.py").touch()
-        self.hub = self.root / "hub"
         save(self.run / "profile.json", {"raw": "raw"})
         save(self.run / "alignment.json", {"pairs": [{"ranks": {
             "0": {"step": "3", "stage_us": 29999}, "1": {"step": "9", "stage_us": 30001}
         }}]})
-        analyst.prepare(self.run, self.engine, hub_root=self.hub)
+        analyst.prepare(self.run, self.engine)
         self.original = (self.run / "diagnosis.json").read_bytes()
         self.enterContext(patch.dict(os.environ, MSAGENT_EVIDENCE_MODE="inline"))
         self.enterContext(patch("rsi_lab.agent.analyst.binary", return_value="msagent"))
         self.enterContext(patch("rsi_lab.agent.analyst.subprocess.run", side_effect=self.cli))
-        self.publish = self.enterContext(patch("rsi_lab.hub.publish_opportunities_batch"))
         self.events = []
         self.log = ""
         self.complete = {"type": "session_finished", "exit_code": 0}
@@ -46,8 +44,8 @@ class BatchAgentTests(unittest.TestCase):
         trace.write_text("\n".join(json.dumps(e) for e in self.events))
         return subprocess.CompletedProcess(args, 0)
 
-    def discover(self, publish=True):
-        return analyst.discover(self.run, self.engine, publish=publish, hub_root=self.hub)
+    def discover(self):
+        return analyst.discover(self.run, self.engine)
 
     def test_numeric_approximations_do_not_become_msagent_home_references(self):
         prompt = "~7.5-8.5ms/step 29999 30001\n ~2% ~-0.3ms 8~9 ~/a ~user/b ~123/file"
@@ -69,12 +67,11 @@ class BatchAgentTests(unittest.TestCase):
         self.events = [{"type": "assistant_message", "content": json.dumps({
             "opportunities": [], "missing": "need more data"
         })}, self.complete]
-        result = self.discover(False)
-        self.assertEqual(result["published"], [])
+        result = self.discover()
+        self.assertNotIn("published", result)
         self.assertEqual(result["missing"], "need more data")
-        self.publish.assert_not_called()
 
-    def test_no_stale_or_partial_publication(self):
+    def test_no_stale_or_partial_report(self):
         item = dict.fromkeys(analyst.OPP_REQUIRED, "test")
         item.update(phase="decode", target="ops/test.py")
         good = {"type": "assistant_message", "content": json.dumps({"opportunities": [item]})}
@@ -88,10 +85,8 @@ class BatchAgentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.discover()
                 self.assertFalse((self.run / "opportunities.json").exists())
-        self.publish.assert_not_called()
         self.events = [good, self.complete]
-        self.assertEqual(len(self.discover(False)["opportunities"]), 1)
-        self.publish.assert_not_called()
+        self.assertEqual(len(self.discover()["opportunities"]), 1)
 
     def test_damaged_trace_and_files_mode(self):
         with patch.dict(os.environ, MSAGENT_EVIDENCE_MODE="files"):

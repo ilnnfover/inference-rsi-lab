@@ -2,6 +2,7 @@
 
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,22 @@ from tests.test_capture import step
 from tests.test_operator_lab_s2 import _make_profile
 from tools.operator_lab import artifacts, service, sources
 from tools.operator_lab.__main__ import main
+
+
+def init_git_repo(path, files):
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+    for rel, content in files.items():
+        target = path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    subprocess.run(["git", "-C", path, "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", path, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "init"],
+        check=True,
+    )
+    return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+
 
 STABILITY = ("ab_median", "ba_median", "pos_fraction", "p10_gain", "p90_gain", "margin")
 
@@ -358,7 +375,7 @@ def fused_gdn_decode_preprocess(packed, a, b, a_log, dt_bias, key_heads):
 
 class GdnTrial(unittest.TestCase):
     def setUp(self):
-        from tests.hub_fixture import init_git_repo
+
 
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo = self.root / "base"

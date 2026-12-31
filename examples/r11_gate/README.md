@@ -26,7 +26,7 @@
 
 ## 如何复现
 
-从 Lab 根目录执行。先按[官方发行版](https://github.com/vLLM-HUST/vllm-hust-engine/releases/tag/full-answer-b1-20261126-r11)安装，设置 `R11` 为含 installation.json 的目录，`MODEL` 为模型目录。下面采用逻辑卡 0、1 对应物理卡 1、2，换机先用 `npu-smi info -m` 确认。每次使用新的输出目录。
+从 Lab 根目录执行。先按[官方发行版](https://github.com/vLLM-HUST/vllm-hust-engine/releases/tag/full-answer-b1-20261126-r11)安装，设置 `R11` 为含 installation.json 的目录，`MODEL` 为模型目录。下面采用逻辑卡 0、1 对应物理卡 1、2，换机先用 `npu-smi info -m` 确认。新采集使用新目录。复用时保留两个工作区、插件目录和 Wheel。
 
 ```bash
 PY=$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["python"])' "$R11/installation.json")

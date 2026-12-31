@@ -74,6 +74,8 @@ def _main(argv):
         delivery.add_argument("workspace")
         delivery.add_argument("--r11", action="store_true", help="兼容已有 R11 命令")
         delivery.add_argument("--screen", nargs=3, metavar=("CONTROL", "OFF_RUN", "ON_RUN"))
+        history = sub.add_parser("history", help="只读检索本机实验摘要")
+        history.add_argument("query")
         sub.add_parser("locks", help="查看本机设备锁")
         args = parser.parse_args(argv)
         if args.command == "workspace":
@@ -82,6 +84,10 @@ def _main(argv):
                 parser.error("select 需要工作区名，show 只读当前选择")
             with profile_parent(args.workspace, select=select) as result:
                 pass
+        elif args.command == "history":
+            from rsi_lab.runs import history as lookup
+
+            result = lookup(RUNS, args.query)
         elif args.command == "locks":
             result = node.inspect_locks(NODE_CFG["locks_dir"])
         else:

@@ -1,10 +1,8 @@
-"""Read experiment files, measurement markers and parent workspace identity."""
+"""Read local experiment records without a shared service."""
 
 import hashlib
 import json
 from pathlib import Path
-
-from rsi_lab.core import node
 
 SCREEN_BLOCKS = 1
 MIN_CONFIRM_BLOCKS = 2
@@ -24,26 +22,31 @@ def read_record(path: Path) -> dict:
     return data
 
 
-def measurement_started(run: Path) -> bool:
-    markers = ("arms.json", "R0.settings.json", "R0.jsonl", "R0.log", "result.json", "manifest.json")
-    return any((run / name).exists() for name in markers)
-
-
-def review_parent(run: Path, plan: dict) -> str | None:
-    scope = run / "scope.json"
-    env = plan.get("environment")
-    if scope.is_symlink() or (run / "plan.json").is_symlink():
-        raise ValueError("实验归属不能使用符号链接")
-    if scope.is_file():
-        record = read_record(scope)
-        if "local_parent" not in record:
-            raise ValueError("实验缺少父工作区记录")
-        parent = record["local_parent"]
-        if plan and plan.get("environment", {}).get("local_parent") != parent:
-            raise ValueError("实验计划与父工作区记录不一致")
-    elif (isinstance(env, dict) and env) or plan.get("mode") == "replay":
-        # Older runs only carry their scope in the completed plan.
-        parent = (env or {}).get("local_parent")
-    else:
-        raise ValueError("无法确认实验所属父工作区，只能保留本地草稿")
-    return node.sanitize_id(parent, "父工作区") if parent is not None else None
+def history(root: Path, query: str) -> list[str]:
+    """Find local summaries, never treating a text hit as validated evidence."""
+    query = query.strip().casefold()
+    if not query:
+        raise ValueError("请输入算子、开关或实验关键词")
+    names = {
+        "window.json",
+        "screen.json",
+        "handoff.json",
+        "result.json",
+        "diagnosis.json",
+        "opportunities.json",
+        "failures.jsonl",
+        "REPORT.md",
+    }
+    hits = []
+    for folder, dirs, files in root.walk():
+        if len(folder.relative_to(root).parts) >= 2:
+            dirs.clear()
+        else:
+            dirs[:] = [d for d in dirs if not d.endswith(("-traces", "-cache"))]
+        for name in names.intersection(files):
+            path = folder / name
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 1_048_576:
+                continue
+            if query in path.read_text(errors="replace").casefold():
+                hits.append(str(path.relative_to(root)))
+    return sorted(hits)
