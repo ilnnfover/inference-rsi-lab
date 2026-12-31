@@ -25,7 +25,7 @@ python lab.py r11 screen runs/control --candidate r11-on --candidate-run runs/tr
 
 - native 只有一项时比较单内核。多项要求连续、同流、有序且不重叠，计算首个开始至最后结束的时间（含间隙）。不能识别多流融合或推算整机收益。
 - shape 匹配首个输入形状字段的完整文本，{n} 只捕获一个正整数。可用 anchor 指定同流紧邻前驱，改读其输出形状。successor 可限定同流紧邻后继。候选位置、行数或形状错误即停止。无法归因的原生末端单列，不能认作回退。
-- screen 加 --summary 查看简报。coverage 的分母仅为可归因的候选和原生事件。fallback 只列有同形状对照的原生执行，不证明是哪个分派条件触发。schedule_changed 只反映观测到的形状计数变化。缺少形状、布局、状态或确定性证据时继续做组件验证。
+- screen 加 --summary 查看简报。coverage 的分母仅为可归因的候选和原生事件。新候选的 unmatched_fallback 单列没有有效耗时对照的原生事件，不估算节省时间。fallback 只列有同形状对照的原生执行，不证明是哪个分派条件触发。schedule_changed 只反映观测到的形状计数变化。缺少形状、布局、状态或确定性证据时继续做组件验证。
 - 只用来源可信且已审查的 Wheel。读取预筛规则不导入插件，实际启动会在引擎进程执行插件代码。
 
 ## 按需选择主力场景
