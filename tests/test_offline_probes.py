@@ -54,3 +54,34 @@ class OfflineProbes(unittest.TestCase):
         (folder / "alias").symlink_to(graph)
         with self.assertRaisesRegex(ValueError, "链接"):
             cache_audit.inventory(self.root)
+
+
+def test_archived_launcher_receipts(tmp_path, monkeypatch):
+    import pytest
+
+    from rsi_lab.core import evidence
+
+    monkeypatch.setattr(evidence, "ROOT", tmp_path)
+    path = tmp_path / "launch.sh"
+    checksum = "1a687bb7fc2240d047cd7696dcd206a69592ea275695d18dc4b3c05aa6a4b403"
+    env = dict(commit="old", source="engine", launcher=checksum)
+    plan = dict(environment=env, devices="0,1")
+    evidence.save(
+        tmp_path / "B1.command.json",
+        dict(
+            cmd=["bash", str(path), str(tmp_path), "B1"],
+            devices="0,1",
+            commit="old",
+            source_kind="candidate",
+            source="engine",
+            exit_code=0,
+        ),
+    )
+    evidence.check_launch(tmp_path, "B1", plan)
+    env["launcher"] = "0" * 64
+    with pytest.raises(ValueError):
+        evidence.check_launch(tmp_path, "B1", plan)
+    env["launcher"] = checksum
+    path.write_text("modified")
+    with pytest.raises(ValueError):
+        evidence.check_launch(tmp_path, "B1", plan)
