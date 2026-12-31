@@ -189,6 +189,7 @@ def screen(control, candidate, before, after):
     coverage = {}
     comparisons = {}
     fallback = {}
+    unpaired = {}
     for rank in ("0", "1"):
         off = a["ranks"][rank][key]
         on = b["ranks"][rank][key]
@@ -202,6 +203,7 @@ def screen(control, candidate, before, after):
         ref = {e["rows"]: e for e in off}
         pairs = []
         fallback[rank] = []
+        unpaired[rank] = []
         for event in on:
             other = ref.get(event["rows"])
             if other and other["median_us"] > 0 and event["median_us"] > 0:
@@ -214,11 +216,13 @@ def screen(control, candidate, before, after):
                         saved_us=round(other["median_us"] - event["median_us"], 4),
                     )
                 )
+            elif event["op"] != kernel:
+                unpaired[rank].append(event)
         if not pairs:
             raise ValueError("没有同形状候选对照")
         comparisons[rank] = pairs
     return dict(
-        **({"coverage": coverage} if rule else {}),
+        **({"coverage": coverage, "unmatched_fallback": unpaired} if rule else {}),
         control=a,
         candidate=b,
         matched=comparisons,

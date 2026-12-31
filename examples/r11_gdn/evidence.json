@@ -1,0 +1,129 @@
+{
+  "coverage": {
+    "0": {
+      "hits": 150,
+      "attributed": 180,
+      "hit_fraction": 0.8333333333333334
+    },
+    "1": {
+      "hits": 150,
+      "attributed": 180,
+      "hit_fraction": 0.8333333333333334
+    }
+  },
+  "unmatched_fallback": {
+    "0": [
+      {
+        "rows": 3,
+        "op": "preprocess_kernel",
+        "count": 30,
+        "median_us": 3.23
+      }
+    ],
+    "1": [
+      {
+        "rows": 3,
+        "op": "preprocess_kernel",
+        "count": 30,
+        "median_us": 3.14
+      }
+    ]
+  },
+  "matched": {
+    "0": [
+      {
+        "rows": 24,
+        "op": "rsi_gdn_four_rows_kernel",
+        "count": 150,
+        "median_us": 4.38,
+        "native_us": 4.62,
+        "native_count": 150,
+        "saved_us": 0.24
+      }
+    ],
+    "1": [
+      {
+        "rows": 24,
+        "op": "rsi_gdn_four_rows_kernel",
+        "count": 150,
+        "median_us": 4.38,
+        "native_us": 4.6899999999999995,
+        "native_count": 150,
+        "saved_us": 0.31
+      }
+    ]
+  },
+  "fallback": {
+    "0": [],
+    "1": []
+  },
+  "schedule_changed": true,
+  "service_gain": null,
+  "decision": "仅作局部预筛，保持候选关闭",
+  "output_match": true,
+  "control": {
+    "0": {
+      "events": [
+        {
+          "rows": 24,
+          "op": "preprocess_kernel",
+          "count": 150,
+          "median_us": 4.62
+        }
+      ],
+      "unattributed_native": 180,
+      "sha256": "beba19a1b224662c465d4b99cad27606b4c5d7d451eab15351fbb19d0a45b7ff"
+    },
+    "1": {
+      "events": [
+        {
+          "rows": 24,
+          "op": "preprocess_kernel",
+          "count": 150,
+          "median_us": 4.6899999999999995
+        }
+      ],
+      "unattributed_native": 180,
+      "sha256": "f1f3d99172b16a65aa63333911b1cba3434506f7f4d721e3a469419b82258bc9"
+    }
+  },
+  "candidate": {
+    "0": {
+      "events": [
+        {
+          "rows": 3,
+          "op": "preprocess_kernel",
+          "count": 30,
+          "median_us": 3.23
+        },
+        {
+          "rows": 24,
+          "op": "rsi_gdn_four_rows_kernel",
+          "count": 150,
+          "median_us": 4.38
+        }
+      ],
+      "unattributed_native": 120,
+      "sha256": "88d28180a02ad0b47fb17542ed20adbef9beff341be0db39283300e1deccb8e7"
+    },
+    "1": {
+      "events": [
+        {
+          "rows": 3,
+          "op": "preprocess_kernel",
+          "count": 30,
+          "median_us": 3.14
+        },
+        {
+          "rows": 24,
+          "op": "rsi_gdn_four_rows_kernel",
+          "count": 150,
+          "median_us": 4.38
+        }
+      ],
+      "unattributed_native": 120,
+      "sha256": "8cd351e260d3e6a308ac5820188f9e4b6236e32c5f20fbd74b58952c2bdacd1c"
+    }
+  },
+  "wheel_sha256": "05740f97e938b5025cda4d7e413e08ea4b503dd109d4ea2e8c84777f1cdd77b4"
+}
