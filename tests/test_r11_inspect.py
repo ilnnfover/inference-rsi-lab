@@ -36,6 +36,8 @@ def test_search(tmp_path, monkeypatch):
 
     monkeypatch.setattr(inspect, "get", get)
     assert inspect.search(tmp_path, "gdn", False)["warnings"]
+    (tmp_path / "REPORT.md").write_text("propagate aggregate")
+    assert not inspect.search(tmp_path, "gate", False)["history"]
     (tmp_path / "screen.json").write_text("gated_delta")
     result = inspect.search(tmp_path, "gdn", True)
     assert [r["kind"] for r in result["matches"]] == ["default", "open_pr"]

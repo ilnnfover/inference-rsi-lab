@@ -5,6 +5,7 @@ import base64
 import datetime as dt
 import json
 import os
+import re
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -78,7 +79,13 @@ def search(root, query, refresh, runtime=None):
     terms = (query.casefold(), *ALIASES.get(query.casefold(), ()))
 
     def match(text):
-        return any(term in text.casefold() for term in terms)
+        text = text.casefold()
+        return any(
+            re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", text)
+            if t.isascii()
+            else t in text
+            for t in terms
+        )
 
     cache = root / ".r11-catalog.json"
     warnings = []
@@ -107,7 +114,14 @@ def search(root, query, refresh, runtime=None):
             if match(row["text"])
         ],
         workspace=runtime,
-        history=sorted({p for t in terms for p in history(root, t)}),
+        history=sorted(
+            {
+                p
+                for t in terms
+                for p in history(root, t)
+                if match((root / p).read_text(errors="replace"))
+            }
+        ),
         lessons=[line for line in lessons if match(line)],
     )
 
