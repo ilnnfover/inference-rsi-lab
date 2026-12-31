@@ -167,3 +167,7 @@ python lab.py workspace select ctl224-c0
 python -m tools.matrix.profile_matrix n224-real-select --cases D3 D7 P3 M1 --devices 0,1 --csv --reuse-profile --reuse-r0
 python lab.py profile n224-reuse-selected-d3 --phase decode --batch 16 --input-len 1024 --output-len 128 --decode-steps 32 --devices 0,1 --reuse-profile auto --csv --preview
 ```
+
+## 官方 R11 研究验证
+
+[共享专家门控插件示例](../examples/r11_gate/README.md)包含独立安装、工作区预览、两卡证据、回退和本地交接命令。

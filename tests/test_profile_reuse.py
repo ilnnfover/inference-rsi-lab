@@ -122,6 +122,17 @@ class Reuse(unittest.TestCase):
     def profile(self, name, *args):
         return lab._main(["profile", name, "--csv", "--batch", "1", *args])
 
+    def test_r11_parent_is_part_of_capture_key(self):
+        self.profile("original")
+        plan = lab.read(self.root / "original/plan.json")
+        key = lab.profile_reuse._capture_key
+        current = dict(plan, parent={"r11": {"plugins": ["a", "b"], "enabled": True}})
+        self.assertNotEqual(key(plan), key(current))
+        self.assertEqual(key(copy.deepcopy(current)), key(current))
+        for change in ({"enabled": False}, {"plugins": ["b", "a"]}, {"wheel_sha256": "changed"}):
+            other = dict(current, parent={"r11": {**current["parent"]["r11"], **change}})
+            self.assertNotEqual(key(other), key(current))
+
     def test_default_bound_before_profile_and_reuse(self):
         parent = private_profile_parent(self)
         self.profile("original")

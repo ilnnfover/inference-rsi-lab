@@ -1,0 +1,427 @@
+{
+  "control": {
+    "runtime": {
+      "release": "full-answer-b1-20261126-r11",
+      "base_sha256": "2442e30179a32ef9078f308f04d3256a426fa38008e5d39b249d81d13cdc8bad",
+      "manager_sha256": "ec8634dd52dad7a67573c272610c93583ca50475f7b3bcae19fb67cd1b62c164",
+      "plan_sha256": "2c3c5fb2e8aa86b5e647fb152ac2a146111abe2a99f9689813400f07157b688a",
+      "environment_sha256": "63ca997724f4fe26e7c842608cf524423874fd4b51d1d89a87d33d9cc85d138a",
+      "plugins": [
+        "ascend",
+        "ascend_model",
+        "ascend_model_loader",
+        "ascend_kv_connector",
+        "kv_materialization",
+        "hust_m01_correction",
+        "hust_joint_packed",
+        "rsi_r11_gate",
+        "hust_state_page_copy"
+      ],
+      "mod": {
+        "id": "org.vllm-hust.rsi-r11-gate",
+        "version": "0.1.0",
+        "wheel_sha256": "c152e3b944c21f659868506be5e81294b6fa747cd1d2e95137455d8701705027",
+        "source_sha256": "47e2ffef9fc59651f361b30beb7ab3848a5366d2a3963195a1a703d308223bb7"
+      },
+      "enabled": false
+    },
+    "physical": [
+      1,
+      2
+    ],
+    "ranks": {
+      "0": {
+        "sha256": "599ca019c9e5e55930a182960305958c3a2441337e19e18e215bebe7e35a387e",
+        "hotspots_us": [
+          [
+            "AivKernel",
+            96522.32
+          ],
+          [
+            "aclnnGroupedMatmulV5_GroupedMatmul_GroupedMatmul",
+            71011.44
+          ],
+          [
+            "aclnnMatmul_MatMulCommon_MatMulV2",
+            45451.02
+          ],
+          [
+            "recompute_head_major_kernel",
+            24706.62
+          ],
+          [
+            "merge_16x16_to_64x64_inverse_kernel",
+            20902.42
+          ],
+          [
+            "aclnnMatmul_MatMulV3Common_MatMulV3",
+            19874.16
+          ],
+          [
+            "aclnnMoeInitRoutingV3_MoeInitRoutingV3_MoeInitRoutingV3",
+            15951.42
+          ],
+          [
+            "AddRmsNormBias",
+            13795.0
+          ],
+          [
+            "restore_contiguous",
+            12734.34
+          ],
+          [
+            "fused_recurrent_gated_delta_rule_fwd_kernel",
+            9286.3
+          ]
+        ],
+        "gate": [
+          {
+            "rows": 3,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 9.15
+          },
+          {
+            "rows": 24,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 210,
+            "median_us": 9.26
+          },
+          {
+            "rows": 512,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 18.18
+          },
+          {
+            "rows": 4096,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 41.97
+          }
+        ]
+      },
+      "1": {
+        "sha256": "77c409dc46182c4777c534f7d85bc1cfa17a4c65bd6b66cbb1715afb804e36ac",
+        "hotspots_us": [
+          [
+            "AivKernel",
+            132037.78
+          ],
+          [
+            "aclnnGroupedMatmulV5_GroupedMatmul_GroupedMatmul",
+            71164.48
+          ],
+          [
+            "aclnnMatmul_MatMulCommon_MatMulV2",
+            45345.84
+          ],
+          [
+            "recompute_head_major_kernel",
+            24650.78
+          ],
+          [
+            "merge_16x16_to_64x64_inverse_kernel",
+            20715.98
+          ],
+          [
+            "aclnnMatmul_MatMulV3Common_MatMulV3",
+            19892.36
+          ],
+          [
+            "aclnnMoeInitRoutingV3_MoeInitRoutingV3_MoeInitRoutingV3",
+            16415.2
+          ],
+          [
+            "AddRmsNormBias",
+            13461.68
+          ],
+          [
+            "restore_contiguous",
+            11385.62
+          ],
+          [
+            "fused_recurrent_gated_delta_rule_fwd_kernel",
+            9438.26
+          ]
+        ],
+        "gate": [
+          {
+            "rows": 3,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 9.84
+          },
+          {
+            "rows": 24,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 210,
+            "median_us": 9.98
+          },
+          {
+            "rows": 512,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 19.83
+          },
+          {
+            "rows": 4096,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 42.83
+          }
+        ]
+      }
+    },
+    "outputs": [
+      "8883b0b40ed92efce2a9ce0b514930b7740faafbbbb8b778de04c95ff7fd7f48",
+      "8883b0b40ed92efce2a9ce0b514930b7740faafbbbb8b778de04c95ff7fd7f48"
+    ],
+    "historical": false,
+    "scope": "合成请求 8×512，输出 12。设备热点按累计微秒排序，包含重叠。"
+  },
+  "candidate": {
+    "runtime": {
+      "release": "full-answer-b1-20261126-r11",
+      "base_sha256": "2442e30179a32ef9078f308f04d3256a426fa38008e5d39b249d81d13cdc8bad",
+      "manager_sha256": "ec8634dd52dad7a67573c272610c93583ca50475f7b3bcae19fb67cd1b62c164",
+      "plan_sha256": "2c3c5fb2e8aa86b5e647fb152ac2a146111abe2a99f9689813400f07157b688a",
+      "environment_sha256": "785260b6066c81f9677b44c75c99817ee45dd1222f7a9b2f9588237ffbcf5b28",
+      "plugins": [
+        "ascend",
+        "ascend_model",
+        "ascend_model_loader",
+        "ascend_kv_connector",
+        "kv_materialization",
+        "hust_m01_correction",
+        "hust_joint_packed",
+        "rsi_r11_gate",
+        "hust_state_page_copy"
+      ],
+      "mod": {
+        "id": "org.vllm-hust.rsi-r11-gate",
+        "version": "0.1.0",
+        "wheel_sha256": "c152e3b944c21f659868506be5e81294b6fa747cd1d2e95137455d8701705027",
+        "source_sha256": "47e2ffef9fc59651f361b30beb7ab3848a5366d2a3963195a1a703d308223bb7"
+      },
+      "enabled": true
+    },
+    "physical": [
+      1,
+      2
+    ],
+    "ranks": {
+      "0": {
+        "sha256": "b9469437a6c356c7761026cd079ea3967ffa83aaa5d7e286e2ea87a64c413049",
+        "hotspots_us": [
+          [
+            "AivKernel",
+            150185.16
+          ],
+          [
+            "aclnnGroupedMatmulV5_GroupedMatmul_GroupedMatmul",
+            84174.88
+          ],
+          [
+            "aclnnMatmul_MatMulCommon_MatMulV2",
+            46779.72
+          ],
+          [
+            "recompute_head_major_kernel",
+            31998.3
+          ],
+          [
+            "merge_16x16_to_64x64_inverse_kernel",
+            27393.54
+          ],
+          [
+            "aclnnMatmul_MatMulV3Common_MatMulV3",
+            21125.48
+          ],
+          [
+            "aclnnMoeInitRoutingV3_MoeInitRoutingV3_MoeInitRoutingV3",
+            18098.96
+          ],
+          [
+            "AddRmsNormBias",
+            15276.92
+          ],
+          [
+            "restore_contiguous",
+            12796.74
+          ],
+          [
+            "fused_recurrent_gated_delta_rule_fwd_kernel",
+            10280.7
+          ]
+        ],
+        "gate": [
+          {
+            "rows": 16,
+            "op": "_gate_mul_kernel",
+            "count": 2,
+            "median_us": 4.07
+          },
+          {
+            "rows": 24,
+            "op": "_gate_mul_kernel",
+            "count": 208,
+            "median_us": 4.78
+          },
+          {
+            "rows": 512,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 18.490000000000002
+          },
+          {
+            "rows": 1536,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 25.62
+          },
+          {
+            "rows": 3072,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 35.230000000000004
+          }
+        ]
+      },
+      "1": {
+        "sha256": "6d8e313ea09c5c0d1a76c0f61e67e0a1a93ec2c025834f7d7f70a0a8224c7ddb",
+        "hotspots_us": [
+          [
+            "AivKernel",
+            111813.46
+          ],
+          [
+            "aclnnGroupedMatmulV5_GroupedMatmul_GroupedMatmul",
+            84591.3
+          ],
+          [
+            "aclnnMatmul_MatMulCommon_MatMulV2",
+            46554.4
+          ],
+          [
+            "recompute_head_major_kernel",
+            32030.7
+          ],
+          [
+            "merge_16x16_to_64x64_inverse_kernel",
+            27349.58
+          ],
+          [
+            "aclnnMatmul_MatMulV3Common_MatMulV3",
+            21109.44
+          ],
+          [
+            "aclnnMoeInitRoutingV3_MoeInitRoutingV3_MoeInitRoutingV3",
+            18698.04
+          ],
+          [
+            "AddRmsNormBias",
+            15239.1
+          ],
+          [
+            "restore_contiguous",
+            13747.74
+          ],
+          [
+            "CausalConv1d",
+            10077.8
+          ]
+        ],
+        "gate": [
+          {
+            "rows": 16,
+            "op": "_gate_mul_kernel",
+            "count": 2,
+            "median_us": 3.8899999999999997
+          },
+          {
+            "rows": 24,
+            "op": "_gate_mul_kernel",
+            "count": 208,
+            "median_us": 4.8
+          },
+          {
+            "rows": 512,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 19.8
+          },
+          {
+            "rows": 1536,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 27.15
+          },
+          {
+            "rows": 3072,
+            "op": "aclnnMul_MulAiCore_Mul",
+            "count": 42,
+            "median_us": 36.74
+          }
+        ]
+      }
+    },
+    "outputs": [
+      "8883b0b40ed92efce2a9ce0b514930b7740faafbbbb8b778de04c95ff7fd7f48",
+      "8883b0b40ed92efce2a9ce0b514930b7740faafbbbb8b778de04c95ff7fd7f48"
+    ],
+    "historical": false,
+    "scope": "合成请求 8×512，输出 12。设备热点按累计微秒排序，包含重叠。"
+  },
+  "matched": {
+    "0": [
+      {
+        "rows": 24,
+        "op": "_gate_mul_kernel",
+        "count": 208,
+        "median_us": 4.78,
+        "native_us": 9.26,
+        "native_count": 210,
+        "saved_us": 4.48
+      }
+    ],
+    "1": [
+      {
+        "rows": 24,
+        "op": "_gate_mul_kernel",
+        "count": 208,
+        "median_us": 4.8,
+        "native_us": 9.98,
+        "native_count": 210,
+        "saved_us": 5.18
+      }
+    ]
+  },
+  "fallback": {
+    "0": [
+      {
+        "rows": 512,
+        "op": "aclnnMul_MulAiCore_Mul",
+        "count": 42,
+        "median_us": 18.490000000000002,
+        "native_us": 18.18,
+        "native_count": 42,
+        "saved_us": -0.31
+      }
+    ],
+    "1": [
+      {
+        "rows": 512,
+        "op": "aclnnMul_MulAiCore_Mul",
+        "count": 42,
+        "median_us": 19.8,
+        "native_us": 19.83,
+        "native_count": 42,
+        "saved_us": 0.03
+      }
+    ]
+  },
+  "schedule_changed": true,
+  "service_gain": null,
+  "decision": "仅作局部预筛，保持候选关闭"
+}

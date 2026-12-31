@@ -380,6 +380,9 @@ def list_workspaces(cfg=None):
     rows = []
     for entry in sorted(base.iterdir()):
         engine = entry / "engine"
+        if (entry / "r11.json").is_file():
+            rows.append({"workspace": entry.name, "engine": "R11", "plan": str(entry)})
+            continue
         if not entry.is_dir() or not engine.joinpath(".git").exists():
             continue
         head = subprocess.check_output(["git", "-C", engine, "rev-parse", "HEAD"], text=True).strip()

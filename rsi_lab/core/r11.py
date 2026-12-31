@@ -1,0 +1,276 @@
+"""Read the official R11 launch receipts without importing vLLM or touching NPUs."""
+
+import json
+from configparser import ConfigParser
+from configparser import Error as ConfigError
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
+from rsi_lab.core.workload import canonical_sha256
+from rsi_lab.paths import ROOT
+from rsi_lab.runs import digest
+
+RELEASE = "full-answer-b1-20261126-r11"
+GATE = "org.vllm-hust.rsi-r11-gate"
+PLUGIN = "rsi_r11_gate"
+FLAG = "VLLM_HUST_RSI_GATE"
+
+
+def _read(path):
+    return json.loads(path.read_bytes())
+
+
+def wheel_info(wheel, installed):
+    """Only standalone Manifest 0.3 Python entry points with one opt-in flag."""
+    with ZipFile(wheel) as archive:
+        (descriptor,) = [
+            n for n in archive.namelist() if n.endswith("/vllm-hust-extension-v0.3.json")
+        ]
+        package = descriptor.split("/")[0] + "/"
+        manifest = json.loads(archive.read(descriptor))
+        activation = manifest["activation"]
+        if (
+            manifest["schema_version"] != "0.3"
+            or manifest["kind"] != "in_process_plugin"
+            or manifest.get("requires_services")
+            or manifest.get("requires_extensions")
+            or activation.get("additional_config")
+        ):
+            raise ValueError("仅支持无外部依赖的 Manifest 0.3 独立插件")
+        (entry,) = activation["entry_points"]
+        ((flag, value),) = activation["environment"].items()
+        (metadata,) = [n for n in archive.namelist() if n.endswith(".dist-info/entry_points.txt")]
+        entries = ConfigParser(interpolation=None)
+        entries.optionxform = str
+        entries.read_string(archive.read(metadata).decode())
+        (carrier,) = manifest["implementation"]
+        plugin = entry["name"]
+        if (
+            entry["group"] != "vllm.general_plugins"
+            or carrier["name"] != plugin
+            or entries[entry["group"]][plugin] != carrier["value"]
+            or entries["vllm_hust.extension_bundles"][manifest["extension_id"]] != package[:-1]
+            or not flag.startswith("VLLM_HUST_")
+            or value != "1"
+        ):
+            raise ValueError("插件入口或开关不匹配")
+        names = set(archive.namelist())
+        if any(
+            path.relative_to(installed).as_posix() not in names
+            for path in installed.rglob("*")
+            if path.suffix in {".py", ".so", ".pth"} or path.name == "entry_points.txt"
+        ):
+            raise ValueError("请使用只安装该 Wheel 的干净插件目录")
+        for name in names:
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError("非法 Wheel 路径")
+            if not name.endswith(("/", ".dist-info/RECORD")) and (
+                installed / name
+            ).read_bytes() != archive.read(name):
+                raise ValueError(f"安装内容与 Wheel 不一致: {name}")
+        if package + "__init__.py" not in names or (
+            plugin == PLUGIN and package + "kernel.py" not in names
+        ):
+            raise ValueError("Wheel 缺少实现")
+        source = {
+            name: digest(installed / name)
+            for name in names
+            if name.startswith(package) and name.endswith(".py")
+        }
+    info = dict(
+        id=manifest["extension_id"],
+        version=manifest["extension_version"],
+        wheel_sha256=digest(wheel),
+        source_sha256=canonical_sha256(source),
+    )
+    return info, plugin, flag, manifest
+
+
+def gate_identity(wheel, installed):
+    info, plugin, flag, _ = wheel_info(wheel, installed)
+    if (info["id"], info["version"], plugin, flag) != (GATE, "0.1.0", PLUGIN, FLAG):
+        raise ValueError("不支持的门控 MOD 或版本")
+    return info
+
+
+def verified_stack(config):
+    stack = []
+    resources = set()
+    if config.get("verified"):
+        sdk = Path(config["installation"]) / "sdk"
+        from packaging.specifiers import SpecifierSet
+
+        host = _read(sdk.parent / "installation.json")["dependencies"]["metadata"]["vllm"]
+        for path in (sdk / "mods").glob("*/*/vllm-hust-extension-v0.3.json"):
+            resources.update(c["resource"] for c in _read(path).get("resource_claims", []))
+        if config.get("plugin"):
+            resources.add("vllm-ascend.ops.fused-moe.shared-experts.part2")
+    for item in config.get("verified", []):
+        info, plugin, flag, manifest = wheel_info(Path(item["wheel"]), Path(item["plugin"]))
+        if (
+            manifest["host"]["provider"] != "vllm"
+            or manifest["host"]["name"] != "vllm"
+            or not SpecifierSet(manifest["host"]["version_range"]).contains(host, prereleases=True)
+        ):
+            raise ValueError("已验证 MOD 与当前宿主不兼容")
+        claims = {c["resource"] for c in manifest["resource_claims"]}
+        if (
+            claims & resources
+            or plugin == PLUGIN
+            or flag == FLAG
+            or info["id"] == GATE
+            or any(
+                m["plugin"] == plugin or m["flag"] == flag or m["id"] == info["id"] for m in stack
+            )
+        ):
+            raise ValueError("已验证组合存在重复插件、开关或资源冲突")
+        resources.update(claims)
+        stack.append(dict(info, plugin=plugin, flag=flag))
+    return stack
+
+
+def stable_env(env):
+    # Ignore only the per-launch IPC socket, receipts and empty cache locations.
+    ephemeral = {
+        "ASCEND_PROCESS_LOG_PATH",
+        "ASCEND_CACHE_PATH",
+        "VLLM_RPC_BASE_PATH",
+        "HUST_MICROFLOW_CACHE_ROOT",
+        "VLLM_CACHE_ROOT",
+        "HUST_MOD_EVENT_DIR",
+        "HUST_MICROFLOW_EVENT_DIR",
+        "VLLM_HUST_TEST_OUTPUT",
+        "VLLM_KV_MATERIALIZATION_LOG_PATH",
+        "VLLM_KV_MATERIALIZATION_RUNTIME_EVENT_LOG_PATH",
+    }
+    return {k: v for k, v in env.items() if k not in ephemeral}
+
+
+def profiler_config(folder):
+    return dict(
+        profiler="torch",
+        torch_profiler_dir=str(folder) + "-traces",
+        torch_profiler_with_stack=False,
+        torch_profiler_with_memory=False,
+        ignore_frontend=True,
+    )
+
+
+def identity(folder, *, config=None, capture_port=None):
+    """One dry-run directory per workspace. A legacy checkout never supplies R11 identity."""
+    try:
+        if config is None:
+            config = _read(folder / "r11.json")
+        sdk = Path(config["installation"]) / "sdk"
+        receipt = _read(sdk.parent / "installation.json")
+        plan = _read(folder / "launch-command.json")
+        env = _read(folder / "runtime-environment.json")
+        cmd = plan["command"]
+        if capture_port is not None:
+            if cmd[-2] != "--profiler-config" or cmd.count("--profiler-config") != 1:
+                raise ValueError("缺少唯一的 R11 Profiling 配置")
+            profiler = json.loads(cmd[-1])
+            if profiler != profiler_config(folder):
+                raise ValueError("Profiling 配置或轨迹路径不一致")
+            del cmd[-2:]
+            cmd[cmd.index("--port") + 1] = capture_port
+            env.pop("VLLMHUST_ENGINE_LOCKS", None)
+        if (
+            receipt["package_version"] != "2026.11.26.11"
+            or receipt["release"] != RELEASE
+            or plan["release"] != RELEASE
+            or cmd[:3]
+            != [receipt["python"], str(sdk / "mods/correction/corrected_service_entry.py"), "serve"]
+            or plan["runtime_geometry"]["config"]["id"] != "r10-3072-E36-R54"
+            or env["MTP_TOKENS"] != "2"
+            or cmd[cmd.index("--worker-cls") + 1] != "betterscale.qwen35_worker.Worker"
+        ):
+            raise ValueError("不是官方 R11 Qwen3.5 TP2 启动计划")
+        graph = json.loads(cmd[cmd.index("--compilation-config") + 1])
+        mtp = json.loads(cmd[cmd.index("--speculative-config") + 1])
+        if (
+            cmd[cmd.index("--tensor-parallel-size") + 1] != "2"
+            or graph["cudagraph_mode"] != "FULL"
+            or mtp["method"] != "mtp"
+            or mtp["num_speculative_tokens"] != 2
+        ):
+            raise ValueError("需要 TP2、FULL、MTP2")
+        manager = sdk / "config/manager.json"
+        if env["VLLM_HUST_EXT_CONFIG"] != str(manager) or digest(manager) != (
+            "ec8634dd52dad7a67573c272610c93583ca50475f7b3bcae19fb67cd1b62c164"
+        ):
+            raise ValueError("官方 Manager 配置已改变")
+        plugins = env["VLLM_PLUGINS"].split(",")
+        official = [
+            "ascend",
+            "ascend_model",
+            "ascend_model_loader",
+            "ascend_kv_connector",
+            "kv_materialization",
+            "hust_microflow_school028_fa",
+            "hust_joint_packed",
+            "hust_joint_packed",
+            "hust_state_page_copy",
+        ]
+        stack = verified_stack(config)
+        if any(m["plugin"] in official or m["plugin"] == "hust_m01_correction" for m in stack):
+            raise ValueError("禁止覆盖官方插件")
+        official[-2:-2] = [item["plugin"] for item in stack]
+        if any(
+            env.get(m["flag"]) != "1" or env.get(m["flag"] + "_KILL", "0") != "0" for m in stack
+        ):
+            raise ValueError("已验证 MOD 开关不一致")
+        if [p for p in plugins if p != PLUGIN] != official:
+            raise ValueError("R11 官方插件顺序或组成不匹配")
+        if (
+            plugins.count(PLUGIN) != int("wheel" in config)
+            or env.get(FLAG, "0") not in ("0", "1")
+            or (env.get(FLAG) == "1" and PLUGIN not in plugins)
+            or env.get(FLAG + "_KILL", "0") != "0"
+        ):
+            raise ValueError("门控插件缺包、重复或开关冲突")
+        mod = (
+            gate_identity(Path(config["wheel"]), Path(config["plugin"]))
+            if PLUGIN in plugins
+            else None
+        )
+        # R11 exports the same packed-host name twice. The Manager removes the
+        # duplicate and the corrected child replaces the original school plugin.
+        effective = list(dict.fromkeys(plugins))
+        effective[effective.index("hust_microflow_school028_fa")] = "hust_m01_correction"
+        return dict(
+            **({"verified": stack} if stack else {}),
+            release=RELEASE,
+            base_sha256=digest(sdk / "provenance/installed-files.json"),
+            manager_sha256=digest(manager),
+            plan_sha256=canonical_sha256(plan),
+            environment_sha256=canonical_sha256(stable_env(env)),
+            plugins=effective,
+            mod=mod,
+            enabled=env.get(FLAG) == "1",
+        )
+    except (OSError, ConfigError, KeyError, IndexError, TypeError, BadZipFile, ValueError) as exc:
+        raise ValueError(f"R11 工作区校验失败: {exc}") from exc
+
+
+def component_evidence(runtime):
+    """This sample is component evidence only, never a fixed-profile capture."""
+    path = ROOT / "examples/r11_gate/evidence.json"
+    if runtime["mod"] and path.is_file():
+        arm = "enabled" if runtime["enabled"] else "disabled"
+        if _read(path).get(arm) == runtime:
+            return str(path.relative_to(ROOT))
+    return None
+
+
+def preview(parent, execute, **workload):
+    if execute:
+        raise ValueError("R11 不能运行开发版 Worker，请用 lab.py r11 profile 采集")
+    return dict(
+        parent=parent,
+        workload=workload,
+        engine_starts=0,
+        profile_source=None,
+        component_evidence=component_evidence(parent["r11"]),
+        scope="R11 启动预览，不复用开发版采集",
+    )

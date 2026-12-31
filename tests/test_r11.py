@@ -1,0 +1,299 @@
+"""No NPU or vLLM dependencies. Receipts cover both sides of the research gate."""
+
+import json
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+
+import lab
+from rsi_lab.core import r11
+from tools.matrix import profile_matrix
+from tools.quick import region_screen
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.setattr(lab, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(
+        lab, "NODE_CFG", dict(lab.NODE_CFG, workspaces_dir=str(tmp_path), local_parent=None)
+    )
+    sdk = tmp_path / "official/sdk"
+    manager = sdk / "config/manager.json"
+    write(manager, {})
+    digest = r11.digest
+    monkeypatch.setattr(
+        r11,
+        "digest",
+        lambda p: (
+            "ec8634dd52dad7a67573c272610c93583ca50475f7b3bcae19fb67cd1b62c164"
+            if p == manager
+            else digest(p)
+        ),
+    )
+    write(sdk / "provenance/installed-files.json", {"base": "test"})
+    write(
+        sdk.parent / "installation.json",
+        dict(package_version="2026.11.26.11", release=r11.RELEASE, python="py"),
+    )
+    command = [
+        "py",
+        str(sdk / "mods/correction/corrected_service_entry.py"),
+        "serve",
+        "model",
+        "--port",
+        "8000",
+        "--worker-cls",
+        "betterscale.qwen35_worker.Worker",
+        "--tensor-parallel-size",
+        "2",
+        "--compilation-config",
+        '{"cudagraph_mode":"FULL"}',
+        "--speculative-config",
+        '{"method":"mtp","num_speculative_tokens":2}',
+    ]
+    plugins = "ascend,ascend_model,ascend_model_loader,ascend_kv_connector,kv_materialization,hust_microflow_school028_fa,hust_joint_packed,hust_joint_packed,hust_state_page_copy"
+    for name in ["base", "gate"]:
+        folder = tmp_path / name
+        config = {"installation": str(sdk.parent)}
+        if name == "gate":
+            config.update(wheel=str(tmp_path / "gate.whl"), plugin=str(tmp_path / "plugin"))
+            plugins += "," + r11.PLUGIN
+            with ZipFile(config["wheel"], "w") as wheel:
+                for path in Path("examples/r11_gate/rsi_gate").glob("*"):
+                    if path.is_file():
+                        wheel.write(path, f"rsi_gate/{path.name}")
+                wheel.writestr(
+                    "rsi_r11_gate-0.1.0.dist-info/entry_points.txt",
+                    f"[vllm.general_plugins]\nrsi_r11_gate = rsi_gate:register\n[vllm_hust.extension_bundles]\n{r11.GATE} = rsi_gate",
+                )
+            with ZipFile(config["wheel"]) as wheel:
+                wheel.extractall(config["plugin"])
+        write(folder / "r11.json", config)
+        write(
+            folder / "launch-command.json",
+            dict(
+                command=command,
+                release=r11.RELEASE,
+                runtime_geometry={"config": {"id": "r10-3072-E36-R54"}},
+            ),
+        )
+        write(
+            folder / "runtime-environment.json",
+            dict(
+                VLLM_PLUGINS=plugins,
+                VLLM_HUST_EXT_CONFIG=str(manager),
+                MTP_TOKENS="2",
+                ASCEND_RT_VISIBLE_DEVICES="0,1",
+                VLLM_HUST_PHYSICAL_DEVICES="1,2",
+                VLLM_HUST_RSI_GATE=str(int(name == "gate")),
+            ),
+        )
+    return tmp_path
+
+
+def test_select_inherit_rollback(workspace, capsys):
+    lab._main(["workspace", "select", "base"])
+    (base,) = lab._main(["profile", "base", "--preview"])
+    assert base["parent"]["r11"]["mod"] is None
+    lab._main(["workspace", "select", "gate"])
+    (plan,) = lab._main(["profile", "gate", "--preview"])
+    assert plan["parent"]["r11"]["enabled"]
+    capsys.readouterr()
+    with pytest.raises(ValueError, match="矩阵"):
+        profile_matrix.main(["m", "--cases", "D2"])
+    with pytest.raises(ValueError, match="区域预筛"):
+        region_screen.screen([], [], ["D2"], "0,1")
+    with pytest.raises(ValueError, match="Worker"):
+        lab._main(["profile", "wrong"])
+    with pytest.raises(ValueError, match="开发版"):
+        region_screen.screen([], ["C2"], ["D2"], "0,1")
+    lab._main(["workspace", "select", "base"])
+    (workspace / "plugin/rsi_gate/kernel.py").write_text("changed")
+    with pytest.raises(ValueError, match="Wheel"):
+        lab._main(["workspace", "select", "gate"])
+    assert lab._main(["profile", "check", "--preview"]) == [base]
+
+
+@pytest.mark.parametrize("change", ["order", "switch", "kill", "missing", "version", "extra"])
+def test_refuse_stale(workspace, change):
+    lab._main(["workspace", "select", "gate"])
+    path = workspace / "gate/runtime-environment.json"
+    env = lab.read(path)
+    if change == "missing":
+        (workspace / "gate.whl").unlink()
+    elif change == "extra":
+        (workspace / "plugin/extra.py").touch()
+    elif change == "version":
+        write(workspace / "official/installation.json", {"package_version": "r10"})
+    elif change == "order":
+        env["VLLM_PLUGINS"] = ",".join(reversed(env["VLLM_PLUGINS"].split(",")))
+    elif change == "kill":
+        env[r11.FLAG + "_KILL"] = "1"
+    else:
+        env[r11.FLAG] = "0"
+    write(path, env)
+    with pytest.raises(ValueError):
+        lab._main(["profile", "bad", "--preview"])
+
+
+def test_delivery_is_local_research(workspace, capsys):
+    for action in ("status", "handoff"):
+        lab._main(["delivery", action, "gate", "--r11"])
+        record = json.loads(capsys.readouterr().out)
+        assert not record["promoted"] and record["runtime"]["mod"]["id"] == r11.GATE
+        assert ("rollback" in record) == (action == "handoff")
+
+
+def test_reuse_is_limited_to_the_recorded_arm(workspace, monkeypatch):
+    monkeypatch.setattr(r11, "ROOT", workspace)
+    runtime = r11.identity(workspace / "gate")
+    write(workspace / "examples/r11_gate/evidence.json", {"enabled": runtime})
+    assert r11.component_evidence(runtime)
+    assert not r11.component_evidence(dict(runtime, enabled=False))
+    assert not r11.component_evidence(dict(runtime, base_sha256="changed"))
+    assert not r11.component_evidence(
+        dict(runtime, mod=dict(runtime["mod"], wheel_sha256="changed"))
+    )
+    assert not r11.component_evidence(r11.identity(workspace / "base"))
+
+
+@pytest.fixture
+def runner(workspace, monkeypatch):
+    import csv
+    from unittest.mock import Mock
+
+    from rsi_lab.core.r11_trace import KERNEL, NATIVE
+    from rsi_lab.lab import r11_run
+
+    def launch(cmd, **kwargs):
+        source = workspace / cmd[cmd.index("--workspace") + 1]
+        run = Path(cmd[cmd.index("--out") + 1])
+        plan = lab.read(source / "launch-command.json")
+        plan["command"].extend(["--profiler-config", json.dumps(r11.profiler_config(run))])
+        write(run / "launch-command.json", plan)
+        for name in ("runtime-environment.json", "r11.json"):
+            write(run / name, lab.read(source / name))
+        write(run / "device-mapping.json", dict(physical_cards=[1, 2], logical_cards=[0, 1]))
+        for rank in range(2):
+            path = (
+                Path(str(run) + "-traces")
+                / f"tp_rank{rank}_{rank + 1}_ascend_pt/PROF_0/op_summary.csv"
+            )
+            path.parent.mkdir(parents=True)
+            with path.open("w") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(
+                    ["Device_id", "Op Name", "Input Shapes", "Block Num", "Task Duration(us)"]
+                )
+                for n in [24, 512] + ([16] if source.name == "gate" else []):
+                    hit = source.name == "gate" and n <= 32
+                    writer.writerow([rank, "aclnnSigmoid_x", f"{n},1", n, "1"])
+                    writer.writerow(
+                        [rank, KERNEL if hit else NATIVE, f"{n},1;{n},2048", n, 4 if hit else 9]
+                    )
+        return Mock(poll=lambda: None)
+
+    monkeypatch.setattr(r11_run.subprocess, "Popen", launch)
+    monkeypatch.setattr(r11_run, "wait_ready", lambda *a: None)
+    monkeypatch.setattr(r11_run.window, "run", lambda port: ["a" * 64, "b" * 64])
+    lab._main(["workspace", "select", "base"])
+    return r11_run
+
+
+def test_capture_screen_and_handoff(workspace, runner, monkeypatch, capsys):
+    before, after = map(str, (workspace / "off", workspace / "on"))
+    args = ["screen", before, "--candidate", "gate", "--candidate-run", after, "--execute"]
+    result = runner.main(args)
+    assert result["schedule_changed"] and result["service_gain"] is None
+    assert result["matched"]["1"][0]["saved_us"] == 5
+    assert result["fallback"]["0"][0]["rows"] == 512
+    monkeypatch.setattr(runner, "capture", lambda *a: pytest.fail("repeated startup"))
+    assert runner.main(args) == result
+    capsys.readouterr()
+    lab._main(["delivery", "handoff", "gate", "--r11", "--screen", "base", before, after])
+    assert json.loads(capsys.readouterr().out)["screen"]["matched"] == result["matched"]
+    with lab.profile_parent(None) as parent:
+        assert parent["workspace"] == "base"
+
+
+@pytest.mark.parametrize("bad", ["missing", "changed", "outputs", "native", "mismatch"])
+def test_reject_bad_pair(workspace, runner, bad):
+    before, after = workspace / "off", workspace / "on"
+    args = ["screen", str(before), "--candidate", "gate", "--candidate-run", str(after)]
+    runner.main([*args, "--execute"])
+    record = lab.read(after / "window.json")
+    path = next((workspace / "on-traces").rglob("op_summary.csv"))
+    if bad == "missing":
+        path.unlink()
+    elif bad == "outputs":
+        record["outputs"][1] = "d" * 64
+    elif bad == "native":
+        path.write_text(path.read_text().replace("_gate_mul_kernel", "aclnnMul_MulAiCore_Mul"))
+        record["traces"] = {r: v["sha256"] for r, v in runner.r11_trace.traces(after).items()}
+    elif bad == "mismatch":
+        env = workspace / "gate/runtime-environment.json"
+        write(env, dict(lab.read(env), OTHER_FLAG="1"))
+    else:
+        path.write_text(path.read_text().replace(",9\n", ",17\n"))
+    write(after / "window.json", record)
+    with pytest.raises(ValueError):
+        runner.main(args)
+
+
+def test_failed_window_preserves_parent(workspace, runner, monkeypatch):
+    def fail(port):
+        raise ValueError("failed request")
+
+    monkeypatch.setattr(runner.window, "run", fail)
+    run = workspace / "partial"
+    with pytest.raises(ValueError, match="failed request"):
+        runner.main(["profile", str(run), "--execute"])
+    with pytest.raises(ValueError, match="未完成"):
+        runner.main(["profile", str(run), "--execute"])
+    with lab.profile_parent(None) as parent:
+        assert parent["workspace"] == "base"
+
+
+def test_verified_plugin_is_part_of_both_arms(workspace):
+    from rsi_lab.core.r11_trace import check_pair
+
+    receipt = workspace / "official/installation.json"
+    write(
+        receipt, dict(lab.read(receipt), dependencies={"metadata": {"vllm": "0.28.1.post1.dev143"}})
+    )
+    spec = {"wheel": str(workspace / "verified.whl"), "plugin": str(workspace / "verified")}
+    with ZipFile(workspace / "gate.whl") as original, ZipFile(spec["wheel"], "w") as output:
+        for name in original.namelist():
+            body = original.read(name).decode()
+            for a, b in [
+                ("rsi_gate", "verified"),
+                (r11.GATE, "org.test.verified"),
+                (r11.PLUGIN, "verified_plugin"),
+                (r11.FLAG, "VLLM_HUST_VERIFIED"),
+                ("shared-experts.part2", "other"),
+            ]:
+                body = body.replace(a, b)
+                name = name.replace(a, b)
+            output.writestr(name, body)
+    with ZipFile(spec["wheel"]) as wheel:
+        wheel.extractall(spec["plugin"])
+    for arm in ("base", "gate"):
+        path = workspace / arm / "r11.json"
+        write(path, dict(lab.read(path), verified=[spec]))
+        env = workspace / arm / "runtime-environment.json"
+        data = lab.read(env)
+        data["VLLM_PLUGINS"] = data["VLLM_PLUGINS"].replace(
+            "hust_joint_packed,", "hust_joint_packed,verified_plugin,", 1
+        )
+        write(env, dict(data, VLLM_HUST_VERIFIED="1"))
+    check_pair(workspace / "base", workspace / "gate")
+    assert r11.identity(workspace / "base")["verified"][0]["id"] == "org.test.verified"
+    write(path, dict(lab.read(path), verified=[spec, spec]))
+    with pytest.raises(ValueError, match="冲突"):
+        r11.identity(workspace / "gate")

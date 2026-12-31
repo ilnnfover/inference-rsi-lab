@@ -518,8 +518,17 @@ def profile_parent(workspace, *, select=False, resume=None, discover=False):
     previous = lab.ENGINE, catalog.REGISTRY
     try:
         with ExitStack() as stack:
-            checkout = _bind_profile_workspace(workspace, stack) if workspace is not None else {}
-            parent = parent_info(workspace, catalog.read("baseline"), catalog.switches())
+            folder = node.workspace_engine(workspace, lab.NODE_CFG).parent if workspace else None
+            if folder and os.path.lexists(folder / "r11.json"):
+                from rsi_lab.core import r11
+
+                if discover or (folder / "engine").exists():
+                    raise ValueError("R11 与开发版选题或引擎工作区不能混用")
+                parent = dict(workspace=workspace, r11=r11.identity(folder))
+                checkout = dict(path=str(folder))
+            else:
+                checkout = _bind_profile_workspace(workspace, stack) if workspace is not None else {}
+                parent = parent_info(workspace, catalog.read("baseline"), catalog.switches())
             if select or saved is not None:
                 record = dict(parent, **checkout)
                 if select:
