@@ -46,7 +46,10 @@ def test_skip_mapped():
 
     op(config["anchor"])
     op("preprocess_kernel")
+    assert events.unknown == 0  # pending until the next op identifies the path
     op("preprocess_kernel")
+    # First lacks the required successor, second lacks the convolution anchor.
+    assert events.unknown == 2
     op("cumulative_kernel")
     assert events.unknown == 2
     op(config["anchor"])

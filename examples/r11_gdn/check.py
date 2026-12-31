@@ -61,6 +61,18 @@ def main():
         for actual, expected in zip(out, ref, strict=True):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         print(args.device, n, branch, "PASS")
+        if n == 24:
+            mapping = torch.arange(15, -1, -1, device=args.device, dtype=torch.int32)
+            for indices, major in ((mapping, False), (None, True), (mapping, True)):
+                ref = original(*values, token_map=indices, q_head_major=major)
+                with patch.object(kernel, "rsi_gdn_four_rows_kernel") as probe:
+                    out = host.preprocess(*values, token_map=indices, q_head_major=major)
+                    probe.__getitem__.assert_not_called()
+                for actual, expected in zip(out, ref, strict=True):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0, check_stride=True)
+                print(
+                    args.device, "mapped", indices is not None, "head-major", major, "fallback PASS"
+                )
 
 
 if __name__ == "__main__":
