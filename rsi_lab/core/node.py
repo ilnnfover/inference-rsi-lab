@@ -439,7 +439,7 @@ def acquire_devices(devices, owner, locks_dir):
                 if not (same_run or same_sweep):
                     raise RuntimeError(
                         f"NPU 逻辑设备 {dev} 已被本机其他任务占用（{json.dumps(prev_payload, ensure_ascii=False)}），"
-                        "请选择其他空闲设备组，或执行 `python lab.py node slots` 查看占用"
+                        "请选择其他空闲设备组，或执行 `python lab.py locks` 查看占用"
                     )
                 entry["depth"] += 1
                 updated = dict(prev_payload, **owner, device=dev, pid=os.getpid(), updated_at=utc_now())
@@ -457,7 +457,7 @@ def acquire_devices(devices, owner, locks_dir):
                 fh.close()
                 raise RuntimeError(
                     f"NPU 逻辑设备 {dev} 已被本机其他任务占用（{holder or lock_path}），"
-                    "请选择其他空闲设备组，或执行 `python lab.py node slots` 查看占用"
+                    "请选择其他空闲设备组，或执行 `python lab.py locks` 查看占用"
                 ) from None
             payload = dict(owner, device=dev, pid=os.getpid(), acquired_at=utc_now())
             _write_lock_metadata(fh, payload)

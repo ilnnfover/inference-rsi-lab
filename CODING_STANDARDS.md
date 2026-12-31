@@ -175,7 +175,7 @@ def require_batch(value: object) -> int:
 
 在 PR 的验证记录里简记用例、旧版失败原因和新版通过结果，无需单独提交失败版本。
 
-例如，[晋升回归测试](tests/test_multiagent_promotion.py)要求机会记录与任务不匹配时拒绝晋升，且不写入任何文件。合法的回滚重试仍应成功。
+例如，[晋升回归测试](tests/test_r11.py)要求机会记录与任务不匹配时拒绝晋升，且不写入任何文件。合法的回滚重试仍应成功。
 
 纯重构用现有测试确认行为不变，无需制造失败。纯文档改动、一次性采集脚本和不涉及上述逻辑的性能探索不强制 TDD。AscendC、Triton 等内核优化先按下节验证正确性，性能收益以独立实机复验为准。
 
@@ -183,4 +183,4 @@ def require_batch(value: object) -> int:
 
 - 引擎候选在独立工作区开发。计时或交接前按 `catalog.review()` 选择 `reuse`、`extend` 或 `new`。复用要求匹配且无补丁。扩展或新增须有实际补丁，遵守现有默认关闭的 `VLLM_HUST_*` 环境变量开关约定（注册于 `vllm_ascend/envs.py`）。
 - 明确模型、硬件、并行布局、精度、阶段、图模式、batch、输入或 KV 范围。验证关闭路径、范围内命中、边界两侧、范围外回退及数值一致性。B0 与 B1 只改变目标开关。未测范围不外推。
-- [Quick](docs/quick-screening.md) 只用于筛选。独立复验、ABBA、逐卡 L4 归因和基线推进遵循[验证流程](docs/verification.md)。自验路径保留自验标识，不得升级成独立验证。进程内诊断不授予正式服务验收结论。
+- [Quick](docs/profiling.md) 只用于筛选。独立复验、ABBA、逐卡 L4 归因和基线推进遵循[验证流程](docs/verification.md)。自验路径保留自验标识，不得升级成独立验证。进程内诊断不授予正式服务验收结论。

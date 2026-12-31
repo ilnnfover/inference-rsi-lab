@@ -23,7 +23,7 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = ["lab", "worker"]
+py-modules = ["lab"]
 
 [tool.setuptools.packages.find]
 include = ["rsi_lab*", "tools*"]

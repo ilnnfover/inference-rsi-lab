@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import lab
-from tools.matrix import matrix_report
+from rsi_lab.core.workload import workload_sha256
 from tools.replay import operator_replay as replay
 from tools.replay import subgraph_replay as subgraphs
 
@@ -72,7 +72,7 @@ class TraceTests(unittest.TestCase):
             patch.object(lab, "engine_config", return_value=engine),
             patch.object(lab.catalog, "switches", return_value={}),
             patch.object(lab, "RUNS", self.root / "runs"),
-            patch.object(replay.quick, "load_groups", return_value=([([self.sub], None)], {})),
+
         ):
             mocker.start()
             self.addCleanup(mocker.stop)
@@ -155,22 +155,13 @@ class TraceTests(unittest.TestCase):
             "unmatched": {"0": [], "1": []},
             "pairs": [{"logical_step": "a", "ranks": ranks}],
         }
-        self.sub["workload_sha256"] = lab.hub.workload_sha256(self.plan)
+        self.sub["workload_sha256"] = workload_sha256(self.plan)
         for name in ("inputs", "plan", "alignment"):
             (self.profile / f"{name}.json").unlink(missing_ok=True)
         lab.save(self.profile / "plan.json", self.plan)
         lab.save(self.profile / "alignment.json", alignment)
         lab.save(self.profile / "inputs.json", lab.evidence_files(self.profile))
 
-    def test_device_order_matrix_report(self):
-        self.plan["devices"] = "2,3"
-        for rank in self.anchors:
-            self.kernels(rank)
-        self.save()
-        files = lab.read(self.profile / "inputs.json")
-        pairs = lab.read(self.profile / "alignment.json")["pairs"]
-        result = matrix_report.projection_padding(self.profile, files, pairs)
-        self.assertEqual(result["padded_rows"], 2048)
 
     def test_device_order_legacy_replay(self):
         self.plan["devices"] = "3,2"
@@ -179,21 +170,6 @@ class TraceTests(unittest.TestCase):
         self.save()
         self.assertEqual(replay.extract(self.profile, self.sub)["steps"][0]["calls"], 40)
 
-    def test_padded_rows_no_device_or_workspace_for_extraction(self):
-        for rank in self.anchors:
-            self.kernels(rank)
-        self.save()
-        with patch.object(lab.node, "acquire_devices") as lock, patch.object(lab.node, "prepare_workspace") as ws:
-            folder = replay.run([("s", self.profile)], "0,1", extract_only=True)
-            lock.assert_not_called()
-            ws.assert_not_called()
-        plan = lab.read(folder / "replay.json")
-        self.assertIsNone(plan["trace_stride"])
-        self.assertIsNone(plan["acceptance_passed"])
-        self.assertEqual(
-            plan["traces"][0]["steps"], [{"scheduled": 6144, "rows": 8192, "calls": 40, "logical_step": "a"}]
-        )
-        self.assertFalse((folder / "summary.json").exists())
 
     def test_platform_sizes_require_frozen_profile_graph(self):
         config = self.plan["engine"]["compilation_config"]
@@ -288,11 +264,6 @@ class TraceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "调度上下文"):
             replay.extract(self.profile, self.sub)
 
-    def test_other_patch_never_launches(self):
-        self.sub["flag"] = "other"
-        with self.assertRaisesRegex(ValueError, "仅支持"), patch.object(replay, "launch") as launch:
-            replay.run([("s", self.profile)], "0,1")
-        launch.assert_not_called()
 
 
 class ResultsTests(unittest.TestCase):

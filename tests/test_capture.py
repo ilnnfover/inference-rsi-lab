@@ -1,6 +1,4 @@
 import json
-import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,7 +10,6 @@ from unittest.mock import patch
 
 import lab
 from rsi_lab.core.alignment import ProfileWindow, scheduler_anchor, validate_capture
-from rsi_lab.core.evidence import digest
 
 
 def step(start, n=1, prompt=None, spec=0, rid="a"):
@@ -105,18 +102,8 @@ class Capture(unittest.TestCase):
         ]
         out.num_scheduled_tokens = {str(i): 1024 for i in range(8)}
         out.total_num_scheduled_tokens = 8192
-        with tempfile.TemporaryDirectory() as temp, patch.object(lab.subprocess, "run") as launch:
-            run = Path(temp)
-            raw = run / "raw"
-            raw.mkdir()
-            lab.save(run / "plan.json", plan)
-            for rank in ("0", "1"):
-                lab.save(raw / f"anchors-{rank}.json", {"1": scheduler_anchor(out, "full")})
-            with self.assertRaisesRegex(ValueError, "8/160.*8192/163840"):
-                lab.align_profile(run, raw, True, None)
-            launch.assert_not_called()
-            self.assertFalse((run / "alignment.json").exists())
-            self.assertFalse((run / "inputs.json").exists())
+        with self.assertRaisesRegex(ValueError, "8/160.*8192/163840"):
+            validate_capture(plan, {str(i): {"1": scheduler_anchor(out, "full")} for i in range(2)})
 
     def test_prefill_continues_across_empty_steps_and_checks_each_chunk(self):
         plan = dict(phase="prefill", batch=1, input_len=8, profile_rounds=5)
@@ -144,35 +131,7 @@ class Capture(unittest.TestCase):
         coverage = validate_capture(dict(plan, profile_rounds=1), dict.fromkeys(("0", "1"), first))
         self.assertEqual(coverage["completed_rounds"], 1)
 
-    def test_multi_token_prefill_stops_before_decode(self):
-        args = ["profile", "multi", "--phase", "prefill", "--output-len", "8"]
-        with patch.object(lab, "dispatch") as dispatch:
-            lab._main(args)
-            self.assertEqual(dispatch.call_args.args[1].profile_rounds, 1)
-            with self.assertRaises(SystemExit):
-                lab._main([*args, "--profile-rounds", "2"])
-            dispatch.assert_called_once()
 
-    def test_paired_capture_to_msagent(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            raw = root / "raw"
-            plan = {"phase": "decode", "batch": 1, "input_len": 128, "decode_steps": 2}
-            lab.save(root / "plan.json", plan)
-            anchors = {str(i + 1): scheduler_anchor(step(128 + i), "full", {"a": 128}) for i in range(2)}
-            for r in (0, 1):
-                rank = raw / f"rank{r}"
-                rank.mkdir(parents=True)
-                shutil.copy(lab.EXAMPLE / f"rank{r}/op_statistic.csv", rank)
-                (rank / "step_trace_time.csv").write_text(
-                    "Step,Stage,Computing,Communication(Not Overlapped),Free\n1,10,5,3,2\n2,12,5,3,4\n"
-                )
-                lab.save(raw / f"anchors-{r}.json", anchors)
-            lab.handoff(root, raw, True)
-            alignment = lab.read(root / "alignment.json")
-            self.assertEqual(alignment["status"], "anchored")
-            self.assertEqual(alignment["groups"][0]["kv_range"], [128, 129])
-            self.assertIn('"kv_range": [128, 129]', (root / "ask-msagent.md").read_text())
 
     def test_window_never_restarts_on_replacement(self):
         plan = {"phase": "decode", "decode_steps": 2, "batch": 1, "input_len": 8}
@@ -184,87 +143,8 @@ class Capture(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_capture(plan, dict.fromkeys(("0", "1"), window.anchors))
 
-    def test_decode_sweep(self):
-        with (
-            tempfile.TemporaryDirectory() as root,
-            patch.object(lab, "RUNS", Path(root)),
-            patch.dict(lab.NODE_CFG, locks_dir=Path(root) / ".locks"),
-            patch.object(lab, "execute") as execute,
-            patch.object(lab, "handoff"),
-            patch.object(lab, "snapshot", return_value={}),
-            patch.object(lab.catalog, "audit", return_value=[]),
-            patch.object(lab, "git", return_value=b""),
-        ):
-            with patch("sys.argv", ["lab.py", "profile", "d", "--phase", "decode"]):
-                lab.main()
-            self.assertEqual(execute.call_count, 3)
-            for n in [128, 1024, 4096]:
-                plan = json.loads((Path(root) / f"d-kv{n}/plan.json").read_text())
-                self.assertEqual(plan["input_len"], n)
-                self.assertEqual(plan["blocks"], 1)
-                self.assertEqual(len(plan["order"]), 8)
-                self.assertEqual(plan["profile_rounds"], 1)
-                self.assertEqual(plan["decode_steps"], 32)
-            with (
-                patch("sys.argv", ["lab.py", "profile", "long", "--phase", "decode", "--kv-lens", "8192"]),
-                self.assertRaises(SystemExit),
-            ):
-                lab.main()
-            self.assertFalse((Path(root) / "long").exists())
 
-    def test_decode_releases_devices_before_analysis(self):
-        with tempfile.TemporaryDirectory() as root:
-            locks = Path(root) / "locks"
-            events = []
 
-            def capture(*args):
-                self.assertEqual(set(lab.node.inspect_locks(locks)), {"0", "1"})
-                events.append("capture")
-
-            def analyze(*args):
-                with lab.node.acquire_devices(["0", "1"], {"run": "other"}, locks):
-                    events.append("analysis")
-
-            with (
-                patch.object(lab, "RUNS", Path(root)),
-                patch.dict(lab.NODE_CFG, locks_dir=str(locks)),
-                patch.object(lab, "execute", capture),
-                patch.object(lab, "handoff", analyze),
-                patch.object(lab.analyst, "diagnose", analyze),
-                patch.object(lab.analyst, "discover", analyze),
-                patch.object(lab, "snapshot", return_value={}),
-                patch.object(lab.catalog, "audit", return_value=[]),
-                patch.object(lab, "git", return_value=b""),
-            ):
-                for name, lengths in [("single", ["32"]), ("multi", ["32", "128"])]:
-                    events.clear()
-                    argv = ["lab.py", "profile", name, "--phase", "decode", "--devices", "0,1",
-                            "--msagent", "--discover", "--kv-lens", *lengths]
-                    with patch("sys.argv", argv):
-                        lab.main()
-                    self.assertEqual(events, ["capture"] * len(lengths) + ["analysis"] * 3 * len(lengths))
-
-    def test_sweep_finishes_other_lengths_after_diagnosis_error(self):
-        with tempfile.TemporaryDirectory() as root:
-            locks = Path(root) / "locks"
-            argv = ["lab.py", "profile", "d", "--phase", "decode", "--kv-lens", "16", "32", "--msagent"]
-            with (
-                patch.object(lab, "RUNS", Path(root)),
-                patch.dict(lab.NODE_CFG, locks_dir=str(locks)),
-                patch.object(lab, "execute"),
-                patch.object(lab, "handoff"),
-                patch.object(lab.analyst, "diagnose", side_effect=[ValueError("model"), None]) as diagnose,
-                patch.object(lab, "snapshot", return_value={}),
-                patch.object(lab.catalog, "audit", return_value=[]),
-                patch.object(lab, "git", return_value=b""),
-                patch("sys.argv", argv),
-                self.assertRaisesRegex(ValueError, "model"),
-            ):
-                lab.main()
-            self.assertEqual(diagnose.call_count, 2)
-            self.assertTrue((Path(root) / "d-kv16/failures.jsonl").exists())
-            self.assertTrue((Path(root) / "d-kv32/inputs.json").exists())
-            self.assertFalse(lab.node.inspect_locks(locks))
 
     def test_profiler_start_and_stop_are_inside_the_same_cohort(self):
         calls = []
@@ -297,35 +177,3 @@ class Capture(unittest.TestCase):
             self.assertEqual(calls, [7, 1, "sync", "start", 1, 1, "sync", "stop", 1, 1])
             self.assertIsNone(controller.on_trace_ready)
             self.assertEqual(len(lab.read(Path(root) / "raw/anchors-0.json")), 2)
-
-    def test_reference_excludes_local_patch(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            repo = root / "candidate"
-            pkg = repo / "vllm_ascend"
-            pkg.mkdir(parents=True)
-            (pkg / "ops.py").write_text("original")
-            (repo / ".gitignore").write_text("*.so\n")
-            subprocess.run(["git", "init", "-q", repo], check=True)
-            lab.git(repo, "add", ".")
-            lab.git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "base")
-            (pkg / "ops.py").write_text("patched")
-            (pkg / "extra.py").touch()
-            lab.git(repo, "add", ".")
-            (pkg / "extension.so").write_text("fixed")
-            plan = {
-                "environment": {
-                    "commit": lab.git(repo, "rev-parse", "HEAD").decode().strip(),
-                    "runtime": {"extensions": {"extension.so": digest(pkg / "extension.so")}},
-                }
-            }
-            with (
-                patch.object(lab, "ROOT", root),
-                patch.object(lab, "ENGINE", repo),
-                lab.reference_source(plan) as ref,
-            ):
-                self.assertEqual((ref / "vllm_ascend/ops.py").read_text(), "original")
-                self.assertFalse((ref / "vllm_ascend/extra.py").exists())
-                self.assertEqual((ref / "vllm_ascend/extension.so").read_text(), "fixed")
-            self.assertFalse(ref.exists())
-            self.assertEqual((pkg / "ops.py").read_text(), "patched")

@@ -36,4 +36,4 @@ jobs:
       - name: Run offline unit tests & layout guardrails
         run: pytest -n auto tests -q
       - name: Check Python lint rules (ruff)
-        run: ruff check rsi_lab tools tests lab.py worker.py
+        run: ruff check rsi_lab tools tests lab.py

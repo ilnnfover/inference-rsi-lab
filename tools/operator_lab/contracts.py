@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rsi_lab.hub.records import canonical_sha256
+from rsi_lab.core.workload import canonical_sha256
 
 SCOPE = "operator_lab"
 SCHEMA_VERSION = 1

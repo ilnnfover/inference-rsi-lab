@@ -1,6 +1,5 @@
 import runpy
 import sys
-import tempfile
 import unittest
 from bisect import bisect_left
 from pathlib import Path
@@ -10,7 +9,6 @@ from unittest.mock import patch
 import lab
 from tools.probes import startup_probe
 from tools.quick import quick_graphs as graphs
-from tools.quick import quick_submissions, quick_value
 
 
 class CompactGraphs(unittest.TestCase):
@@ -74,24 +72,6 @@ class CompactGraphs(unittest.TestCase):
                         graphs.check_step(8192 - budget, sizes)
                     self.assertEqual(8192 - budget, graphs._last_prompt_step(batch, length, output))
 
-    def test_archived_grid_is_selected_by_planner_digest(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        legacy = graphs.compact_engine(self.engine, [self.decode], legacy=True)
-        sizes = legacy["compilation_config"]["cudagraph_capture_sizes"]
-        self.assertEqual(sizes, [n for n in graphs.DEFAULT if n <= 128] + [512])
-        base = {"engine": legacy, "screen_workloads": [self.decode],
-                "compact_graphs": {"quick_graphs.py": quick_value.DENSE_GRAPH_PLANNER}}
-        hashes = {}
-        for arm in ("R0", "00-0-B1"):
-            path = root / f"{arm}.graph.json"
-            lab.save(path, dict(legacy["compilation_config"], max_cudagraph_capture_size=512))
-            hashes[path.name] = lab.digest(path)
-        summary = {"fast_start": True, "compact_graphs": sizes, "graph_sha256": hashes}
-        quick_value.check_graphs(root, summary, base, [root])
-        base["compact_graphs"]["quick_graphs.py"] = lab.digest(Path(graphs.__file__))
-        with self.assertRaisesRegex(ValueError, "精简图档位"):
-            quick_value.check_graphs(root, summary, base, [root])
-
     def test_guard_rejects_every_changed_padding_target(self):
         engine = graphs.compact_engine(self.engine, [self.decode])
         sizes = engine["compilation_config"]["cudagraph_capture_sizes"]
@@ -138,9 +118,6 @@ class CompactGraphs(unittest.TestCase):
                         {"batch": 1025}, {"input_len": 16384}, {"output_len": 0}, {"output_len": True}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 graphs.compact_engine(self.engine, [self.decode | changes])
-        for options in ({}, {"fast_start": True, "tp2_reference": "other"}):
-            with self.assertRaisesRegex(ValueError, "compact-graphs"):
-                quick_submissions.screen([], "0,1", compact_graphs=True, **options)
 
     def test_inspection_probe_changes_only_order_on_reverse(self):
         def variants(name):
@@ -157,21 +134,3 @@ class CompactGraphs(unittest.TestCase):
         self.assertEqual(development[0][1:], development[1][1:])
         self.assertEqual(development[0][1:], variants("compact-graphs")[0][1:])
         self.assertEqual(variants("pipeline-model-info-reverse"), development[::-1])
-
-    def test_probe_pairs_fresh_engines_and_requires_the_resolved_grid(self):
-        first, second = startup_probe.variants(
-            lab.engine_config(), 0, diagnostic="compact-graphs", workloads=[self.prefill, self.decode])
-        self.assertEqual(first[:2], ("start", "aot"))
-        self.assertEqual(second[:2], ("compact", "aot"))
-        self.assertEqual(second[2], graphs.compact_engine(first[2], [self.prefill, self.decode]))
-        self.assertEqual(len(second[2]["compilation_config"]["cudagraph_capture_sizes"]), 9)
-        with self.assertRaisesRegex(ValueError, "dense-control"):
-            startup_probe.probe(None, "0,1", dense_control=True)
-        default = {"cudagraph_mode": "FULL_AND_PIECEWISE", "cudagraph_capture_sizes": graphs.DEFAULT,
-                   "max_cudagraph_capture_size": 512}
-        compact = dict(second[2]["compilation_config"], max_cudagraph_capture_size=512)
-        graphs.check_resolved(first[2], default)
-        graphs.check_resolved(second[2], compact)
-        for wrong in (default, dict(compact, cudagraph_mode="NONE"), dict(compact, max_cudagraph_capture_size=128)):
-            with self.assertRaisesRegex(ValueError, "实测图档位"):
-                graphs.check_resolved(second[2], wrong)

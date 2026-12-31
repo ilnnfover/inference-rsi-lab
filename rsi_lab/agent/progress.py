@@ -236,40 +236,7 @@ def _next(run, locks_dir, verifications, cfg):
         str(change.get(key) or "").strip() for key in ("change", "test")
     ):
         return step("implement", "完成候选实现与数值测试，记录 change、test 和 numerical_passed")
-    # A positive Quick hands off to an independent verifier. Inspect only the
-    # latest registered attempt, including failures, before suggesting NPU work.
-    from tools import pipeline
-
-    attempt = pipeline.latest_attempt(run.parent / ".pipeline", run.name, required=False)
-    if attempt:
-        if holder.get("stage") == "pipeline-quick" and holder.get("run") == attempt[0].name:
-            return step("running", "本轮 Quick 正在运行，等待预筛完成")
-        result = pipeline.report(run.name)
-        if result.get("handoff"):
-            return step("submitted", "该预筛已经交接，查看独立复验进度", ["board"])
-        row = next(c for c in result["candidates"] if c["run"] == run.name)
-        if row["recommendation"] != "verify":
-            return step("inspect" if row["recommendation"] == "blocked" else "defer",
-                        f"Quick 建议 {row['recommendation']}，先看预筛证据，暂不追加计时",
-                        ["pipeline", "report", run.name])
-        if not plan.get("task_id"):
-            return step("submit", "Quick 已通过，核对任务和交接条件后用 submit --from-quick 提交",
-                        ["pipeline", "report", run.name])
-    if plan.get("task_id"):
-        task = hub.get_task(plan["task_id"])
-        if task["status"] in ("closed", "promoted"):
-            return step("done", "任务已经结束，无需追加计时或交接", ["board"])
-        try:
-            hub.check_task_owner(task, node.identity())
-        except ValueError as exc:
-            return step("inspect", f"先核对任务状态与验收结论，暂停计时和交接。{exc}", ["board"])
-    if attempt:
-        return step("submit", "Quick 已通过，核对任务的验收场景后直接交接，跳过开发 ABBA",
-                    ["submit", run.name, "--task", plan["task_id"], "--from-quick"])
-    command = ["pipeline", "screen", run.name]
-    if holder:
-        return step("waiting", "设备占用记录显示其他实验仍在运行，释放后重试", command, True)
-    return step("screen", "先做 Quick。若任务要求整请求收益，预筛前指定 --min-e2e-gain", command, True)
+    return step("inspect", "旧实验仅供复核。新候选请使用 R11 工作区和单候选预筛。")
 
 
 def next_runs(root, name, locks_dir, records, *, cfg=None):

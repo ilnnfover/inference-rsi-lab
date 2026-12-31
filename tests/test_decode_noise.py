@@ -27,7 +27,7 @@ class DecodeNoise(unittest.TestCase):
         lab.save(self.run / "change.json", dict(action="reuse" if switch else "new", flag=FLAG))
         patch = self.run / "candidate.patch"
         patch.write_text("" if switch else "synthetic")
-        worker = lab.digest(lab.ROOT / "worker.py")
+        worker = "977becc22472400f44966f1a0bc9dd4149984f498fdf9d30198f1030595acec8"
         env = dict(commit="a" * 40, host_commit="b" * 40, runner=worker, code={"worker.py": worker},
                    runtime=dict(logical_to_physical={"0": "3", "1": "4"}))
         plan = dict(mode="live", phase="decode", batch=2, input_len=32, output_len=3, devices="0,1",
@@ -138,7 +138,7 @@ class DecodeNoise(unittest.TestCase):
         self.freeze({("R1", 3): (.15, .8, .1)})
         for name, change in [
             ("R0.log", lambda s: s.replace("PAUSED_ALL", "UNPAUSED", 1)),
-            ("plan.json", lambda s: s.replace(lab.digest(lab.ROOT / "worker.py"), "f" * 64)),
+            ("plan.json", lambda s: s.replace("977becc22472400f44966f1a0bc9dd4149984f498fdf9d30198f1030595acec8", "f" * 64)),
             ("manifest.json", lambda s: json.dumps({k: v for k, v in json.loads(s).items()
                                                    if k not in ("R0.log", "R0.settings.json")})),
         ]:

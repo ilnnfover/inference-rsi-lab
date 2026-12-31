@@ -11,7 +11,7 @@
 | 纯说明、导航、拼写 | 对应模块和命令帮助 | 链接、字段、示例和命令的核对结果 |
 | Python、脚本、接口、重构 | [代码规范](CODING_STANDARDS.md)和[模块导航](ARCHITECTURE.md) | 行为契约、变更范围、回归测试、兼容与恢复方式 |
 | Agent 的信息、工具、提示、排序、预算或判定 | [自改进验收](docs/rsi-validation.md) | 冻结计划、旧版与候选对照、独立复核和明确结论 |
-| 引擎候选 | [协作协议](AGENTS.md)、[预筛](docs/quick-screening.md)和[验证流程](docs/verification.md) | 查重结果、适用范围、候选补丁、命中与回退测试、对应阶段的证据 |
+| 引擎候选 | [协作协议](AGENTS.md)、[预筛](docs/profiling.md)和[验证流程](docs/verification.md) | 查重结果、适用范围、候选补丁、命中与回退测试、对应阶段的证据 |
 | 共享认领、交接、复验、晋升或基线 | [多机协作](docs/collaboration.md)和[共享状态检查](docs/quality-gates.md#5-共享状态检查) | 一次合法转换、完整关联文件、执行身份、失败恢复记录 |
 
 同一改动影响多项时，验证要求取并集，风险取最高级。**Agent 修改优化系统自身，必须在合并前通过适用测试，并用可复查的对照证明明确改进。** 证据不足、收益不明确或回退未解决时保持草稿。审批不能代替验证。
@@ -60,7 +60,7 @@ pytest -n auto tests -q
 python -m unittest discover -s tests -v
 
 # 静态检查（与 CI 一致）
-ruff check rsi_lab tools tests lab.py worker.py
+ruff check rsi_lab tools tests lab.py
 ```
 
 纯说明核对路径、示例和语义。自动进入提示的文档、影响评分的样例和决定测试范围的配置按实际行为评审。用例未发现、导入出错或必要检查被跳过时，明确记录原因和未验证范围。

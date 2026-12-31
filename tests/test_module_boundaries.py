@@ -6,8 +6,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KNOWN_CYCLES = set()
-ALLOWED_ROOT_PY = {"lab.py", "worker.py"}
-ALLOWED_TOOLS_TOP_PY = {"__init__.py", "pipeline.py", "check_msagent.py"}
+ALLOWED_ROOT_PY = {"lab.py"}
+ALLOWED_TOOLS_TOP_PY = {"__init__.py", "check_msagent.py"}
 
 
 def imports(path):
@@ -48,9 +48,6 @@ class ModuleBoundaries(unittest.TestCase):
                 if is_test_module(name):
                     self.fail(f"{path.relative_to(ROOT)} imports {name}")
 
-    def test_lab_cli_does_not_import_lab(self):
-        for name in imports(ROOT / "rsi_lab" / "lab" / "cli.py"):
-            self.assertFalse((name + ".").startswith(("lab.", "rsi_lab.lab.")), name)
 
     def test_root_python_files_allowlist(self):
         """Prevent flat .py sprawl at the repository root."""

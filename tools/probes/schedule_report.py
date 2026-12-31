@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import lab
-from tools.matrix.profile_matrix import FIXED
+from tools.operator_lab.shapes import FIXED
 
 BUCKET = 1024
 DECODE_STEPS = 32
@@ -60,8 +60,7 @@ def _preview(r, engine):
         if r["kv_max"] or r["tokens"] != batch * prompt:
             return None, "分块 Prefill，不能用分块长度代替 prompt"
         args = f"--input-len {prompt}"
-    name = f"rec-{phase[0]}{batch}-{prompt}"
-    return (f"python lab.py profile {name} --phase {phase} --batch {batch} {args} --preview",
+    return (f"{phase} --batch {batch} {args}",
             "按实测步的 Batch 和原 prompt 长度近似，需复核实际调度")
 
 

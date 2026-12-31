@@ -61,11 +61,11 @@ class OptimizedChecks(unittest.TestCase):
     def test_gdn_enforces_checks_without_asserts_under_optimized_python(self):
         import ast
 
-        script = Path(__file__).resolve().parents[1] / "tools/matrix/gdn_prefill_l4.py"
+        script = Path(__file__).resolve().parents[1] / "tools/operator_lab/adapters/gdn_decode_preprocess.py"
         tree = ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
         asserts = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)]
         self.assertEqual(asserts, [])
-        cmd = [sys.executable, "-O", "-m", "tools.matrix.gdn_prefill_l4", "--help"]
+        cmd = [sys.executable, "-O", "-m", "tools.operator_lab", "--help"]
         proc = subprocess.run(cmd, cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 

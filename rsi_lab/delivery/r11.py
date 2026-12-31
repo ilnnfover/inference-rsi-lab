@@ -1,0 +1,37 @@
+"""Local research handoff. Never promotes or publishes a MOD."""
+
+from rsi_lab.core import node, r11
+
+
+def report(args, config):
+    workspace = args.workspace
+    folder = node.workspace_engine(workspace, config).parent
+    runtime = r11.identity(folder)
+    component = r11.component_evidence(runtime)
+    status = dict(
+        workspace=workspace,
+        runtime=runtime,
+        status="research",
+        promoted=False,
+        component_evidence=component,
+        report="examples/r11_gate/README.md",
+        plan=str(folder / "launch-command.json"),
+        next_step="复核 48 行回退，服务收益与质量仍需配对验证"
+        if component
+        else "没有相同配置的组件记录，请核对安装包与启动计划",
+    )
+    if getattr(args, "screen", None):
+        from rsi_lab.core.r11_trace import screen
+
+        control, before, after = args.screen
+        status["screen"] = screen(
+            node.workspace_engine(control, config).parent, folder, before, after
+        )
+    if args.action == "handoff":
+        status.update(
+            source="examples/r11_gate/rsi_gate",
+            config=str(folder / "r11.json"),
+            activation="--plugin 与 --wheel 指定安装，--enable 显式启用",
+            rollback="移除 --enable，用新输出目录重新启动并捕图",
+        )
+    return status
