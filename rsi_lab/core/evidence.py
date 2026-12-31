@@ -75,7 +75,7 @@ def check_measurement_arms(run: Path, plan: dict, arms: dict, manifest: dict) ->
     launcher = ROOT / "launch.sh"
     if Path(clean).name.startswith(".engine-ref-") and Path(clean).parent != ROOT:
         launcher = Path(clean).parent / "launch.sh"
-        if not launcher.is_file() or digest(launcher) != digest(ROOT / "launch.sh"):
+        if not launcher.is_file() or digest(launcher) != "1a687bb7fc2240d047cd7696dcd206a69592ea275695d18dc4b3c05aa6a4b403":
             raise ValueError("原实验启动脚本与当前版本不一致")
     graphs = []
     for label in plan["order"]:

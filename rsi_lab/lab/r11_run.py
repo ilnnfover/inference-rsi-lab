@@ -31,8 +31,15 @@ def wait_ready(server, port):
 
 
 def capture(workspace, folder, run):
-    runtime = r11.identity(folder)
     env = lab.read(folder / "runtime-environment.json")
+    devices = lab._parse_tp2_devices(env["ASCEND_RT_VISIBLE_DEVICES"])
+    owner = dict(run=str(run), stage="r11")
+    with node.acquire_devices(devices, owner, lab.NODE_CFG["locks_dir"]):
+        _capture(workspace, folder, run, env)
+
+
+def _capture(workspace, folder, run, env):
+    runtime = r11.identity(folder)
     command = lab.read(folder / "launch-command.json")["command"]
     trace = Path(str(run) + "-traces")
     run.parent.mkdir(parents=True, exist_ok=True)

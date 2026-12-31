@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from rsi_lab.core.evidence import digest
-from rsi_lab.hub.records import canonical_sha256
+from rsi_lab.core.workload import canonical_sha256
 
 from ..artifacts import check_version_header, load_json, load_jsonl, policy_sha256, verify_manifest
 from ..batches import verify_batch_inputs

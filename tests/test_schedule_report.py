@@ -27,7 +27,7 @@ class ScheduleReport(unittest.TestCase):
                                     for i, r in enumerate(rows, 1)))
 
     def cli(self, *args):
-        return subprocess.run([sys.executable, "-m", "tools.matrix.schedule_report", self.path, *args],
+        return subprocess.run([sys.executable, "-m", "tools.probes.schedule_report", self.path, *args],
                               text=True, capture_output=True)
 
     def test_rank_zero_only_buffered_and_no_profiler(self):
@@ -80,7 +80,7 @@ class ScheduleReport(unittest.TestCase):
         self.assertEqual((data["steps"], data["unknown_steps"]), (4, 1))
         first, second = data["recommendations"]
         self.assertEqual((first["batch"], first["share"], first["example"]["step"]), (9, .5, 2))
-        self.assertIn("--batch 9 --kv-lens 1024 --decode-steps 32 --preview", first["preview"])
+        self.assertIn("--batch 9 --kv-lens 1024 --decode-steps 32", first["preview"])
         self.assertIsNone(first["matrix_case"])
         self.assertEqual(second["matrix_case"], "D2")
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
@@ -97,7 +97,7 @@ class ScheduleReport(unittest.TestCase):
         self.assertEqual(self.cli("--top-k", "10").stdout, all_cases.stdout)
         cases = json.loads(all_cases.stdout)["recommendations"]
         self.assertEqual([r["matrix_case"] for r in cases], [None, "D2", "D3", "P1"])
-        self.assertIn("--input-len 1024 --preview", cases[-1]["preview"])
+        self.assertIn("--input-len 1024", cases[-1]["preview"])
 
     def test_no_fixed_command_for_dynamic_deep_or_infeasible_steps(self):
         self.record(row(phase="prefill", batch=1, tokens=512, kv_min=0, kv_max=0),

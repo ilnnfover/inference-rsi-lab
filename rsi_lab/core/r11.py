@@ -261,16 +261,3 @@ def component_evidence(runtime):
         if _read(path).get(arm) == runtime:
             return str(path.relative_to(ROOT))
     return None
-
-
-def preview(parent, execute, **workload):
-    if execute:
-        raise ValueError("R11 不能运行开发版 Worker，请用 lab.py r11 profile 采集")
-    return dict(
-        parent=parent,
-        workload=workload,
-        engine_starts=0,
-        profile_source=None,
-        component_evidence=component_evidence(parent["r11"]),
-        scope="R11 启动预览，不复用开发版采集",
-    )

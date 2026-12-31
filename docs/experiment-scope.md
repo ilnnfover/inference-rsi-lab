@@ -20,7 +20,7 @@
 
 ## 复查和重复失败提案
 
-在候选工作树运行以下命令，用相同的[入口测试](../tests/test_rsi.py)对照 `learn --draft` 和 `learn --save-review`。仅操作临时目录，不调用模型和设备。
+在候选工作树运行以下命令，用相同的[入口测试](../tests/test_experiment_scope.py)对照 `learn --draft` 和 `learn --save-review`。仅操作临时目录，不调用模型和设备。
 
 ```bash
 before=$(mktemp -d)

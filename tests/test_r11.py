@@ -8,8 +8,6 @@ import pytest
 
 import lab
 from rsi_lab.core import r11
-from tools.matrix import profile_matrix
-from tools.quick import region_screen
 
 
 def write(path, data):
@@ -21,7 +19,9 @@ def write(path, data):
 def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(lab, "RUNS", tmp_path / "runs")
     monkeypatch.setattr(
-        lab, "NODE_CFG", dict(lab.NODE_CFG, workspaces_dir=str(tmp_path), local_parent=None)
+        lab,
+        "NODE_CFG",
+        dict(lab.NODE_CFG, workspaces_dir=str(tmp_path), locks_dir=str(tmp_path / "locks")),
     )
     sdk = tmp_path / "official/sdk"
     manager = sdk / "config/manager.json"
@@ -99,25 +99,19 @@ def workspace(tmp_path, monkeypatch):
 
 def test_select_inherit_rollback(workspace, capsys):
     lab._main(["workspace", "select", "base"])
-    (base,) = lab._main(["profile", "base", "--preview"])
-    assert base["parent"]["r11"]["mod"] is None
+    base = lab._main(["workspace", "show"])
+    assert base["r11"]["mod"] is None
     lab._main(["workspace", "select", "gate"])
-    (plan,) = lab._main(["profile", "gate", "--preview"])
-    assert plan["parent"]["r11"]["enabled"]
+    assert lab._main(["workspace", "show"])["r11"]["enabled"]
     capsys.readouterr()
-    with pytest.raises(ValueError, match="矩阵"):
-        profile_matrix.main(["m", "--cases", "D2"])
-    with pytest.raises(ValueError, match="区域预筛"):
-        region_screen.screen([], [], ["D2"], "0,1")
-    with pytest.raises(ValueError, match="Worker"):
-        lab._main(["profile", "wrong"])
-    with pytest.raises(ValueError, match="开发版"):
-        region_screen.screen([], ["C2"], ["D2"], "0,1")
+    for name in ("profile", "advance", "verify", "matrix", "submit"):
+        with pytest.raises(SystemExit):
+            lab._main([name, "wrong"])
     lab._main(["workspace", "select", "base"])
     (workspace / "plugin/rsi_gate/kernel.py").write_text("changed")
     with pytest.raises(ValueError, match="Wheel"):
         lab._main(["workspace", "select", "gate"])
-    assert lab._main(["profile", "check", "--preview"]) == [base]
+    assert lab._main(["workspace", "show"]) == base
 
 
 @pytest.mark.parametrize("change", ["order", "switch", "kill", "missing", "version", "extra"])
@@ -139,7 +133,7 @@ def test_refuse_stale(workspace, change):
         env[r11.FLAG] = "0"
     write(path, env)
     with pytest.raises(ValueError):
-        lab._main(["profile", "bad", "--preview"])
+        lab._main(["workspace", "show"])
 
 
 def test_delivery_is_local_research(workspace, capsys):
@@ -297,3 +291,22 @@ def test_verified_plugin_is_part_of_both_arms(workspace):
     write(path, dict(lab.read(path), verified=[spec, spec]))
     with pytest.raises(ValueError, match="冲突"):
         r11.identity(workspace / "gate")
+
+
+def test_lock_conflict_releases_partial_lease(workspace, runner):
+    locks = lab.NODE_CFG["locks_dir"]
+    with lab.node.acquire_devices(["1"], {"run": "busy"}, locks):
+        with pytest.raises(RuntimeError, match="占用"):
+            runner.main(["profile", str(workspace / "blocked"), "--execute"])
+        assert set(lab.node.inspect_locks(locks)) == {"1"}
+    assert not (workspace / "blocked").exists()
+    assert not lab.node.inspect_locks(locks)
+
+
+def test_no_implicit_development_fallback(workspace):
+    with pytest.raises(ValueError, match="select"):
+        lab._main(["workspace", "show"])
+    lab._main(["workspace", "select", "base"])
+    (workspace / "base/r11.json").unlink()
+    with pytest.raises(ValueError, match="校验失败"):
+        lab._main(["workspace", "show"])

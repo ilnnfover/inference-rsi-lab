@@ -1,21 +1,10 @@
 """Device-free selection of fixed Quick workloads for a development candidate."""
 
 import lab
-from rsi_lab import hub
-from tools.matrix import profile_matrix
+from rsi_lab.core import workload
 from tools.operator_lab import planner as op_planner
+from tools.operator_lab import shapes
 from tools.operator_lab.registry import resolve as resolve_operator
-
-
-def workloads(cases, engine):
-    if engine["enable_prefix_caching"] or any(case not in profile_matrix.FIXED for case in cases):
-        raise ValueError("需要禁用前缀缓存，并使用固定的 P 或 D 场景")
-    result = []
-    for row in profile_matrix.scenarios("regions", cases, engine):
-        primary = "ttft_s" if row["phase"] == "prefill" else "tpot_s"
-        wl = hub.canonical_workload(dict(row, primary=primary, rounds=7, blocks=1, noise_floor=.01))
-        result.append(dict(wl, case=row["case"]))
-    return result
 
 
 def shape(wl):
@@ -45,7 +34,7 @@ def select(run, plan, cases=None, limit=3, evidence_map=None):
         raise ValueError("自动选择至少保留原实验")
     if plan.get("mode") != "live" or plan.get("verification_of") or plan.get("combination"):
         raise ValueError("请指定单候选的实机开发实验")
-    original = hub.canonical_workload(plan)
+    original = workload.canonical_workload(plan)
     engine = plan["engine"]
     if (original["batch"] > engine["max_num_seqs"]
             or original["input_len"] + original["output_len"] > engine["max_model_len"]
@@ -85,10 +74,10 @@ def select(run, plan, cases=None, limit=3, evidence_map=None):
     for case in order:
         if not cases and len(selected) >= limit:
             break
-        if case not in profile_matrix.FIXED:
+        if case not in shapes.FIXED:
             raise ValueError("Quick 只支持固定 P、D 场景，M1/M2 另做动态诊断")
         try:
-            row, = profile_matrix.scenarios("quick", [case], engine)
+            row, = shapes.scenarios("quick", [case], engine)
         except ValueError as exc:
             if cases:
                 raise
@@ -96,7 +85,7 @@ def select(run, plan, cases=None, limit=3, evidence_map=None):
             continue
         if row["phase"] != original["phase"]:
             raise ValueError("不能为单阶段候选加入其他阶段的负载")
-        wl = hub.canonical_workload(dict(original, **row))
+        wl = workload.canonical_workload(dict(original, **row))
         if shape(wl) == shape(original):
             skipped[case] = "已由原实验覆盖"
             continue
@@ -128,17 +117,3 @@ def select(run, plan, cases=None, limit=3, evidence_map=None):
         "optional_development_order": lab.schedule(original["blocks"]), "handoff_starts": 0,
         "follow_up": ["M1", "M2"], "acceptance_passed": None,
     }
-
-
-def combine(plans):
-    """Make every arm see the same ordered prefix, including controls from other candidates."""
-    seen = {}
-    common = []
-    for entry in plans:
-        for row in entry["workloads"]:
-            digest = hub.workload_sha256(row)
-            if digest not in seen:
-                seen[digest] = len(common)
-                common.append(dict(hub.canonical_workload(row), case=f"W{len(common)}"))
-            row["index"] = seen[digest]
-    return common

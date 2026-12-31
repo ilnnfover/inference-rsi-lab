@@ -105,7 +105,7 @@
 
 建议类改动合入后，按决策回执中的 `policy_sha256` 或 Skill 版本关联自然发生的同类任务。逐任务核对采用情况、尝试次数、独立验证和归因，按版本报告有效产出率与平均尝试轮数。保留失败、超时及缺失项。自然观察用于发现退化和决定回退，不能代替受控对照。
 
-相关用例见[复盘](../tests/test_rsi.py)和[历史引用](../tests/test_history_refs.py)。
+相关用例见[复盘](../tests/test_experiment_scope.py)和[历史引用](../tests/test_experiment_scope.py)。
 
 ## 4 维护评测集
 

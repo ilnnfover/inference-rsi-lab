@@ -41,7 +41,7 @@ mod=(--plugin "$pkg/lib" --wheel "$pkg"/*.whl)
 "${base[@]}" --dry-run --out workspaces/r11-base
 "${base[@]}" "${mod[@]}" --dry-run --out workspaces/r11-off
 "${base[@]}" "${mod[@]}" --enable --dry-run --out workspaces/r11-on
-python lab.py profile r11check --phase decode --batch 8 --preview --workspace r11-on
+python lab.py workspace select r11-off
 python lab.py delivery status r11-on --r11
 python lab.py delivery handoff r11-on --r11
 ```
@@ -71,7 +71,7 @@ python lab.py delivery handoff r11-on --r11 --screen r11-off runs/control runs/t
 - 默认只读。加 `--execute` 后仅补采不存在的目录。已有目录缺文件、摘要变化或候选未命中会停止。失败现场保留，重试用新目录。原始输出、相邻的 `-traces` 与工作区配置要一并保留。
 - 每臂由官方启动器分配双卡，独立缓存，预热后只采一个 8×512、每条输出 12 token 的合成请求窗口。结束后关闭服务，导出两卡的 `op_summary`。按设备累计时间列前十个热点，重叠时间不能相加推算端到端耗时。
 - 预筛同时检查输出摘要、两卡命中与回退。只对相同行数比较中位耗时。正的 `saved_us` 表示每次少用的微秒数。`matched` 是候选，`fallback` 是原生回退。分批不同会标记 `schedule_changed`。历史样例须匹配已归档的启动、设备轨迹和输出摘要，不能与新采集拼成一对。
-- 用 `delivery status` 替换 `delivery handoff` 可以复核同一对证据。保留默认关闭，手工切换用 `workspace select`。恢复官方原版选 `r11-base`。#224 的完整矩阵和晋升规则继续供开发版使用。
+- 用 `delivery status` 替换 `delivery handoff` 可以复核同一对证据。保留默认关闭，手工切换用 `workspace select`。恢复官方原版选 `r11-base`。旧流程见历史归档。
 
 ## 自动采集实测（先关后开）
 

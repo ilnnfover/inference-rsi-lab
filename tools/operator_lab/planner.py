@@ -6,9 +6,9 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-from rsi_lab import hub
-from rsi_lab.hub.records import canonical_sha256
-from tools.matrix import profile_matrix
+from rsi_lab.core import workload
+from rsi_lab.core.workload import canonical_sha256
+from tools.operator_lab import shapes
 
 from .contracts import make_context_id
 from .sources import extract_context_signature
@@ -21,7 +21,7 @@ def _shape(wl: dict[str, Any]) -> tuple[Any, ...]:
 
 
 def _scenario_workload(original: dict[str, Any], scenario_id: str) -> dict[str, Any]:
-    batch, prompt = profile_matrix.FIXED[scenario_id]
+    batch, prompt = shapes.FIXED[scenario_id]
     decode = scenario_id.startswith("D")
     row: dict[str, Any] = {
         "phase": "decode" if decode else "prefill",
@@ -31,7 +31,7 @@ def _scenario_workload(original: dict[str, Any], scenario_id: str) -> dict[str, 
     }
     if decode:
         row["decode_steps"] = 32
-    return hub.canonical_workload(dict(original, **row))
+    return workload.canonical_workload(dict(original, **row))
 
 
 def context_id_for_plan(plan: dict[str, Any]) -> str:
@@ -79,7 +79,7 @@ def validate_evidence_map(
 
     normalized: dict[str, list[dict[str, Any]]] = {}
     for sid, cases in scenarios.items():
-        if sid not in profile_matrix.FIXED:
+        if sid not in shapes.FIXED:
             raise ValueError(f"证据映射包含非固定场景 {sid!r}（仅支持 P1-P3、D1-D7）")
         if not isinstance(cases, list):
             raise ValueError(f"场景 {sid!r} 的覆盖案例列表必须是数组")
@@ -161,7 +161,7 @@ def plan_controls(
         all_known_cases.update(c["case_id"] for c in scenarios[sid])
         if engine is not None:
             try:
-                profile_matrix.scenarios("quick", [sid], engine)
+                shapes.scenarios("quick", [sid], engine)
             except ValueError as exc:
                 skipped[sid] = str(exc)
                 continue

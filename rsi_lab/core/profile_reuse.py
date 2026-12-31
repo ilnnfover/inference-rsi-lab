@@ -3,9 +3,9 @@
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 
-import worker
 from rsi_lab.core import experiment_scope, node
 from rsi_lab.core.alignment import validate_capture
 from rsi_lab.core.evidence import digest, evidence_files, validate_files
@@ -112,7 +112,7 @@ def _check_rounds(source, plan):
         raise ValueError("采集批次不完整")
     for i, line in enumerate(rows):
         row = json.loads(line)
-        prompt = hashlib.sha256(json.dumps(worker.prompts(plan, i)).encode()).hexdigest()
+        prompt = hashlib.sha256(json.dumps(prompts(plan, i)).encode()).hexdigest()
         if (row["round"] != i or row["prompt_sha256"] != prompt or row["batch"] != plan["batch"]
                 or len(row["requests"]) != plan["batch"]
                 or any(not isinstance(r["tokens"], list) or len(r["tokens"]) != plan["output_len"]
@@ -227,26 +227,6 @@ def _validate(source, plan):
     return {"run": source.name, "inputs_sha256": seal, "captured_at": cmd["start"]}
 
 
-def select(runs, plan, requested):
-    """A named source must work. Only auto may fall back to a fresh launch."""
-    if requested != "auto":
-        sources = [runs / node.sanitize_id(requested, "采集编号")]
-    else:
-        sources = sorted((p.parent for p in runs.glob("*/profile.command.json")
-                          if not p.parent.name.startswith(".") and (p.parent / "inputs.json").is_file()),
-                         key=lambda p: (p.joinpath("inputs.json").lstat().st_mtime_ns, p.name), reverse=True)
-    skipped = {}
-    for source in sources:
-        try:
-            node.sanitize_id(source.name)
-            if source.name == "auto":
-                raise ValueError("编号 auto 保留给自动选择")
-            return _validate(source, plan), skipped
-        except (KeyError, TypeError, IndexError, AttributeError, OSError, ValueError) as exc:
-            if requested != "auto":
-                raise ValueError(f"无法复用 {source.name}，未启动引擎。{exc}") from exc
-            skipped[source.name] = str(exc)
-    return None, skipped
 
 
 def bound_source(run, plan):
@@ -270,13 +250,6 @@ def check_binding(run, plan):
         validate_files(run, {k: files[k] for k in names})
 
 
-def materialize(run, plan):
-    source = bound_source(run, plan)
-    files = _read(source / "inputs.json")
-    names = list(LOCAL)
-    if plan["phase"] == "prefill":
-        names.append("prefill_coverage.json")
-    for name in names:
-        with (run / name).open("xb") as out:
-            out.write((source / name).read_bytes())
-    validate_files(run, {k: files[k] for k in names})
+def prompts(plan, index):
+    rng = random.Random(42 + plan["batch"] * 100 + index)
+    return [[rng.randrange(1000, 32000) for _ in range(plan["input_len"])] for _ in range(plan["batch"])]

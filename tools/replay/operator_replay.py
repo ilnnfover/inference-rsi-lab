@@ -1,20 +1,18 @@
 """Shadow-only replay of the BF16 TP2 MM-AllReduce subgraph from aligned traces."""
 
-import argparse
 import math
 import os
 import re
 import statistics
 import subprocess
-import tempfile
 import time
 from collections import Counter
 from pathlib import Path
 
 import lab
+from rsi_lab.core.workload import workload_sha256
 from tools.operator_lab import runner as _lab_runner
 from tools.operator_lab import sources as _lab_sources
-from tools.quick import quick_submissions as quick
 
 WORKER = Path(__file__).with_name("mmar_worker.py")
 FLAG = "VLLM_HUST_MM_ALLREDUCE_FUSED"
@@ -57,7 +55,7 @@ def extract(profile, sub):
             or plan["engine"]["dtype"] != "bfloat16" or plan["engine"]["tensor_parallel_size"] != 2
             or plan["baseline"] != lab.catalog.switches()
             or env["commit"] != sub["base_commit"] or env["host_commit"] != sub["host_commit"]
-            or lab.hub.workload_sha256(plan) != sub["workload_sha256"]):
+            or workload_sha256(plan) != sub["workload_sha256"]):
         raise ValueError("采集基线或负载与提交不符")
     left, right = (trace_counts(profile / paths[r], r, steps[r], plan=plan) for r in ("0", "1"))
     if left != right or len(left) != len(pairs) or any(len(v) != len(pairs) for v in steps.values()):
@@ -188,49 +186,3 @@ def measure(folder, trial, plan, owner):
             occupied = time.monotonic() - locked
             lab.save(folder / "cost.json", {"locked_s": occupied, "card_minutes": occupied / 30})
     return occupied
-
-
-def run(cases, devices, *, extract_only=False):
-    start = time.monotonic()
-    lab._parse_tp2_devices(devices)
-    cfg = lab.NODE_CFG
-    profiles = {sid: Path(p).resolve() for sid, p in cases}
-    groups, pin = quick.load_groups([sid for sid, _ in cases], shared=False)
-    (subs, path), = groups
-    if any(s["flag"] not in FLAGS or s["target"] != "ops/linear.py" for s in subs):
-        raise ValueError("仅支持 VLLM_HUST_MM_ALLREDUCE_FUSED（及历史 qwen35_mm_allreduce_fused），同一补丁其他路径请转整机验证")
-    root = lab.RUNS / ".operator-replay"
-    root.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix="trial-", dir=root)).resolve()
-    print(folder, flush=True)
-    with lab.record_failure(folder, "operator-replay"):
-        traces = [extract(profiles[s["submission_id"]], s) for s in subs]
-        plan = replay_plan(traces, devices, subs[0]["patch_sha256"], extract_only)
-        lab.save(folder / "replay.json", plan)
-        if extract_only:
-            return folder
-        with lab.node.temporary_workspace("replay-", pin, cfg=cfg, seed_repo=lab.ENGINE) as ws:
-            common = {"mode": "operator_replay", "devices": devices, "engine": lab.engine_config(),
-                      "baseline": lab.catalog.switches(), "screen_script_sha256": lab.digest(Path(quick.__file__)),
-                      "runtime_env_sha256": lab.digest(Path(cfg["runtime_env"]))}
-            trial = quick.prepare(folder / "source", common, ws.engine, subs, path, shared=True)
-            owner = dict(lab.node.identity(cfg), run=folder.name, stage="operator-replay", scope="experiment")
-            occupied = measure(folder, trial, plan, owner)
-        results = summarize(plan, [lab.read(folder / f"rank-{r}.json") for r in (0, 1)])
-        comparisons = shadow(traces, subs, results)
-        counts = Counter(row["comparison"] for row in comparisons)
-        labels = ("same_direction", "would_miss_positive", "would_miss_regression", "unknown")
-        lab.save(folder / "summary.json", {"scope": "operator_replay", "acceptance_passed": None,
-                                          "wall_s": time.monotonic() - start, "card_minutes": occupied / 30,
-                                          "results": results, "shadow": comparisons,
-                                          "comparison_counts": {k: counts[k] for k in labels}})
-    return folder
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", action="append", required=True, nargs=2, metavar=("SUBMISSION", "PROFILE"))
-    parser.add_argument("--devices", required=True)
-    parser.add_argument("--extract-only", action="store_true")
-    args = parser.parse_args()
-    run(args.case, args.devices, extract_only=args.extract_only)

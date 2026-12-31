@@ -12,7 +12,7 @@ from typing import Any, TextIO
 import lab
 from rsi_lab.core import alignment, profile_reuse
 from rsi_lab.core.evidence import digest, validate_files
-from rsi_lab.hub.records import canonical_sha256
+from rsi_lab.core.workload import canonical_sha256
 
 
 @dataclass(frozen=True)

@@ -16,7 +16,6 @@ from unittest.mock import patch
 
 import lab
 from rsi_lab.core.evidence import digest, save
-from tools.matrix import pipeline_matrix as matrix
 from tools.operator_lab import __main__ as cli
 from tools.operator_lab import (
     analysis,
@@ -25,6 +24,7 @@ from tools.operator_lab import (
     registry,
     service,
 )
+from tools.operator_lab import selection as matrix
 from tools.operator_lab.dispatch import render as dispatch_render
 from tools.replay import operator_replay, subgraph_replay
 

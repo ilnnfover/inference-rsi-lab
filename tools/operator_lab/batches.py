@@ -6,7 +6,7 @@ from itertools import product
 from pathlib import Path
 from typing import Any
 
-from rsi_lab.hub.records import canonical_sha256
+from rsi_lab.core.workload import canonical_sha256
 
 from .artifacts import load_json
 from .contracts import BASELINE_VARIANT_ID, is_positive_int, sample_key
