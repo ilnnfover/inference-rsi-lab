@@ -5,9 +5,9 @@
 - **S2**：公共采集/双卡执行抽取、`mm_allreduce` 与 `gdn_decode_preprocess` 适配及 worker（已通过 Ascend 910B2 TP2 NPU 冒烟）
 - **S3**：`pipeline_matrix` 静态解析（B1）、`tools/pipeline.py` 双格式复算与 CLI（B2）、`operator_replay_summary`（B3）
 - **S4**：五类旧合成子图薄适配器（`replay_only`）与 B4 证据驱动场景规划器（`planner.py`）
-- **S5**：`qwen35_gdn_decode_preprocess` 910B2 TP2 形状扫描报告（结论：`no_incremental_value`，见 [归档报告](../archive/operator_lab_s5_gdn_sweep.md)）
+- **S5**：`qwen35_gdn_decode_preprocess` 910B2 TP2 形状扫描报告（结论：`no_incremental_value`，见 [归档报告](https://github.com/ilnnfover/inference-rsi-lab/blob/d3d0cfaf87bb38cfe062d5fda19179dd9bff6e8d/docs/archive/operator_lab_s5_gdn_sweep.md)）
 
-迁移台账与 C1–C5 延后边界见 [归档台账](../archive/operator_lab_migration.md)。所有算子回放产物均标明 `acceptance_passed: null`，**不等价于端到端整机验收**，且不修改 `engine/`、`hub/`、既有 `runs/` 归档及 C1–C5 Quick 脚本。
+迁移台账与 C1–C5 延后边界见 [归档台账](https://github.com/ilnnfover/inference-rsi-lab/blob/d3d0cfaf87bb38cfe062d5fda19179dd9bff6e8d/docs/archive/operator_lab_migration.md)。所有算子回放产物均标明 `acceptance_passed: null`，**不等价于端到端整机验收**，且不修改 `engine/`、`hub/`、既有 `runs/` 归档及 C1–C5 Quick 脚本。
 
 ## 1. 纯 CPU 快速演示
 
@@ -60,7 +60,7 @@ python -m tools.operator_lab render "${ROOT}-explore" --test-only
 
 ### 2.1 GDN 增量试验
 
-见 [910B2 双卡实测报告](../archive/operator_lab_gdn_trial_report.md)，包含 D4、D2 的真实布局与三个候选相对固定融合版的计时结果。
+见 [910B2 双卡实测报告](https://github.com/ilnnfover/inference-rsi-lab/blob/d3d0cfaf87bb38cfe062d5fda19179dd9bff6e8d/docs/archive/operator_lab_gdn_trial_report.md)，包含 D4、D2 的真实布局与三个候选相对固定融合版的计时结果。
 
 **开工前估算收益。** 后续选题时任选一条命令。`assess` 只读，不调用模型，无需也不接受 `--preview`。`RUN_ID` 取原始采集名，勿传 Operator Lab 试验目录。
 
