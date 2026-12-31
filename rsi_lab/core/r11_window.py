@@ -41,7 +41,7 @@ def output(result, scenario="short"):
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
-def run(port, scenario="short"):
+def run(port, scenario="short", *, inputs=None):
     hashes = []
 
     def post(route, payload=None):
@@ -54,13 +54,17 @@ def run(port, scenario="short"):
             return response.read()
 
     for trial in range(2):
-        if trial:
+        if trial and inputs:
+            (inputs / "armed").touch(exist_ok=False)
+        elif trial:
             post("start_profile")
         try:
             result = json.loads(post("v1/completions", request(trial, scenario)))
             hashes.append(output(result, scenario))
         finally:
-            if trial:
+            if trial and inputs:
+                (inputs / "armed").unlink()
+            elif trial:
                 post("stop_profile")
     return hashes
 

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -30,16 +31,19 @@ def wait_ready(server, port):
     raise TimeoutError("R11 等待就绪超时")
 
 
-def capture(workspace, folder, run, scenario="short"):
+def capture(workspace, folder, run, scenario="short", *, inputs=False):
     env = lab.read(folder / "runtime-environment.json")
     devices = lab._parse_tp2_devices(env["ASCEND_RT_VISIBLE_DEVICES"])
     owner = dict(run=str(run), stage="r11")
     with node.acquire_devices(devices, owner, lab.NODE_CFG["locks_dir"]):
-        _capture(workspace, folder, run, env, scenario)
+        return _capture(workspace, folder, run, env, scenario, inputs)
 
 
-def _capture(workspace, folder, run, env, scenario):
+def _capture(workspace, folder, run, env, scenario, inputs):
     runtime = r11.identity(folder)
+    probe = (runtime["mod"] or {}).get("id") == "org.vllm-hust.rsi-r11-inputs"
+    if inputs != probe or (inputs and not runtime["enabled"]):
+        raise ValueError("输入探针只能通过 Operator Lab 显式启用，不能用于计时")
     command = lab.read(folder / "launch-command.json")["command"]
     trace = Path(str(run) + "-traces")
     run.parent.mkdir(parents=True, exist_ok=True)
@@ -68,12 +72,16 @@ def _capture(workspace, folder, run, env, scenario):
         str(trace),
     ]
     with Path(str(run) + ".log").open("x") as log:
-        server = subprocess.Popen(args, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+        extra = {"env": dict(os.environ, RSI_INPUTS_DIR=str(run))} if inputs else {}
+        server = subprocess.Popen(args, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, **extra)
         try:
             wait_ready(server, port)
             if r11.identity(run, capture_port=command[command.index("--port") + 1]) != runtime:
                 raise ValueError("实际启动配置与选定工作区不同")
-            outputs = window.run(port, scenario)
+            if inputs:
+                outputs = window.run(port, scenario, inputs=run)
+            else:
+                outputs = window.run(port, scenario)
         finally:
             if server.poll() is None:
                 server.terminate()
@@ -88,6 +96,13 @@ def _capture(workspace, folder, run, env, scenario):
                     server.kill()
                     server.wait()
                     raise
+        if inputs:
+            return dict(
+                runtime=runtime,
+                outputs=outputs,
+                scenario=scenario,
+                requests=window.requests(scenario),
+            )
         for source in trace.glob("*/PROF_*"):
             if not list(source.rglob("op_summary*.csv")):
                 subprocess.run(
