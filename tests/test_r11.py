@@ -402,6 +402,7 @@ def test_second_wheel(workspace, runner):
                 "Device_id,Op Name,Input Shapes,Task Duration(us)\n"
                 + f'{rank},{"new" if i else "old"},"24,64",{4 if i else 9}\n'
                 + f'{rank},old,"512,64",8\n'
+                + (f'{rank},old,"65,64",5\n' if i else "")
             )
         record = lab.read(run / "window.json")
         record["traces"] = {k: v["sha256"] for k, v in runner.r11_trace.traces(run).items()}
@@ -409,7 +410,10 @@ def test_second_wheel(workspace, runner):
     result = screen(
         workspace / "off", workspace / "on", workspace / "off-run", workspace / "on-run"
     )
-    assert result["coverage"]["0"]["hit_fraction"] == 0.5
+    assert result["coverage"]["0"]["hit_fraction"] == 1 / 3
+    assert result["unmatched_fallback"]["1"] == [
+        dict(rows=65, op="old", count=1, median_us=5)
+    ]
     assert result["matched"]["1"][0]["saved_us"] == 5
     assert result["fallback"]["1"][0]["saved_us"] == 0
     assert result["service_gain"] is None

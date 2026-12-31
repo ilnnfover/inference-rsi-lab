@@ -1,0 +1,196 @@
+{
+  "coverage": {
+    "0": {
+      "hits": 150,
+      "attributed": 180,
+      "hit_fraction": 0.8333333333333334
+    },
+    "1": {
+      "hits": 150,
+      "attributed": 180,
+      "hit_fraction": 0.8333333333333334
+    }
+  },
+  "unmatched_fallback": {
+    "0": [
+      {
+        "rows": 3,
+        "op": "preprocess_kernel",
+        "count": 30,
+        "median_us": 3.23
+      }
+    ],
+    "1": [
+      {
+        "rows": 3,
+        "op": "preprocess_kernel",
+        "count": 30,
+        "median_us": 3.14
+      }
+    ]
+  },
+  "matched": {
+    "0": [
+      {
+        "rows": 24,
+        "op": "rsi_gdn_four_rows_kernel",
+        "count": 150,
+        "median_us": 4.38,
+        "native_us": 4.62,
+        "native_count": 150,
+        "saved_us": 0.24
+      }
+    ],
+    "1": [
+      {
+        "rows": 24,
+        "op": "rsi_gdn_four_rows_kernel",
+        "count": 150,
+        "median_us": 4.38,
+        "native_us": 4.6899999999999995,
+        "native_count": 150,
+        "saved_us": 0.31
+      }
+    ]
+  },
+  "fallback": {
+    "0": [],
+    "1": []
+  },
+  "schedule_changed": true,
+  "service_gain": null,
+  "decision": "仅作局部预筛，保持候选关闭",
+  "output_match": true,
+  "control": {
+    "0": {
+      "events": [
+        {
+          "rows": 24,
+          "op": "preprocess_kernel",
+          "count": 150,
+          "median_us": 4.62
+        }
+      ],
+      "unattributed_native": 180,
+      "sha256": "beba19a1b224662c465d4b99cad27606b4c5d7d451eab15351fbb19d0a45b7ff"
+    },
+    "1": {
+      "events": [
+        {
+          "rows": 24,
+          "op": "preprocess_kernel",
+          "count": 150,
+          "median_us": 4.6899999999999995
+        }
+      ],
+      "unattributed_native": 180,
+      "sha256": "f1f3d99172b16a65aa63333911b1cba3434506f7f4d721e3a469419b82258bc9"
+    }
+  },
+  "candidate": {
+    "0": {
+      "events": [
+        {
+          "rows": 3,
+          "op": "preprocess_kernel",
+          "count": 30,
+          "median_us": 3.23
+        },
+        {
+          "rows": 24,
+          "op": "rsi_gdn_four_rows_kernel",
+          "count": 150,
+          "median_us": 4.38
+        }
+      ],
+      "unattributed_native": 120,
+      "sha256": "88d28180a02ad0b47fb17542ed20adbef9beff341be0db39283300e1deccb8e7"
+    },
+    "1": {
+      "events": [
+        {
+          "rows": 3,
+          "op": "preprocess_kernel",
+          "count": 30,
+          "median_us": 3.14
+        },
+        {
+          "rows": 24,
+          "op": "rsi_gdn_four_rows_kernel",
+          "count": 150,
+          "median_us": 4.38
+        }
+      ],
+      "unattributed_native": 120,
+      "sha256": "8cd351e260d3e6a308ac5820188f9e4b6236e32c5f20fbd74b58952c2bdacd1c"
+    }
+  },
+  "wheel_sha256": "05740f97e938b5025cda4d7e413e08ea4b503dd109d4ea2e8c84777f1cdd77b4",
+  "fixed_replay": {
+    "sha256": "c7dc4ffd9f3159343bce130b9129d8a378e890a32f6701aea29c0606cded6244",
+    "inputs": {
+      "rank0-24.safetensors": "29deccce472985e609ca9abbcfc137c5650aa90d2ddbd93aa6c6f61f7f70d429",
+      "rank0-3.safetensors": "ca60be9016b3f600663ea647abd8fe71e30ed0b80ba4a4c66d0f49ccdc5cbde3",
+      "rank1-24.safetensors": "488ef1cf38000d2609edf5d0212d6bbb99c63ba7010abf0c9ae47e40b8ecbb63",
+      "rank1-3.safetensors": "0ecac3110c86ac7f9dc38795d6c5b23f9627df473897d795564014190ce1d7b6"
+    },
+    "order": [
+      "native A",
+      "enabled",
+      "native B"
+    ],
+    "iterations_per_graph": 120,
+    "checks": [
+      "native vs recorded recurrent output",
+      "five outputs",
+      "recurrent output",
+      "referenced state"
+    ],
+    "samples": [
+      {
+        "rank": 0,
+        "rows": 24,
+        "live": 24,
+        "branch": "candidate",
+        "median_us": [
+          84.07,
+          83.85,
+          83.56
+        ]
+      },
+      {
+        "rank": 0,
+        "rows": 3,
+        "live": 3,
+        "branch": "fallback",
+        "median_us": [
+          77.21,
+          76.39,
+          76.47
+        ]
+      },
+      {
+        "rank": 1,
+        "rows": 24,
+        "live": 24,
+        "branch": "candidate",
+        "median_us": [
+          92.02,
+          89.21,
+          88.83
+        ]
+      },
+      {
+        "rank": 1,
+        "rows": 3,
+        "live": 3,
+        "branch": "fallback",
+        "median_us": [
+          81.24,
+          82.97,
+          81.78
+        ]
+      }
+    ]
+  }
+}
