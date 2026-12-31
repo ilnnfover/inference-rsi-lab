@@ -34,7 +34,7 @@ def is_test_module(name):
 class ModuleBoundaries(unittest.TestCase):
     def test_from_imports_distinguish_modules_from_symbols(self):
         legal = module_names(ast.parse("from helpers import test_mode"))
-        forbidden = module_names(ast.parse("from tests import hub_fixture"))
+        forbidden = module_names(ast.parse("from tests import scope_fixture"))
         self.assertFalse(any(is_test_module(name) for name in legal))
         self.assertTrue(any(is_test_module(name) for name in forbidden))
         self.assertIn("rsi_lab.lab", module_names(ast.parse("from rsi_lab import lab")))
@@ -66,7 +66,7 @@ class ModuleBoundaries(unittest.TestCase):
         self.assertEqual(
             unexpected,
             [],
-            f"Do not add flat .py files to tools/; use tools/{{probes,quick,tp2,matrix,replay,operator_lab}}/: {unexpected}",
+            f"Do not add flat .py files to tools/; use tools/{{probes,quick,tp2,replay,operator_lab}}/: {unexpected}",
         )
 
     def test_tools_has_no_markdown_docs(self):
@@ -121,17 +121,17 @@ class ModuleBoundaries(unittest.TestCase):
                         issues.append(f"{rel_doc}:{lineno}: broken link {target!r}")
         self.assertEqual(issues, [], "Broken or out-of-repo Markdown links:\n" + "\n".join(issues))
 
-    def test_hub_state_is_not_tracked_in_code_repo(self):
-        """Collaboration state belongs in the separate state repo (inference-rsi-state), not code Git."""
+    def test_private_state_is_not_tracked(self):
+        """Keep local paths and historical state out of the repository."""
         if not (ROOT / ".git").exists():
             return
         tracked = subprocess.check_output(
-            ["git", "-C", str(ROOT), "ls-files", "hub"], text=True
+            ["git", "-C", str(ROOT), "ls-files", "hub", "runs", "workspaces", ".locks", "node.local.json"], text=True
         ).strip()
         self.assertEqual(
             tracked,
             "",
-            f"hub/ must stay untracked in the code repository; found tracked files:\n{tracked}",
+            f"Local state must stay untracked in the code repository; found tracked files:\n{tracked}",
         )
 
     def test_core_layer_has_no_upward_dependencies(self):
@@ -150,21 +150,6 @@ class ModuleBoundaries(unittest.TestCase):
                 if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden):
                     self.fail(f"Layer inversion: {path.relative_to(ROOT)} imports {name}")
 
-    def test_hub_layer_boundary(self):
-        """rsi_lab/hub/ must not import lab, agent, delivery, pipeline, or tools."""
-        forbidden = (
-            "lab",
-            "rsi_lab.lab",
-            "rsi_lab.agent",
-            "rsi_lab.delivery",
-            "rsi_lab.pipeline",
-            "tools",
-        )
-        for path in sorted((ROOT / "rsi_lab" / "hub").rglob("*.py")):
-            rel = path.relative_to(ROOT).as_posix()
-            for name in imports(path):
-                if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden):
-                    self.fail(f"Layer inversion: {rel} imports {name}")
 
     def test_delivery_layer_boundary(self):
         """rsi_lab/delivery/ must not import lab, pipeline, or tools."""

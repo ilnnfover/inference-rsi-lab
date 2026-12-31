@@ -54,8 +54,7 @@ class StepHotspotsTests(unittest.TestCase):
 
     def test_both_prompts_show_tail_after_step_64(self):
         engine = self.root / "engine"
-        hub = self.root / "hub"
-        analyst.prepare(self.run, engine, hub_root=hub)
+        analyst.prepare(self.run, engine)
         with (
             patch.dict(os.environ, MSAGENT_EVIDENCE_MODE="inline"),
             patch.object(analyst, "binary", return_value="stub"),
@@ -63,10 +62,7 @@ class StepHotspotsTests(unittest.TestCase):
         ):
             for action in (analyst.diagnose, analyst.discover):
                 with self.assertRaisesRegex(RuntimeError, "stop"):
-                    if action == analyst.diagnose:
-                        action(self.run, engine)
-                    else:
-                        action(self.run, engine, hub_root=hub, publish=False)
+                    action(self.run, engine)
                 prompt = invoke.call_args.args[1]
                 for word in ("GroupedMatmul", "AllReduce", "167", "free_us", "59", "缺口"):
                     self.assertIn(word, prompt)

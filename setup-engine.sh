@@ -34,4 +34,4 @@ for file in "$base"/vllm_ascend/{_version.py,*.so}; do
     dest="$dest_engine/vllm_ascend/${file##*/}"
     [[ -e "$dest" ]] || cp "$file" "$dest"
 done
-ASCEND_QWEN_SOURCE="$dest_engine" "$py" lab.py doctor
+ASCEND_QWEN_SOURCE="$dest_engine" "$py" -c 'import json, lab; print(json.dumps(lab.doctor(), indent=2))'

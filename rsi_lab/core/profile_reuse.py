@@ -12,12 +12,12 @@ from rsi_lab.core.evidence import digest, evidence_files, validate_files
 from rsi_lab.core.graphs import check_resolved
 
 GDN_FILES = ("raw/gdn-meta-0.json", "raw/gdn-meta-1.json")
-# Only these small files are needed by the worker and the matrix R0 comparison.
+# Files bound to the original paired measurement.
 LOCAL = ("profile.settings.json", "profile.graph.json", "profile-rounds.jsonl")
 REQUIRED = (*LOCAL, "plan.json", "profile.command.json", "alignment.json", "profile.json",
             "raw/anchors-0.json", "raw/anchors-1.json", "raw/step_map.json")
 
-# lab.runtime_env and launch.sh replace these values. Source paths may legitimately
+# The original launcher replaced these values. Source paths may legitimately
 # differ between two clean checkouts, and the cache directory is unique per arm.
 _REPLACED = {"ASCEND_QWEN_SOURCE", "ASCEND_VLLM_HOST", "ASCEND_RT_VISIBLE_DEVICES",
              "VLLM_WORKER_MULTIPROC_METHOD", "VLLM_PLUGINS", "VLLM_CACHE_ROOT"}

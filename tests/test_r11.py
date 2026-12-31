@@ -310,3 +310,35 @@ def test_no_implicit_development_fallback(workspace):
     (workspace / "base/r11.json").unlink()
     with pytest.raises(ValueError, match="校验失败"):
         lab._main(["workspace", "show"])
+
+
+def test_personal_flow_no_shared_state(workspace, runner, monkeypatch):
+    shared = workspace / "unused-hub"
+    monkeypatch.setenv("RSI_HUB_DIR", str(shared))
+    monkeypatch.setenv("RSI_HISTORY_HUBS", str(shared))
+    assert "hub_dir" not in lab.node.load_config()
+    before, after = lab.RUNS / "pair/off", lab.RUNS / "pair/on"
+    runner.main(["profile", str(before), "--execute"])
+    screen = runner.main(
+        ["screen", str(before), "--candidate", "gate", "--candidate-run", str(after), "--execute"]
+    )
+    result = lab._main(["delivery", "handoff", "gate", "--screen", "base", str(before), str(after)])
+    assert result["screen"] == screen
+    assert result["promoted"] is False
+    assert lab._main(["history", "RSI-R11-GATE"]) == ["pair/on/window.json"]
+    lab._main(["workspace", "select", "gate"])
+    lab._main(["workspace", "select", "base"])
+    assert lab._main(["workspace", "show"])["workspace"] == "base"
+    assert not shared.exists()
+
+
+def test_history_skips_raw_files_and_links(workspace):
+    path = lab.RUNS / "sample"
+    path.mkdir(parents=True)
+    (path / "failures.jsonl").write_text('{"error":"Bad stride"}')
+    (path / "raw.csv").write_text("Bad stride")
+    (path / "screen.json").symlink_to(path / "raw.csv")
+    (lab.RUNS / "linked").symlink_to(path, target_is_directory=True)
+    assert lab._main(["history", "stride"]) == ["sample/failures.jsonl"]
+    with pytest.raises(ValueError):
+        lab._main(["history", " "])
