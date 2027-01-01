@@ -8,7 +8,7 @@ inference-rsi-lab
 ├─ 2 研发前检查     官方查重 · 相似实验 · 工具提示
 ├─ 3 热点与预筛     固定请求 · 证据复用 · 预算规划 · 双卡对照 · 回退
 ├─ 4 算子实验       输入与状态 · 计划与计时 · 分派与审计 · MOD 示例
-├─ 5 诊断与验收     调度 · 启动 · 服务指标 · 输出分歧
+├─ 5 诊断与验收     流水线 · 调度 · 启动 · 服务指标 · 输出分歧
 ├─ 6 研究交接       只读复核 · 原包重装核验 · 手动恢复
 ├─ 7 实验分支       规划 · 经验 · 计数器 · 搜索 · 策略评测 · 负载 · 打包
 └─ 8 历史与兼容     旧采集分析 · 算子回放 · 基线归档
@@ -66,6 +66,7 @@ inference-rsi-lab
 
 | 功能与状态 | 使用入口 | 代码入口 | 验证方式 |
 |---|---|---|---|
+| 主线工具 · [双卡流水线与离线调度诊断](docs/r11-diagnosis.md) | `python -m tools.probes.r11_pipes runs/control GroupedMatmul SwiGlu`，可选 CANNBot 核对 | [流水线](tools/probes/r11_pipes.py) | [计数与失败用例](tests/test_r11_pipes.py)检查摘要、缺卡、缺计数和部分解析 |
 | 主线工具 · 调度、启动与缓存诊断 | `python -m tools.probes.schedule_report`，旧实验目录用 `startup.report` | [调度](tools/probes/schedule_report.py)、[启动](tools/probes/startup.py)、[缓存](tools/probes/cache_audit.py) | [调度](tests/test_schedule_report.py)、[启动](tests/test_startup.py)、[离线样例](tests/test_offline_probes.py)检查输入格式与阶段拆分 |
 | 主线 · R11 启动与缓存日志 | `python -m tools.probes.cache_audit control.log`，见[统计口径](docs/verification.md) | [共享计时解析](tools/probes/startup.py)、[缓存事件](tools/probes/cache_audit.py) | [日志测试](tests/test_startup.py)分别核对引擎编译汇总、单次最大值、缺失字段 |
 | 主线工具 · 只读复核旧 C8 服务摘要 | `python -m tools.probes.service_review 目录` | [指标复核](rsi_lab/core/service_review.py) | [服务用例](tests/test_service_review.py)用已有计划和报告复算，不发请求 |
