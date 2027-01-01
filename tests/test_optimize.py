@@ -32,6 +32,17 @@ def job(tmp_path, monkeypatch):
             )
         return json.dumps(dict(state="done", summary="confirmed"))
 
+    monkeypatch.setattr(
+        opt,
+        "choose",
+        lambda plan, *a: dict(
+            selected=["0"],
+            cards={"0": plan["plan"][0]},
+            reason="verified",
+            proposals={"0": "idea"},
+            independent={"0": "test"},
+        ),
+    )
     monkeypatch.setattr(opt, "invoke", reply)
     return SimpleNamespace(
         out=out,
@@ -42,15 +53,16 @@ def job(tmp_path, monkeypatch):
     )
 
 
-def test_preview_and_review(job, monkeypatch):
-    def review(prompt, seconds, execute, model):
-        assert not execute and "mat" in prompt
-        return "approved"
-
-    monkeypatch.setattr(opt, "invoke", review)
+def test_preview_and_review(job):
     assert opt.main(job.args[:1])["plan"][0]["target"] == "mat"
-    assert opt.main(job.args[:1] + ["--review"])["review_text"] == "approved"
+    assert opt.main(job.args[:1] + ["--review"])["selection"]["selected"] == ["0"]
     assert not job.out.exists()
+
+
+def test_no_dev_on_veto(job, monkeypatch):
+    monkeypatch.setattr(opt, "choose", lambda *a: dict(selected=[], reason="insufficient"))
+    assert job.run()["status"] == "veto"
+    assert not job.state()["rounds"]
 
 
 def test_resume(job):
@@ -166,3 +178,13 @@ def test_blocked_without_evidence(job, monkeypatch):
     )
     assert job.run("--review-model", "glm-5.3-flash")["status"] == "blocked"
     assert not job.state()["trials"]
+
+
+def test_bad_selection_stops_before_development(job, monkeypatch):
+    def bad(*args):
+        raise ValueError("invalid review")
+
+    monkeypatch.setattr(opt, "choose", bad)
+    assert opt.main(job.args[:1] + ["--review"])["status"] == "selection_pending"
+    assert job.run()["status"] == "selection_pending"
+    assert job.state()["rounds"] == []
