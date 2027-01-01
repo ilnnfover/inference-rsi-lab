@@ -46,7 +46,7 @@ def crosscheck(prof, csv_path, name, rank, pid, expected):
         stdout=subprocess.PIPE,
         timeout=120,
     )
-    data = json.loads(proc.stdout)
+    data = json.loads(proc.stdout, parse_float=Decimal)
     if (
         data["status"] != "ok"
         or data["provider"] != "msprof"
@@ -61,7 +61,7 @@ def crosscheck(prof, csv_path, name, rank, pid, expected):
         if (item["device"], item["pid"], item["name"]) != (int(rank), pid, name):
             raise ValueError("CANNBot 返回了不同的卡、进程或内核")
         actual.append(
-            (item["stream"], item["task"], Decimal(item["start_us"]), item["duration_us"])
+            (item["stream"], item["task"], Decimal(item["start_us"]), float(item["duration_us"]))
         )
     if Counter(actual) != Counter(expected):
         raise ValueError("CANNBot 的调用或耗时与原始记录不同")
@@ -71,9 +71,11 @@ def counters(rows):
     result = {}
     for key in METRICS:
         values = []
+        missing = 0
         for row in rows:
             v = row.get(key + "_time(us)")
             if v in ("", None, "N/A", "NA"):
+                missing += 1
                 continue
             value = float(v)
             if not math.isfinite(value) or value < 0:
@@ -81,7 +83,10 @@ def counters(rows):
             if value:
                 values.append(value)
         result[key] = dict(
-            positive=len(values), positive_median_us=statistics.median(values) if values else None
+            column_present=key + "_time(us)" in rows[0],
+            missing=missing,
+            positive=len(values),
+            positive_median_us=statistics.median(values) if values else None,
         )
     return result
 
@@ -127,11 +132,14 @@ def analyze(run, types, prof=None):
                     groups[key].append(row)
         if set(types) != {k[0] for k in groups}:
             raise ValueError("缺少指定算子")
+        seen = set()
         result[rank] = []
         for (op, name, shape, dtype, layout), rows in groups.items():
             calls = [launch(row) for row in rows]
-            if len({c[:3] for c in calls}) != len(calls):
-                raise ValueError("重复调用")
+            for call in calls:
+                if call[:3] in seen:
+                    raise ValueError("重复调用")
+                seen.add(call[:3])
             if prof:
                 with tempfile.TemporaryDirectory() as temp:
                     folder = Path(temp)

@@ -14,7 +14,7 @@ python -m tools.probes.r11_pipes "$RUN" GroupedMatmul SwiGlu --prof "$PROF"
 
 按 CSV 的 OP Type 精确选取，按卡、调用名称、输入形状、类型和格式分组。核对原始两卡摘要、进程、设备和计时。可选的 [CANNBot](https://gitcode.com/cann/cannbot/tree/3d03978812c7e9466eaf22f7e95db1b7d848c0f0/plugins-official/ops-perf-optimize/skills/ops-profiling-report) 在临时目录逐条核对调用身份与耗时。流水线统计直接来自原始 CSV。返回部分结果、错卡或重复记录时停止。
 
-count 是组内全部调用数。median_us 是任务耗时中位数。每列 positive 是严格正值的数量，positive_median_us 仅统计这些值，缺失时为 null。流水线可能重叠。相同形状不保证同一数据路径，判断真实命中仍用 [screen](profiling.md)。
+count 是组内全部调用数。median_us 是任务耗时中位数。column_present 标明列是否存在，missing 统计缺失值（缺列时为全部调用数），零值计入有效读数。每列 positive 是严格正值的数量，positive_median_us 仅统计这些值，缺失时为 null。流水线可能重叠。相同形状不保证同一数据路径，判断真实命中仍用 [screen](profiling.md)。
 
 ## 2. 离线生成 Advisor 报告
 
@@ -64,7 +64,7 @@ msprof --output="$OUT/events" --task-time=on --aic-metrics=PipeUtilization "$R11
 
 ## 本次验证记录
 
-R11、TP2、910B2、CANN 9.1.0，复用 16K 固定请求窗口。两卡各 6,384 次 GMM 和 SwiGLU 调用通过 CANNBot 核对。下表按 rank 0 / rank 1 列出中位数，单位微秒，每组每卡 1,344 次。
+R11、TP2、910B2、CANN 9.1.0，复用 16K 固定请求窗口。两卡各 6,384 次 GMM 和 SwiGLU 调用通过 CANNBot 核对。每卡共 19 组，下表只列 3 组大形状，共 4,032 次，其余 16 组共 2,352 次。按 rank 0 / rank 1 列出中位数，单位微秒，每组每卡 1,344 次。
 
 | 输入形状 | 任务 | 流水线活动 |
 |---|---:|---:|
