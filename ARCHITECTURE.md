@@ -36,6 +36,8 @@ inference-rsi-lab
 
 ## 3 热点与双卡增量预筛
 
+[限时多轮实验](docs/autonomous.md) 由 `lab.py optimize` 复用下方预算规划，支持独立模型审查和中断恢复。[执行入口](rsi_lab/lab/optimize.py) · [验收测试](tests/test_optimize.py)
+
 | 功能与状态 | 使用入口 | 代码入口 | 验证方式 |
 |---|---|---|---|
 | 主线 · 固定请求采集和逐卡热点 | `lab r11 profile runs/control`，场景可选 `short`、`4k`、`16k`、`decode` | [请求窗口](rsi_lab/core/r11_window.py)、[轨迹](rsi_lab/core/r11_trace.py) | [场景用例](tests/test_r11.py)核对长度、两卡记录和窗口一致性 |

@@ -1,0 +1,168 @@
+import json
+import os
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from rsi_lab.lab import optimize as opt
+from tests.test_r11_plan import trace
+
+
+@pytest.fixture
+def job(tmp_path, monkeypatch):
+    profile = trace(tmp_path)
+    for rank in profile["ranks"].values():
+        rank["gate"] = []
+    out = tmp_path / "runs" / "day"
+    monkeypatch.setattr(opt.lab, "RUNS", out.parent)
+    monkeypatch.setattr(opt, "snapshot", lambda args: ("base", "0,1", profile, None))
+    monkeypatch.setattr(opt.node, "inspect_locks", lambda path: {})
+    monkeypatch.setattr(opt.subprocess, "check_output", lambda *a, **kw: "feature\n")
+    args = [profile["run"], "--out", str(out), "--execute", "--duration", "1h"]
+
+    def reply(prompt, seconds, execute, devices, model):
+        assert devices == "0,1"
+        assert execute and 0 < seconds <= 2700
+        folder = sorted(out.glob("round-*"))[-1]
+        (folder / "evidence.md").write_text("example")
+        if "001" in folder.name:
+            return json.dumps(
+                dict(state="pilot", summary="probe", native_us=4, gain_us=2, noise_us=1)
+            )
+        return json.dumps(dict(state="done", summary="confirmed"))
+
+    monkeypatch.setattr(opt, "invoke", reply)
+    return SimpleNamespace(
+        out=out,
+        args=args,
+        profile=profile,
+        run=lambda *extra: opt.main(args + list(extra)),
+        state=lambda: json.loads((out / "state.json").read_text()),
+    )
+
+
+def test_preview_and_review(job, monkeypatch):
+    def review(prompt, seconds, execute, model):
+        assert not execute and "mat" in prompt
+        return "approved"
+
+    monkeypatch.setattr(opt, "invoke", review)
+    assert opt.main(job.args[:1])["plan"][0]["target"] == "mat"
+    assert opt.main(job.args[:1] + ["--review"])["review_text"] == "approved"
+    assert not job.out.exists()
+
+
+def test_resume(job):
+    assert job.run()["status"] == "exhausted"
+    state = job.state()
+    assert [r["action"] for r in state["rounds"]] == ["probe", "confirm"]
+    assert "confirmed" in (job.out / "REPORT.md").read_text()
+    assert job.run("--resume")["rounds"] == 2
+    assert job.state()["deadline"] == state["deadline"]
+    with pytest.raises(FileExistsError):
+        job.run()
+    job.profile["physical"] = [3, 4]
+    with pytest.raises(ValueError, match="恢复"):
+        job.run("--resume")
+
+
+def test_busy_and_expiry(job, monkeypatch):
+    monkeypatch.setattr(opt.node, "inspect_locks", lambda path: {"1": {}})
+    assert job.run("--card-minutes", "10")["status"] == "busy"
+    assert job.state()["deadline"] - opt.time.time() <= 300
+    now = job.state()["deadline"]
+    monkeypatch.setattr(opt.time, "time", lambda: now)
+    assert job.run("--card-minutes", "10", "--resume")["status"] == "budget"
+
+
+def test_no_fake_success(job, monkeypatch):
+    monkeypatch.setattr(opt, "invoke", lambda *a, **kw: '{"state":"done","summary":"no evidence"}')
+    assert job.run()["status"] == "error"
+    assert len(job.state()["rounds"]) == 2 and not job.state()["trials"]
+
+
+def test_interrupted(job, monkeypatch):
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(opt, "invoke", stop)
+        with pytest.raises(KeyboardInterrupt):
+            job.run()
+    assert job.run("--resume")["rounds"] == 2
+    assert job.state()["rounds"][0]["state"] == "interrupted"
+
+
+def test_cli_timeout(tmp_path, monkeypatch):
+    tool = tmp_path / "codebuddy"
+    tool.write_text("#!/bin/sh\nsleep 30\n")
+    tool.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + ":" + os.environ["PATH"])
+    with pytest.raises(subprocess.TimeoutExpired):
+        opt.invoke("timeout", 0.1, execute=False)
+
+
+def test_model_review_resume(job, monkeypatch):
+    calls = []
+
+    def fake(prompt, seconds, execute, model, **kwargs):
+        calls.append((model, execute))
+        if execute:
+            folder = job.out / "round-001"
+            (folder / "evidence.md").write_text("checked")
+            (folder / "op.py").write_text("x = 2")
+            (folder / "private.bin").write_text("secret")
+            return '{"state":"done","summary":"negative"}'
+        assert "x = 2" in prompt and "secret" not in prompt
+        if len(calls) == 2:
+            return "bad result"
+        return '{"verdict":"pass","summary":"confirmed"}'
+
+    monkeypatch.setattr(opt, "invoke", fake)
+    review = ("--review-model", "glm-5.3-flash")
+    assert job.run(*review)["status"] == "review_pending"
+    assert not job.state()["trials"]
+    with pytest.raises(ValueError, match="恢复"):
+        job.run("--resume")
+    assert job.run(*review, "--resume")["status"] == "exhausted"
+    assert calls == [(opt.MODEL, True), ("glm-5.3-flash", False), ("glm-5.3-flash", False)]
+    assert job.state()["trials"]["mat"]["state"] == "done"
+
+
+@pytest.mark.parametrize("verdict,count", [("revise", 2), ("blocked", 1)])
+def test_reviewer_stops(job, monkeypatch, verdict, count):
+    def fake(prompt, seconds, execute, model, **kwargs):
+        if not execute:
+            return json.dumps(dict(verdict=verdict, summary="fix precision"))
+        assert model == "deepseek-v4-pro"
+        folder = sorted(job.out.glob("round-*"))[-1]
+        if folder.name == "round-002":
+            assert "fix precision" in prompt
+        (folder / "evidence.md").write_text("results")
+        return '{"state":"done","summary":"done"}'
+
+    monkeypatch.setattr(opt, "invoke", fake)
+    result = job.run("--model", "deepseek-v4-pro", "--review-model", "glm-5.3-flash")
+    assert result["status"] == "blocked" and result["rounds"] == count
+    assert not job.state()["trials"]
+
+
+def test_strict_review_and_no_shell(tmp_path, monkeypatch):
+    (tmp_path / "evidence.md").write_text("example")
+
+    def fake(prompt, seconds, execute, model):
+        assert not execute and model == "glm-5.3-flash"
+        return 'I ran Bash\n{"verdict":"pass","summary":"ok"}'
+
+    monkeypatch.setattr(opt, "invoke", fake)
+    with pytest.raises(ValueError):
+        opt.review_round(tmp_path, {}, "glm-5.3-flash", opt.time.time() + 60)
+
+
+def test_blocked_without_evidence(job, monkeypatch):
+    monkeypatch.setattr(
+        opt, "invoke", lambda *a, **kw: '{"state":"blocked","summary":"permission denied"}'
+    )
+    assert job.run("--review-model", "glm-5.3-flash")["status"] == "blocked"
+    assert not job.state()["trials"]
