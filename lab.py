@@ -65,15 +65,27 @@ def _main(argv):
     ws = sub.add_parser("workspace", help="选择或检查本机 R11 组合")
     ws.add_argument("action", choices=["select", "show"])
     ws.add_argument("workspace", nargs="?")
-    sub.add_parser("r11", help="inspect 查重、profile 采集、screen 预筛")
+    sub.add_parser("r11", help="inspect 查重、profile 采集、plan 规划预算、screen 预筛")
     if argv[:1] == ["r11"]:
         result = r11_run.main(argv[1:])
     else:
-        delivery = sub.add_parser("delivery", help="只读复核和交接")
-        delivery.add_argument("action", choices=["status", "handoff"])
+        delivery = sub.add_parser("delivery", help="只读复核和交接，pack 生成本地研究包")
+        delivery.add_argument("action", choices=["status", "handoff", "pack"])
         delivery.add_argument("workspace")
         delivery.add_argument("--r11", action="store_true", help="兼容已有 R11 命令")
         delivery.add_argument("--screen", nargs=3, metavar=("CONTROL", "OFF_RUN", "ON_RUN"))
+        delivery.add_argument("--out", type=Path, help="pack 专用，写入新目录")
+        evidence = delivery.add_mutually_exclusive_group()
+        evidence.add_argument(
+            "--component", type=Path, metavar="FILE", help="pack 专用，新单内核的双卡组件记录"
+        )
+        evidence.add_argument(
+            "--replay",
+            nargs=2,
+            type=Path,
+            metavar=("INPUTS", "RESULT"),
+            help="pack 专用，GDN 输入目录与回放结果",
+        )
         history = sub.add_parser("history", help="只读检索本机实验摘要")
         history.add_argument("query")
         sub.add_parser("locks", help="查看本机设备锁")

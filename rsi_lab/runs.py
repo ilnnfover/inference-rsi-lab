@@ -22,11 +22,8 @@ def read_record(path: Path) -> dict:
     return data
 
 
-def history(root: Path, query: str) -> list[str]:
-    """Find local summaries, never treating a text hit as validated evidence."""
-    query = query.strip().casefold()
-    if not query:
-        raise ValueError("请输入算子、开关或实验关键词")
+def summaries(root: Path):
+    """Yield small local summaries once, including when looking up multiple aliases."""
     names = {
         "window.json",
         "screen.json",
@@ -38,7 +35,6 @@ def history(root: Path, query: str) -> list[str]:
         "failures.jsonl",
         "REPORT.md",
     }
-    hits = []
     for folder, dirs, files in root.walk():
         if len(folder.relative_to(root).parts) >= 2:
             dirs.clear()
@@ -48,6 +44,12 @@ def history(root: Path, query: str) -> list[str]:
             path = folder / name
             if path.is_symlink() or not path.is_file() or path.stat().st_size > 1_048_576:
                 continue
-            if query in path.read_text(errors="replace").casefold():
-                hits.append(str(path.relative_to(root)))
-    return sorted(hits)
+            yield str(path.relative_to(root)), path.read_text(errors="replace")
+
+
+def history(root: Path, query: str) -> list[str]:
+    """Find local summaries, never treating a text hit as validated evidence."""
+    query = query.strip().casefold()
+    if not query:
+        raise ValueError("请输入算子、开关或实验关键词")
+    return sorted(path for path, text in summaries(root) if query in text.casefold())

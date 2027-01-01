@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-def check(path, rank, rows):
+def check(path, rank, rows, timed_cycles):
     import rsi_gdn
     import torch
     from betterscale.models.qwen35 import preprocess
@@ -93,7 +93,7 @@ def check(path, rank, rows):
     # Queue events together so host synchronization cannot dominate one short graph.
     events = []
     orders = list(itertools.permutations(range(3)))
-    for i in range(126):
+    for i in range((timed_cycles + 1) * len(orders)):
         for j in orders[i % len(orders)]:
             begin, end = [torch.npu.Event(enable_timing=True) for _ in range(2)]
             state.copy_(initial)
@@ -104,7 +104,7 @@ def check(path, rank, rows):
     torch.npu.synchronize()
     samples = [[], [], []]
     for i, j, begin, end in events:
-        if i >= 6:
+        if i >= len(orders):
             samples[j].append(begin.elapsed_time(end) * 1000)
     return dict(
         rank=rank,
@@ -114,6 +114,7 @@ def check(path, rank, rows):
         strides=strides,
         median_us=list(map(statistics.median, samples)),
         samples_us=samples,
+        order_cycle=orders,
     )
 
 
@@ -129,5 +130,5 @@ if __name__ == "__main__":
     samples = []
     for rows in (24, 3):
         path = Path(sys.argv[1]) / f"rank{rank}-{rows}.safetensors"
-        samples.append(check(path, rank, rows))
+        samples.append(check(path, rank, rows, int(sys.argv[3])))
     print(json.dumps(samples))

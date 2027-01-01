@@ -12,3 +12,12 @@
 python -m tools.probes.cache_audit 服务日志 --cache-root 缓存目录
 python -m tools.probes.fit_moe_rates 回放.csv 工况.json
 ```
+
+## 只读分析 R11 服务日志
+
+```bash
+python -m tools.probes.startup control.log candidate.log
+python -m tools.probes.cache_audit control.log candidate.log
+```
+
+每份日志应来自一次启动。两个入口均给出初始化总时间 `init_engine_log_s`、捕图时间 `capture_s`、引擎汇总编译时间 `engine_compile_s` 和最大单次 torch.compile 时间 `compile_s`，单位为秒。各字段有重叠，不相加。日志缺项为 null，不从单次计时推导汇总。缓存报告还显示各 rank 已观测到的单次最大值、缓存事件与可选的磁盘清单。缺少加载证据时不能判定命中或未命中。

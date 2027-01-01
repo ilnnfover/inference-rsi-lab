@@ -36,10 +36,13 @@ LOADS = {"aot_loaded", "backend_loaded"}
 
 def inspect_log(log):
     events = []
+    phases = {k: startup.PATTERNS[k] for k in ("init_engine_log_s", "engine_compile_s", "capture_s")}
+    timings = dict.fromkeys(phases)
     times = {}
     with log.open(errors="replace") as lines:
         for line in lines:
             line = startup.ANSI.sub("", line).strip()
+            startup.update_timings(timings, line, phases)
             rank_match = RANK.search(line)
             rank = int(rank_match[1] or rank_match[2]) if rank_match else None
             if match := startup.PATTERNS["compile_s"].search(line):
@@ -61,6 +64,7 @@ def inspect_log(log):
         "process_s": startup.seconds(command.get("process_s")),
         "exit_code": command.get("exit_code"),
         "compile_s": max(times.values(), default=None),
+        **timings,
         "compile_by_rank_s": times,
         "cache_hit_log": True if kinds & (LOADS | {"generic_hit"}) else None,
         "events": events,

@@ -29,6 +29,13 @@ def rule_for(folder, runtime):
         or rule["candidate"] in native
         or not 1 <= rule["min_rows"] <= rule["max_rows"]
         or rule["shape"].count("{n}") != 1
+        or (
+            "native_input_shape" in rule
+            and (
+                not isinstance(rule["native_input_shape"], str)
+                or "{n}" not in rule["native_input_shape"]
+            )
+        )
     ):
         raise ValueError("无效的候选预筛规则")
     return rule
@@ -105,6 +112,14 @@ class Events:
             self.unknown += 1
             return
         n = int(match[1])
+        native_shape = self.rule.get("native_input_shape")
+        if (
+            not hit
+            and native_shape
+            and rows[0]["Input Shapes"].strip('"') != native_shape.replace("{n}", str(n))
+        ):
+            self.unknown += 1
+            return
         if hit and not self.rule["min_rows"] <= n <= self.rule["max_rows"]:
             raise ValueError("候选越界命中")
         if size > 1:

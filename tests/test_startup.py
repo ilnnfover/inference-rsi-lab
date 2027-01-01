@@ -179,3 +179,26 @@ class Startup(unittest.TestCase):
         self.assertIsNone(report(self.root)["shared_screen"]["estimated_avoided_init_s"])
         (self.root / "baseline/R1.timing.json").unlink()
         self.assertIsNone(report(self.root)["shared_screen"]["estimated_avoided_init_s"])
+
+
+def test_r11_compile_scopes(tmp_path):
+    from tools.probes.cache_audit import inspect_log
+
+    log = tmp_path / "control.log"
+    log.write_text(
+        "(Worker_TP0 pid=1) torch.compile took 59.86 s in total\n"
+        "(Worker_TP0 pid=1) torch.compile took 2.01 s in total\n"
+        "(Worker_TP1 pid=2) torch.compile took 58.20 s in total\n"
+        "Graph capturing finished in 309 secs\n"
+        "init engine (profile, create kv cache, warmup model) took 718.94 s (compilation: 62.22 s)\n"
+    )
+    for read in (report, inspect_log):
+        row = read(log)
+        assert row["init_engine_log_s"] == 718.94
+        assert row["capture_s"] == 309
+        assert row["engine_compile_s"] == 62.22
+        assert row["compile_s"] == 59.86
+    assert inspect_log(log)["compile_by_rank_s"] == {"0": 59.86, "1": 58.2}
+    log.write_text("torch.compile took 1.2 s\n")
+    assert report(log)["engine_compile_s"] is None
+    assert inspect_log(log)["cache_hit_log"] is None
