@@ -1,6 +1,6 @@
 # 功能树与代码导航
 
-按任务查入口，完整操作见 [README](README.md)。以 R11 主线 `39c412f` 为核对起点。**日常使用看 1–6，实验能力看 7，旧版恢复看 8。** 「主线」表示核对起点已有实现，「本地」表示此工作树新增且尚未合入主线，「人工」和「外部验收」表示还需另行操作。
+按任务查入口，完整操作见 [README](README.md)。**日常使用看 1–6，实验能力看 7，旧版恢复看 8。** 「主线」表示本版本已有实现，「人工」和「外部验收」表示还需另行操作。
 
 ```text
 inference-rsi-lab
@@ -32,7 +32,7 @@ inference-rsi-lab
 |---|---|---|---|
 | 主线 · 官方清单、注册表、开放 PR 与本机组合查重 | `lab r11 inspect gdn --refresh`，后续可用缓存或指定 `--target` | [查重](rsi_lab/lab/r11_inspect.py) | [查重用例](tests/test_r11_inspect.py)区分已收录、已登记、开发中与本机选择，实际命中看第 3 节 |
 | 主线 · 关键词检索与人工复盘 | `lab history gate`、[12 项优化经验](docs/baselines/lessons.md) | [摘要检索](rsi_lab/runs.py) | [检索用例](tests/test_r11.py)检查跳过链接和原始轨迹。复用前重放原目录，不凭搜索结果启用 |
-| 本地 · 相似双卡实验和工具提示 | `lab r11 inspect gate --rows 24`，GMM 也查 MoE 登记 | [查询](rsi_lab/lab/r11_inspect.py)、[摘要遍历](rsi_lab/runs.py) | [检索测试](tests/test_r11_inspect.py)检查同行数、同分支、两卡配对，提示只用于安排复验 |
+| 主线 · 相似双卡实验和工具提示 | `lab r11 inspect gate --rows 24`，GMM 也查 MoE 登记 | [查询](rsi_lab/lab/r11_inspect.py)、[摘要遍历](rsi_lab/runs.py) | [检索测试](tests/test_r11_inspect.py)检查同行数、同分支、两卡配对，提示只用于安排复验 |
 
 ## 3 热点与双卡增量预筛
 
@@ -42,8 +42,8 @@ inference-rsi-lab
 | 主线 · 只读复算与缺失补采 | `profile` 和 `screen` 默认重放，添加 `--execute` 才可补采 | [窗口管理](rsi_lab/lab/r11_run.py) | [复用与失败用例](tests/test_r11.py)拒绝混用场景、身份变化与残缺目录，保留现场 |
 | 主线 · 单候选开关对照 | `lab r11 screen runs/control --candidate r11-on --candidate-run runs/trial --summary` | [两组配对](rsi_lab/core/r11_trace.py) | [预筛用例](tests/test_r11.py)核对同包单开关、输出文本摘要和调度变化 |
 | 主线 · 单内核或同流连续融合归因 | 按[预筛规则](docs/profiling.md)提供 `screen.json`，查看逐卡命中和同形状回退耗时 | [事件匹配](rsi_lab/core/r11_screen.py) | [融合链用例](tests/test_r11_screen.py)核对顺序、形状和相邻关系，缺少对照的回退单列 |
-| 本地 · 原生完整输入校验 | `screen.json` 可设 `native_input_shape` | [预筛匹配](rsi_lab/core/r11_screen.py) | [形状测试](tests/test_r11_native_shape.py)排除同锚点、不同广播宽度或行数的调用 |
-| 本地 · 预算规划 | `lab r11 plan runs/control --card-minutes 90 --reserve 80 --probe 5`，见[参数](docs/profiling.md) | [只读规划](rsi_lab/core/r11_plan.py) | [预算测试](tests/test_r11_plan.py)检查优先级、停测、预留和证据身份，不自动占卡 |
+| 主线 · 原生完整输入校验 | `screen.json` 可设 `native_input_shape` | [预筛匹配](rsi_lab/core/r11_screen.py) | [形状测试](tests/test_r11_native_shape.py)排除同锚点、不同广播宽度或行数的调用 |
+| 主线 · 预算规划 | `lab r11 plan runs/control --card-minutes 90 --reserve 80 --probe 5`，见[参数](docs/profiling.md) | [只读规划](rsi_lab/core/r11_plan.py) | [预算测试](tests/test_r11_plan.py)检查优先级、停测、预留和证据身份，不自动占卡 |
 
 覆盖率只计算能归因的事件。出现原生调用仍需查明触发条件。双卡累计耗时不可相加推算用户收益，固定请求也不能证明动态服务达标。
 
@@ -67,7 +67,7 @@ inference-rsi-lab
 | 功能与状态 | 使用入口 | 代码入口 | 验证方式 |
 |---|---|---|---|
 | 主线工具 · 调度、启动与缓存诊断 | `python -m tools.probes.schedule_report`，旧实验目录用 `startup.report` | [调度](tools/probes/schedule_report.py)、[启动](tools/probes/startup.py)、[缓存](tools/probes/cache_audit.py) | [调度](tests/test_schedule_report.py)、[启动](tests/test_startup.py)、[离线样例](tests/test_offline_probes.py)检查输入格式与阶段拆分 |
-| 本地 · R11 启动与缓存日志 | `python -m tools.probes.cache_audit control.log`，见[统计口径](docs/verification.md) | [共享计时解析](tools/probes/startup.py)、[缓存事件](tools/probes/cache_audit.py) | [日志测试](tests/test_startup.py)分别核对引擎编译汇总、单次最大值、缺失字段 |
+| 主线 · R11 启动与缓存日志 | `python -m tools.probes.cache_audit control.log`，见[统计口径](docs/verification.md) | [共享计时解析](tools/probes/startup.py)、[缓存事件](tools/probes/cache_audit.py) | [日志测试](tests/test_startup.py)分别核对引擎编译汇总、单次最大值、缺失字段 |
 | 主线工具 · 只读复核旧 C8 服务摘要 | `python -m tools.probes.service_review 目录` | [指标复核](rsi_lab/core/service_review.py) | [服务用例](tests/test_service_review.py)用已有计划和报告复算，不发请求 |
 | 人工 · 输出分歧排查 | [排查步骤](.agents/skills/ascend-inference-loop/references/token-mismatch.md) | [固定窗口](rsi_lab/core/r11_window.py)只提供部分证据 | 暂停性能判定，重复关闭组，核对输入、调度及首个分歧 token。只有文本摘要时需补证 |
 | 外部验收 · 生产质量与性能 | [验收要求](docs/quality-gates.md)、[测量方法](docs/verification.md) | 主线无统一生产验收命令 | 独立服务环境检查质量、长窗口混批、吞吐、TTFT、TPOT、尾延迟、资源和回退 |
@@ -77,23 +77,23 @@ inference-rsi-lab
 | 功能与状态 | 使用入口 | 代码入口 | 验证方式 |
 |---|---|---|---|
 | 主线 · 只读复核与生成交接记录 | `lab delivery status r11-on`、`lab delivery handoff r11-on`，按[交接指南](docs/delivery.md)附上 `--screen` 对照 | [R11 交接](rsi_lab/delivery/r11.py) | [交接用例](tests/test_r11.py)核对两组身份、证据和研究状态。交接不会发布或启用 |
-| 本地 · 离线打包与恢复核验 | `lab delivery pack --help`，见[组件证据与重装](docs/delivery.md) | [原包核验](rsi_lab/delivery/bundle.py)、[GDN 输入](rsi_lab/core/r11_inputs.py) | [打包测试](tests/test_delivery_bundle.py)拒绝错包、缺卡、分支不符或重装身份漂移。仅生成研究包 |
+| 主线 · 离线打包与恢复核验 | `lab delivery pack --help`，见[组件证据与重装](docs/delivery.md) | [原包核验](rsi_lab/delivery/bundle.py)、[GDN 输入](rsi_lab/core/r11_inputs.py) | [打包测试](tests/test_delivery_bundle.py)拒绝错包、缺卡、分支不符或重装身份漂移。仅生成研究包 |
 | 人工 · 保留原件、恢复组合 | 保留 Wheel、工作区、运行目录和对应轨迹，重新选择原对照 | [工作区检查](rsi_lab/core/r11.py) | `lab workspace show` 后只读重放原窗口，打包不改变已选组合 |
 
 ## 7 八个本地实验方向
 
-**本地已接入 Hyperloom 的预算规划、EvoInfer 的打包核验，并借鉴 InferRSI 的近邻检索。其余能力保留在实验分支。** 表里写的是各分支实际提供的能力。分支名为 `research/短名`，路径、命令和测试均相对该分支根目录。每项报告在 `docs/research/短名.md`。无需切换当前工作区即可查看，例如 `git show research/hyperloom:docs/research/hyperloom.md`。本地未保留实验分支时，这些引用不可用。
+**主线已接入 Hyperloom 的预算规划、EvoInfer 的打包核验，并借鉴 InferRSI 的近邻检索。其余能力保留在实验分支。** 表里写的是各分支实际提供的能力。分支名为 `research/短名`，路径、命令和测试均相对该分支根目录。每项报告在 `docs/research/短名.md`。无需切换当前工作区即可查看，例如 `git show research/hyperloom:docs/research/hyperloom.md`。本地未保留实验分支时，这些引用不可用。
 
 | 分支短名和核对版本 | 功能、状态与使用入口 | 代码入口 | 验证方式与限制 |
 |---|---|---|---|
-| `hyperloom` · `72ec139` | 本地已接入 · `lab r11 plan` 从已采窗口按卡时预算推荐测点 | `rsi_lab/core/r11_plan.py` | 本地 `tests/test_r11_plan.py`，分支另有 `tests/test_gate_budget.py`。固定名额比较覆盖和收益，只给建议 |
-| `inferrsi` · `55b2a43` | 部分借鉴 · `python -m tools.history_trial test --read docs/research/inferrsi/test.jsonl` 评估历史经验 | `tools/history_trial/screen.py` | `tests/test_history_trial.py`。留出题换序，对比有无历史和简单规则。本地近邻查询见第 2 节，完整评测留在分支 |
+| `hyperloom` · `72ec139` | 主线已接入 · `lab r11 plan` 从已采窗口按卡时预算推荐测点 | `rsi_lab/core/r11_plan.py` | 主线 `tests/test_r11_plan.py`，分支另有 `tests/test_gate_budget.py`。固定名额比较覆盖和收益，只给建议 |
+| `inferrsi` · `55b2a43` | 部分借鉴 · `python -m tools.history_trial test --read docs/research/inferrsi/test.jsonl` 评估历史经验 | `tools/history_trial/screen.py` | `tests/test_history_trial.py`。留出题换序，对比有无历史和简单规则。主线近邻查询见第 2 节，完整评测留在分支 |
 | `forge` · `b40c885` | P1 实验 · `op transfer` 按布局和操作找跨算子反例 | `tools/operator_lab/transfer.py` | `tests/test_transfer.py`。排除目标算子后统计退化发现率，不能据此移植分派阈值 |
 | `cannbot` · `a06a24b` | P0 实验 · `python -m tools.probes.cannbot` 提取目标调用，配合外部官方工具 | `tools/probes/cannbot.py` | `tests/test_cannbot.py`。交叉核对逐卡调用、形状和硬件计数器缺失情况 |
 | `cake2` · `264a252` | P1 实验 · `python -m tools.operator_lab.gate_search` 只搜索共享专家门控分块 | `tools/operator_lab/gate_search.py`、`examples/r11_gate_tiles/` | `tests/test_gate_search.py`、`tests/test_gate_tiles.py`。独立卡复核、逐位对拍和回退计时。插件默认关闭，不能与旧门控同时启用 |
 | `arena` · `0a31321` | P1 实验 · `python -m tools.probes.arena` 比较 Agent 和固定策略 | `tools/probes/arena.py` | `tests/test_arena.py`、`tests/test_arena_replay.py`。同题同预算，封存选择后按实测计分，不能给模型作总体排名 |
 | `redrsi` · `e0e13d2` | P1 实验 · `python -m tools.probes.burst` 按真实到达间隔与长度发送合成 token | `tools/probes/burst.py`、`tools/probes/burst_review.py` | `tests/test_burst.py`、`tests/test_burst_review.py`。核对请求完成与延迟。长请求输出分歧待归因，不能用于正式验收 |
-| `evoinfer` · `8d191f0` | 本地已接入 · `lab delivery pack` 保留受测 Wheel 和交接记录 | `rsi_lab/delivery/bundle.py` | `tests/test_delivery_bundle.py`。空目录离线重装，比对摘要与开关两组启动身份，仍需匹配宿主 |
+| `evoinfer` · `8d191f0` | 主线已接入 · `lab delivery pack` 保留受测 Wheel 和交接记录 | `rsi_lab/delivery/bundle.py` | `tests/test_delivery_bundle.py`。空目录离线重装，比对摘要与开关两组启动身份，仍需匹配宿主 |
 
 ## 8 历史兼容与归档
 
