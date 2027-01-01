@@ -62,6 +62,8 @@ def allocate(targets, trials, *, budget, reserve, probe):
         amount = min(times)
         if state == "pilot":
             amount = _trial_score(amount, trial)
+            item["pilot"] = {k: trial[k] for k in ("native_us", "gain_us", "noise_us")}
+            item["net_exposure_us"] = round(amount, 4)
         if amount <= 0:
             skipped.append(dict(item, reason="below_noise" if state == "pilot" else "no_time"))
             continue

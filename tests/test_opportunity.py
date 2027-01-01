@@ -94,3 +94,36 @@ def test_question_excludes_test_labels():
         == questions([fit, dict(other, gain_us=99, held_success=1)], "D")
         == [dict(case=other["item"], native_us=12, neighbor=fit["item"], estimated_net_us=4)]
     )
+
+
+def test_cross_stream_wait_requires_unique_event(tmp_path):
+    path = tmp_path / "op_summary_01.csv"
+    path.write_text(
+        "Device_id,Stream ID,Task Start Time(us),Task Duration(us),Op Name,Input Shapes,Input Data Types,Input Formats\n"
+        "0,1,0,10,A,4,F,ND\n0,2,0,3,B,4,F,ND\n0,2,12,9,B,4,F,ND\n"
+    )
+    tasks = tmp_path / "task_time_01.csv"
+    header = "Device_id,kernel_type,stream_id,event_id,task_stop(us)\n"
+    records = "0,EVENT_RECORD,1,2,10\n0,EVENT_WAIT,2,2,12\n"
+
+    def result():
+        return streams(path, dict(A=dict(shapes="4", types="F", formats="ND")))["A"]
+
+    assert result()["saved_pct"]["50"] == 0
+    tasks.write_text(header + records)
+    assert result()["synchronization"]["confirmed"] == 1
+    assert result()["critical_stream_changes"] == 1
+    assert result()["critical_target_us"] == 10
+    assert result()["saved_pct"]["50"] == round(500 / 21, 5)
+    for content in (
+        header + records + "0,EVENT_RECORD,1,2,9\n",
+        header.replace("event_id", "task_id") + records,
+        header + records.replace("0,EVENT_WAIT", "1,EVENT_WAIT"),
+    ):
+        tasks.write_text(content)
+        assert result()["synchronization"]["unresolved"] == 1
+        assert result()["saved_pct"]["50"] == 0
+    tasks.write_text(header.replace("event_id", "task_id") + records)
+    assert result()["synchronization"]["status"] == "no_event_id"
+    path.write_text(path.read_text().replace("Device_id", "unknown"))
+    assert result()["synchronization"]["status"] == "unknown_device"

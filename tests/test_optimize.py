@@ -188,3 +188,94 @@ def test_bad_selection_stops_before_development(job, monkeypatch):
     assert opt.main(job.args[:1] + ["--review"])["status"] == "selection_pending"
     assert job.run()["status"] == "selection_pending"
     assert job.state()["rounds"] == []
+
+
+def test_import_pilots_and_resume(job, monkeypatch):
+    profile_id = opt.main(job.args[:1])["profile_id"]
+    path = job.out.parent.parent / "history.json"
+    trial = dict(state="pilot", source="local note", native_us=10, gain_us=3, noise_us=1)
+
+    def save(key):
+        path.write_text(json.dumps(dict(profile_id=key, trials={"mat": trial})))
+
+    extra = ("--history", str(path))
+    path.write_text(json.dumps(dict(profile_id=profile_id)))
+    with pytest.raises(ValueError, match="窗口"):
+        job.run(*extra)
+    save("wrong")
+    with pytest.raises(ValueError, match="窗口"):
+        job.run(*extra)
+    assert not job.out.exists()
+    save(profile_id)
+    preview = opt.main(job.args[:1] + list(extra))["plan"][0]
+    assert preview["action"] == "confirm" and preview["net_exposure_us"] == 2.6
+
+    def reply(prompt, *args, **kwargs):
+        assert "local note" in prompt
+        (job.out / "round-001" / "evidence.md").write_text("confirm")
+        return json.dumps(dict(state="done", summary="ok"))
+
+    monkeypatch.setattr(opt, "invoke", reply)
+    assert job.run(*extra)["rounds"] == 1
+    assert job.state()["rounds"][0]["action"] == "confirm"
+    exported = job.out / "history.json"
+    assert not opt.main(job.args[:1] + ["--history", str(exported)])["plan"]
+    assert job.run(*extra, "--resume")["rounds"] == 1
+    trial["gain_us"] = 1
+    save(profile_id)
+    with pytest.raises(ValueError, match="恢复"):
+        job.run(*extra, "--resume")
+    assert not opt.main(job.args[:1] + list(extra))["plan"]
+
+
+def test_pilot_cannot_be_displaced_or_leak_path(monkeypatch):
+    from rsi_lab.lab import selection
+
+    monkeypatch.setattr(selection, "select", lambda items, *args: items)
+    queue = [dict(action="confirm", source="private", target="a"), dict(action="probe", target="b")]
+    assert opt.choose({"plan": queue}, SimpleNamespace(model="m", review_model="r"), 42) == [
+        dict(action="confirm", target="a")
+    ]
+
+
+def test_multiple_imported_pilots_get_distinct_reviews(job, monkeypatch):
+    job.profile["runtime"]["mod"] = {"id": "gate"}
+    for rank in job.profile["ranks"].values():
+        rank["gate"] = [dict(op="gate", rows=8, count=1, median_us=5)]
+    profile_id = opt.main(job.args[:1])["profile_id"]
+    path = job.out.parent.parent / "history.json"
+    trial = dict(state="pilot", source="prior", native_us=10, gain_us=3, noise_us=1)
+    path.write_text(
+        json.dumps(
+            dict(profile_id=profile_id, trials={"mat": dict(trial, cost=20), "gate@8": trial})
+        )
+    )
+    calls = []
+
+    def reply(prompt, *args, **kwargs):
+        folder = sorted(job.out.glob("round-*"))[-1]
+        calls.append(json.loads((folder / "selection.json").read_text())["cards"]["0"]["target"])
+        (folder / "evidence.md").write_text("independent")
+        return json.dumps(dict(state="done", summary="confirmed"))
+
+    monkeypatch.setattr(opt, "invoke", reply)
+    assert job.run("--history", str(path))["status"] == "exhausted"
+    assert calls == ["gate@8", "mat"]
+
+
+def test_review_time_consumes_imported_budget(job, monkeypatch):
+    path = job.out.parent.parent / "history.json"
+    trial = dict(state="pilot", source="prior", native_us=10, gain_us=3, noise_us=1, cost=10)
+    path.write_text(
+        json.dumps(dict(profile_id=opt.main(job.args[:1])["profile_id"], trials={"mat": trial}))
+    )
+    select = opt.choose
+
+    def slow(*args):
+        deadline = job.state()["deadline"]
+        monkeypatch.setattr(opt.time, "time", lambda: deadline - 200)
+        return select(*args)
+
+    monkeypatch.setattr(opt, "choose", slow)
+    assert job.run("--history", str(path))["status"] == "budget"
+    assert not job.state()["rounds"]

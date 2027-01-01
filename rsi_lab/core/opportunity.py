@@ -4,6 +4,7 @@ import csv
 import math
 from collections import Counter, defaultdict
 from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 
 from rsi_lab.runs import digest
@@ -80,19 +81,93 @@ def replay(events, cut):
     return duration, path[::-1]
 
 
+def synchronizations(path, start, end, devices):
+    """Only unique device event IDs identify a producer, never task IDs or proximity."""
+    tasks = path.with_name(path.name.replace("op_summary", "task_time", 1))
+    if tasks == path or not tasks.is_file():
+        return {"status": "no_task_time"}, []
+    if len(devices) != 1 or not str(next(iter(devices))).isdecimal():
+        return {"status": "unknown_device"}, []
+    records, waits = defaultdict(list), []
+    with tasks.open(newline="") as f:
+        reader = csv.DictReader(f)
+        columns = set(reader.fieldnames or [])
+        required = {"Device_id", "kernel_type", "stream_id", "task_stop(us)"}
+        if required - columns:
+            return {"status": "missing_columns", "missing": sorted(required - columns)}, []
+        for row in reader:
+            kind = row.get("kernel_type")
+            if kind not in ("EVENT_RECORD", "EVENT_WAIT"):
+                continue
+            lane = row["stream_id"]
+            t = int(Decimal(row["task_stop(us)"]) * 1000)
+            key = (row["Device_id"], (row.get("event_id") or "").strip())
+            if kind == "EVENT_RECORD":
+                records[key].append((t, lane))
+            else:
+                waits.append((key, t, lane))
+    links = []
+    for key, t, lane in waits:
+        if devices != {key[0]} or not key[1].isdecimal() or len(records[key]) != 1:
+            continue
+        stamp, source = records[key][0]
+        if (
+            source != lane
+            and source in start
+            and lane in start
+            and start[source] <= stamp <= end[source]
+            and start[lane] <= t <= end[lane]
+            and stamp < t
+        ):
+            links.append((stamp, source, t, lane))
+    return dict(
+        status=(
+            "no_event_id"
+            if "event_id" not in columns
+            else "unpaired"
+            if not links
+            else "partial"
+            if len(links) < len(waits)
+            else "paired"
+        ),
+        waits=len(waits),
+        confirmed=len(links),
+        unresolved=len(waits) - len(links),
+        sha256=digest(tasks),
+    ), links
+
+
+def linked_graph(tasks, links, op):
+    # Markers at completion preserve the recorded wait as a precedence constraint.
+    events = [(t, finish, lane, name == op, None) for t, finish, lane, name in tasks]
+    for stamp, source in {(t, s) for t, s, _, _ in links}:
+        events.append((stamp, stamp, source, False, "record"))
+    for stamp, source, t, lane in links:
+        events.append((t, t, lane, False, (stamp, source)))
+    markers, graph = {}, []
+    for t, finish, lane, selected, marker in sorted(events, key=lambda e: (e[0], e[1])):
+        if marker == "record":
+            markers[t, lane] = len(graph)
+        deps = [markers[marker]] if isinstance(marker, tuple) else []
+        graph.append((t, finish, lane, selected, deps))
+    return graph
+
+
 def streams(path, targets, reductions=None):
-    """Collapsed same-stream DAG. With frozen gaps each lane shifts by its own savings."""
+    """Replay verified edges. Collapse each independent lane when there are none."""
     # start timestamps near 1e15 us cannot be subtracted as binary floats.
-    boundaries = []
+    boundaries, tasks = [], []
     start, end = {}, {}
     hits = Counter()
     work = defaultdict(Counter)
+    devices = set()
     skipped = 0
     with path.open(newline="") as f:
         reader = csv.DictReader(f)
         if not {"Stream ID", "Task Start Time(us)"}.issubset(reader.fieldnames or []):
             return None
         for r in reader:
+            devices.add(r.get("Device_id"))
             lane = r.get("Stream ID")
             ts = int(Decimal(r["Task Start Time(us)"]) * 1000)
             ns = int(Decimal(r["Task Duration(us)"]) * 1000)
@@ -107,6 +182,7 @@ def streams(path, targets, reductions=None):
                 return None
             start.setdefault(lane, ts)
             end[lane] = ts + ns
+            tasks.append((ts, ts + ns, lane, None))
             op = r["Op Name"]
             if op not in targets:
                 continue
@@ -119,6 +195,7 @@ def streams(path, targets, reductions=None):
                     ("Formats", "formats"),
                 )
             ):
+                tasks[-1] = (ts, ts + ns, lane, op)
                 hits[op] += 1
                 work[op][lane] += ns
                 boundaries[ticket : ticket + 2] = [(ts, 1, op), (ts + ns, -1, op)]
@@ -138,16 +215,25 @@ def streams(path, targets, reductions=None):
         earlier = t
     origin = min(start.values())
     span = max(end.values()) - origin
+    sync, links = synchronizations(path, start, end, devices)
     estimates = {}
     for op, lanes in work.items():
         nodes = [(origin, end[s] - lanes[s], s, False, []) for s in end]
         nodes.extend((end[s] - v, end[s], s, True, []) for s, v in lanes.items())
+        if links:
+            nodes = linked_graph(tasks, links, op)
+        _, critical = replay(nodes, 0)
+        critical_lanes = [nodes[i][2] for i in critical]
         estimates[op] = dict(
+            synchronization=sync,
             calls=hits[op],
             span_us=span / 1000,
             exclusive_us=exclusive[op] / 1000,
             skipped=skipped,
-            last_stream=max(end, key=end.get),
+            last_stream=critical_lanes[-1],
+            critical_stream_changes=sum(a != b for a, b in pairwise(critical_lanes)),
+            critical_target_us=sum(nodes[i][1] - nodes[i][0] for i in critical if nodes[i][3])
+            / 1000,
             serialized_pct=round(100 * sum(lanes.values()) / span, 5),
             saved_pct={
                 str(p): round(100 * (span - replay(nodes, p / 100)[0]) / span, 5)
@@ -189,7 +275,7 @@ def enrich(plan, profile, trials=None):
         pair = [(rank or {}).get(name) for rank in estimates]
         if all(pair) and [v["calls"] for v in pair] == data["calls"]:
             row["window_scope"] = (
-                "键为局部降幅%，值为设备窗口降幅%。pilot_net_pct 为初测扣噪声后的降幅。saved_pct 固定同流间隙，exclusive_scenario_pct 假设独占时间可压缩。无跨流依赖证明，不预测动态服务。"
+                "键为局部降幅%，值为设备窗口降幅%。pilot_net_pct 为初测扣噪声后的降幅。saved_pct 固定同流间隙，exclusive_scenario_pct 假设独占时间可压缩。仅采用唯一配对的跨流事件，未配对依赖未知，不预测动态服务。"
             )
             row["fixed_window"] = pair
             span = max(v["span_us"] for v in pair)
@@ -210,6 +296,6 @@ def enrich(plan, profile, trials=None):
                     [f > mean for f in row["roofline"]["floor_us"]] for mean in means
                 ]
     plan["prediction_scope"] = (
-        "分卡同流固定间隙。exclusive_scenario_pct 假定仅独占区间按比例缩短，取双卡较长窗口。saved_pct 对应局部耗时降幅，serialized_pct 为串行暴露。跨流同步、请求补位、服务收益未知。Roofline 仅供假设检查。"
+        "分卡回放，保留依赖后的间隙。exclusive_scenario_pct 假定仅独占区间按比例缩短，取双卡较长窗口。saved_pct 对应局部耗时降幅，serialized_pct 为串行暴露。跨流同步、请求补位、服务收益未知。Roofline 仅供假设检查。"
     )
     return plan

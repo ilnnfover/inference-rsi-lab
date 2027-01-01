@@ -36,7 +36,7 @@ inference-rsi-lab
 
 ## 3 热点与双卡增量预筛
 
-[限时多轮实验](docs/autonomous.md) 由 `lab.py optimize` 复用下方预算规划，支持[同流回放与硬件上限估算](rsi_lab/core/opportunity.py)、[独立提案与研发前审查](rsi_lab/lab/selection.py)和中断恢复。[历史回放](tools/probes/selection_replay.py)按冻结选择评分。[验证与局限](docs/selection-replay.md) · [回归测试](tests/test_opportunity.py)。[执行入口](rsi_lab/lab/optimize.py) · [验收测试](tests/test_optimize.py)
+[限时多轮实验](docs/autonomous.md) 由 `lab.py optimize` 复用下方预算规划及同窗口初测记录，支持[跨流事件配对、关键路径与硬件上限估算](rsi_lab/core/opportunity.py)、[独立提案与研发前审查](rsi_lab/lab/selection.py)和中断恢复。[历史回放](tools/probes/selection_replay.py)按冻结选择评分。[验证与局限](docs/selection-replay.md) · [回归测试](tests/test_opportunity.py)。[执行入口](rsi_lab/lab/optimize.py) · [验收测试](tests/test_optimize.py)
 
 | 功能与状态 | 使用入口 | 代码入口 | 验证方式 |
 |---|---|---|---|
