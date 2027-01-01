@@ -128,13 +128,54 @@ def _capture(workspace, folder, run, env, scenario, inputs):
     (run / "window.json").write_text(json.dumps(record))
 
 
+def plan(argv):
+    from rsi_lab.core import r11_plan
+
+    parser = argparse.ArgumentParser(
+        prog="lab.py r11 plan", description="只读规划单卡初测与复核，单位为卡分钟"
+    )
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--workspace", help="默认继承当前 R11 工作区")
+    parser.add_argument("--scenario", choices=window.SCENARIOS, default="short")
+    parser.add_argument("--screen", nargs=2, metavar=("CANDIDATE", "RUN"), help="复用已完成预筛")
+    parser.add_argument("--card-minutes", type=int, required=True, help="剩余预算")
+    parser.add_argument("--reserve", type=int, required=True, help="留给最终验证")
+    parser.add_argument("--probe", type=int, required=True, help="单项默认成本")
+    parser.add_argument("--history", type=Path, help="同一窗口的手工实验记录")
+    args = parser.parse_args(argv)
+    history = lab.read(args.history) if args.history else None
+    if args.history and not isinstance(history, dict):
+        raise ValueError("需要包含 profile_id 和 trials 的实验记录")
+    with lab.profile_parent(args.workspace) as parent:
+        base = node.workspace_engine(parent["workspace"], lab.NODE_CFG).parent
+        screen = None
+        if args.screen:
+            name, after = args.screen
+            candidate = node.workspace_engine(name, lab.NODE_CFG).parent
+            screen = r11_trace.screen(base, candidate, args.run, after, args.scenario)
+            control = screen["control"]
+        else:
+            control = r11_trace.profile(base, args.run, args.scenario)
+        return r11_plan.plan(
+            control,
+            r11_trace.rule_for(base, control["runtime"]),
+            screen,
+            history,
+            budget=args.card_minutes,
+            reserve=args.reserve,
+            probe=args.probe,
+        )
+
+
 def main(argv):
+    if argv[:1] == ["plan"]:
+        return plan(argv[1:])
     if argv[:1] == ["inspect"]:
         from rsi_lab.lab import r11_inspect
 
         return r11_inspect.main(argv[1:])
     parser = argparse.ArgumentParser(
-        description=__doc__, epilog="查重请用 r11 inspect 关键词 [--refresh]"
+        description=__doc__, epilog="查重请用 r11 inspect，分配实验预算请用 r11 plan --help"
     )
     parser.add_argument("action", choices=["profile", "screen"])
     parser.add_argument("run", type=Path)

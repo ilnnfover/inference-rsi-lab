@@ -4,6 +4,7 @@ import argparse
 import base64
 import datetime as dt
 import json
+import math
 import os
 import re
 import tempfile
@@ -12,12 +13,12 @@ from pathlib import Path
 
 from rsi_lab.core import r11
 from rsi_lab.paths import ROOT
-from rsi_lab.runs import history
+from rsi_lab.runs import summaries
 
 REPO = "https://github.com/vLLM-HUST/vllm-hust-engine"
 ALIASES = {
     "gdn": ("gated_delta", "betterscale", "microflow", "统一预处理"),
-    "moe": ("专家", "expert", "topk"),
+    "moe": ("专家", "expert", "topk", "gmm", "grouped_matmul", "groupedmatmul", "swiglu"),
     "gate": ("门控", "shared-experts", "part2"),
 }
 
@@ -75,8 +76,64 @@ def fetch():
     return dict(commit=sha, fetched=dt.datetime.now(dt.UTC).isoformat(), items=rows)
 
 
-def search(root, query, refresh, runtime=None):
-    terms = (query.casefold(), *ALIASES.get(query.casefold(), ()))
+TOOLS = {
+    "gate": ["examples/r11_gate/component.py", "tools/tp2/tp2_slices.py"],
+    "gdn": ["python -m tools.operator_lab r11-gdn --help", "examples/r11_inputs/README.md"],
+    "moe": ["tools/tp2/tp2_cpu.py", "tools/probes/moe_route.py（旧探针，需核对 R11 接口）"],
+}
+
+
+def nearby(path, text, rows, match):
+    """One paired observation per report. Do not infer a speedup from a text hit."""
+    try:
+        data = json.loads(text)
+        screen = data.get("screen") or data
+        candidate = screen.get("candidate", {})
+        mod = screen.get("mod") or candidate["runtime"]["mod"]["id"]
+        if not isinstance(mod, str):
+            return None
+        points = []
+        for kind in ("matched", "fallback"):
+            ranks = screen.get(kind, {})
+            by_rank = []
+            for rank in ("0", "1"):
+                by_rank.append(
+                    {
+                        (e["rows"], e["op"]): e["saved_us"]
+                        for e in ranks.get(rank, [])
+                        if type(e["rows"]) is int
+                        and e["rows"] > 0
+                        and isinstance(e["op"], str)
+                        and type(e["saved_us"]) in (float, int)
+                        and math.isfinite(e["saved_us"])
+                    }
+                )
+            a, b = by_rank
+            for n, op in a.keys() & b.keys():
+                if match(mod) or match(op):
+                    points.append((abs(n - rows), n, op, kind, [a[n, op], b[n, op]]))
+        if points:
+            distance, n, op, kind, saved = min(points)
+            return dict(
+                path=path,
+                mod=mod,
+                rows=n,
+                distance=distance,
+                op=op,
+                kind=kind,
+                saved_us_by_rank=saved,
+                scenario=data.get("scenario")
+                or screen.get("scenario")
+                or candidate.get("scenario", "short"),
+            )
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
+        return None
+
+
+def search(root, query, refresh, runtime=None, rows=None):
+    key = query.casefold()
+    group = next((k for k, aliases in ALIASES.items() if key in aliases), key)
+    terms = (group, *ALIASES.get(group, ()))
 
     def match(text):
         text = text.casefold()
@@ -103,6 +160,13 @@ def search(root, query, refresh, runtime=None):
     if not catalog:
         warnings.append("无官方缓存，请加 --refresh。未匹配不能排除重复。")
     lessons = (ROOT / "docs/baselines/lessons.md").read_text().splitlines()
+    hits, similar = [], []
+    for path, text in summaries(root):
+        if match(text):
+            hits.append(path)
+            if rows and path.endswith(".json") and (point := nearby(path, text, rows, match)):
+                similar.append(point)
+    similar.sort(key=lambda p: (p["distance"], p["path"]))
     return dict(
         query=query,
         warnings=warnings,
@@ -114,14 +178,9 @@ def search(root, query, refresh, runtime=None):
             if match(row["text"])
         ],
         workspace=runtime,
-        history=sorted(
-            {
-                p
-                for t in terms
-                for p in history(root, t)
-                if match((root / p).read_text(errors="replace"))
-            }
-        ),
+        history=sorted(hits),
+        tools=TOOLS.get(group, []),
+        similar=similar[:5],
         lessons=[line for line in lessons if match(line)],
     )
 
@@ -134,7 +193,10 @@ def main(argv):
     parser.add_argument("--target")
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--workspace")
+    parser.add_argument("--rows", type=int, help="按物理行数找双卡预筛线索，不作为复用判据")
     args = parser.parse_args(argv)
+    if args.rows is not None and args.rows <= 0:
+        parser.error("--rows 必须是正整数")
     query = (args.target or args.query or "").strip()
     if not query or (args.query and args.target):
         parser.error("提供关键词或 --target 函数名")
@@ -142,4 +204,4 @@ def main(argv):
     if args.workspace or (lab.RUNS / ".profile-parent/current.json").exists():
         with lab.profile_parent(args.workspace) as parent:
             runtime = parent["r11"]
-    return search(lab.RUNS, query, args.refresh, runtime)
+    return search(lab.RUNS, query, args.refresh, runtime, args.rows)

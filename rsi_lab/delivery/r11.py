@@ -4,6 +4,13 @@ from rsi_lab.core import node, r11
 
 
 def report(args, config):
+    if args.action == "pack":
+        if not args.out or not args.screen:
+            raise ValueError("pack 需要 --out 和 --screen")
+        if args.out.exists() or args.out.is_symlink():
+            raise ValueError("请为研究包指定新目录")
+    elif any(getattr(args, key, None) for key in ("out", "replay", "component")):
+        raise ValueError("--out、--replay 和 --component 仅用于 pack")
     workspace = args.workspace
     folder = node.workspace_engine(workspace, config).parent
     runtime = r11.identity(folder)
@@ -28,6 +35,10 @@ def report(args, config):
         status["screen"] = screen(
             node.workspace_engine(control, config).parent, folder, before, after
         )
+    if args.action == "pack":
+        from rsi_lab.delivery.bundle import pack
+
+        return pack(args, folder, status["screen"])
     if args.action == "handoff":
         status.update(
             source="examples/r11_gate/rsi_gate"

@@ -51,3 +51,34 @@ def test_search(tmp_path, monkeypatch):
     monkeypatch.setattr(inspect, "get", fail)
     retry = inspect.search(tmp_path, "moe", True)
     assert retry["warnings"] and retry["matches"][0]["kind"] == "registered"
+
+
+def test_similar_rows_are_paired_and_target_specific(tmp_path):
+    def save(name, mod, rows, key="matched", paired=True):
+        event = dict(rows=rows, op="kernel", saved_us=-1)
+        data = {"mod": mod, key: {"0": [event], "1": [event] if paired else []}}
+        if name == "bundle":
+            data = {"scenario": "16k", "screen": data}
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "screen.json").write_text(json.dumps(data))
+
+    save("off", "gate", 24, paired=False)
+    save("other", "gdn", 24)
+    save("bundle", "gate", 23, "fallback")
+    save("small", "gate", 3)
+    (tmp_path / "result.json").write_text("{gate")
+    found = inspect.search(tmp_path, "gate", False, rows=24)
+    assert [p["rows"] for p in found["similar"]] == [23, 3]
+    assert found["similar"][0]["scenario"] == "16k"
+    assert found["similar"][0]["kind"] == "fallback"
+    assert found["similar"][0]["saved_us_by_rank"] == [-1, -1]
+    assert "tools/tp2/tp2_slices.py" in found["tools"]
+
+
+def test_gmm_finds_moe_catalog_and_tools(tmp_path):
+    (tmp_path / ".r11-catalog.json").write_text(
+        json.dumps({"items": [{"text": "MoE", "id": "#132"}]})
+    )
+    result = inspect.search(tmp_path, "gmm", False)
+    assert result["matches"] == [{"id": "#132"}]
+    assert "tools/tp2/tp2_cpu.py" in result["tools"]

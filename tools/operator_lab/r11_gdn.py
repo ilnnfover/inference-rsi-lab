@@ -2,36 +2,13 @@
 
 import json
 import os
-import re
 import subprocess
 from pathlib import Path
 
-from rsi_lab.core import node, r11, r11_window
+from rsi_lab.core import node, r11, r11_inputs
+from rsi_lab.core.r11_inputs import GDN as GDN
+from rsi_lab.core.r11_inputs import PROBE, files
 from rsi_lab.paths import ROOT
-from rsi_lab.runs import digest
-
-PROBE = "org.vllm-hust.rsi-r11-inputs"
-GDN = "org.vllm-hust.rsi-r11-gdn"
-
-
-def files(root):
-    result = {}
-    for rows in (24, 3):
-        names = [f"rank{rank}-{rows}.safetensors" for rank in (0, 1)]
-        for name in names:
-            path = root / name
-            if path.is_symlink() or not path.is_file():
-                raise ValueError(f"缺少双卡输入 {name}")
-            result[name] = digest(path)
-    return result
-
-
-def parent(runtime):
-    return {
-        key: value
-        for key, value in runtime.items()
-        if key not in ("mod", "environment_sha256", "plugins", "enabled")
-    }
 
 
 def run(args):
@@ -41,12 +18,13 @@ def run(args):
     root = args.root.resolve()
     folder = node.workspace_engine(args.workspace, lab.NODE_CFG).parent
     runtime = r11.identity(folder)
-    capture = args.action == "capture"
-    if (runtime["mod"] or {}).get("id") != (PROBE if capture else GDN) or not runtime["enabled"]:
-        raise ValueError("请指定已开启的采集探针或 GDN 候选工作区")
-    if runtime.get("verified"):
-        raise ValueError("首版仅回放官方 R11，不叠加其他 MOD")
-    if capture:
+    if args.action == "capture":
+        if (
+            (runtime["mod"] or {}).get("id") != PROBE
+            or not runtime["enabled"]
+            or runtime.get("verified")
+        ):
+            raise ValueError("请指定已开启探针且无其他 MOD 的 R11 采集工作区")
         if root.exists():
             raise ValueError("请用新目录，已有现场不会被覆盖")
         if not args.execute:
@@ -57,41 +35,14 @@ def run(args):
         (root / "inputs.json").write_text(json.dumps(data))
         return {"files": data["files"], "timed": False}
 
-    data = lab.read(root / "inputs.json")
-    source = r11.identity(root, capture_port=data["port"])
-    if (
-        source != data["runtime"]
-        or not source["enabled"]
-        or source["mod"]["id"] != PROBE
-        or parent(source) != parent(runtime)
-        or data["scenario"] != "short"
-        or data["requests"] != r11_window.input_batches()
-        or len(data["outputs"]) != 3
-        or not all(re.fullmatch("[a-f0-9]{64}", h) for h in data["outputs"])
-        or files(root) != data["files"]
-    ):
-        raise ValueError("R11 输入来源、宿主或摘要不匹配")
-    env = lab.read(folder / "runtime-environment.json")
-    before = lab.read(root / "runtime-environment.json")
-    before.pop("VLLMHUST_ENGINE_LOCKS", None)  # Added only by the live launcher, as in identity().
-
-    def base(env, mod):
-        stable = r11.stable_env(env)
-        stable.pop(mod["flag"])
-        stable["VLLM_PLUGINS"] = [
-            p for p in stable["VLLM_PLUGINS"].split(",") if p != mod["plugin"]
-        ]
-        return stable
-
-    if base(before, source["mod"]) != base(env, runtime["mod"]):
-        raise ValueError("采集和回放环境或卡序不一致")
+    hashes, env = r11_inputs.validate(folder, root, runtime)
     if not args.execute:
-        return {"preview": True, "files": data["files"]}
+        return {"preview": True, "files": hashes}
     cfg = lab.read(folder / "r11.json")
     sdk = Path(cfg["installation"]) / "sdk"
     host = lab.read(sdk / "deployment.json")
     devices = lab._parse_tp2_devices(env["ASCEND_RT_VISIBLE_DEVICES"])
-    report = dict(samples=[], candidate=runtime, inputs=data["files"], service_gain=None)
+    report = dict(samples=[], candidate=runtime, inputs=hashes, service_gain=None)
     with node.acquire_devices(
         devices, dict(run=str(root), stage="replay"), lab.NODE_CFG["locks_dir"]
     ):
@@ -112,6 +63,7 @@ def run(args):
                     str(ROOT / "tools/operator_lab/r11_worker.py"),
                     str(root),
                     str(rank),
+                    str(r11_inputs.TIMED_CYCLES),
                 ],
                 env=worker_env,
                 text=True,

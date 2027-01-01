@@ -351,7 +351,8 @@ def test_history_skips_raw_files_and_links(workspace):
         lab._main(["history", " "])
 
 
-def test_second_wheel(workspace, runner):
+@pytest.fixture
+def sample_screen(workspace, runner):
     # The synthetic probe has a different ID, switch, operation and shape.
     from rsi_lab.core.r11_trace import screen
 
@@ -407,13 +408,13 @@ def test_second_wheel(workspace, runner):
         record = lab.read(run / "window.json")
         record["traces"] = {k: v["sha256"] for k, v in runner.r11_trace.traces(run).items()}
         write(run / "window.json", record)
-    result = screen(
-        workspace / "off", workspace / "on", workspace / "off-run", workspace / "on-run"
-    )
+    return screen(workspace / "off", workspace / "on", workspace / "off-run", workspace / "on-run")
+
+
+def test_second_wheel(sample_screen):
+    result = sample_screen
     assert result["coverage"]["0"]["hit_fraction"] == 1 / 3
-    assert result["unmatched_fallback"]["1"] == [
-        dict(rows=65, op="old", count=1, median_us=5)
-    ]
+    assert result["unmatched_fallback"]["1"] == [dict(rows=65, op="old", count=1, median_us=5)]
     assert result["matched"]["1"][0]["saved_us"] == 5
     assert result["fallback"]["1"][0]["saved_us"] == 0
     assert result["service_gain"] is None
@@ -476,3 +477,20 @@ def test_do_not_compare_mixed_windows(workspace, runner):
     write(a / "window.json", dict(record, scenario="decode"))
     with pytest.raises(ValueError, match="证据"):
         runner.main(["profile", str(a), "--scenario", "decode"])
+
+
+def test_plan_only_reads_verified_screen(workspace, runner, monkeypatch):
+    before, after = map(str, (workspace / "off", workspace / "on"))
+    runner.main(["screen", before, "--candidate", "gate", "--candidate-run", after, "--execute"])
+    monkeypatch.setattr(runner, "capture", lambda *a: pytest.fail("unexpected restart"))
+    args = ["plan", before, "--screen", "gate", after]
+    args += ["--card-minutes", "50", "--reserve", "40", "--probe", "5"]
+    result = runner.main(args)
+    assert not result["plan"] and result["service_gain"] is None
+    assert "已预筛" in result["review"]["aclnnMul_MulAiCore_Mul@24"]
+    with pytest.raises(SystemExit):
+        runner.main([*args, "--execute"])
+    receipt = Path(after) / "window.json"
+    write(receipt, dict(lab.read(receipt), outputs=["c" * 64, "d" * 64]))
+    with pytest.raises(ValueError, match="请求输出不一致"):
+        runner.main(args)

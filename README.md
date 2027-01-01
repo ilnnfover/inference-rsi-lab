@@ -4,15 +4,16 @@
 
 研发前运行 `python lab.py r11 inspect gdn --refresh`。首次联网只读官方 R11 清单、main 注册表和开放 PR 标题与正文，可设置 GH_TOKEN。后续去掉 --refresh 使用 runs 下的本机缓存。支持 --target 函数名或 --workspace 工作区。default、registered、open_pr 分别表示发行版收录、主线登记、开发中，均不能证明本机命中。结果还列出已选组合、历史摘要路径和优化经验。离线缺缓存或刷新失败时按提示人工复核。
 
-1. 先用 `python lab.py history gate` 搜索本机摘要，再按[安装和复现说明](examples/r11_gate/README.md#如何复现)准备冻结发行版、模型、独立插件包和工作区。官方原版为 `r11-base`，同包关闭和开启为 `r11-off`、`r11-on`。
+1. 查重时可用 `python lab.py r11 inspect gate --rows 24` 查看最近行数的双卡记录和工具提示。按[安装和复现说明](examples/r11_gate/README.md#如何复现)准备冻结发行版、模型、独立插件包和工作区。官方原版为 `r11-base`，同包关闭和开启为 `r11-off`、`r11-on`。
 2. 按[采集与预筛](docs/profiling.md)运行下面的命令。只有 `--execute` 会补采缺失的窗口。已有同条件数据会直接复用。
-3. 查看[交付与恢复](docs/delivery.md)。结果保存在本机，默认不启用候选。
+3. 查看[交付与恢复](docs/delivery.md)。需要保存受测 Wheel 时用 `delivery pack`，它只在本机离线重装并核对启动计划。结果保存在本机，默认不启用候选。
 
 ```bash
 python lab.py workspace select r11-off
 python lab.py workspace show
 python lab.py locks
 python lab.py r11 profile runs/control --execute
+python lab.py r11 plan runs/control --card-minutes 90 --reserve 80 --probe 5
 python lab.py r11 screen runs/control --candidate r11-on --candidate-run runs/trial --execute > runs/screen.json
 python lab.py delivery handoff r11-on --r11 --screen r11-off runs/control runs/trial > runs/handoff.json
 python lab.py workspace select r11-off

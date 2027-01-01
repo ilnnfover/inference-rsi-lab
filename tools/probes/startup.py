@@ -1,4 +1,4 @@
-"""Read-only startup report for explicit verify or probe directories."""
+"""Read-only startup report for R11 logs or archived experiment directories."""
 
 import argparse
 import datetime as dt
@@ -24,6 +24,7 @@ PATTERNS = {
         "compile_with_initial_run_s": r"torch\.compile and initial profiling/warmup run together took\s+",
         "prefetch_s": r"Prefetching checkpoint files into page cache finished in\s+",
         "graph_compile_s": r"Compiling a graph for compile range .*? takes\s+",
+        "engine_compile_s": r"init engine.*?took\s+[0-9.]+\s*s\s*\(compilation:\s+",
         "init_engine_log_s": r"init engine.*?took\s+",
         "capture_s": r"graph captur(?:e|ing) finished in\s+",
         "warmup_log_s": r"warmup (?:model )?took\s+",
@@ -60,6 +61,14 @@ def timestamp(value):
             pass
 
 
+def update_timings(values, line, patterns=PATTERNS):
+    """Take phase maxima across workers. Engine compilation has its own summary."""
+    for key, regex in patterns.items():
+        match = regex.search(line)
+        if match and (value := seconds(float(match[1]))) is not None:
+            values[key] = max(value, values[key] or 0)
+
+
 def parse_log(path):
     values = dict.fromkeys(PATTERNS)
     values["broadcast_warning"] = None
@@ -83,11 +92,7 @@ def parse_log(path):
                 values["compile_cache_enabled"] = True
             if "unable to save AOT compiled function" in line:
                 values["aot_save_failures"] += 1
-            for key, regex in PATTERNS.items():
-                match = regex.search(line)
-                if match and (value := seconds(float(match[1]))) is not None:
-                    # Both ranks can report the same phase. Never sum these.
-                    values[key] = max(value, values[key] or 0)
+            update_timings(values, line)
     return values
 
 
@@ -191,6 +196,8 @@ def single_report(folder):
 
 def report(folder):
     """Report a shared Quick batch in launch order, with the optional control charged once."""
+    if folder.is_file():
+        return {"log": str(folder), **parse_log(folder)}
     if not (folder / "batch.json").is_file():
         return single_report(folder)
     batch = read(folder / "batch.json")
