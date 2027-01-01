@@ -1,6 +1,6 @@
 # 功能树与代码导航
 
-按任务查入口，完整操作见 [README](README.md)。**日常使用看 1–6，实验能力看 7，旧版恢复看 8。** 「主线」表示本版本已有实现，「人工」和「外部验收」表示还需另行操作。
+按任务查入口，完整操作见 [README](README.md)。**日常使用看 1–6，实验能力看 7，旧版恢复看 8。** 「主线」表示本版本包含的实现，预算、打包、近邻检索及形状和日志校验见 [PR #247](https://github.com/ilnnfover/inference-rsi-lab/pull/247)（目标分支 `main`），「人工」和「外部验收」表示还需另行操作。
 
 ```text
 inference-rsi-lab
@@ -80,9 +80,9 @@ inference-rsi-lab
 | 主线 · 离线打包与恢复核验 | `lab delivery pack --help`，见[组件证据与重装](docs/delivery.md) | [原包核验](rsi_lab/delivery/bundle.py)、[GDN 输入](rsi_lab/core/r11_inputs.py) | [打包测试](tests/test_delivery_bundle.py)拒绝错包、缺卡、分支不符或重装身份漂移。仅生成研究包 |
 | 人工 · 保留原件、恢复组合 | 保留 Wheel、工作区、运行目录和对应轨迹，重新选择原对照 | [工作区检查](rsi_lab/core/r11.py) | `lab workspace show` 后只读重放原窗口，打包不改变已选组合 |
 
-## 7 八个本地实验方向
+## 7 八个实验方向及接入情况
 
-**主线已接入 Hyperloom 的预算规划、EvoInfer 的打包核验，并借鉴 InferRSI 的近邻检索。其余能力保留在实验分支。** 表里写的是各分支实际提供的能力。分支名为 `research/短名`，路径、命令和测试均相对该分支根目录。每项报告在 `docs/research/短名.md`。无需切换当前工作区即可查看，例如 `git show research/hyperloom:docs/research/hyperloom.md`。本地未保留实验分支时，这些引用不可用。
+**主线已接入 Hyperloom 的预算规划、EvoInfer 的打包核验，并借鉴 InferRSI 的近邻检索。其余能力保留在实验分支。** 表里写的是各分支实际提供的能力。分支名为 `research/短名`，路径、命令和测试均相对该分支根目录。每项报告在 `docs/research/短名.md`。无需切换当前工作区即可查看，例如 `git show research/hyperloom:docs/research/hyperloom.md`。实验分支只保存在原实验机器上。其他克隆可直接使用第 1–6 节的功能，无需这些分支。
 
 | 分支短名和核对版本 | 功能、状态与使用入口 | 代码入口 | 验证方式与限制 |
 |---|---|---|---|
