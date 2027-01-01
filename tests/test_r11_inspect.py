@@ -82,3 +82,9 @@ def test_gmm_finds_moe_catalog_and_tools(tmp_path):
     result = inspect.search(tmp_path, "gmm", False)
     assert result["matches"] == [{"id": "#132"}]
     assert "tools/tp2/tp2_cpu.py" in result["tools"]
+
+
+def test_empty_search_rejected_before_refresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(inspect, "fetch", lambda: pytest.fail("unexpected refresh"))
+    with pytest.raises(ValueError, match="关键词"):
+        inspect.search(tmp_path, "  ", True)

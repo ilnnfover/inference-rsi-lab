@@ -131,6 +131,9 @@ def nearby(path, text, rows, match):
 
 
 def search(root, query, refresh, runtime=None, rows=None):
+    query = query.strip()
+    if not query:
+        raise ValueError("请输入算子、开关或实验关键词")
     key = query.casefold()
     group = next((k for k, aliases in ALIASES.items() if key in aliases), key)
     terms = (group, *ALIASES.get(group, ()))
