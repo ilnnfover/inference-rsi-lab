@@ -25,6 +25,7 @@ def job(tmp_path, monkeypatch):
         assert devices == "0,1"
         assert "r11 inspect" in prompt and "rsi_ops" in prompt
         assert "vllm-hust-rsi-ops" in prompt and "禁止自动发布" in prompt
+        assert "停止条件" in prompt and "源码对照" in prompt
         assert execute and 0 < seconds <= 2700
         folder = sorted(out.glob("round-*"))[-1]
         (folder / "evidence.md").write_text("example")
@@ -71,7 +72,11 @@ def test_resume(job):
     assert job.run()["status"] == "exhausted"
     state = job.state()
     assert [r["action"] for r in state["rounds"]] == ["probe", "confirm"]
-    assert "confirmed" in (job.out / "REPORT.md").read_text()
+    report = (job.out / "REPORT.md").read_text()
+    assert "confirmed" in report and "2 轮 · 1 个方向" in report
+    assert "4 | 2 | 1 | 超过波动" in report and "执行秒数" in report
+    assert "round-001/evidence.md" in report and "round-002/selection.json" in report
+    assert "round-001" not in report.split("## 逐轮对照")[0]
     assert job.run("--resume")["rounds"] == 2
     assert job.state()["deadline"] == state["deadline"]
     with pytest.raises(FileExistsError):
@@ -289,7 +294,9 @@ def test_no_review_for_noise(job, monkeypatch, gain):
     def invoke(prompt, seconds, execute, **kwargs):
         assert execute
         (job.out / "round-001/evidence.md").write_text("below noise")
-        return json.dumps(dict(state="pilot", native_us=10, gain_us=gain, noise_us=2, summary="low"))
+        return json.dumps(
+            dict(state="pilot", native_us=10, gain_us=gain, noise_us=2, summary="low")
+        )
 
     monkeypatch.setattr(opt, "invoke", invoke)
     assert job.run("--review-model", "glm-5.3-flash")["status"] == "exhausted"
@@ -330,3 +337,19 @@ def test_error_does_not_reset_revision_limit(job, monkeypatch):
     result = job.run("--review-model", "glm-5.3-flash")
     assert result["status"] == "blocked" and result["rounds"] == 3
     assert not job.state()["trials"]
+
+
+def test_report_reading_and_pending_results(job):
+    job.run()
+    state = job.state()
+    row = state["rounds"][0]
+    row.update(target="x|y", gain_us=1)
+    state["rounds"] = [dict(row, dir=f"round-{i:03}", target=str(i)) for i in range(1, 5)]
+    state["rounds"].append(dict(row, dir="round-005", state="unreviewed", gain_us=2.345))
+    report = opt.render(state)
+    assert report.split("## 逐轮对照")[0].count("](#round-") == 3
+    assert "到期未审结" in report and "2.345" not in report
+    assert "未超过波动" in report and r"x\|y" in report
+    assert "不代表验收通过" in report
+    state["rounds"] = []
+    assert "暂无实验轮次" in opt.render(state)

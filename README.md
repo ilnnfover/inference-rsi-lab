@@ -1,5 +1,7 @@
 # Qwen3.5 推理优化实验室
 
+读实验结果先看 `REPORT.md` 的逐轮对照，再按[教学示例](docs/autonomous.md#如何读一轮实验)复核单轮证据。
+
 [限时自主优化](docs/autonomous.md) · `python lab.py optimize runs/control --workspace r11-off` 默认只预览。加 `--history runs/night-01/history.json` 优先复用同窗口初测。加 `--review` 可让 DeepSeek 和 GLM 独立提案，再由 GLM 审查。见[离线盲测](docs/selection-replay.md)。
 
 以官方 R11 和本机选定的 MOD 组合作为对照，先定位热点，再验证一个候选。可[接入单算子或同流融合候选](docs/profiling.md)，screen 加 --summary 查看简报。

@@ -1,5 +1,7 @@
 # 功能树与代码导航
 
+学习路线从[服务收益与边界](docs/baselines/lessons.md)开始，再看[初测与整步推导](docs/autonomous.md#如何读一轮实验)，最后对照[选题回放](docs/selection-replay.md)和[报告生成代码](rsi_lab/lab/report.py)。
+
 按任务查入口，完整操作见 [README](README.md)。**日常使用看 1–6，实验能力看 7，旧版恢复看 8。** 「主线」表示本版本包含的实现，预算、打包、近邻检索及形状和日志校验见 [PR #247](https://github.com/ilnnfover/inference-rsi-lab/pull/247)（目标分支 `main`），「人工」和「外部验收」表示还需另行操作。
 
 ```text

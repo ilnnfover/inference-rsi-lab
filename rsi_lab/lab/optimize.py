@@ -14,6 +14,7 @@ from pathlib import Path
 import lab
 from rsi_lab.core import node, r11_plan, r11_trace, r11_window
 from rsi_lab.core.opportunity import enrich
+from rsi_lab.lab.report import render
 from rsi_lab.paths import ROOT
 
 MODEL = "deepseek-v4.1-flash"
@@ -174,28 +175,8 @@ def checkpoint(out, state):
         )
     )
     tmp.replace(out / "history.json")
-    lines = [
-        "# R11 自主优化记录",
-        f"执行 {state['identity']['model']}，实验后审查 {state['identity']['review_model'] or '未启用'}。",
-        f"\n工作区 {state['identity']['workspace']}，状态 {state['status']}。结论为 Agent 自报，需复核原件。",
-    ]
-    if state.get("status") == "veto":
-        lines.append(state["last_selection"]["reason"])
-    if state.get("selection_error"):
-        lines.append(state["selection_error"])
-    for entry in state["rounds"]:
-        lines.append(
-            f"\n## {entry['dir']} · {entry['target']}\n\n{entry['state']} · {entry.get('summary', '')}\n"
-        )
-        if entry.get("selection"):
-            lines.append(
-                f"[研发前审查]({entry['dir']}/selection.json) · {entry['selection']['reason']}"
-            )
-        if "review" in entry:
-            lines.append(f"审查 {entry['review']}")
-        if "source" in entry:
-            lines.append(f"[实验记录]({entry['dir']}/evidence.md)")
-    (out / "REPORT.md").write_text("\n".join(lines))
+    tmp.write_text(render(state))
+    tmp.replace(out / "REPORT.md")
 
 
 def prompt_for(identity, item, folder, entries, seconds):
@@ -217,7 +198,9 @@ confirm 核对初测原件、命中和证据身份，先用独立样本复核。
 只用指定设备。不重复起服。核对实际分支、精度、状态、整链、原生回退开销。连续两次无增量就停止。
 仅在初测收益超过噪声后复核。confirm 时用独立样本复核，有条件才做双卡预筛。输出分歧暂停，不能推断服务收益。
 禁止后台任务、修改工作区选择或基线、git 写操作、远端发布、上传原始数据或读取凭据。
-在本轮目录写 evidence.md，列出判断依据、代码和原件位置、运行命令、失败和未测范围、下一步。
+实验前在本轮 evidence.md 简记假设、选这个对照的理由和停止条件。实验后补全记录，列出判断依据、代码和原件位置、运行命令、失败和未测范围、下一步。
+摘要先说结论、最关键的对照数字和下一步。区分局部与服务收益，缺测写未测。
+新实现或关键失败按研发指南附源码对照、性能推导或时间线、适用边界及自测。普通微测和重复轮只写增量。
 最后仅返回 JSON：{{"state":"done","summary":"本轮结论和下一步"}}。
 done 表示方向已收尾或低收益，failed 表示算错或退化，blocked 表示环境或输出分歧需暂停。
 probe 有真实初测可返回 pilot，另给 native_us、gain_us、noise_us 三个数字（原生、节省、同条件波动，微秒）。
