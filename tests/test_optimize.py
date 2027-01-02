@@ -26,6 +26,9 @@ def job(tmp_path, monkeypatch):
         assert "r11 inspect" in prompt and "rsi_ops" in prompt
         assert "vllm-hust-rsi-ops" in prompt and "禁止自动发布" in prompt
         assert "停止条件" in prompt and "源码对照" in prompt
+        assert (
+            "结论先行" in prompt and "编号章节" in prompt and "docs/experiment-guide.md" in prompt
+        )
         assert execute and 0 < seconds <= 2700
         folder = sorted(out.glob("round-*"))[-1]
         (folder / "evidence.md").write_text("example")
@@ -427,6 +430,11 @@ def test_article_and_private_checklist():
 
     guide = (ROOT / "docs/experiment-guide.md").read_text()
     policy = (ROOT / "docs/reporting.md").read_text()
+    first, *sections = guide.split("\n## ")
+    assert "> **实验结论**" in first and "实验环境" in first
+    assert [part.split(".", 1)[0] for part in sections] == list("1234567")
+    assert "```mermaid" in sections[0] and "```python" in sections[2]
+    assert "**保持关闭**" in sections[-1] and "尚未验证" in sections[-1]
     assert set(QUESTIONS) == set(range(1, 11))
     assert all(f"Q{n} " in checklist() for n in QUESTIONS)
     assert not any(label in guide for label in ("### Q", "回答：", "依据：", "缺口：", "```json"))
@@ -443,21 +451,29 @@ def test_gate_example_uses_archived_pairs():
     docs = (ROOT / "docs/experiment-guide.md").read_text()
     gate = ROOT / "examples/r11_gate"
     evidence = json.loads((gate / "evidence.json").read_text())
-    for group, n, expected in [
-        ("on", 24, ["+12.77%", "+11.45%"]),
-        ("fallback_recheck", 48, ["-4.13%", "-5.24%", "-2.04%", "-0.17%"]),
+    table = docs.split("### 4.2")[1].split("## 5.")[0].replace("**", "").replace("−", "-")
+    for group, n, label in [
+        ("on", 8, "8"),
+        ("on", 24, "24"),
+        ("on", 32, "32"),
+        ("fallback_recheck", 48, "48（回退，第一轮）"),
+        ("fallback_recheck", 48, "48（回退，第二轮）"),
     ]:
-        results = [
-            sample for card in evidence[group] for sample in card["results"] if sample["n"] == n
-        ]
-        assert all(len(sample["ab"]) == 8 for sample in results)
-        gains = [median(1 - b / a for a, b in sample["ab"]) for sample in results]
-        assert [f"{gain:+.2%}" for gain in gains] == expected
-        for gain in gains:
-            assert f"{'降低' if gain > 0 else '增加'} {abs(gain):.2%}" in docs
+        gains = []
+        for card in sorted(evidence[group], key=lambda c: c["shard"]):
+            pairs = [sample["ab"] for sample in card["results"] if sample["n"] == n]
+            ab = pairs[1 if "第二轮" in label else 0]
+            assert len(ab) == 8
+            gains.append(median(1 - b / a for a, b in ab))
+        assert f"| {label} | {gains[0]:+.2%} | {gains[1]:+.2%} |" in table
     screen = json.loads((gate / "screen.json").read_text())
-    op = next(x for x in screen["matched"]["0"] if x["rows"] == 24)
-    assert f"{1 - op['median_us'] / op['native_us']:.2%}" in docs
+    for rank in ("0", "1"):
+        op = next(x for x in screen["matched"][rank] if x["rows"] == 24)
+        native, measured = op["native_us"], op["median_us"]
+        assert (
+            f"| Rank {rank} | {native:.2f} μs | {measured:.2f} μs | **{1 - measured / native:.2%}** |"
+            in docs
+        )
     assert screen["schedule_changed"] and screen["service_gain"] is None
 
 
