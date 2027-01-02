@@ -1,6 +1,7 @@
 """Local research handoff. Never promotes or publishes a MOD."""
 
 from rsi_lab.core import node, r11
+from rsi_lab.delivery.ops import destination
 
 
 def report(args, config):
@@ -21,6 +22,7 @@ def report(args, config):
         runtime=runtime,
         status="research",
         promoted=False,
+        rsi_ops=destination(runtime["mod"]),
         component_evidence=component,
         report="examples/r11_gate/README.md" if gate else None,
         plan=str(folder / "launch-command.json"),

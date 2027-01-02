@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from rsi_lab.core import r11, r11_inputs, r11_screen
+from rsi_lab.delivery.ops import destination
 from rsi_lab.runs import digest
 
 
@@ -333,6 +334,7 @@ def pack(args, folder, screen):
             status="research",
             promoted=False,
             wheel=wheel.name,
+            rsi_ops=destination(after["mod"]),
             component=component,
             scenario=screen["candidate"].get("scenario", "short"),
             screen=summary,

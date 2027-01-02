@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from rsi_lab.core import r11
+from rsi_lab.delivery import ops
 from rsi_lab.paths import ROOT
 from rsi_lab.runs import summaries
 
@@ -169,12 +170,25 @@ def search(root, query, refresh, runtime=None, rows=None):
             hits.append(path)
             if rows and path.endswith(".json") and (point := nearby(path, text, rows, match)):
                 similar.append(point)
+    index = ops.catalog()
+    if "warning" in index:
+        warnings.append(index["warning"])
     similar.sort(key=lambda p: (p["distance"], p["path"]))
     return dict(
         query=query,
         warnings=warnings,
         fetched=catalog.get("fetched"),
         commit=catalog.get("commit"),
+        rsi_ops=[
+            dict(
+                id=item["id"],
+                tag=release["tag"],
+                url=f"{index['repository']}/tree/{release['commit']}/mods/{item['module']}",
+            )
+            for release in index["releases"]
+            for item in release["modules"]
+            if match(" ".join((item["id"], item["keywords"], item["module"])))
+        ],
         matches=[
             {k: v for k, v in row.items() if k != "text"}
             for row in catalog.get("items", [])

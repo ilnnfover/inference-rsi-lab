@@ -1,4 +1,8 @@
-# 本地研究交付
+# 从本机研究到 RSI Ops 交付
+
+实验室保存原型与实测身份，成熟 MOD 的源码、测试、安装说明和发布包由私有仓库 [vllm-hust-rsi-ops](https://github.com/vLLM-HUST/vllm-hust-rsi-ops) 统一维护。
+
+## 复核受测版本
 
 ```bash
 python lab.py delivery status r11-on --r11 --screen r11-off runs/control runs/trial
@@ -10,6 +14,39 @@ python lab.py delivery handoff r11-on --r11 --screen r11-off runs/control runs/t
 按相同输入和状态验证数值，再比较下游整链及回退耗时。动态服务需要另测吞吐、首字和后续延迟、输出质量。调度差异和低于噪声的结果单列。预筛不会自动启用、发布或晋升。
 
 恢复用 `python lab.py workspace select r11-off`，回到官方配置用 `python lab.py workspace select r11-base`。选择只影响下一次启动，已启动的服务需重新启动和捕图。
+
+## 交给 RSI Ops 维护
+
+1. **研发前**运行 `python lab.py r11 inspect moe` 或 `python lab.py r11 inspect gdn`。官方结果见 `matches`，私有候选见 `rsi_ops`。后者只读[本地版本索引](../registry/rsi-ops.json)。缺失或损坏时会告警并跳过私有匹配，需人工复核。`--refresh` 仅刷新官方数据。已有模块从对应提交开始验证增量，候选原型留在本轮实验目录。
+2. **交接时**保留实测 Wheel 和交接记录。交接结果及研究包内的 `handoff.json` 都含 `rsi_ops.repository`。仅当扩展 ID、版本和 Wheel SHA-256 同时匹配时，`references` 才列出具体提交。其 `wheel_matches` 用 `tested` 表示实测包，`release` 表示发布包。空列表表示无精确匹配，不阻止新候选研究。匹配只说明包身份，不授予复用实验、加载或晋升权限。
+3. **维护与发布**在 RSI Ops 的 `mods/<模块名>/` 修改交付代码和测试，更新 `mod.json`、报告和版本说明。运行 `bash scripts/check.sh`，按其发布流程单独审核并发布。多入口 A、B 沿用该仓库的检查和组合报告，不能套用本实验室的单内核打包结论。
+4. **发布后**在索引的 `releases` 末尾追加标签、完整提交和模块条目。实测哈希取自封存原包，发布哈希取自下载校验通过的 Wheel。保留旧条目。确认独立恢复后，实验室只保留指针、实验脚本和必要原始证据。模型、私有路径和原始响应留在实验机。官方 Engine 登记单独处理。
+
+## 恢复首个候选版本
+
+[首个候选版](https://github.com/vLLM-HUST/vllm-hust-rsi-ops/releases/tag/v0.2.0-rc.1) 的两个插件均为 0.2.0。以固定提交读取当轮实现、负结果和报告，无需 NPU。需要私有仓库读取权限，已有克隆可直接指定其路径。
+
+```bash
+set -eu
+ops=../vllm-hust-rsi-ops
+snapshot=$(mktemp -d)
+git -C "$ops" archive c4202002c2312c8913a3f945a82641113ccf3c0c | tar -x -C "$snapshot"
+python "$snapshot/scripts/summary.py"
+```
+
+脚本从封存汇总复算 4K、16K 和 MMLU-Pro 的组合结果。模块目录内 `evidence/` 为 0.1.1 旧证据。0.2.0 的报告在 `reports/`，原始请求、调度记录和复算脚本留在实验机。
+
+如需复原当时的目录和包，在实验机设置 `RSI_ARCHIVE` 为受信的迁移归档路径，然后执行以下命令。归档保留迁移前的说明与测试，其中测试依赖实验室，过时说明以固定提交中的报告为准。
+
+```bash
+archive=${RSI_ARCHIVE:?请指定本机归档文件}
+echo "5be2c5db0122af9637e1f44552de098a1add7e570f05bd24872874337601853f  $archive" | sha256sum -c -
+restore=$(mktemp -d)
+tar -xzf "$archive" -C "$restore"
+sha256sum "$restore"/tested/*.whl
+```
+
+核对索引的 `tested_sha256` 后按下方隔离安装流程使用原包。发布时更新了包内说明，虽然运行文件一致，整包哈希不同。恢复历史工作区必须使用原包和对应宿主、模型、开关及设备映射。原包缺失时仍可复算报告，不能拿同版本发布包替换历史身份。
 
 ## 保留可恢复的研究包
 

@@ -148,6 +148,8 @@ def test_delivery_is_local_research(workspace, capsys):
         lab._main(["delivery", action, "gate", "--r11"])
         record = json.loads(capsys.readouterr().out)
         assert not record["promoted"] and record["runtime"]["mod"]["id"] == r11.GATE
+        assert record["rsi_ops"]["repository"].endswith("/vllm-hust-rsi-ops")
+        assert record["rsi_ops"]["references"] == []
         assert ("rollback" in record) == (action == "handoff")
 
 
@@ -180,8 +182,10 @@ def runner(workspace, monkeypatch):
         write(run / "launch-command.json", plan)
         for name in ("runtime-environment.json", "r11.json"):
             write(run / name, lab.read(source / name))
-        write(run / "device-mapping.json", dict(physical_cards=[1, 2], logical_cards=[0, 1]))
-        for rank in range(2):
+        visible = lab.read(run / "runtime-environment.json")["ASCEND_RT_VISIBLE_DEVICES"]
+        devices = list(map(int, visible.split(",")))
+        write(run / "device-mapping.json", dict(physical_cards=[1, 2], logical_cards=devices))
+        for rank, device in enumerate(devices):
             path = (
                 Path(str(run) + "-traces")
                 / f"tp_rank{rank}_{rank + 1}_ascend_pt/PROF_0/op_summary.csv"
@@ -194,9 +198,9 @@ def runner(workspace, monkeypatch):
                 )
                 for n in [24, 512] + ([16] if source.name == "gate" else []):
                     hit = source.name == "gate" and n <= 32
-                    writer.writerow([rank, "aclnnSigmoid_x", f"{n},1", n, "1"])
+                    writer.writerow([device, "aclnnSigmoid_x", f"{n},1", n, "1"])
                     writer.writerow(
-                        [rank, KERNEL if hit else NATIVE, f"{n},1;{n},2048", n, 4 if hit else 9]
+                        [device, KERNEL if hit else NATIVE, f"{n},1;{n},2048", n, 4 if hit else 9]
                     )
         return Mock(poll=lambda: None)
 
@@ -493,4 +497,49 @@ def test_plan_only_reads_verified_screen(workspace, runner, monkeypatch):
     receipt = Path(after) / "window.json"
     write(receipt, dict(lab.read(receipt), outputs=["c" * 64, "d" * 64]))
     with pytest.raises(ValueError, match="请求输出不一致"):
+        runner.main(args)
+
+
+def test_trace_uses_logical_card_per_rank(tmp_path):
+    from rsi_lab.core.r11_trace import traces
+
+    run = tmp_path / "control"
+    for rank, device in enumerate((1, 3)):
+        path = tmp_path / f"control-traces/tp_rank{rank}_{rank + 11}_ascend_pt/op_summary.csv"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"Device_id,Op Name,Input Shapes,Task Duration(us)\n{device},op{rank},8,1.0\n")
+    mapping = run / "device-mapping.json"
+    with pytest.raises(ValueError, match="device-mapping"):
+        traces(run)
+    write(mapping, {})
+    with pytest.raises(ValueError, match="logical_cards"):
+        traces(run)
+    write(mapping, dict(physical_cards=[1, 6], logical_cards=[1, 3]))
+    ranks = traces(run)
+    for rank in (0, 1):
+        assert ranks[str(rank)]["pid"] == rank + 11
+        assert ranks[str(rank)]["hotspots_us"] == [(f"op{rank}", 1.0)]
+    for devices in ([0, 1], [1, 1], [3, 1], [True, 3], [1, -1], [1], [1, 6], [1, 3, 4], "13"):
+        write(mapping, dict(physical_cards=[1, 6], logical_cards=devices))
+        with pytest.raises(ValueError):
+            traces(run)
+
+    for physical in (None, "16", [6, 6]):
+        write(mapping, dict(physical_cards=physical, logical_cards=[1, 3]))
+        with pytest.raises(ValueError, match="physical_cards"):
+            traces(run)
+
+
+def test_replay_non_contiguous_devices(workspace, runner):
+    for arm in ("base", "gate"):
+        env = workspace / arm / "runtime-environment.json"
+        write(env, dict(lab.read(env), ASCEND_RT_VISIBLE_DEVICES="3,1"))
+    lab._main(["workspace", "select", "base"])
+    before, after = workspace / "off", workspace / "on"
+    args = ["screen", str(before), "--candidate", "gate", "--candidate-run", str(after)]
+    result = runner.main([*args, "--execute"])
+    assert runner.main(args) == result
+    mapping = after / "device-mapping.json"
+    write(mapping, dict(lab.read(mapping), logical_cards=[1, 3]))
+    with pytest.raises(ValueError, match="两卡映射不匹配"):
         runner.main(args)

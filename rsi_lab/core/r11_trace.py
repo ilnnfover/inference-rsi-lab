@@ -22,7 +22,7 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def rank_stats(path, rank, rule=None):
+def rank_stats(path, device, rule=None):
     events = Events(rule) if rule else None
     total = Counter()
     times = defaultdict(list)
@@ -31,7 +31,7 @@ def rank_stats(path, rank, rule=None):
         for row in csv.DictReader(stream):
             op = row["Op Name"]
             duration = float(row["Task Duration(us)"])
-            if row["Device_id"] != str(rank) or not math.isfinite(duration) or duration < 0:
+            if row["Device_id"] != str(device) or not math.isfinite(duration) or duration < 0:
                 raise ValueError("设备或耗时无效")
             total[op] += duration
             if events:
@@ -60,16 +60,40 @@ def rank_stats(path, rank, rule=None):
     return summary
 
 
+def _mapping(run):
+    try:
+        mapping = read(Path(run) / "device-mapping.json")
+    except (OSError, ValueError) as exc:
+        raise ValueError("无法读取 device-mapping.json") from exc
+    if not isinstance(mapping, dict):
+        raise ValueError("无效的双卡设备映射")
+    for key in ("logical_cards", "physical_cards"):
+        cards = mapping.get(key)
+        if (
+            not isinstance(cards, list)
+            or len(cards) != 2
+            or any(type(d) is not int or d < 0 for d in cards)
+            or cards[0] == cards[1]
+        ):
+            raise ValueError(f"无效的双卡设备映射 {key}")
+    return mapping
+
+
 def traces(run, rule=None):
+    return _traces(run, rule, _mapping(run)["logical_cards"])
+
+
+def _traces(run, rule, devices):
     paths = sorted(Path(str(run) + "-traces").rglob("op_summary*.csv"))
     if len(paths) != 2:
         raise ValueError("需要且仅允许两个 Worker 的 op_summary")
+    # msprof records the logical device, not the worker's TP rank.
     result = {}
     for path in paths:
         match = re.search(r"_rank([01])_(\d+)_", path.relative_to(str(run) + "-traces").parts[0])
         if not match or match[1] in result:
             raise ValueError("Worker rank 缺失或重复")
-        result[match[1]] = dict(pid=int(match[2]), **rank_stats(path, match[1], rule))
+        result[match[1]] = dict(pid=int(match[2]), **rank_stats(path, devices[int(match[1])], rule))
     return result
 
 
@@ -89,19 +113,18 @@ def profile(folder, run, expected=None):
     measured = r11.identity(run, config=config, capture_port=cmd[cmd.index("--port") + 1])
     if runtime != measured:
         raise ValueError("采集与工作区基座、MOD 或启动参数不一致")
-    mapping = read(run / "device-mapping.json")
+    mapping = _mapping(run)
     env = read(run / "runtime-environment.json")
     for k, key in (
         ("physical_cards", "VLLM_HUST_PHYSICAL_DEVICES"),
         ("logical_cards", "ASCEND_RT_VISIBLE_DEVICES"),
     ):
-        cards = mapping[k]
-        if len(set(cards)) != 2 or len(cards) != 2 or ",".join(map(str, cards)) != env[key]:
+        if ",".join(map(str, mapping[k])) != env[key]:
             raise ValueError("两卡映射不匹配")
     rule = rule_for(folder, runtime)
     if legacy and rule:
         raise ValueError("旧窗口只支持历史门控")
-    ranks = traces(run, rule)
+    ranks = _traces(run, rule, mapping["logical_cards"])
     key = "events" if rule else "gate"
     kernel = rule["candidate"] if rule else KERNEL
     if (
