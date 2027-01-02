@@ -1,5 +1,9 @@
 # 功能树与代码导航
 
+[报告规范](docs/reporting.md) · [门控实验复盘](docs/experiment-guide.md) · [内部审查与原文定位](rsi_lab/lab/learning.py)
+
+学习路线从[服务收益与边界](docs/baselines/lessons.md)开始，再看[初测与整步推导](docs/autonomous.md#如何读一轮实验)，最后对照[选题回放](docs/selection-replay.md)和[报告生成代码](rsi_lab/lab/report.py)。
+
 按任务查入口，完整操作见 [README](README.md)。**日常使用看 1–6，实验能力看 7，旧版恢复看 8。** 「主线」表示本版本包含的实现，预算、打包、近邻检索及形状和日志校验见 [PR #247](https://github.com/ilnnfover/inference-rsi-lab/pull/247)（目标分支 `main`），「人工」和「外部验收」表示还需另行操作。
 
 ```text
@@ -35,6 +39,8 @@ inference-rsi-lab
 | 主线 · 相似双卡实验和工具提示 | `lab r11 inspect gate --rows 24`，GMM 也查 MoE 登记 | [查询](rsi_lab/lab/r11_inspect.py)、[摘要遍历](rsi_lab/runs.py) | [检索测试](tests/test_r11_inspect.py)检查同行数、同分支、两卡配对，提示只用于安排复验 |
 
 ## 3 热点与双卡增量预筛
+
+[独立写作与审稿](rsi_lab/lab/articles.py) 在设备循环退出后使用受限材料生成草稿与成稿。[只补写入口](docs/autonomous.md#只补写不再做实验)复用相同流程，跳过设备与选题。
 
 [限时多轮实验](docs/autonomous.md) 由 `lab.py optimize` 复用下方预算规划及同窗口初测记录，支持[跨流事件配对、关键路径与硬件上限估算](rsi_lab/core/opportunity.py)、[独立提案与研发前审查](rsi_lab/lab/selection.py)和中断恢复。[历史回放](tools/probes/selection_replay.py)按冻结选择评分。[验证与局限](docs/selection-replay.md) · [回归测试](tests/test_opportunity.py)。[执行入口](rsi_lab/lab/optimize.py) · [验收测试](tests/test_optimize.py)
 

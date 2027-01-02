@@ -1,6 +1,10 @@
 # Qwen3.5 推理优化实验室
 
+从 `REPORT.md` 的推荐链接阅读单轮实验。示例报告 [Qwen3.5 共享专家门控乘法优化](docs/experiment-guide.md) 附可运行的复算代码。[写作与审查说明](docs/reporting.md)
+
 [限时自主优化](docs/autonomous.md) · `python lab.py optimize runs/control --workspace r11-off` 默认只预览。加 `--history runs/night-01/history.json` 优先复用同窗口初测。加 `--review` 可让 DeepSeek 和 GLM 独立提案，再由 GLM 审查。见[离线盲测](docs/selection-replay.md)。
+
+指定 `--execute --review-model` 后，重要复验与关键失败会在任务结束时独立写作和审稿，默认共用最多 10 分钟。加 `--article-minutes 0` 关闭。已结束任务可[只补写报告](docs/autonomous.md#只补写不再做实验)，不会重新执行实验。
 
 以官方 R11 和本机选定的 MOD 组合作为对照，先定位热点，再验证一个候选。可[接入单算子或同流融合候选](docs/profiling.md)，screen 加 --summary 查看简报。
 
