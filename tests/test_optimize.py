@@ -26,9 +26,14 @@ def job(tmp_path, monkeypatch):
         assert "r11 inspect" in prompt and "rsi_ops" in prompt
         assert "vllm-hust-rsi-ops" in prompt and "禁止自动发布" in prompt
         assert "停止条件" in prompt and "源码对照" in prompt
-        assert (
-            "结论先行" in prompt and "编号章节" in prompt and "docs/experiment-guide.md" in prompt
-        )
+        if "已安排独立写作" in prompt:
+            assert "不写完整成稿" in prompt and "完整 evidence.md" not in prompt
+        else:
+            assert (
+                "结论先行" in prompt
+                and "编号章节" in prompt
+                and "docs/experiment-guide.md" in prompt
+            )
         assert execute and 0 < seconds <= 2700
         folder = sorted(out.glob("round-*"))[-1]
         (folder / "evidence.md").write_text("example")
@@ -519,3 +524,165 @@ def test_free_prose_roundtrip(job, monkeypatch):
     legacy = job.state()
     legacy["rounds"][0]["coverage"] = {"1": "待核"}
     assert opt.render(legacy) == report
+
+
+def article_session(job, monkeypatch, verdicts):
+    calls = []
+    original = opt.invoke
+
+    def reply(prompt, seconds, execute, model, **kwargs):
+        if execute:
+            result = json.loads(original(prompt, seconds, execute, kwargs["devices"], model))
+            if result["state"] == "done":
+                folder = job.out / "round-002"
+                (folder / "op.py").write_text("def run(): return 42")
+                (folder / "raw.bin").write_text("RAW_SECRET")
+                (folder / "evidence.md").write_text("复验原始记录，耗时降低 4.8%，波动 1.2%。")
+                result["finding"] = dict(
+                    result="confirmed", correct=True, metric="chain", gain_pct=4.8, noise_pct=1.2
+                )
+            return json.dumps(result)
+        if "cwd" not in kwargs:
+            return '{"verdict":"pass","summary":"实验核对通过"}'
+        assert 0 < seconds <= 600 and not list(kwargs["cwd"].iterdir())
+        assert "devices" not in kwargs
+        assert "RAW_SECRET" not in prompt and str(job.out) not in prompt
+        assert "复验原始记录" in prompt and "def run()" in prompt
+        if "独立技术写作" in prompt:
+            calls.append("write")
+            assert model == opt.MODEL
+            if calls.count("write") > 1:
+                assert "解释回退" in prompt and "第 1 稿" in prompt
+            return f"# 测量报告\n第 {calls.count('write')} 稿。局部耗时下降 4.8%。[实验原件](evidence.md)"
+        assert "独立审稿" in prompt and model == "glm" and "Q10" in prompt
+        calls.append("review")
+        verdict = verdicts.pop(0)
+        if verdict == "timeout":
+            raise subprocess.TimeoutExpired("review", seconds)
+        if verdict == "interrupt":
+            raise KeyboardInterrupt
+        return json.dumps({"verdict": verdict, "summary": "解释回退"})
+
+    monkeypatch.setattr(opt, "invoke", reply)
+    return calls
+
+
+def test_auto_article_rewrite(job, monkeypatch):
+    calls = article_session(job, monkeypatch, ["revise", "pass"])
+    result = job.run("--review-model", "glm")
+    assert calls == ["write", "review", "write", "review"]
+    assert result["articles"] == {"round-002": "approved"}
+    folder = job.out / "round-002"
+    assert "第 2 稿" in (folder / "article.md").read_text()
+    assert (folder / "evidence.md").read_text().startswith("复验原始记录")
+    assert "round-002/article.md" in (job.out / "REPORT.md").read_text()
+    assert "article" not in json.loads((job.out / "history.json").read_text())["trials"]["mat"]
+    assert job.run("--review-model", "glm", "--resume")["rounds"] == 2
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize("verdicts", [["blocked"], ["revise", "revise"]])
+def test_manual_review_never_published(job, monkeypatch, verdicts):
+    calls = article_session(job, monkeypatch, list(verdicts))
+    result = job.run("--review-model", "glm")
+    assert len(calls) == len(verdicts) * 2
+    assert result["articles"] == {"round-002": "manual"}
+    assert (job.out / "round-002/article-draft.md").exists()
+    assert not (job.out / "round-002/article.md").exists()
+    assert "round-002/article.md" not in (job.out / "REPORT.md").read_text()
+    assert job.state()["trials"]["mat"]["state"] == "done"
+
+
+@pytest.mark.parametrize("cause", ["timeout", "interrupt"])
+def test_articles_only_resume(job, monkeypatch, cause):
+    calls = article_session(job, monkeypatch, [cause, "pass"])
+    if cause == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            job.run("--review-model", "glm")
+    else:
+        job.run("--review-model", "glm")
+    assert calls == ["write", "review"]
+    state = job.state()
+    assert state["rounds"][-1]["article"]["status"] == "draft"
+    assert state["status"] == "exhausted"
+    history = job.out / "history.json"
+    before = history.stat().st_mtime_ns
+    monkeypatch.setattr(opt, "snapshot", lambda *a: pytest.fail("no devices"))
+    monkeypatch.setattr(opt, "drive", lambda *a: pytest.fail("no replay"))
+    args = [str(job.out), "--articles-only", "--review-model", "glm"]
+    for _ in range(2):
+        assert opt.main(args)["articles"] == {"round-002": "approved"}
+    assert calls == ["write", "review", "review"]
+    assert history.stat().st_mtime_ns == before
+    assert job.state()["deadline"] == state["deadline"]
+
+
+@pytest.mark.parametrize("name", ["article-draft.md", "evidence.md", "op.py"])
+def test_changed_materials_stop_article(job, monkeypatch, name):
+    calls = article_session(job, monkeypatch, ["timeout"])
+    job.run("--review-model", "glm")
+    (job.out / "round-002" / name).write_text("changed")
+    opt.main([str(job.out), "--articles-only", "--review-model", "glm"])
+    assert calls == ["write", "review"]
+    assert not (job.out / "round-002/article.md").exists()
+
+
+def test_article_controls(job, monkeypatch):
+    calls = article_session(job, monkeypatch, [])
+    job.run("--review-model", "glm", "--article-minutes", "0")
+    assert not calls and "article" not in job.state()["rounds"][-1]
+    with pytest.raises(SystemExit):
+        opt.main([str(job.out), "--articles-only", "--execute"])
+    assert opt.articles.eligible(dict(state="failed", finding={"result": "incorrect"}))
+    assert not opt.articles.eligible(dict(state="pilot"))
+    assert not opt.articles.eligible(dict(state="blocked", finding={"result": "incorrect"}))
+    assert not opt.articles.eligible(dict(state="unreviewed"))
+    assert not opt.articles.eligible(dict(state="done", action="probe"))
+
+
+def test_article_writer_timeout_only_retries_text(job, monkeypatch):
+    calls = article_session(job, monkeypatch, ["pass"])
+    previous = opt.invoke
+
+    def timeout(prompt, seconds, **kwargs):
+        if "独立技术写作" in prompt:
+            raise subprocess.TimeoutExpired("writer", seconds)
+        return previous(prompt, seconds, **kwargs)
+
+    monkeypatch.setattr(opt, "invoke", timeout)
+    assert job.run("--review-model", "glm")["articles"] == {"round-002": "queued"}
+    assert not calls and job.state()["trials"]["mat"]["state"] == "done"
+    monkeypatch.setattr(opt, "invoke", previous)
+    opt.main([str(job.out), "--articles-only", "--review-model", "glm"])
+    assert calls == ["write", "review"]
+
+
+def test_articles_only_does_not_overwrite_existing_report(job, monkeypatch):
+    calls = article_session(job, monkeypatch, ["pass"])
+    job.run("--review-model", "glm", "--article-minutes", "0")
+    final = job.out / "round-002/article.md"
+    final.write_text("human")
+    opt.main([str(job.out), "--articles-only", "--review-model", "glm"])
+    assert final.read_text() == "human" and not calls
+
+
+def test_late_approval_does_not_publish(job, monkeypatch):
+    calls = article_session(job, monkeypatch, ["pass"])
+    job.run("--review-model", "glm", "--article-minutes", "0")
+    previous = opt.invoke
+    now = [100.0]
+    monkeypatch.setattr(opt.time, "time", lambda: now[0])
+
+    def late(prompt, seconds, **kwargs):
+        reply = previous(prompt, seconds, **kwargs)
+        if "独立审稿" in prompt:
+            now[0] += 61
+        return reply
+
+    monkeypatch.setattr(opt, "invoke", late)
+    result = opt.main(
+        [str(job.out), "--articles-only", "--review-model", "glm", "--article-minutes", "1"]
+    )
+    assert result["articles"] == {"round-002": "draft"}
+    assert calls == ["write", "review"]
+    assert not (job.out / "round-002/article.md").exists()

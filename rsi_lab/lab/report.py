@@ -2,6 +2,15 @@
 
 import math
 
+ARTICLE_STATUS = {
+    "queued": "待写作",
+    "draft": "待审稿",
+    "revise": "待改稿",
+    "manual": "需人工核对",
+    "approved": "审稿通过",
+}
+
+
 STATUS = {
     "ready": "准备中",
     "running": "执行中",
@@ -177,6 +186,8 @@ def render(state):
             if len(summary) > 120:
                 summary = summary[:120] + "…"
             link = f"{r['dir']}/evidence.md" if "source" in r else f"#{r['dir']}"
+            if r.get("article", {}).get("status") == "approved":
+                link = f"{r['dir']}/article.md"
             lines.append(f"- [{r['target']}]({link})　{summary or conclusion(r)}")
     if rows:
         lines.extend(overview(latest))
@@ -218,6 +229,13 @@ def render(state):
                 summary_text(r) or "尚无本轮结论。",
             ]
         )
+        if "article" in r:
+            article = r["article"]
+            if article["status"] == "approved":
+                lines.extend(["", f"[阅读完整技术报告]({folder}/article.md)"])
+            else:
+                note = article.get("error", "仍可查阅实验原件")
+                lines.extend(["", f"技术报告 · {ARTICLE_STATUS[article['status']]}，{note}"])
         if r.get("selection"):
             lines.extend(["", f"[选题依据]({folder}/selection.json) · {r['selection']['reason']}"])
         if "review" in r:
