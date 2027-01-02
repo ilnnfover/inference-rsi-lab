@@ -87,6 +87,7 @@ def test_bundle(pair, workspace, monkeypatch, misinstall):
     assert digest(root / "gate.whl") == digest(workspace / "gate.whl")
     assert str(workspace) not in (root / "handoff.json").read_text()
     receipt = lab.read(root / "handoff.json")
+    assert receipt["rsi_ops"]["references"] == []
     assert not receipt["promoted"] and receipt["screen"]["service_gain"] is None
     assert receipt["screen"]["matched"]["0"][0]["saved_us"] == 5
     assert {e["rows"] for e in receipt["screen"]["candidate"]["ranks"]["1"]["gate"]} == {

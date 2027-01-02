@@ -148,6 +148,8 @@ def test_delivery_is_local_research(workspace, capsys):
         lab._main(["delivery", action, "gate", "--r11"])
         record = json.loads(capsys.readouterr().out)
         assert not record["promoted"] and record["runtime"]["mod"]["id"] == r11.GATE
+        assert record["rsi_ops"]["repository"].endswith("/vllm-hust-rsi-ops")
+        assert record["rsi_ops"]["references"] == []
         assert ("rollback" in record) == (action == "handoff")
 
 

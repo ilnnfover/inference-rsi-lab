@@ -88,3 +88,55 @@ def test_empty_search_rejected_before_refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(inspect, "fetch", lambda: pytest.fail("unexpected refresh"))
     with pytest.raises(ValueError, match="关键词"):
         inspect.search(tmp_path, "  ", True)
+
+
+def test_private_candidates_are_offline_leads(tmp_path, monkeypatch):
+    monkeypatch.setattr(inspect, "get", lambda _: pytest.fail("unexpected network access"))
+    for term, slug in (
+        ("gate", "moe-decode-acceleration"),
+        ("solve_tril", "gdn-prefill-acceleration"),
+    ):
+        result = inspect.search(tmp_path, term, False)
+        assert not result["matches"]
+        assert any(item["url"].endswith("/mods/" + slug) for item in result["rsi_ops"])
+    assert not inspect.search(tmp_path, "unrelated", False)["rsi_ops"]
+
+
+def test_handoff_distinguishes_tested_released_and_unknown_wheels():
+    from rsi_lab.delivery.ops import catalog, destination
+
+    release = catalog()["releases"][0]
+    assert release["tag"] == "v0.2.0-rc.1"
+    for item in release["modules"]:
+        for kind in ("tested", "release"):
+            mod = dict(id=item["id"], version=item["version"], wheel_sha256=item[kind + "_sha256"])
+            (ref,) = destination(mod)["references"]
+            assert ref["wheel_matches"] == [kind]
+            assert ref["commit"] == release["commit"]
+            for key in mod:
+                assert not destination({**mod, key: "unknown"})["references"]
+            (other,) = [m for m in release["modules"] if m["id"] != mod["id"]]
+            assert not destination({**mod, "wheel_sha256": other[kind + "_sha256"]})["references"]
+
+
+def test_optional_catalog_does_not_block_official_search_or_handoff(tmp_path, monkeypatch):
+    from rsi_lab.delivery import ops
+
+    data = ops.catalog()
+    item = data["releases"][0]["modules"][0]
+    mod = dict(id=item["id"], version=item["version"], wheel_sha256=item.pop("tested_sha256"))
+    monkeypatch.setattr(ops, "ROOT", tmp_path)
+    path = tmp_path / "registry/rsi-ops.json"
+    path.parent.mkdir()
+    (tmp_path / ".r11-catalog.json").write_text(
+        json.dumps({"items": [{"text": "gdn", "id": "host"}]})
+    )
+    for content in (None, "{", "{}", json.dumps(data)):
+        if content is not None:
+            path.write_text(content)
+        result = inspect.search(tmp_path, "gdn", False)
+        assert result["matches"] == [{"id": "host"}]
+        assert result["warnings"] and not result["rsi_ops"]
+        assert not ops.destination(mod)["references"]
+        assert ops.destination(mod)["warning"]
+        assert ops.destination(None) == {"repository": ops.REPOSITORY, "references": []}

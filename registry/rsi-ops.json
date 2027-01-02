@@ -1,0 +1,29 @@
+{
+  "repository": "https://github.com/vLLM-HUST/vllm-hust-rsi-ops",
+  "releases": [
+    {
+      "tag": "v0.2.0-rc.1",
+      "commit": "c4202002c2312c8913a3f945a82641113ccf3c0c",
+      "modules": [
+        {
+          "id": "org.vllm-hust.rsi-b-gdn-pre",
+          "version": "0.2.0",
+          "module": "gdn-prefill-acceleration",
+          "keywords": "gdn betterscale solve_tril restore_contiguous wy_head_major VLLM_HUST_RSI_B_GDN",
+          "wheel": "rsi_b_gdn_pre-0.2.0-py3-none-any.whl",
+          "tested_sha256": "d29363b6a8736a5994c048ea4d2d184c754f82ac446413d76acf299ef2cc7890",
+          "release_sha256": "b0ec3fd5cf01107b4b187a2e89db71ea4e831e5fdaf940cdbaf3a599b6767daf"
+        },
+        {
+          "id": "org.vllm-hust.rsi-r11-decode",
+          "version": "0.2.0",
+          "module": "moe-decode-acceleration",
+          "keywords": "moe expert nz shared-experts gate part2 process_weights_after_loading VLLM_HUST_R11_DECODE",
+          "wheel": "rsi_r11_decode-0.2.0-py3-none-any.whl",
+          "tested_sha256": "f6c6430c6bdf304d0c812a022fb02db0913ed7ab209e76eb775964a3a2d45ca9",
+          "release_sha256": "98b6c4e7e8dbe8b52ab87ca92dbda46b2427ed8ad3225629bde89a68f5fab7c9"
+        }
+      ]
+    }
+  ]
+}

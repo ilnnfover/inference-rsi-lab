@@ -2,7 +2,7 @@
 
 以官方 R11 和本机选定的 MOD 组合作为对照，先定位热点，再验证一个候选。可[接入单算子或同流融合候选](docs/profiling.md)，screen 加 --summary 查看简报。
 
-研发前运行 `python lab.py r11 inspect gdn --refresh`。首次联网只读官方 R11 清单、main 注册表和开放 PR 标题与正文，可设置 GH_TOKEN。后续去掉 --refresh 使用 runs 下的本机缓存。支持 --target 函数名或 --workspace 工作区。default、registered、open_pr 分别表示发行版收录、主线登记、开发中，均不能证明本机命中。结果还列出已选组合、历史摘要路径和优化经验。离线缺缓存或刷新失败时按提示人工复核。
+研发前运行 `python lab.py r11 inspect gdn --refresh`。首次联网只读官方 R11 清单、main 注册表和开放 PR 标题与正文，可设置 GH_TOKEN。后续去掉 --refresh 使用 runs 下的本机缓存。支持 --target 函数名或 --workspace 工作区。default、registered、open_pr 分别表示发行版收录、主线登记、开发中，均不能证明本机命中。单独的 `rsi_ops` 列出本地索引中的外部候选，即使未配置网络也可查询。结果还列出已选组合、历史摘要路径和优化经验。离线缺缓存或刷新失败时按提示人工复核。
 
 1. 查重时可用 `python lab.py r11 inspect gate --rows 24` 查看最近行数的双卡记录和工具提示。按[安装和复现说明](examples/r11_gate/README.md#如何复现)准备冻结发行版、模型、独立插件包和工作区。官方原版为 `r11-base`，同包关闭和开启为 `r11-off`、`r11-on`。
 2. 按[采集与预筛](docs/profiling.md)运行下面的命令。只有 `--execute` 会补采缺失的窗口。已有同条件数据会直接复用。
@@ -22,6 +22,8 @@ python lab.py workspace select r11-off
 **离线使用**需 Python 3.12。运行 `python -m pip install -e '.[dev]'` 后可直接用 `python -m tools.operator_lab demo --out runs/demo` 体验算子实验，无需 NPU。真实采集要求匹配的 R11 安装、CANN 9.1.0、模型和两张可用卡。
 
 采集和预筛默认用 short。看长输入或更多解码步骤时可选 `--scenario 4k`、`16k` 或 `decode`，见[场景说明](docs/profiling.md#按需选择主力场景)。
+
+[vllm-hust-rsi-ops](https://github.com/vLLM-HUST/vllm-hust-rsi-ops) 是优化成果的统一维护与发布仓库。实验室保留研究工具、教学示例和[历史版本索引](registry/rsi-ops.json)。MoE、GDN 的实现、单测、Wheel 和组合报告均在该私有仓库。见[版本交接与复现](docs/delivery.md)。
 
 ## 本机记录
 
