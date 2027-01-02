@@ -66,7 +66,12 @@ def _main(argv):
     ws.add_argument("action", choices=["select", "show"])
     ws.add_argument("workspace", nargs="?")
     sub.add_parser("r11", help="inspect 查重、profile 采集、plan 规划预算、screen 预筛")
-    if argv[:1] == ["r11"]:
+    sub.add_parser("optimize", help="预览或运行限时 DeepSeek 优化")
+    if argv[:1] == ["optimize"]:
+        from rsi_lab.lab import optimize
+
+        result = optimize.main(argv[1:])
+    elif argv[:1] == ["r11"]:
         result = r11_run.main(argv[1:])
     else:
         delivery = sub.add_parser("delivery", help="只读复核与 RSI Ops 交接，pack 仅生成本机研究包")
