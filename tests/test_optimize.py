@@ -422,15 +422,89 @@ def test_pending_finding_never_promoted(job):
 
 
 def test_teaching_example_matches_template_and_report():
+    from rsi_lab.lab.learning import QUESTIONS, coverage, outline
     from rsi_lab.paths import ROOT
 
     guide = (ROOT / "docs/experiment-guide.md").read_text()
-    template = guide.split("```markdown\n")[1].split("```")[0]
-    example = guide.split("## 历史实战")[1]
-    sections = [line[3:] for line in template.splitlines() if line.startswith("## ")]
-    assert len(sections) == 6
-    for title in sections:
-        assert example.split("### " + title + "\n")[1].split("### ")[0].strip()
-    assert "<summary>" in example and "</details>" in example
+    headings = [line for line in guide.splitlines() if line.startswith(("## ", "### "))]
+    assert headings[:14] == outline().splitlines()
+    assert set(QUESTIONS) == set(range(1, 11))
+    answers = coverage(guide)
+    assert answers == {str(n): "缺口" if n in (4, 6, 8) else "待核" for n in QUESTIONS}
+    assert "<summary>" in guide and "</details>" in guide
     reply = json.loads(guide.split("```json\n")[1].split("```")[0])
     assert opt.finding(reply, "confirm") == reply["finding"]
+
+
+def test_gate_example_uses_archived_pairs():
+    from statistics import median
+
+    from rsi_lab.paths import ROOT
+
+    docs = (ROOT / "docs/experiment-guide.md").read_text()
+    gate = ROOT / "examples/r11_gate"
+    evidence = json.loads((gate / "evidence.json").read_text())
+    for group, n, expected in [
+        ("on", 24, ["+12.77%", "+11.45%"]),
+        ("fallback_recheck", 48, ["-4.13%", "-5.24%", "-2.04%", "-0.17%"]),
+    ]:
+        results = [
+            sample for card in evidence[group] for sample in card["results"] if sample["n"] == n
+        ]
+        assert all(len(sample["ab"]) == 8 for sample in results)
+        gains = [median(1 - b / a for a, b in sample["ab"]) for sample in results]
+        assert [f"{gain:+.2%}" for gain in gains] == expected
+        for gain in gains:
+            assert f"{'降低' if gain > 0 else '增加'} {abs(gain):.2%}" in docs
+    screen = json.loads((gate / "screen.json").read_text())
+    op = next(x for x in screen["matched"]["0"] if x["rows"] == 24)
+    assert f"{1 - op['median_us'] / op['native_us']:.2%}" in docs
+    assert screen["schedule_changed"] and screen["service_gain"] is None
+
+
+def test_placeholders_and_partial_answers():
+    from rsi_lab.lab.learning import coverage, outline
+
+    headings = outline().splitlines()
+    blank = "\n".join(h + "\n回答：待补。\n依据：TODO" for h in headings)
+    assert coverage(blank) == {}
+    assert (
+        coverage(
+            "```markdown\n" + blank.replace("待补", "局部通过").replace("TODO", "附件") + "\n```"
+        )
+        == {}
+    )
+    answer = "回答：有正向收益\n依据：本轮计时记录"
+    assert coverage(f"{headings[0]}\n{headings[1]}\n{answer}\n{headings[1]}\n{answer}") == {}
+    c = f"{headings[-4]}\n{headings[-3]}\n{answer}"
+    d = f"{headings[-2]}\n{headings[-1]}\n{answer}"
+    assert coverage(c) == coverage(d) == {}
+    assert coverage(c + "\n复现：运行对照命令\n预期：降幅为 2%") == {"6": "待核"}
+    assert coverage(d + "\n替代解释：调度改变\n判别实验：固定调度重放\n新方案：按行数分派") == {
+        "10": "待核"
+    }
+    assert coverage(c + "\n缺口：缺少原始轨迹，无法定位热点") == {"6": "缺口"}
+
+
+def test_learning_map_roundtrip(job, monkeypatch):
+    from rsi_lab.lab.learning import outline
+    from rsi_lab.paths import ROOT
+
+    def reply(prompt, *args, **kwargs):
+        assert outline() in prompt
+        evidence = job.out / "round-001" / "evidence.md"
+        evidence.write_text((ROOT / "docs/experiment-guide.md").read_text())
+        return json.dumps(dict(state="done", summary="复核门控历史结果"))
+
+    monkeypatch.setattr(opt, "invoke", reply)
+    job.run()
+    report = (job.out / "REPORT.md").read_text()
+    assert report.count("round-001/evidence.md#q") == 10
+    assert "[Q6 缺口]" in report and "[Q10 待核]" in report
+    assert "coverage" not in (job.out / "history.json").read_text()
+    assert "coverage" in job.state()["rounds"][0]
+    job.run("--resume")
+    assert (job.out / "REPORT.md").read_text() == report
+    legacy = job.state()
+    del legacy["rounds"][0]["coverage"]
+    assert "未记录十问" in opt.render(legacy)

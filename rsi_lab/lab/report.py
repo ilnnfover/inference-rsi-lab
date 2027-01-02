@@ -3,6 +3,8 @@
 import math
 from collections import Counter
 
+from rsi_lab.lab.learning import QUESTIONS, navigation
+
 STATUS = {
     "ready": "准备中",
     "running": "执行中",
@@ -197,6 +199,20 @@ def render(state):
         lines.extend(
             [
                 "",
+                "## 阅读路线与十问",
+                "",
+                "A 看结果，B 理解改动，C 复算并核对机制，D 设计反证。每轮下方有分层入口。",
+                "待核表示有答复和依据，仍需人工核实。缺口表示作者说明了未知，缺项表示缺字段或格式不符。两者都不代表性能失败。",
+                "",
+                "<details><summary>展开十个验收问题</summary>",
+                "",
+            ]
+        )
+        lines.extend(f"- Q{n} {question}" for n, question in QUESTIONS.items())
+        lines.extend(["", "</details>"])
+        lines.extend(
+            [
+                "",
                 "## 逐轮对照",
                 "",
                 "原生、节省和同条件波动均为局部初测值（μs）。— 表示未记录或不适用。审查未通过或未完成的数字不展示。",
@@ -232,4 +248,5 @@ def render(state):
             lines.extend(["", f"审查意见 · {r['review']}"])
         if "source" in r:
             lines.extend(["", f"[实验记录与原件位置]({folder}/evidence.md)"])
+            lines.extend(navigation(r))
     return "\n".join(lines) + "\n"
