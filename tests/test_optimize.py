@@ -552,7 +552,7 @@ def article_session(job, monkeypatch, verdicts):
             calls.append("write")
             assert model == opt.MODEL
             if calls.count("write") > 1:
-                assert "解释回退" in prompt and "第 1 稿" in prompt
+                assert ("解释回退" in prompt or "请精简" in prompt) and "第 1 稿" in prompt
             return f"# 测量报告\n第 {calls.count('write')} 稿。局部耗时下降 4.8%。[实验原件](evidence.md)"
         assert "独立审稿" in prompt and model == "glm" and "Q10" in prompt
         calls.append("review")
@@ -685,4 +685,56 @@ def test_late_approval_does_not_publish(job, monkeypatch):
     )
     assert result["articles"] == {"round-002": "draft"}
     assert calls == ["write", "review"]
+    assert not (job.out / "round-002/article.md").exists()
+
+
+def test_article_timing_checks():
+    rows = [
+        dict(
+            name="链", target_pct=10, protocol="16 次回放", raw=[[10, 12], [9, 10]], fallback=False
+        ),
+        dict(name="门控", protocol="64 次回放", raw=[[5, 6], [6, 6]], fallback=True),
+        dict(name="恢复", protocol="20 次回放", raw=[[3, 3.1], [3.2, 3.3]], fallback=True),
+    ]
+    checks = opt.articles.timing_checks("```timing\n" + json.dumps(rows) + "\n```")
+    assert checks["fallback_count"] == checks["slower_count"] == 2
+    assert checks["worst"]["name"] == "门控"
+    assert checks["worst"]["protocol"] == "64 次回放"
+    assert checks["above_both_ranges"] == ["恢复"]
+    assert checks["timings"][0]["reduction_pct"] == pytest.approx(150 / 11)
+    assert checks["timings"][0]["required_serial_share_pct"] == pytest.approx(200 / 3)
+    assert opt.articles.timing_checks("旧记录") == {}
+
+
+@pytest.mark.parametrize("raw", [[], [[1], []], [[True], [2]], [[1], [float("inf")]]])
+def test_bad_timing_samples(raw):
+    row = dict(name="链", protocol="16 次回放", raw=raw, fallback=False)
+    with pytest.raises(ValueError):
+        opt.articles.timing_checks("```timing\n" + json.dumps([row]) + "\n```")
+
+
+def test_article_length():
+    intro = "# 结论\n[实验原件](evidence.md)\n"
+    long = "测" * 3001
+    assert "3000" in opt.articles.revision_reason(intro + long)
+    assert not opt.articles.revision_reason(intro + "<details>" + long + "</details>")
+    assert "3000" in opt.articles.revision_reason(intro + "<details>" + long)
+
+
+def test_long_article_pass_still_requires_revision(job, monkeypatch):
+    calls = article_session(job, monkeypatch, ["pass", "pass"])
+    invoke = opt.invoke
+
+    def long_draft(prompt, *args, **kwargs):
+        if "独立技术写作" in prompt and calls:
+            assert "正文超过 3000 字符" in prompt
+        result = invoke(prompt, *args, **kwargs)
+        if "独立技术写作" in prompt:
+            return result + "长" * 3001
+        return result
+
+    monkeypatch.setattr(opt, "invoke", long_draft)
+    result = job.run("--review-model", "glm")
+    assert calls == ["write", "review", "write", "review"]
+    assert result["articles"] == {"round-002": "manual"}
     assert not (job.out / "round-002/article.md").exists()
