@@ -347,9 +347,90 @@ def test_report_reading_and_pending_results(job):
     state["rounds"] = [dict(row, dir=f"round-{i:03}", target=str(i)) for i in range(1, 5)]
     state["rounds"].append(dict(row, dir="round-005", state="unreviewed", gain_us=2.345))
     report = opt.render(state)
-    assert report.split("## 逐轮对照")[0].count("](#round-") == 3
+    assert report.split("## 各方向最新结论")[0].count("](#round-") == 3
     assert "到期未审结" in report and "2.345" not in report
     assert "未超过波动" in report and r"x\|y" in report
     assert "不代表验收通过" in report
     state["rounds"] = []
     assert "暂无实验轮次" in opt.render(state)
+
+
+def test_findings_flow_to_report_only(job, monkeypatch):
+    original = opt.invoke
+
+    def reply(*args, **kwargs):
+        result = json.loads(original(*args, **kwargs))
+        if result["state"] == "done":
+            result["finding"] = dict(
+                result="confirmed", correct=True, metric="tpot", gain_pct=4.8, noise_pct=1.2
+            )
+        return json.dumps(result)
+
+    monkeypatch.setattr(opt, "invoke", reply)
+    job.run()
+    state = job.state()
+    assert "finding" not in json.loads((job.out / "history.json").read_text())["trials"]["mat"]
+    report = (job.out / "REPORT.md").read_text()
+    assert "复验通过（自报） | 通过 | 后续每词元耗时 | 4.8% | 1.2%" in report
+    for i, status in enumerate(["failed", "error", "blocked"], 3):
+        state["rounds"].append(dict(dir=f"round-{i:03}", target=status, state=status))
+    picks = opt.render(state).split("## 各方向最新结论")[0]
+    assert picks.index("round-002") < picks.index("round-003") < picks.index("round-005")
+    state["rounds"][-1]["target"] = "mat"
+    assert "复验通过" not in opt.render(state)
+
+
+@pytest.mark.parametrize(
+    "state,result,gain,expected",
+    [
+        ("done", "low_gain", 1, "低收益终止"),
+        ("failed", "regression", -2, "性能退化"),
+        ("blocked", "incorrect", 0, "正确性失败"),
+        ("done", "confirmed", 1, "未分类"),
+        ("done", "confirmed", True, "未分类"),
+        ("done", "confirmed", float("nan"), "未分类"),
+        ("done", "confirmed", None, "未分类"),
+    ],
+)
+def test_finding_boundaries(job, state, result, gain, expected):
+    job.run()
+    saved = job.state()
+    row = saved["rounds"][-1]
+    row.update(
+        state=state,
+        finding=dict(result=result, gain_pct=gain, metric="chain", noise_pct=1, correct=True),
+    )
+    assert expected in opt.render(saved)
+    assert "复验通过" not in opt.render(saved)
+
+
+def test_pending_finding_never_promoted(job):
+    job.run()
+    saved = job.state()
+    row = saved["rounds"][-1]
+    row.update(
+        candidate={"state": "done"},
+        summary="claimed 9.87%",
+        finding=dict(result="confirmed", metric="kernel", gain_pct=9.87, noise_pct=1, correct=True),
+    )
+    for status in ["revise", "reviewing", "blocked", "unreviewed"]:
+        row["state"] = status
+        report = opt.render(saved)
+        assert "9.87" not in report and "复验通过" not in report
+    row.update(state="done", action="probe")
+    assert "复验通过" not in opt.render(saved)
+
+
+def test_teaching_example_matches_template_and_report():
+    from rsi_lab.paths import ROOT
+
+    guide = (ROOT / "docs/experiment-guide.md").read_text()
+    template = guide.split("```markdown\n")[1].split("```")[0]
+    example = guide.split("## 历史实战")[1]
+    sections = [line[3:] for line in template.splitlines() if line.startswith("## ")]
+    assert len(sections) == 6
+    for title in sections:
+        assert example.split("### " + title + "\n")[1].split("### ")[0].strip()
+    assert "<summary>" in example and "</details>" in example
+    reply = json.loads(guide.split("```json\n")[1].split("```")[0])
+    assert opt.finding(reply, "confirm") == reply["finding"]

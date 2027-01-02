@@ -1,5 +1,6 @@
 """Read-only Markdown view of the existing autonomous checkpoint."""
 
+import math
 from collections import Counter
 
 STATUS = {
@@ -17,7 +18,7 @@ STATUS = {
     "reviewing": "审查中",
     "unreviewed": "到期未审结",
     "revise": "需修改",
-    "done": "已收尾（含低收益）",
+    "done": "已收尾",
     "failed": "实验失败或退化",
     "pilot": "初测完成",
 }
@@ -33,18 +34,129 @@ def pilot(row):
     return "超过波动" if row["gain_us"] > row["noise_us"] else "未超过波动"
 
 
-def reading(rows):
-    # One entry per topic. A later failure must not look like a pending positive pilot.
-    latest = {r["target"]: r for r in rows}
-    for r in reversed(rows):
-        if latest[r["target"]] is not r:
-            continue
-        if r["state"] in {"blocked", "failed", "error", "revise", "unreviewed"}:
-            yield r, "排查失败、审查意见或证据缺口"
-        elif r["state"] == "done":
-            yield r, "核对收尾依据和未测范围"
-        elif r["state"] == "pilot":
-            yield r, "核对初测原件和复验条件" if pilot(r) == "超过波动" else "了解停止原因"
+METRICS = {
+    "kernel": "算子耗时",
+    "chain": "算子链耗时",
+    "step": "整步耗时",
+    "ttft": "首字延迟",
+    "tpot": "后续每词元耗时",
+    "throughput": "吞吐",
+}
+RESULTS = {
+    "confirmed": "复验通过（自报）",
+    "low_gain": "低收益终止",
+    "incorrect": "正确性失败",
+    "regression": "性能退化",
+}
+
+
+def finding(data, action):
+    """Optional report data. Ignore inconsistent claims without changing scheduler state."""
+    item = data.get("finding")
+    if not isinstance(item, dict):
+        return {}
+    result = item.get("result")
+    state = data["state"]
+    if result == "incorrect" and state in ("failed", "blocked"):
+        return {"result": result}
+    if not (
+        (state == "done" and result in ("confirmed", "low_gain"))
+        or (state == "failed" and result == "regression")
+    ):
+        return {}
+    metric, gain, noise = (item.get(key) for key in ("metric", "gain_pct", "noise_pct"))
+    if (
+        not isinstance(metric, str)
+        or metric not in METRICS
+        or item.get("correct") is not True
+        or any(
+            type(n) not in (int, float) or (type(n) is float and not math.isfinite(n))
+            for n in (gain, noise)
+        )
+        or noise < 0
+        or (metric != "throughput" and gain >= 100)
+        or (metric == "throughput" and gain < -100)
+    ):
+        return {}
+    if result == "confirmed" and (action != "confirm" or gain <= noise):
+        return {}
+    if result == "regression" and gain >= -noise:
+        return {}
+    if result == "low_gain" and abs(gain) > noise:
+        return {}
+    return dict(result=result, metric=metric, gain_pct=gain, noise_pct=noise, correct=True)
+
+
+def visible(row):
+    if row["state"] == "blocked" and "candidate" in row:
+        return {}
+    return finding(row, row.get("action"))
+
+
+def summary_text(row):
+    if row["state"] in {"reviewing", "revise", "unreviewed", "blocked"} and "candidate" in row:
+        return "审查尚未通过，暂不展示候选结论。"
+    return row.get("summary", "")
+
+
+def conclusion(row):
+    state = row["state"]
+    if visible(row):
+        return RESULTS[row["finding"]["result"]]
+    if state == "pilot":
+        return "初测待复核" if pilot(row) == "超过波动" else "初测未超过波动"
+    return {"done": "收尾，结论未分类", "failed": "失败，原因待核对"}.get(state, label(state))
+
+
+def reading(latest):
+    # Reserve a place for each of results, counterexamples and next actions.
+    groups = [[], [], []]
+    for r in latest.values():
+        state = r["state"]
+        if state == "done":
+            groups[0].append(
+                (
+                    r,
+                    "核对复验依据与适用范围"
+                    if r.get("finding", {}).get("result") == "confirmed"
+                    else "核对收尾依据和未测范围",
+                )
+            )
+        elif state == "failed" or (state == "blocked" and visible(r)):
+            groups[1].append((r, "看哪个假设失效及如何复现"))
+        elif state in {"blocked", "error", "revise", "unreviewed", "reviewing", "interrupted"}:
+            groups[2].append((r, "排查中断、审查意见或证据缺口"))
+        elif state == "pilot":
+            groups[2].append(
+                (r, "核对初测原件和复验条件" if pilot(r) == "超过波动" else "了解停止原因")
+            )
+    groups[0].sort(key=lambda pair: pair[0].get("finding", {}).get("result") != "confirmed")
+    groups[1].sort(key=lambda pair: pair[0].get("finding", {}).get("result") != "incorrect")
+    return [g[0] for g in groups if g] + [p for g in groups for p in g[1:]]
+
+
+def overview(latest):
+    lines = [
+        "",
+        "## 各方向最新结论",
+        "",
+        "仅列本次任务各方向最近一轮的主指标。正值表示耗时降低或吞吐提高。— 表示无可展示的复验数据，初测见逐轮对照。",
+        "",
+        "| 方向 | 结论 | 正确性 | 指标 | 改善 | 波动 | 依据 |",
+        "|---|---|---|---|---:|---:|---|",
+    ]
+    for target, r in latest.items():
+        info = visible(r)
+        correct = (
+            "失败" if info.get("result") == "incorrect" else "通过" if info.get("correct") else "—"
+        )
+        metric = METRICS.get(info.get("metric"), "—")
+        values = " | ".join(f"{info[k]}%" if k in info else "—" for k in ("gain_pct", "noise_pct"))
+        name = " ".join(target.split()).replace("|", r"\|")
+        lines.append(
+            f"| {name} | {conclusion(r)} | {correct} | {metric} | {values} | [{r['dir']}](#{r['dir']}) |"
+        )
+    return lines
 
 
 def render(state):
@@ -69,15 +181,19 @@ def render(state):
         lines.extend(["", state["last_selection"]["reason"]])
     if state.get("selection_error"):
         lines.extend(["", state["selection_error"]])
-    picks = list(reading(rows))[:3]
+    latest = {}
+    for r in reversed(rows):
+        latest.setdefault(r["target"], r)
+    picks = reading(latest)[:3]
     if picks:
         lines.extend(["", "## 建议先读", ""])
         for r, why in picks:
-            summary = " ".join(r.get("summary", "").split())
+            summary = " ".join(summary_text(r).split())
             if len(summary) > 120:
                 summary = summary[:120] + "…"
             lines.append(f"- [{r['dir']} · {r['target']}](#{r['dir']}) — {why}。{summary}")
     if rows:
+        lines.extend(overview(latest))
         lines.extend(
             [
                 "",
@@ -107,7 +223,7 @@ def render(state):
                 "",
                 f"**{r['target']}** · {label(r['state'])}",
                 "",
-                r.get("summary") or "尚无本轮结论。",
+                summary_text(r) or "尚无本轮结论。",
             ]
         )
         if r.get("selection"):
