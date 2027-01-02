@@ -23,6 +23,8 @@ def job(tmp_path, monkeypatch):
 
     def reply(prompt, seconds, execute, devices, model):
         assert devices == "0,1"
+        assert "r11 inspect" in prompt and "rsi_ops" in prompt
+        assert "vllm-hust-rsi-ops" in prompt and "禁止自动发布" in prompt
         assert execute and 0 < seconds <= 2700
         folder = sorted(out.glob("round-*"))[-1]
         (folder / "evidence.md").write_text("example")
