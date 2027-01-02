@@ -128,6 +128,7 @@ def test_model_review_resume(job, monkeypatch):
             (folder / "op.py").write_text("x = 2")
             (folder / "private.bin").write_text("secret")
             return '{"state":"done","summary":"negative"}'
+        assert str(job.out) not in prompt
         assert "x = 2" in prompt and "secret" not in prompt
         if len(calls) == 2:
             return "bad result"
@@ -281,3 +282,51 @@ def test_review_time_consumes_imported_budget(job, monkeypatch):
     monkeypatch.setattr(opt, "choose", slow)
     assert job.run("--history", str(path))["status"] == "budget"
     assert not job.state()["rounds"]
+
+
+@pytest.mark.parametrize("gain", [1, 2])
+def test_no_review_for_noise(job, monkeypatch, gain):
+    def invoke(prompt, seconds, execute, **kwargs):
+        assert execute
+        (job.out / "round-001/evidence.md").write_text("below noise")
+        return json.dumps(dict(state="pilot", native_us=10, gain_us=gain, noise_us=2, summary="low"))
+
+    monkeypatch.setattr(opt, "invoke", invoke)
+    assert job.run("--review-model", "glm-5.3-flash")["status"] == "exhausted"
+    assert job.state()["trials"]["mat"]["gain_us"] == gain
+    assert job.state()["rounds"][0]["review"] == "未超过噪声，跳过审查"
+
+
+def test_review_expiry_is_terminal(job, monkeypatch):
+    now = [opt.time.time()]
+    monkeypatch.setattr(opt.time, "time", lambda: now[0])
+
+    def invoke(prompt, seconds, execute, **kwargs):
+        if execute:
+            (job.out / "round-001/evidence.md").write_text("done")
+            return '{"state":"done","summary":"done"}'
+        now[0] += 3601
+        raise subprocess.TimeoutExpired("review", seconds)
+
+    monkeypatch.setattr(opt, "invoke", invoke)
+    args = ("--review-model", "glm-5.3-flash")
+    assert job.run(*args)["status"] == "budget"
+    monkeypatch.setattr(opt, "invoke", lambda *a, **kw: pytest.fail("expired"))
+    assert job.run(*args, "--resume")["status"] == "budget"
+    assert not job.state()["trials"]
+
+
+def test_error_does_not_reset_revision_limit(job, monkeypatch):
+    def invoke(prompt, seconds, execute, **kwargs):
+        if not execute:
+            return '{"verdict":"revise","summary":"fix"}'
+        folder = sorted(job.out.glob("round-*"))[-1]
+        if folder.name == "round-002":
+            return "invalid"
+        (folder / "evidence.md").write_text("test")
+        return '{"state":"done","summary":"done"}'
+
+    monkeypatch.setattr(opt, "invoke", invoke)
+    result = job.run("--review-model", "glm-5.3-flash")
+    assert result["status"] == "blocked" and result["rounds"] == 3
+    assert not job.state()["trials"]
