@@ -78,10 +78,10 @@ def timing_checks(evidence):
     """Only explicit paired latency samples, in microseconds per replay."""
     checks = []
     fallbacks = []
-    for block in ("\n" + evidence).split("\n```timing\n")[1:]:
-        payload, end, _ = block.partition("\n```")
-        rows = json.loads(payload)
-        if not end or not isinstance(rows, list) or not rows:
+    for block in re.split(r"(?m)^ {0,3}```timing[ \t]*\r?$", evidence)[1:]:
+        parts = re.split(r"(?m)^ {0,3}```[ \t]*\r?$", block, maxsplit=1)
+        rows = json.loads(parts[0])
+        if len(parts) != 2 or not isinstance(rows, list) or not rows:
             raise ValueError("计时记录无效")
         for row in rows:
             if not isinstance(row, dict) or not all(
@@ -134,17 +134,22 @@ def timing_checks(evidence):
         fallback_count=len(fallbacks),
         slower_count=len(slower),
         worst=max(slower, key=lambda r: r["delta_us"], default=None),
-        above_both_ranges=[r["name"] for r in slower if r["delta_us"] > max(r["range_us"])],
+        above_both_ranges=[
+            r["name"]
+            for r in slower
+            if r["samples_per_arm"] >= 2 and r["delta_us"] > max(r["range_us"])
+        ],
     )
 
 
 def revision_reason(text):
+    issues = []
     if "](evidence.md)" not in text:
-        return "请补充指向本轮原始证据的 [实验原件](evidence.md) 链接。"
-    body = re.sub(r"<details>.*?</details>", "", text, flags=re.S)
+        issues.append("请补充指向本轮原始证据的 [实验原件](evidence.md) 链接。")
+    body = re.sub(r"<details(?:\s[^>]*)?>.*?</details\s*>", "", text, flags=re.S | re.I)
     if len(body.strip()) > 3000:
-        return "正文超过 3000 字符，请精简，长表、源码和复现步骤放入文末 <details>。"
-    return ""
+        issues.append("正文超过 3000 字符，请精简，长表、源码和复现步骤放入文末 <details>。")
+    return "".join(issues)
 
 
 def produce(folder, row, scenario, writer, reviewer, deadline, invoke, save):
@@ -187,7 +192,7 @@ def produce(folder, row, scenario, writer, reviewer, deadline, invoke, save):
         rules += "程序复算附在核对表中，样本顺序原生、候选，delta_us 为候选减原生。"
     rules += (
         "每组实验分别核对计时协议、样本数和回放次数，未提供就注明未知，禁止跨组借用。"
-        "列出回退变慢点数、最大额外耗时和超过两臂各自极差的反例。极差不能证明显著性。"
+        "列出回退变慢点数、最大额外耗时和超过两臂各自极差的反例。每臂仅一次时不判断波动，极差不能证明显著性。"
         "局部耗时降幅 r 单独带来吞吐增幅 g 所需串行占比为 g/((1+g)*r)，仅适用固定工作量、其余耗时不变。"
         "正文力求 2000 字符以内，最多 3000 字符。长表、源码及复现细节放入文末 <details> 折叠。"
     )

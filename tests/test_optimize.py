@@ -738,3 +738,21 @@ def test_long_article_pass_still_requires_revision(job, monkeypatch):
     assert calls == ["write", "review", "write", "review"]
     assert result["articles"] == {"round-002": "manual"}
     assert not (job.out / "round-002/article.md").exists()
+
+
+def test_single_sample_timing():
+    row = dict(name="回退", protocol="单次", raw=[[10], [10.1]], fallback=True)
+    checks = opt.articles.timing_checks("  ```timing \r\n" + json.dumps([row]) + "\r\n  ```")
+    assert checks["slower_count"] == 1
+    assert checks["above_both_ranges"] == []
+    del row["fallback"]
+    with pytest.raises(ValueError, match="回退标记"):
+        opt.articles.timing_checks("```timing\n" + json.dumps([row]) + "\n```")
+
+
+def test_article_combines_feedback():
+    long = "测" * 3001
+    issue = opt.articles.revision_reason(long)
+    assert "evidence.md" in issue and "3000" in issue
+    fixed = "# 报告\n[实验原件](evidence.md)\n<DETAILS class='appendix'>" + long + "</DETAILS>"
+    assert not opt.articles.revision_reason(fixed)

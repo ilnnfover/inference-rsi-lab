@@ -210,6 +210,7 @@ def prompt_for(identity, item, folder, entries, seconds, *, independent=False):
             "本次已安排独立写作。只写可复核的 evidence.md，不写完整成稿。"
             "保留环境、原始对照、源码对照、复算步骤、失败与未测项。符合条件时务必提供 finding。"
             "有成对微秒样本时，按 docs/reporting.md 的 timing 格式在 evidence.md 记录主测点与回退点。"
+            "fallback 必填布尔值，分支未知的测点只在块外用文字记录。"
             "有正收益且要推导吞吐目标时附 target_pct。每组独立注明计时方法、重复次数与回放次数，缺项标明未知。"
             "后续写作者只能看到本轮材料。复用初测或历史代码时摘录必要的脱敏数据和源码，注明来源。"
         )
