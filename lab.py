@@ -69,7 +69,7 @@ def _main(argv):
     if argv[:1] == ["r11"]:
         result = r11_run.main(argv[1:])
     else:
-        delivery = sub.add_parser("delivery", help="只读复核和交接，pack 生成本地研究包")
+        delivery = sub.add_parser("delivery", help="只读复核与 RSI Ops 交接，pack 仅生成本机研究包")
         delivery.add_argument("action", choices=["status", "handoff", "pack"])
         delivery.add_argument("workspace")
         delivery.add_argument("--r11", action="store_true", help="兼容已有 R11 命令")

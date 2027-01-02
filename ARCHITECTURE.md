@@ -9,7 +9,7 @@ inference-rsi-lab
 ├─ 3 热点与预筛     固定请求 · 证据复用 · 预算规划 · 双卡对照 · 回退
 ├─ 4 算子实验       输入与状态 · 计划与计时 · 分派与审计 · MOD 示例
 ├─ 5 诊断与验收     流水线 · 调度 · 启动 · 服务指标 · 输出分歧
-├─ 6 研究交接       只读复核 · 原包重装核验 · 手动恢复
+├─ 6 研究交接       只读复核 · 原包重装核验 · RSI Ops 交接与版本追溯
 ├─ 7 实验分支       规划 · 经验 · 计数器 · 搜索 · 策略评测 · 负载 · 打包
 └─ 8 历史与兼容     旧采集分析 · 算子回放 · 基线归档
 ```
@@ -30,7 +30,7 @@ inference-rsi-lab
 
 | 功能与状态 | 使用入口 | 代码入口 | 验证方式 |
 |---|---|---|---|
-| 主线 · 官方清单、注册表、开放 PR 与本机组合查重 | `lab r11 inspect gdn --refresh`，后续可用缓存或指定 `--target` | [查重](rsi_lab/lab/r11_inspect.py) | [查重用例](tests/test_r11_inspect.py)区分已收录、已登记、开发中与本机选择，实际命中看第 3 节 |
+| 主线 · 官方清单、注册表、开放 PR、RSI Ops 与本机组合查重 | `lab r11 inspect gdn --refresh`，后续可用缓存或指定 `--target` | [查重](rsi_lab/lab/r11_inspect.py) | [查重用例](tests/test_r11_inspect.py)单列外部候选、官方收录、登记、开发中和本机选择，实际命中看第 3 节 |
 | 主线 · 关键词检索与人工复盘 | `lab history gate`、[12 项优化经验](docs/baselines/lessons.md) | [摘要检索](rsi_lab/runs.py) | [检索用例](tests/test_r11.py)检查跳过链接和原始轨迹。复用前重放原目录，不凭搜索结果启用 |
 | 主线 · 相似双卡实验和工具提示 | `lab r11 inspect gate --rows 24`，GMM 也查 MoE 登记 | [查询](rsi_lab/lab/r11_inspect.py)、[摘要遍历](rsi_lab/runs.py) | [检索测试](tests/test_r11_inspect.py)检查同行数、同分支、两卡配对，提示只用于安排复验 |
 
@@ -73,10 +73,14 @@ inference-rsi-lab
 | 人工 · 输出分歧排查 | [排查步骤](.agents/skills/ascend-inference-loop/references/token-mismatch.md) | [固定窗口](rsi_lab/core/r11_window.py)只提供部分证据 | 暂停性能判定，重复关闭组，核对输入、调度及首个分歧 token。只有文本摘要时需补证 |
 | 外部验收 · 生产质量与性能 | [验收要求](docs/quality-gates.md)、[测量方法](docs/verification.md) | 主线无统一生产验收命令 | 独立服务环境检查质量、长窗口混批、吞吐、TTFT、TPOT、尾延迟、资源和回退 |
 
-## 6 本机研究交接
+## 6 研究交接与外部发布
+
+实验室负责查重、原型、实测和交接。已交付实现以私有仓库 [vllm-hust-rsi-ops](https://github.com/vLLM-HUST/vllm-hust-rsi-ops) 为准。实验室不镜像其源码，也不自动提交、发布、登记 Engine 或更改工作区。
 
 | 功能与状态 | 使用入口 | 代码入口 | 验证方式 |
 |---|---|---|---|
+| 主线 · 交付版本追溯 | `lab delivery handoff r11-on`、`lab delivery pack --help` | [版本匹配](rsi_lab/delivery/ops.py)、[离线索引](registry/rsi-ops.json) | [匹配测试](tests/test_r11_inspect.py)按扩展 ID、版本、Wheel 哈希区分实测原包、发布包与未知构建 |
+| 外部 · MOD 维护与发布 | [候选版与安装包](https://github.com/vLLM-HUST/vllm-hust-rsi-ops/releases/tag/v0.2.0-rc.1) | [MoE 与 GDN 实现](https://github.com/vLLM-HUST/vllm-hust-rsi-ops/tree/c4202002c2312c8913a3f945a82641113ccf3c0c/mods) | 外部仓库运行 `bash scripts/check.sh` 检查包，`python scripts/summary.py` 复算[实测报告](https://github.com/vLLM-HUST/vllm-hust-rsi-ops/tree/c4202002c2312c8913a3f945a82641113ccf3c0c/reports)。[历史复现步骤](docs/delivery.md) |
 | 主线 · 只读复核与生成交接记录 | `lab delivery status r11-on`、`lab delivery handoff r11-on`，按[交接指南](docs/delivery.md)附上 `--screen` 对照 | [R11 交接](rsi_lab/delivery/r11.py) | [交接用例](tests/test_r11.py)核对两组身份、证据和研究状态。交接不会发布或启用 |
 | 主线 · 离线打包与恢复核验 | `lab delivery pack --help`，见[组件证据与重装](docs/delivery.md) | [原包核验](rsi_lab/delivery/bundle.py)、[GDN 输入](rsi_lab/core/r11_inputs.py) | [打包测试](tests/test_delivery_bundle.py)拒绝错包、缺卡、分支不符或重装身份漂移。仅生成研究包 |
 | 人工 · 保留原件、恢复组合 | 保留 Wheel、工作区、运行目录和对应轨迹，重新选择原对照 | [工作区检查](rsi_lab/core/r11.py) | `lab workspace show` 后只读重放原窗口，打包不改变已选组合 |
