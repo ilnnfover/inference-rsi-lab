@@ -1,6 +1,6 @@
 # Qwen3.5 推理优化实验室
 
-读实验先看 `REPORT.md` 的方向结论，再按[四层阅读与十问验收](docs/reporting.md)深入单轮证据。可直接运行[门控案例](docs/experiment-guide.md)里的配对计时复算。
+从 `REPORT.md` 的推荐链接阅读单轮实验。示例文章 [48 行输入时，明明用回了原来的乘法，为什么还会变慢？](docs/experiment-guide.md) 附可运行的复算代码。[写作与审查说明](docs/reporting.md)
 
 [限时自主优化](docs/autonomous.md) · `python lab.py optimize runs/control --workspace r11-off` 默认只预览。加 `--history runs/night-01/history.json` 优先复用同窗口初测。加 `--review` 可让 DeepSeek 和 GLM 独立提案，再由 GLM 审查。见[离线盲测](docs/selection-replay.md)。
 

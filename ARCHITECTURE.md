@@ -1,6 +1,6 @@
 # 功能树与代码导航
 
-[报告规范](docs/reporting.md) · [四层范例](docs/experiment-guide.md) · [提纲与逐题检查](rsi_lab/lab/learning.py)
+[报告规范](docs/reporting.md) · [门控实验复盘](docs/experiment-guide.md) · [内部审查与原文定位](rsi_lab/lab/learning.py)
 
 学习路线从[服务收益与边界](docs/baselines/lessons.md)开始，再看[初测与整步推导](docs/autonomous.md#如何读一轮实验)，最后对照[选题回放](docs/selection-replay.md)和[报告生成代码](rsi_lab/lab/report.py)。
 

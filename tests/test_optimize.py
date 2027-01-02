@@ -347,7 +347,7 @@ def test_report_reading_and_pending_results(job):
     state["rounds"] = [dict(row, dir=f"round-{i:03}", target=str(i)) for i in range(1, 5)]
     state["rounds"].append(dict(row, dir="round-005", state="unreviewed", gain_us=2.345))
     report = opt.render(state)
-    assert report.split("## 各方向最新结论")[0].count("](#round-") == 3
+    assert report.split("## 各方向最新结论")[0].count("/evidence.md)") == 3
     assert "到期未审结" in report and "2.345" not in report
     assert "未超过波动" in report and r"x\|y" in report
     assert "不代表验收通过" in report
@@ -421,18 +421,17 @@ def test_pending_finding_never_promoted(job):
     assert "复验通过" not in opt.render(saved)
 
 
-def test_teaching_example_matches_template_and_report():
-    from rsi_lab.lab.learning import QUESTIONS, coverage, outline
+def test_article_and_private_checklist():
+    from rsi_lab.lab.learning import QUESTIONS, checklist, coverage
     from rsi_lab.paths import ROOT
 
     guide = (ROOT / "docs/experiment-guide.md").read_text()
-    headings = [line for line in guide.splitlines() if line.startswith(("## ", "### "))]
-    assert headings[:14] == outline().splitlines()
+    policy = (ROOT / "docs/reporting.md").read_text()
     assert set(QUESTIONS) == set(range(1, 11))
-    answers = coverage(guide)
-    assert answers == {str(n): "缺口" if n in (4, 6, 8) else "待核" for n in QUESTIONS}
-    assert "<summary>" in guide and "</details>" in guide
-    reply = json.loads(guide.split("```json\n")[1].split("```")[0])
+    assert all(f"Q{n} " in checklist() for n in QUESTIONS)
+    assert not any(label in guide for label in ("### Q", "回答：", "依据：", "缺口：", "```json"))
+    refs, reply = [json.loads(part.split("```")[0]) for part in policy.split("```json\n")[1:]]
+    assert set(coverage(guide, refs["refs"])) == {"Q7", "Q10"}
     assert opt.finding(reply, "confirm") == reply["finding"]
 
 
@@ -462,49 +461,45 @@ def test_gate_example_uses_archived_pairs():
     assert screen["schedule_changed"] and screen["service_gain"] is None
 
 
-def test_placeholders_and_partial_answers():
-    from rsi_lab.lab.learning import coverage, outline
+def test_quote_locations_ignore_form_and_placeholders():
+    from rsi_lab.lab.learning import coverage
 
-    headings = outline().splitlines()
-    blank = "\n".join(h + "\n回答：待补。\n依据：TODO" for h in headings)
-    assert coverage(blank) == {}
-    assert (
-        coverage(
-            "```markdown\n" + blank.replace("待补", "局部通过").replace("TODO", "附件") + "\n```"
-        )
-        == {}
-    )
-    answer = "回答：有正向收益\n依据：本轮计时记录"
-    assert coverage(f"{headings[0]}\n{headings[1]}\n{answer}\n{headings[1]}\n{answer}") == {}
-    c = f"{headings[-4]}\n{headings[-3]}\n{answer}"
-    d = f"{headings[-2]}\n{headings[-1]}\n{answer}"
-    assert coverage(c) == coverage(d) == {}
-    assert coverage(c + "\n复现：运行对照命令\n预期：降幅为 2%") == {"6": "待核"}
-    assert coverage(d + "\n替代解释：调度改变\n判别实验：固定调度重放\n新方案：按行数分派") == {
-        "10": "待核"
-    }
-    assert coverage(c + "\n缺口：缺少原始轨迹，无法定位热点") == {"6": "缺口"}
+    phrase = "先后顺序改变后，差异也随之反转。"
+    refs = {"Q2": phrase, "Q7": "这段文字从未出现过", "Q8": "待补待补待补待补"}
+    assert coverage(phrase, refs) == {"Q2": 1}
+    assert coverage(f"# 自选标题\n\n正文。{phrase}", refs) == {"Q2": 3}
+    assert coverage(f"{phrase}\n{phrase}", refs) == {}
+    assert coverage(f"# {phrase}\n```\n{phrase}\n```\n待补待补待补待补", refs) == {}
+    assert coverage(phrase, None) == {}
+    assert coverage(phrase, {"Q11": phrase, "Q1": []}) == {}
 
 
-def test_learning_map_roundtrip(job, monkeypatch):
-    from rsi_lab.lab.learning import outline
-    from rsi_lab.paths import ROOT
+def test_free_prose_roundtrip(job, monkeypatch):
+    from rsi_lab.lab.learning import checklist
+
+    phrase = "回退时仍然执行原生乘法，差异出现在整段计时里。"
 
     def reply(prompt, *args, **kwargs):
-        assert outline() in prompt
-        evidence = job.out / "round-001" / "evidence.md"
-        evidence.write_text((ROOT / "docs/experiment-guide.md").read_text())
-        return json.dumps(dict(state="done", summary="复核门控历史结果"))
+        if kwargs["execute"]:
+            assert "原样使用以下标题" not in prompt
+            assert checklist() not in prompt
+            (job.out / "round-001" / "evidence.md").write_text(phrase)
+            return json.dumps(dict(state="done", summary="先查上下游", refs={"Q1": phrase}))
+        assert checklist() in prompt
+        return json.dumps(dict(verdict="pass", summary="范围明确", refs={"Q8": phrase}))
 
     monkeypatch.setattr(opt, "invoke", reply)
-    job.run()
+    args = ("--review-model", "glm")
+    job.run(*args)
     report = (job.out / "REPORT.md").read_text()
-    assert report.count("round-001/evidence.md#q") == 10
-    assert "[Q6 缺口]" in report and "[Q10 待核]" in report
+    assert "round-001/evidence.md" in report and "先查上下游" in report
+    assert all(word not in report for word in ("Q1", "分层阅读", "十问", phrase))
     assert "coverage" not in (job.out / "history.json").read_text()
-    assert "coverage" in job.state()["rounds"][0]
-    job.run("--resume")
+    row = job.state()["rounds"][0]
+    assert row["coverage"] == {"Q1": 1}
+    assert row["review_coverage"] == {"Q8": 1}
+    job.run(*args, "--resume")
     assert (job.out / "REPORT.md").read_text() == report
     legacy = job.state()
-    del legacy["rounds"][0]["coverage"]
-    assert "未记录十问" in opt.render(legacy)
+    legacy["rounds"][0]["coverage"] = {"1": "待核"}
+    assert opt.render(legacy) == report

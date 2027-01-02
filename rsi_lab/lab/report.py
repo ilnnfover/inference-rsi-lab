@@ -1,9 +1,6 @@
 """Read-only Markdown view of the existing autonomous checkpoint."""
 
 import math
-from collections import Counter
-
-from rsi_lab.lab.learning import QUESTIONS, navigation
 
 STATUS = {
     "ready": "准备中",
@@ -27,7 +24,7 @@ STATUS = {
 
 
 def label(value):
-    return f"{STATUS.get(value, '未知状态')}（{value}）"
+    return STATUS.get(value, f"未知状态（{value}）")
 
 
 def pilot(row):
@@ -112,29 +109,18 @@ def conclusion(row):
 
 def reading(latest):
     # Reserve a place for each of results, counterexamples and next actions.
-    groups = [[], [], []]
-    for r in latest.values():
-        state = r["state"]
-        if state == "done":
-            groups[0].append(
-                (
-                    r,
-                    "核对复验依据与适用范围"
-                    if r.get("finding", {}).get("result") == "confirmed"
-                    else "核对收尾依据和未测范围",
-                )
-            )
-        elif state == "failed" or (state == "blocked" and visible(r)):
-            groups[1].append((r, "看哪个假设失效及如何复现"))
-        elif state in {"blocked", "error", "revise", "unreviewed", "reviewing", "interrupted"}:
-            groups[2].append((r, "排查中断、审查意见或证据缺口"))
-        elif state == "pilot":
-            groups[2].append(
-                (r, "核对初测原件和复验条件" if pilot(r) == "超过波动" else "了解停止原因")
-            )
-    groups[0].sort(key=lambda pair: pair[0].get("finding", {}).get("result") != "confirmed")
-    groups[1].sort(key=lambda pair: pair[0].get("finding", {}).get("result") != "incorrect")
-    return [g[0] for g in groups if g] + [p for g in groups for p in g[1:]]
+    results, failures, pending = [], [], []
+    for row in latest.values():
+        if row["state"] == "done":
+            results.append(row)
+        elif row["state"] == "failed" or (row["state"] == "blocked" and visible(row)):
+            failures.append(row)
+        elif row["state"] not in ("running", "ready"):
+            pending.append(row)
+    results.sort(key=lambda r: visible(r).get("result") != "confirmed")
+    failures.sort(key=lambda r: visible(r).get("result") != "incorrect")
+    groups = [results, failures, pending]
+    return [g[0] for g in groups if g] + [r for g in groups for r in g[1:]]
 
 
 def overview(latest):
@@ -142,7 +128,7 @@ def overview(latest):
         "",
         "## 各方向最新结论",
         "",
-        "仅列本次任务各方向最近一轮的主指标。正值表示耗时降低或吞吐提高。— 表示无可展示的复验数据，初测见逐轮对照。",
+        "每个方向只列最近一轮。正值表示耗时降低或吞吐提高。横线表示没有可用的复验数据。",
         "",
         "| 方向 | 结论 | 正确性 | 指标 | 改善 | 波动 | 依据 |",
         "|---|---|---|---|---:|---:|---|",
@@ -164,7 +150,6 @@ def overview(latest):
 def render(state):
     identity, rows = state["identity"], state["rounds"]
     elapsed = [r["elapsed_seconds"] for r in rows if "elapsed_seconds" in r]
-    counts = Counter(r["state"] for r in rows)
     lines = [
         "# R11 自主优化记录",
         "",
@@ -173,11 +158,9 @@ def render(state):
         f"工作区 {identity['workspace']} · 场景 {identity['scenario']} · 执行 {identity['model']} · "
         f"实验后审查 {identity['review_model'] or '未启用'}",
         "",
-        " / ".join(f"{label(k)} {n} 轮" for k, n in counts.items()) or "暂无实验轮次。",
-        "",
-        f"已记录 {len(elapsed)} 轮执行耗时，合计 {sum(elapsed):.1f} 秒。仅统计执行会话，不代表卡时或任务总时长。",
-        "",
-        "> 结论为 Agent 自报，需复核原件。收尾不代表验收通过。局部节省不能直接推算服务加速。",
+        f"{len(elapsed)} 轮执行会话共用时 {sum(elapsed):.1f} 秒，不含选题和审查。"
+        if rows
+        else "暂无实验轮次。",
     ]
     if state["status"] == "veto":
         lines.extend(["", state["last_selection"]["reason"]])
@@ -189,29 +172,20 @@ def render(state):
     picks = reading(latest)[:3]
     if picks:
         lines.extend(["", "## 建议先读", ""])
-        for r, why in picks:
+        for r in picks:
             summary = " ".join(summary_text(r).split())
             if len(summary) > 120:
                 summary = summary[:120] + "…"
-            lines.append(f"- [{r['dir']} · {r['target']}](#{r['dir']}) — {why}。{summary}")
+            link = f"{r['dir']}/evidence.md" if "source" in r else f"#{r['dir']}"
+            lines.append(f"- [{r['target']}]({link})　{summary or conclusion(r)}")
     if rows:
         lines.extend(overview(latest))
         lines.extend(
             [
                 "",
-                "## 阅读路线与十问",
+                "以上为执行者自报，收尾不代表验收通过。局部节省不能直接推算服务加速。",
                 "",
-                "A 看结果，B 理解改动，C 复算并核对机制，D 设计反证。每轮下方有分层入口。",
-                "待核表示有答复和依据，仍需人工核实。缺口表示作者说明了未知，缺项表示缺字段或格式不符。两者都不代表性能失败。",
-                "",
-                "<details><summary>展开十个验收问题</summary>",
-                "",
-            ]
-        )
-        lines.extend(f"- Q{n} {question}" for n, question in QUESTIONS.items())
-        lines.extend(["", "</details>"])
-        lines.extend(
-            [
+                "<details><summary>查看逐轮计时与初测对照</summary>",
                 "",
                 "## 逐轮对照",
                 "",
@@ -230,6 +204,8 @@ def render(state):
             f"| [{r['dir']}](#{r['dir']}) | {target} | {phase} | {label(r['state'])} | "
             f"{metrics} | {pilot(r)} | {r.get('elapsed_seconds', '—')} |"
         )
+    if rows:
+        lines.extend(["", "</details>"])
     for r in rows:
         folder = r["dir"]
         lines.extend(
@@ -248,5 +224,5 @@ def render(state):
             lines.extend(["", f"审查意见 · {r['review']}"])
         if "source" in r:
             lines.extend(["", f"[实验记录与原件位置]({folder}/evidence.md)"])
-            lines.extend(navigation(r))
+
     return "\n".join(lines) + "\n"
